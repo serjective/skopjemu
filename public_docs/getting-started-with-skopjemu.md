@@ -4,8 +4,9 @@
 
 
 Build and install the Yugo compiler, use it to compile a small program, then
-build Skopjemu and run a guest. The host instructions below target **macOS on
-Apple Silicon**, with a macOS 14 or newer SDK. Yugo also supports native Linux
+build Skopjemu and run a guest. The host instructions below require **macOS 26
+or newer on Apple Silicon**, with Xcode 26 or newer (or matching Command Line
+Tools), to build and run the Yugo compiler. Yugo also supports native Linux
 targets; Skopjemu's current host build uses Apple's frameworks.
 
 Yugo is the programming language and `yugoc` is its compiler and project build
@@ -66,9 +67,10 @@ xcrun --show-sdk-path
 ```
 
 Use CMake 3.28+, Python 3.11+, libslirp 4.7+ and libzstd 1.5+. Yugo itself
-requires a C++20 compiler; Apple's compiler can build it, while the selected
-LLVM libraries provide Yugo's native code generator. Skopjemu uses SDK zlib.
-Homebrew's supported macOS versions may be newer than the project's SDK minimum.
+requires a C++20 compiler and a standard library with floating-point
+`std::from_chars` and `std::to_chars`; Apple's implementation requires the
+macOS 26 toolchain and deployment target. The selected LLVM libraries provide
+Yugo's native code generator. Skopjemu uses SDK zlib.
 
 Keep this shell open for the commands below. The variables and `PATH` setting
 apply to this shell; recreate them if you start another terminal. QEMU and
@@ -82,6 +84,7 @@ Configure and build the native Release toolchain, including its binding generato
 ```sh
 cd "$YUGO_SOURCE"
 cmake --preset release \
+  -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
   -DLLVM_DIR="$YUGO_LLVM_PREFIX/lib/cmake/llvm" \
   -DClang_DIR="$YUGO_LLVM_PREFIX/lib/cmake/clang" \
   -DYUGO_ELF_LINKER="$YUGO_LLD_PREFIX/bin/ld.lld"
