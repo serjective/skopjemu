@@ -1,0 +1,378 @@
+import core
+import sync
+import devices.serial_port
+import base.json_wire
+import host.clock as host_clock
+import services.guest_transfer
+
+enum Stage: core.Equatable { case idle; case synchronizing; case ping; case network; case info; case time_sync; case power; case waiting_power; case file; case exec; case exec_wait; case exec_status }
+public struct Agent: serial_port.Backend {
+    private let channel: Channel
+    private var open: Bool = false
+    private var stage: Stage = .idle
+    private var identifier: u64 = 0
+    private var operation: Operation = .ping
+    private var generation: u64 = 0 // zero denotes an automatic heartbeat
+    private var deadline: Int = 0
+    private var next_probe: Int = 0
+    private var now: Int = 0
+    private var sentinel: Bool = false
+    private var input: core.Buffer<u8>
+    private var outbound: core.Array<u8>
+    private var sent: Int = 0
+    private var timestamp: u64 = 0
+    private var file: Optional<FileTransfer> = .none
+    private var file_waiting: Bool = false
+    private var exec_pid: u64 = 0
+    private var next_exec_status: Int = 0
+    public mutating func reset() {
+        self.channel.reset()
+        self.open = false
+        self.clear()
+        self.next_probe = 0
+    }
+    mutating func clear() {
+        self.stage = .idle
+        self.file = .none
+        self.file_waiting = false
+        self.generation = 0
+        self.input.clear()
+        self.outbound = empty_bytes()
+        self.sent = 0
+        self.sentinel = false
+    }
+    public mutating func connection(driver_ready: Bool, open: Bool) {
+        if open != self.open {
+            self.reset()
+            self.open = open
+        }
+        self.channel.connection(driver_ready: driver_ready, open: open)
+    }
+    public mutating func poll() {
+        unsafe { self.poll_at(sync.monotonic_nanoseconds()) }
+    }
+    public mutating func poll_at(_ now: Int) {
+        self.now = now
+        self.channel.expire(now)
+        if !self.open { return }
+        let status = self.channel.status()
+        if self.generation != 0 && (status.generation != self.generation || status.phase != .pending) {
+            self.clear() // timed out while VM paused; retire unsent command bytes
+            self.next_probe = now + heartbeat_interval_ns
+        }
+        if self.stage == .file {
+            if self.file_waiting {
+                if now >= self.deadline { self.fail("guest file response timed out; destination may be incomplete") }
+            } else { self.advance_file() }
+            return
+        }
+        if self.stage == .exec_wait {
+            // Between polls nothing is outstanding; the channel deadline
+            // bounds the whole command and clears this stage on expiry.
+            if now >= self.next_exec_status { self.start(.exec_status) }
+            return
+        }
+        if self.stage != .idle {
+            if self.stage != .waiting_power && now >= self.deadline { self.fail("guest agent response timed out") }
+            return
+        }
+        if status.phase == .pending {
+            // A delivered power request must never be sent twice, including
+            // after the OS closes/reopens its port during shutdown.
+            if power_operation(status.operation) && status.power_phase == .delivered { return }
+            self.operation = status.operation
+            self.generation = status.generation
+        } else {
+            if now < self.next_probe { return }
+            self.operation = .ping
+            self.generation = 0
+        }
+        self.start(.synchronizing)
+    }
+    mutating func advance_file() {
+        if let file = inout self.file {
+            if let command = file.pointee.advance(self.now) {
+                self.identifier = self.channel.identifier()
+                self.outbound = file_frame(command, self.identifier)
+                self.sent = 0
+                self.file_waiting = true
+                self.deadline = self.now + response_timeout_ns
+            }
+        }
+        // Terminal file status becomes the matching guest operation result.
+        // A later request cannot start until its host descriptor is retired.
+        self.channel.expire(self.now)
+    }
+    mutating func start(_ stage: Stage) {
+        self.stage = stage
+        self.identifier = self.channel.identifier()
+        self.deadline = self.now + response_timeout_ns
+        self.input.clear()
+        self.sentinel = false
+        var name: StaticString = "guest-ping"
+        var time: Optional<u64> = .none
+        var mode: Optional<StaticString> = .none
+        switch stage {
+        case .synchronizing: name = "guest-sync-delimited"
+        case .network: name = "guest-network-get-interfaces"
+        case .info: name = "guest-info"
+        case .time_sync:
+            // Sample only after synchronization and the capability reply, not
+            // when the monitor enqueues a request that may wait behind a probe.
+            switch host_clock.timestamp() {
+            case .err(let reason): self.fail(reason); return
+            case .ok(let value): self.timestamp = value
+            }
+            name = "guest-set-time"
+            time = .some(self.timestamp)
+        case .power:
+            name = "guest-shutdown"
+            mode = .some(if self.operation == .reboot { "reboot" } else { "powerdown" })
+        case .exec:
+            guard let request = self.channel.exec_request(self.generation) else { self.fail("guest command request was withdrawn"); return }
+            self.outbound = exec_frame(request, self.identifier)
+            self.sent = 0
+            return
+        case .exec_status:
+            self.outbound = exec_status_frame(self.exec_pid, self.identifier)
+            self.sent = 0
+            return
+        default: {}
+        }
+        self.outbound = command(name, self.identifier, synchronize: stage == .synchronizing, time: time, mode: mode)
+        self.sent = 0
+    }
+    mutating func fail(_ reason: StaticString) {
+        self.channel.lost(reason)
+        if self.generation != 0 {
+            self.channel.complete(self.generation, success: false, message: reason, interfaces: .none, error: .none, now: self.now)
+        }
+        self.clear()
+        self.next_probe = self.now + heartbeat_interval_ns
+    }
+    public func output() -> ReadSpan<u8> from self {
+        let bytes = self.outbound.span()
+        if self.generation != 0 {
+            let status = self.channel.status()
+            // The monitor can expire a request between device checkpoints.
+            // Do not expose unsent bytes after that cancellation is visible.
+            if status.generation != self.generation || status.phase != .pending { return bytes[0..<0] }
+        }
+        return bytes[self.sent..<bytes.count]
+    }
+    public mutating func consumed(_ count: Int) {
+        assert(count >= 0 && count <= self.outbound.count() - self.sent)
+        self.sent += count
+        if self.stage == .power && self.sent == self.outbound.count() {
+            // consumed means the complete JSON frame reached guest RX memory,
+            // not that QGA accepted it or that the OS has stopped. QGA reports
+            // only errors for guest-shutdown (QGA protocol, guest-shutdown).
+            self.channel.delivered(self.generation, now: self.now)
+            self.stage = .waiting_power
+        }
+    }
+    public mutating func receive(_ bytes: ReadSpan<u8>) {
+        for byte in bytes {
+            if self.stage == .idle { continue } // no unbounded unsolicited guest output
+            if byte == 255 {
+                self.input.clear()
+                self.sentinel = true
+                continue
+            }
+            if self.stage == .synchronizing && !self.sentinel { continue }
+            if byte == 10 {
+                let line = copied(self.input.span())
+                self.input.clear()
+                self.response(line)
+            } else {
+                if self.input.count() == self.reply_limit() {
+                    self.fail(if self.stage == .exec_status { "guest command output exceeds the 192-KiB status bound; redirect it to a file" }
+                        else { "guest agent response exceeds 16 KiB" })
+                    continue
+                }
+                self.input.append(byte)
+            }
+        }
+    }
+    // Only guest-exec-status carries captured output in its single reply.
+    func reply_limit() -> Int { return if self.stage == .exec_status { maximum_exec_reply_bytes } else { maximum_reply_bytes } }
+    mutating func exec_response(_ value: core.Array<u8>) {
+        if self.stage == .exec {
+            switch exec_pid(value) {
+            case .err(let reason): self.fail(reason)
+            case .ok(let pid):
+                self.exec_pid = pid
+                self.channel.exec_started(self.generation, pid: pid)
+                self.channel.observed(self.now)
+                self.stage = .exec_wait
+                self.outbound = empty_bytes()
+                self.sent = 0
+                self.next_exec_status = self.now + exec_status_interval_ns
+            }
+            return
+        }
+        switch exec_status(value, pid: self.exec_pid) {
+        case .err(let reason): self.fail(reason)
+        case .ok(let result):
+            self.channel.observed(self.now)
+            if !result.exited {
+                self.stage = .exec_wait
+                self.outbound = empty_bytes()
+                self.sent = 0
+                self.next_exec_status = self.now + exec_status_interval_ns
+                return
+            }
+            self.channel.exec_finished(self.generation, result)
+            self.channel.complete(self.generation, success: true, message: "guest command exited",
+                interfaces: .none, error: .none, now: self.now)
+            self.clear()
+            self.next_probe = self.now + heartbeat_interval_ns
+        }
+    }
+    mutating func response(_ line: core.Array<u8>) {
+        if self.generation != 0 {
+            let status = self.channel.status()
+            if status.generation != self.generation || status.phase != .pending {
+                self.clear()
+                self.next_probe = self.now + heartbeat_interval_ns
+                return
+            }
+        }
+        var parsed = Reply(id: 0, failed: false, value: empty_bytes())
+        switch reply(line, limit: self.reply_limit()) {
+        case .err(_):
+            // Before synchronization, stale complete JSON or partial garbage
+            // may still arrive. The deadline bounds recovery from that stream.
+            if self.stage != .synchronizing { self.fail("invalid guest agent JSON response") }
+            return
+        case .ok(let value): parsed = value
+        }
+        if parsed.id != self.identifier { return }
+        if self.stage == .file && (!self.file_waiting || self.sent != self.outbound.count()) { return }
+        if parsed.failed && self.stage == .file {
+            if let file = inout self.file {
+                file.pointee.remote_error(parsed.value)
+                self.file_waiting = false
+                self.outbound = empty_bytes()
+                self.sent = 0
+            }
+            return
+        }
+        if parsed.failed {
+            if self.generation != 0 {
+                self.channel.complete(self.generation, success: false, message: "guest agent returned an error",
+                    interfaces: .none, error: .some(parsed.value), now: self.now)
+            }
+            self.channel.lost("guest agent returned an error")
+            self.clear()
+            self.next_probe = self.now + heartbeat_interval_ns
+            return
+        }
+        if self.stage == .file {
+            self.file_waiting = false
+            self.outbound = empty_bytes()
+            self.sent = 0
+            if let file = inout self.file {
+                switch file.pointee.response(parsed.value, self.now) {
+                case .err(let reason): file.pointee.reject(reason)
+                case .ok(_): self.channel.observed(self.now)
+                }
+            }
+            return
+        }
+        if self.stage == .exec || self.stage == .exec_status {
+            self.exec_response(parsed.value)
+            return
+        }
+        if self.stage == .synchronizing {
+            var reader = json_wire.Reader(bytes: parsed.value)
+            switch reader.unsigned() {
+            case .err(_): return
+            case .ok(let id): if id != self.identifier || reader.index != parsed.value.count() { return }
+            }
+            let next: Stage = if self.operation == .network { .network }
+                else if self.operation == .ping { .ping } else { .info }
+            self.start(next)
+            return
+        }
+        if self.stage == .info {
+            var supported = Capabilities()
+            switch capabilities(parsed.value) {
+            case .err(let reason): self.fail(reason); return
+            case .ok(let value): supported = value
+            }
+            self.channel.observed(self.now)
+            self.channel.informed(parsed.value, supported, now: self.now)
+            if self.operation == .transfer {
+                let transfer = self.channel.transfer.status()
+                guard let options = transfer.options else { self.fail("missing file-transfer options"); return }
+                let data_supported = if options.direction == .put { supported.file_write && supported.file_flush } else { supported.file_read }
+                if !supported.file_open || !supported.file_close || !data_supported {
+                    self.fail("guest agent file commands are disabled or have unsupported response semantics")
+                    return
+                }
+                self.file = .some(FileTransfer(channel: self.channel.transfer, generation: transfer.generation,
+                    options: options, chunk: guest_transfer.empty()))
+                self.stage = .file
+                self.outbound = empty_bytes()
+                self.sent = 0
+                return
+            }
+            if self.operation == .exec {
+                if !supported.exec || !supported.exec_status {
+                    self.fail("guest agent command execution is disabled or has unsupported response semantics")
+                    return
+                }
+                self.start(.exec)
+                return
+            }
+            if power_operation(self.operation) {
+                if !supported.shutdown {
+                    self.fail("guest agent shutdown is disabled or has unsupported response semantics")
+                    return
+                }
+                self.start(.power)
+                return
+            }
+            if self.operation == .time_sync {
+                if !supported.set_time {
+                    self.fail("guest agent time-setting is disabled or has unsupported response semantics")
+                    return
+                }
+                self.start(.time_sync)
+                return
+            }
+        }
+        if self.stage == .power || self.stage == .waiting_power {
+            self.fail("unexpected guest-shutdown success reply; OS transition not confirmed")
+            return
+        }
+        if self.stage == .network && (parsed.value.count() == 0 || parsed.value[0] != b'[') {
+            self.fail("guest agent network result is not an array")
+            return
+        }
+        if self.stage == .ping || self.stage == .time_sync {
+            var reader = json_wire.Reader(bytes: parsed.value)
+            if !reader.take(b'{') || !reader.take(b'}') || reader.index != parsed.value.count() {
+                self.fail("invalid guest agent empty result")
+                return
+            }
+        }
+        self.channel.observed(self.now)
+        if self.stage == .time_sync { self.channel.synchronized_time(self.timestamp, now: self.now) }
+        if self.generation != 0 {
+            self.channel.complete(self.generation, success: true,
+                message: if self.stage == .network { "guest network information received" }
+                    else if self.stage == .info { "guest agent capabilities received" }
+                    else if self.stage == .time_sync { "guest agent acknowledged clock synchronization" }
+                    else { "guest agent responded" },
+                interfaces: if self.stage == .network { .some(parsed.value) } else { .none }, error: .none, now: self.now)
+        }
+        self.clear()
+        self.next_probe = self.now + heartbeat_interval_ns
+    }
+}
+public func agent(_ channel: Channel) -> Agent {
+    return Agent(channel: channel, input: core.buffer<u8>(capacity: 256), outbound: empty_bytes())
+}
+public func port_name() -> core.Array<u8> { return copied(core.string_bytes("org.qemu.guest_agent.0")) }

@@ -1,0 +1,549 @@
+import core
+import services.shared_fs
+import base.device_spec
+import base.execution
+import devices.audio
+import devices.usb
+import base.performance
+import system
+import machines.virt.boot
+import devices.storage
+import devices.network
+import frontend.input
+import frontend.display
+import machines.virt.machine
+import machines.virt.security
+import security_build
+import host.firmware_resources
+import sync
+public enum DisplayMode: core.Equatable { case none; case headless; case cocoa }
+public struct Options {
+    public var shares: shared_fs.Configuration
+    public var machine: machine.Kind = .virt_aarch64_v1
+    public var cpus: Int = 1
+    public var backend: execution.Engine = .interp
+    public var jit: execution.JitOptions = execution.JitOptions()
+    public var pmu: performance.Mode = .none
+    public var help: Bool = false
+    // --device help or --device TYPE,help: print device help instead of running.
+    public var device_help: DeviceHelp = .none
+    // Argument indices use -1 for an absent option; argv[0] is the executable.
+    public var image: Int = -1
+    public var firmware: Int = -1
+    public var variables: Int = -1
+    public var kernel: Int = -1
+    public var initrd: Int = -1
+    public var commandline: Int = -1
+    public var disks: core.Array<machine.DiskAttachment>
+    public var usb_disk: Optional<storage.Options>
+    public var cdrom: Optional<storage.Options>
+    public var tpm: Optional<security.Options>
+    public var cdrom_empty: Bool = false
+    // xHCI with USB keyboard/pointer; implied by USB storage and optical media.
+    public var usb: Bool = false
+    public var sound: audio.Mode = .none
+    public var audio_explicit: Bool = false
+    public var audio_compatibility: usb.AudioCompatibility = .standard
+    public var audio_compatibility_explicit: Bool = false
+    // --net and --device virtio-net adapters in function order (networks.yugo);
+    // each selection keeps its mac= or .none for the backend default.
+    public var networks: core.Array<machine.NetworkAttachment>
+    public var usb_network: Optional<network.Selection>
+    public var balloon: Bool = false
+    public var guest_agent: Bool = false
+    public var guest_exec: Bool = false // allow guest.exec through the agent; never implied
+    public var monitor_debug: Bool = false // allow monitor memory writes, breakpoints and stepping
+    public var gdb: Bool = false // GDB remote protocol at MONITOR_DIR/gdb.sock; implies monitor_debug
+    public var start_paused: Bool = false // pause before the first guest instruction
+    public var clipboard: Bool = false
+    public var rng: Bool = false
+    public var display: DisplayMode = .none
+    public var display_scaling: display.Scaling = .none
+    public var display_scaling_explicit: Bool = false
+    public var gpu: display.Adapter = .virtio
+    public var gpu_explicit: Bool = false
+    public var pointer: input.PointerMode = .absolute
+    public var pointer_explicit: Bool = false
+    public var monitor_directory: core.Array<u8>
+    public var screenshot: core.Array<u8>
+    public var resume_prefix: core.Array<u8>
+    public var ram: Int = 64 * 1024 * 1024
+    public var timeout: Int = 0 // milliseconds; zero disables the deadline
+    // A private variable store explicitly selects UEFI even when the caller
+    // leaves the read-only code path to the bundled firmware resolver.
+    public func uefi_boot() -> Bool { return self.firmware >= 0 || self.variables >= 0 }
+}
+// A command-line failure. Flag and cross-option rules carry a reason only; a
+// --device failure also locates the argument and byte that caused it, because
+// a StaticString reason cannot quote the offending text.
+public enum ParseError {
+    case usage(StaticString) from
+    case device(device_spec.Error) from
+}
+extension ParseError {
+    public func reason() -> StaticString {
+        return switch self {
+        case .usage(let reason): reason
+        case .device(let error): error.reason
+        }
+    }
+    public func location() -> Optional<device_spec.Location> {
+        return switch self {
+        case .usage(_): .none
+        case .device(let error): .some(error.location)
+        }
+    }
+}
+// The legacy storage and TPM flags as written: argument indices (-1 when
+// absent) and modifiers, which may precede or follow their attachment. The
+// token pass fills this and lower_legacy_flags turns it into Options' device
+// records, so nothing after parse_tokens reads it.
+struct LegacyFlags {
+    var disk: Int = -1
+    var disk_mode: storage.Mode = .read_only
+    var disk_format: storage.Format = .auto
+    var disk_format_explicit: Bool = false
+    var disk_interface: storage.Interface = .virtio
+    var disk_interface_explicit: Bool = false
+    var usb_disk: Int = -1
+    var usb_disk_mode: storage.Mode = .read_only
+    var usb_disk_format: storage.Format = .auto
+    var usb_disk_format_explicit: Bool = false
+    var cdrom: Int = -1
+    var tpm_data: Int = -1
+    var tpm_control: Int = -1
+}
+// Result of the token pass: options from flags, the --device arguments still
+// to decode, and facts the cross-option validation needs.
+struct Tokens {
+    var options: Options
+    let devices: core.Array<Int> // argument indices of --device values, in order
+    let network_flag: Int // argument index of the --net value, or -1
+    let forward_rules: core.Array<network.ForwardRule> // --hostfwd values, before --net settings apply
+    let legacy_disk: Optional<PendingDisk> // --disk, which receives a slot with the --device disks
+    let explicit_backend: Bool
+    let explicit_ram: Bool
+}
+// macOS sockaddr_un.sun_path holds 104 bytes, including the terminating NUL.
+const maximum_unix_socket_path_bytes: Int = 103
+public func equal(_ bytes: ReadSpan<u8>, _ value: StaticString) -> Bool {
+    let expected = core.string_bytes(value)
+    if bytes.count != expected.count { return false }
+    for i in 0..<bytes.count { if bytes[i] != expected[i] { return false } }
+    return true
+}
+func number(_ bytes: ReadSpan<u8>) -> Result<Int, StaticString> {
+    // Bound decimal parsing and the later millisecond-to-nanosecond conversion.
+    if bytes.count == 0 || bytes.count > 9 { return .err("invalid numeric option") }
+    var value = 0
+    for byte in bytes { if byte < b'0' || byte > b'9' { return .err("invalid numeric option") }; value = value * 10 + Int(byte - b'0') }
+    return .ok(value)
+}
+func parse_audio_compatibility(_ bytes: ReadSpan<u8>) -> Result<usb.AudioCompatibility, StaticString> {
+    if equal(bytes, "standard") { return .ok(.standard) }
+    if equal(bytes, "windows") { return .ok(.windows) }
+    return .err("audio compatibility must be standard or windows")
+}
+// Splitting flag parsing keeps each function within the compiler analysis budget.
+func flag(_ arg: ReadSpan<u8>, _ options: inout Options, _ legacy: inout LegacyFlags) -> Result<Bool, StaticString> {
+    if equal(arg, "--jit-stats") { options.jit.statistics = true; return .ok(true) }
+    if equal(arg, "--help") { options.help = true; return .ok(true) }
+    if equal(arg, "--cdrom-empty") {
+        if options.cdrom_empty || legacy.cdrom >= 0 { return .err("--cdrom-empty cannot be repeated or combined with --cdrom") }
+        options.cdrom_empty = true
+        options.usb = true
+        return .ok(true)
+    }
+    if equal(arg, "--clipboard") { options.clipboard = true; return .ok(true) }
+    if equal(arg, "--share-profile") {
+        options.shares.profiling = true
+        return .ok(true)
+    }
+    if equal(arg, "--guest-agent") { options.guest_agent = true; return .ok(true) }
+    if equal(arg, "--guest-exec") { options.guest_exec = true; return .ok(true) }
+    if equal(arg, "--monitor-debug") { options.monitor_debug = true; return .ok(true) }
+    if equal(arg, "--gdb") { options.gdb = true; return .ok(true) }
+    if equal(arg, "--start-paused") { options.start_paused = true; return .ok(true) }
+    if equal(arg, "--balloon") { options.balloon = true; return .ok(true) }
+    if equal(arg, "--usb") { options.usb = true; return .ok(true) }
+    if equal(arg, "--usb-disk-writable") || equal(arg, "--usb-disk-ephemeral") {
+        let mode: storage.Mode = if equal(arg, "--usb-disk-ephemeral") { .ephemeral } else { .persistent }
+        if legacy.usb_disk_mode != .read_only && legacy.usb_disk_mode != mode {
+            return .err("--usb-disk-writable and --usb-disk-ephemeral are mutually exclusive")
+        }
+        legacy.usb_disk_mode = mode
+        return .ok(true)
+    }
+    if equal(arg, "--disk-writable") || equal(arg, "--disk-ephemeral") {
+        let mode: storage.Mode = if equal(arg, "--disk-ephemeral") { .ephemeral } else { .persistent }
+        if legacy.disk_mode != .read_only && legacy.disk_mode != mode {
+            return .err("--disk-writable and --disk-ephemeral are mutually exclusive")
+        }
+        legacy.disk_mode = mode
+        return .ok(true)
+    }
+    if equal(arg, "--gui") { return .err("Use --display cocoa for the guest display; serial uses the terminal.") }
+    return .ok(false)
+}
+// Flags first, then --device arguments, then cross-option validation. Devices
+// are decoded only after every flag is known, so their machine checks and
+// conflicts with legacy flags do not depend on argument order.
+public func parse(_ args: borrowing core.Array<core.Array<u8>>) -> Result<Options, ParseError> {
+    var tokens = parse_tokens(args)?
+    if tokens.options.help { return .ok(tokens.options) }
+    var disks = core.buffer<PendingDisk>(capacity: 2)
+    if let disk = tokens.legacy_disk { disks.append(disk) }
+    var networks = core.buffer<PendingNetwork>(capacity: 2)
+    if tokens.network_flag >= 0 { decode_network_flag(args, tokens.network_flag, &networks)? }
+    let positions = tokens.devices
+    decode_devices(args, positions.span(), &tokens.options, &disks, &networks)?
+    if tokens.options.device_help.requested() { return .ok(tokens.options) }
+    // A --hostfwd rule's default guest address and validity come from the
+    // --net user settings, which may follow it on the command line.
+    apply_forward_rules(&networks, tokens.forward_rules.span())?
+    tokens.options.disks = assign_disks(disks.span(), tokens.options.machine)?
+    tokens.options.networks = assign_networks(networks.span(), tokens.options.machine)?
+    machine.validate_usb_network(tokens.options.machine, tokens.options.networks.span(), tokens.options.usb_network)?
+    return .ok(validate_options(tokens.options, explicit_backend: tokens.explicit_backend, explicit_ram: tokens.explicit_ram, args)?)
+}
+func parse_tokens(_ args: borrowing core.Array<core.Array<u8>>) -> Result<Tokens, StaticString> {
+    // Runtime-owned arrays use factories rather than constant field defaults.
+    var forward_rules = core.buffer<network.ForwardRule>(capacity: 4)
+    var devices = core.buffer<Int>(capacity: 0)
+    var legacy = LegacyFlags()
+    var options = Options(shares: shared_fs.configuration(), disks: core.freeze(core.buffer<machine.DiskAttachment>(capacity: 0)), usb_disk: .none, cdrom: .none, tpm: .none,
+        networks: core.freeze(core.buffer<machine.NetworkAttachment>(capacity: 0)), usb_network: .none, monitor_directory: boot.empty_bytes(), screenshot: boot.empty_bytes(), resume_prefix: boot.empty_bytes())
+    var network_flag = -1
+    var explicit_backend = false
+    var explicit_ram = false
+    var i = 1
+    while i < args.count() {
+        let arg = args[i].span()
+        if equal(arg, "run") && i == 1 { i += 1; continue }
+        if flag(arg, &options, &legacy)? { i += 1; continue }
+        if i + 1 >= args.count() { return .err("option requires a value; see --help") }
+        if equal(arg, "--backend") {
+            explicit_backend = true
+            let value = args[i + 1].span()
+            if equal(value, "hvf") { options.backend = .hvf }
+            else if equal(value, "interp") { options.backend = .interp }
+            else if equal(value, "jit") { options.backend = .jit }
+            else { return .err("backend must be interp, jit or hvf") }
+        } else if equal(arg, "--jit-fallback") {
+            let value = args[i + 1].span()
+            if equal(value, "allow") { options.jit.fallback = .allow }
+            else if equal(value, "error") { options.jit.fallback = .error }
+            else { return .err("--jit-fallback must be allow or error") }
+        } else if equal(arg, "--pmu") {
+            let value = args[i + 1].span()
+            if equal(value, "virtual") { options.pmu = .virtual_pmu }
+            else if equal(value, "none") { options.pmu = .none }
+            else if equal(value, "cycles") { options.pmu = .cycles }
+            else { return .err("--pmu must be none, virtual, or cycles") }
+        } else if equal(arg, "--machine") {
+            let value = args[i + 1].span()
+            if equal(value, "virt-aarch64-v1") { options.machine = .virt_aarch64_v1 }
+            else if equal(value, "virt-aarch64-v2") { options.machine = .virt_aarch64_v2 }
+            else { return .err("machine must be virt-aarch64-v1 or virt-aarch64-v2") }
+        } else if equal(arg, "--cpus") { options.cpus = number(args[i + 1].span())? }
+        else if equal(arg, "--image") { options.image = i + 1 }
+        else if equal(arg, "--firmware") { options.firmware = i + 1 }
+        else if equal(arg, "--uefi-vars") { options.variables = i + 1 }
+        else if equal(arg, "--share") || equal(arg, "--share-rw") { options.shares.add(args[i + 1].span(), writable: equal(arg, "--share-rw"))? }
+        else if equal(arg, "--share-uid") { options.shares.uid = shared_fs.identity_option(args[i + 1].span())? }
+        else if equal(arg, "--share-gid") { options.shares.gid = shared_fs.identity_option(args[i + 1].span())? }
+        else if equal(arg, "--kernel") { options.kernel = i + 1 }
+        else if equal(arg, "--initrd") { options.initrd = i + 1 }
+        else if equal(arg, "--append") { options.commandline = i + 1 }
+        else if equal(arg, "--device") {
+            if devices.count() == maximum_device_arguments { return .err("at most 38 --device arguments are supported") }
+            devices.append(i + 1)
+        }
+        else if equal(arg, "--display") {
+            if options.display != .none { return .err("only one --display is supported") }
+            if equal(args[i + 1].span(), "cocoa") { options.display = .cocoa }
+            else if equal(args[i + 1].span(), "headless") { options.display = .headless }
+            else { return .err("--display must be cocoa or headless") }
+        }
+        else if equal(arg, "--display-scaling") {
+            if options.display_scaling_explicit { return .err("only one --display-scaling is supported") }
+            options.display_scaling_explicit = true
+            if equal(args[i + 1].span(), "none") { options.display_scaling = .none }
+            else if equal(args[i + 1].span(), "fit") { options.display_scaling = .fit }
+            else if equal(args[i + 1].span(), "sharp") { options.display_scaling = .sharp }
+            else if equal(args[i + 1].span(), "integer") { options.display_scaling = .integer }
+            else { return .err("--display-scaling must be none, fit, sharp or integer") }
+        }
+        else if equal(arg, "--gpu") {
+            if options.gpu_explicit { return .err("only one --gpu is supported") }
+            options.gpu_explicit = true
+            if equal(args[i + 1].span(), "virtio") { options.gpu = .virtio }
+            else if equal(args[i + 1].span(), "ramfb") { options.gpu = .ramfb }
+            else { return .err("--gpu must be virtio or ramfb") }
+        }
+        else if equal(arg, "--pointer") {
+            if options.pointer_explicit { return .err("only one --pointer is supported") }
+            options.pointer_explicit = true
+            if equal(args[i + 1].span(), "absolute") { options.pointer = .absolute }
+            else if equal(args[i + 1].span(), "relative") { options.pointer = .relative }
+            else { return .err("--pointer must be absolute or relative") }
+        }
+        else if equal(arg, "--monitor-dir") {
+            if options.monitor_directory.count() != 0 || args[i + 1].count() == 0 { return .err("invalid or repeated --monitor-dir") }
+            options.monitor_directory = args[i + 1]
+        }
+        else if equal(arg, "--resume") {
+            if options.resume_prefix.count() != 0 || args[i + 1].count() == 0 { return .err("invalid or repeated --resume") }
+            options.resume_prefix = args[i + 1]
+        }
+        else if equal(arg, "--screenshot") {
+            if options.screenshot.count() != 0 || args[i + 1].count() == 0 { return .err("invalid or repeated --screenshot") }
+            options.screenshot = args[i + 1]
+        }
+        else if equal(arg, "--audio") {
+            if options.audio_explicit { return .err("only one --audio is supported") }
+            options.audio_explicit = true
+            if equal(args[i + 1].span(), "none") { options.sound = .none }
+            else if equal(args[i + 1].span(), "host") { options.sound = .host }
+            else { return .err("--audio must be none or host") }
+        }
+        else if equal(arg, "--audio-compat") {
+            if options.audio_compatibility_explicit { return .err("only one --audio-compat is supported") }
+            options.audio_compatibility_explicit = true
+            options.audio_compatibility = parse_audio_compatibility(args[i + 1].span())?
+        }
+        else if equal(arg, "--net") {
+            // Decoded with the --device grammar in parse(), so errors in a
+            // dgram path or MAC address point at the offending byte.
+            if network_flag >= 0 { return .err("only one --net is supported; add adapters with --device virtio-net") }
+            network_flag = i + 1
+        }
+        else if equal(arg, "--hostfwd") {
+            if forward_rules.count() == network.forward_limit { return .err("at most 32 hostfwd rules are supported") }
+            forward_rules.append(network.parse_forward(args[i + 1].span())?)
+        }
+        else if equal(arg, "--rng") {
+            if options.rng { return .err("only one --rng is currently supported") }
+            if !equal(args[i + 1].span(), "host") { return .err("--rng currently supports only host") }
+            options.rng = true
+        }
+        else if equal(arg, "--disk-format") {
+            if legacy.disk_format_explicit { return .err("only one --disk-format is supported") }
+            legacy.disk_format = storage.parse_format(args[i + 1].span())?
+            legacy.disk_format_explicit = true
+        }
+        else if equal(arg, "--usb-disk-format") {
+            if legacy.usb_disk_format_explicit { return .err("only one --usb-disk-format is supported") }
+            legacy.usb_disk_format = storage.parse_format(args[i + 1].span())?
+            legacy.usb_disk_format_explicit = true
+        }
+        else if equal(arg, "--disk-interface") {
+            if legacy.disk_interface_explicit { return .err("only one --disk-interface is supported") }
+            legacy.disk_interface_explicit = true
+            if equal(args[i + 1].span(), "virtio") { legacy.disk_interface = .virtio }
+            else if equal(args[i + 1].span(), "nvme") { legacy.disk_interface = .nvme }
+            else { return .err("--disk-interface must be virtio or nvme") }
+        }
+        else if equal(arg, "--disk") {
+            if legacy.disk >= 0 { return .err("only one --disk is currently supported") }
+            legacy.disk = i + 1
+        }
+        else if equal(arg, "--tpm-swtpm") {
+            if legacy.tpm_data >= 0 { return .err("only one --tpm-swtpm is supported") }
+            legacy.tpm_data = i + 1
+        }
+        else if equal(arg, "--tpm-control") {
+            if legacy.tpm_control >= 0 { return .err("only one --tpm-control is supported") }
+            legacy.tpm_control = i + 1
+        }
+        else if equal(arg, "--cdrom") {
+            if legacy.cdrom >= 0 || options.cdrom_empty { return .err("--cdrom cannot be repeated or combined with --cdrom-empty") }
+            legacy.cdrom = i + 1
+            options.usb = true
+        }
+        else if equal(arg, "--usb-disk") {
+            if legacy.usb_disk >= 0 { return .err("only one --usb-disk is currently supported") }
+            legacy.usb_disk = i + 1
+            options.usb = true
+        }
+        else if equal(arg, "--ram-mib") {
+            let mib = number(args[i + 1].span())?
+            if mib < 1 || mib > machine.maximum_ram_mib { return .err("RAM must be between 1 and 8192 MiB") }
+            options.ram = mib * 1024 * 1024
+            explicit_ram = true
+        } else if equal(arg, "--timeout-ms") { options.timeout = number(args[i + 1].span())? }
+        else { return .err("unknown option; see --help") }
+        i += 2
+    }
+    // --help ignores incomplete or inconsistent device flags, as before.
+    let legacy_disk = if options.help { Optional<PendingDisk>.none } else { lower_legacy_flags(args, legacy, &options)? }
+    return .ok(Tokens(options: options, devices: core.freeze(consume devices), network_flag: network_flag,
+        forward_rules: core.freeze(consume forward_rules), legacy_disk: legacy_disk,
+        explicit_backend: explicit_backend, explicit_ram: explicit_ram))
+}
+// Turn the legacy storage and TPM flags into the device records --device also
+// fills, and return --disk as a disk awaiting its slot. Modifiers without their
+// attachment are rejected here, before any --device is decoded, so a modifier
+// never applies to a --device disk.
+func lower_legacy_flags(_ args: borrowing core.Array<core.Array<u8>>, _ legacy: LegacyFlags, _ options: inout Options) -> Result<Optional<PendingDisk>, StaticString> {
+    if legacy.usb_disk < 0 && legacy.usb_disk_mode != .read_only { return .err("USB disk write mode requires --usb-disk") }
+    if legacy.usb_disk < 0 && legacy.usb_disk_format_explicit { return .err("--usb-disk-format requires --usb-disk") }
+    if legacy.disk < 0 {
+        if legacy.disk_format_explicit { return .err("--disk-format requires --disk") }
+        if legacy.disk_interface_explicit { return .err("--disk-interface requires --disk") }
+        if legacy.disk_mode == .persistent { return .err("--disk-writable requires --disk") }
+        if legacy.disk_mode == .ephemeral { return .err("--disk-ephemeral requires --disk") }
+    }
+    if (legacy.tpm_data >= 0) != (legacy.tpm_control >= 0) { return .err("--tpm-swtpm and --tpm-control require each other") }
+    if legacy.usb_disk >= 0 {
+        options.usb_disk = .some(storage.Options(path: sync.share_array(args[legacy.usb_disk]), mode: legacy.usb_disk_mode, format: legacy.usb_disk_format))
+    }
+    if legacy.cdrom >= 0 {
+        // Optical media are read-only raw ISO images.
+        options.cdrom = .some(storage.Options(path: sync.share_array(args[legacy.cdrom]), mode: .read_only, format: .raw))
+    }
+    if legacy.tpm_data >= 0 {
+        options.tpm = .some(security.Options(data_socket: sync.share_array(args[legacy.tpm_data]), control_socket: sync.share_array(args[legacy.tpm_control])))
+    }
+    if legacy.disk < 0 { return .ok(.none) }
+    let settings = storage.Options(path: sync.share_array(args[legacy.disk]), mode: legacy.disk_mode, interface: legacy.disk_interface, format: legacy.disk_format)
+    return .ok(.some(PendingDisk(options: settings, position: legacy.disk, slot: .none, id: .none, from_device: false)))
+}
+func validate_options(_ parsed: Options, explicit_backend: Bool, explicit_ram: Bool, _ args: borrowing core.Array<core.Array<u8>>) -> Result<Options, StaticString> {
+    var options = parsed
+    if options.shares.count != 0 {
+        if !machine.has_pci(options.machine) { return .err("shared folders require virt-aarch64-v2") }
+        if options.resume_prefix.count() != 0 { return .err("resume with shared folders is not supported") }
+    }
+    if options.pmu == .virtual_pmu && (options.backend == .hvf || options.kernel >= 0 || options.uefi_boot()) {
+        return .err("virtual PMU requires interp or jit; HVF has no retired-instruction event source")
+    }
+    let uses_hvf = options.backend == .hvf || (!explicit_backend && (options.kernel >= 0 || options.uefi_boot()))
+    if options.pmu == .cycles && !uses_hvf { return .err("--pmu cycles requires --backend hvf") }
+    if let tpm = options.tpm {
+        if !security_build.available() { return .err("this build does not include both TPM CRB and swtpm support") }
+        if !machine.has_pci(options.machine) || !options.uefi_boot() { return .err("TPM currently requires --machine virt-aarch64-v2 and UEFI boot") }
+        for path in [tpm.data_socket, tpm.control_socket] {
+            if path.count() == 0 || path.count() > maximum_unix_socket_path_bytes { return .err("TPM Unix socket paths must be 1..103 bytes") }
+        }
+    }
+    if options.guest_exec && !options.guest_agent { return .err("--guest-exec requires --guest-agent") }
+    if options.monitor_debug && options.monitor_directory.count() == 0 { return .err("--monitor-debug requires --monitor-dir") }
+    if options.gdb {
+        if options.monitor_directory.count() == 0 { return .err("--gdb requires --monitor-dir") }
+        // A debugger needs memory writes and execution control. Both sockets
+        // share the private directory, so this grants no wider access.
+        options.monitor_debug = true
+    }
+    machine.validate_ram(options.machine, options.ram)?
+    if core.is_some(options.usb_network) && options.resume_prefix.count() != 0 {
+        return .err("resume with USB Ethernet is not supported")
+    }
+    if options.usb && !machine.has_pci(options.machine) { return .err("--usb, --cdrom, --cdrom-empty and --usb-disk require --machine virt-aarch64-v2") }
+    if options.sound == .host && (!uses_hvf || !machine.has_pci(options.machine)) {
+        return .err("USB audio (--audio host or --device usb-audio) requires --backend hvf and --machine virt-aarch64-v2")
+    }
+    if options.audio_compatibility_explicit && options.sound != .host {
+        return .err("--audio-compat requires --audio host")
+    }
+    // Linux and UEFI select HVF by default below; account for that choice here.
+    machine.validate_cpus(options.machine, options.cpus, if uses_hvf { .hvf } else { options.backend })?
+    if options.gpu_explicit && options.display == .none { return .err("--gpu requires --display") }
+    if options.gpu == .ramfb && !options.uefi_boot() { return .err("--gpu ramfb requires UEFI boot") }
+    if options.pointer_explicit && options.display == .none { return .err("--pointer requires --display") }
+    if options.display_scaling_explicit && options.display != .cocoa { return .err("--display-scaling requires --display cocoa") }
+    if options.screenshot.count() != 0 && options.display == .none { return .err("--screenshot requires --display") }
+    for disk in options.disks {
+        if disk.options.interface == .nvme && !machine.has_pci(options.machine) { return .err("NVMe requires the v2 PCI machine") }
+    }
+    if options.uefi_boot() {
+        if options.image >= 0 { return .err("--firmware and --image are mutually exclusive") }
+        if options.variables < 0 { return .err("--firmware requires --uefi-vars with a private variable flash image") }
+        if explicit_backend && options.backend != .hvf { return .err("UEFI boot currently requires --backend hvf") }
+        if options.kernel < 0 && (options.initrd >= 0 || options.commandline >= 0) { return .err("--initrd and --append require --kernel") }
+        if options.commandline >= 0 && args[options.commandline].count() >= 2048 { return .err("Linux command line must be shorter than 2048 bytes") }
+        options.backend = .hvf
+        if !explicit_ram { options.ram = 512 * 1024 * 1024 }
+        // ArmVirt MemoryInitPei places PEI RAM near the end of the first 128 MiB.
+        if options.ram < 128 * 1024 * 1024 { return .err("UEFI profile requires at least 128 MiB RAM") }
+        return .ok(options)
+    }
+    if options.image >= 0 && options.kernel >= 0 { return .err("--image and --kernel are mutually exclusive") }
+    if options.kernel < 0 {
+        if options.image < 0 { return .err("--image or --kernel is required") }
+        if options.initrd >= 0 || options.commandline >= 0 { return .err("--initrd and --append require --kernel") }
+    } else {
+        if explicit_backend && options.backend != .hvf { return .err("Linux boot currently requires --backend hvf") }
+        options.backend = .hvf
+        if !explicit_ram { options.ram = 256 * 1024 * 1024 }
+        // arm64 COMMAND_LINE_SIZE includes the terminating NUL byte.
+        if options.commandline >= 0 && args[options.commandline].count() >= 2048 {
+            return .err("Linux command line must be shorter than 2048 bytes")
+        }
+    }
+    return .ok(options)
+}
+public func images(_ args: borrowing core.Array<core.Array<u8>>, _ options: Options) -> Result<boot.Images, StaticString> {
+    if options.uefi_boot() { return firmware_images(args, options) }
+    if options.kernel < 0 { return .ok(boot.bare(read_image(args[options.image].span(), options.ram)?)) }
+    let kernel = read_image(args[options.kernel].span(), options.ram)?
+    var initrd = boot.no_image()
+    if options.initrd >= 0 {
+        initrd = read_image(args[options.initrd].span(), options.ram)?
+        if initrd.count() == 0 { return .err("empty Linux initrd") }
+    }
+    var commandline = core.buffer<u8>(capacity: 128)
+    if options.commandline >= 0 {
+        for byte in args[options.commandline].span() { commandline.append(byte) }
+    } else {
+        for byte in core.string_bytes("console=ttyAMA0 earlycon=pl011,0x09000000 rdinit=/init") { commandline.append(byte) }
+    }
+    return .ok(boot.Images(profile: .linux, firmware: boot.no_image(), firmware_path: boot.no_image(), variables: boot.no_image(), kernel: kernel, initrd: initrd, commandline: sync.freeze(consume commandline)))
+}
+// Guest images are read straight into thread-safe arrays: boot.Images shares them
+// with the machine worker, which loads them again at every reset.
+public func read_image(_ path: ReadSpan<u8>, _ limit: Int) -> Result<sync.Array<u8>, StaticString> {
+    unsafe {
+        let files = system.os_files(); let allocator = core.allocator()
+        switch files.open(path, mode: .read, allocator: allocator) {
+        case .err(_): return .err("could not open guest image")
+        case .ok(var file):
+            var bytes = core.buffer<u8>(capacity: 4096)
+            var chunk: [u8; 4096] = [0; 4096]
+            while true {
+                var count = 0
+                switch file.read(inout chunk[0..<4096]) { case .err(_): return .err("could not read guest image"); case .ok(let value): count = value }
+                if count == 0 { break }
+                if count > limit - bytes.count() { return .err("guest image exceeds configured RAM size") }
+                if !core.try_append_bytes(&bytes, chunk[0..<count]) { return .err("could not allocate guest image") }
+            }
+            return .ok(sync.freeze(consume bytes))
+        }
+    }
+}
+
+func firmware_images(_ args: borrowing core.Array<core.Array<u8>>, _ options: Options) -> Result<boot.Images, StaticString> {
+    // The supported ArmVirt firmware bank is fixed by that platform's ABI.
+    let path = if options.firmware >= 0 { args[options.firmware] }
+        else { firmware_resources.locate("edk2/armvirt/code.fd")? }
+    let code = read_image(path.span(), 64 * 1024 * 1024)?
+    if code.count() != 64 * 1024 * 1024 { return .err("ArmVirt firmware code image must be exactly 64 MiB") }
+    var kernel = boot.no_image()
+    var initrd = boot.no_image()
+    var commandline = core.buffer<u8>(capacity: 128)
+    if options.kernel >= 0 {
+        kernel = read_image(args[options.kernel].span(), options.ram)?
+        if kernel.count() == 0 { return .err("empty UEFI kernel") }
+    }
+    if options.initrd >= 0 {
+        initrd = read_image(args[options.initrd].span(), options.ram)?
+        if initrd.count() == 0 { return .err("empty Linux initrd") }
+    }
+    if options.commandline >= 0 {
+        for byte in args[options.commandline].span() { commandline.append(byte) }
+    } else if options.kernel >= 0 {
+        for byte in core.string_bytes("acpi=force console=ttyAMA0 earlycon=pl011,0x09000000 rdinit=/init") { commandline.append(byte) }
+    }
+    return .ok(boot.Images(profile: .uefi, firmware: code, firmware_path: sync.share_array(path), variables: sync.share_array(args[options.variables]),
+        kernel: kernel, initrd: initrd, commandline: sync.freeze(consume commandline)))
+}

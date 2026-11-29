@@ -1,0 +1,450 @@
+import core
+import test
+import base.memory
+import base.checkpoint
+import devices.network
+import devices.virtio
+import sync
+
+// Independent VIRTIO 1.2 register/ring fixtures. RX and TX each get three
+// separate pages for descriptors/available/used, followed by packet storage.
+const ram_base: u64 = 0x40000000
+const queue_stride: u64 = 0x3000
+const descriptor_base: u64 = ram_base + 0x1000
+const available_base: u64 = ram_base + 0x2000
+const used_base: u64 = ram_base + 0x3000
+const receive_buffer: u64 = ram_base + 0x8000
+const transmit_buffer: u64 = ram_base + 0x9000
+const redirected_buffer: u64 = ram_base + 0xa000
+const status_register: u64 = 0x70
+const needs_reset: u64 = 1 << 6
+const descriptor_next: u64 = 1
+const descriptor_write: u64 = 2
+const packet_header_bytes: u64 = 12
+struct HostState {
+    var received: Optional<core.Array<u8>>
+    var transmitted: Optional<core.Array<u8>>
+    var up: Bool = true
+    var fail: Bool = false
+    var polls: Int = 0
+    var control_polls: Int = 0
+    var sends: Int = 0 // cumulative: reset cannot hide an unintended host send
+    var resets: Int = 0
+    // Further frames after `received`, each 60 bytes whose first byte is its
+    // position in the burst, for multi-frame polls.
+    var backlog: Int = 0
+    var burst: Int = 0
+    // What idle_descriptor reports, and how often the device asked.
+    var descriptor: Optional<i32> = .none
+    var idle_queries: Int = 0
+    var paused: Bool = false
+}
+struct FakeNetwork: network.Backend {
+    let state: sync.Shared<Mutex<HostState>>
+    // Host state is not saved; the tag lets virtio-net's own fields round-trip.
+    public mutating func checkpoint(_ archive: inout checkpoint.Archive) -> Result<(), StaticString> {
+        return archive.tag("fake-network")
+    }
+    public func link_up() -> Bool { return core.lock_mutex(self.state.pointee).pointee.up }
+    public mutating func poll_controls() {
+        core.lock_mutex(self.state.pointee).pointee.control_polls += 1
+    }
+    public mutating func reset() {
+        let state = core.lock_mutex(self.state.pointee)
+        state.pointee.received = .none
+        state.pointee.transmitted = .none
+        state.pointee.resets += 1
+    }
+    public mutating func poll() -> Result<(), StaticString> {
+        let state = core.lock_mutex(self.state.pointee)
+        state.pointee.polls += 1
+        if state.pointee.fail { return .err("injected host failure") }
+        return .ok(())
+    }
+    public mutating func transmit(_ frame: core.Array<u8>) -> Result<(), StaticString> {
+        let state = core.lock_mutex(self.state.pointee)
+        state.pointee.transmitted = .some(frame)
+        state.pointee.sends += 1
+        return .ok(())
+    }
+    public mutating func receive() -> Result<Optional<core.Array<u8>>, StaticString> {
+        let state = core.lock_mutex(self.state.pointee)
+        let result = state.pointee.received
+        state.pointee.received = .none
+        if core.is_none(result) && state.pointee.backlog > 0 {
+            state.pointee.backlog -= 1
+            var frame = core.buffer<u8>(capacity: 60)
+            frame.append(u8(truncating: state.pointee.burst))
+            for i in 1..<60 { frame.append(u8(truncating: i)) }
+            state.pointee.burst += 1
+            return .ok(.some(core.freeze(consume frame)))
+        }
+        return .ok(result)
+    }
+    public mutating func idle_descriptor() -> Optional<i32> {
+        let state = core.lock_mutex(self.state.pointee)
+        state.pointee.idle_queries += 1
+        return state.pointee.descriptor
+    }
+    public mutating func pause(_ paused: Bool) { core.lock_mutex(self.state.pointee).pointee.paused = paused }
+}
+func host() -> sync.Shared<Mutex<HostState>> {
+    return sync.shared(core.mutex(HostState(received: .none, transmitted: .none)))
+}
+func device(_ state: sync.Shared<Mutex<HostState>>) -> virtio.Mmio {
+    let net = virtio.net(Unique<any network.Backend>(core.unique(FakeNetwork(state: state))))
+    return virtio.mmio(Unique<any virtio.Device>(core.unique(consume net)))
+}
+func put(_ ram: inout memory.Ram, _ address: u64, _ width: Int, _ value: u64) {
+    test.expect_ok(ram.write(address, width, value))
+}
+func get(_ ram: borrowing memory.Ram, _ address: u64, _ width: Int) -> u64 {
+    return test.expect_ok(ram.read(address, width))
+}
+func wr(_ dev: inout virtio.Mmio, _ ram: borrowing memory.Ram, _ offset: u64, _ value: u64) {
+    let _ = test.expect_ok(dev.access(offset, 4, true, value, memory.dma(ram).pointee))
+}
+func rd(_ dev: inout virtio.Mmio, _ ram: borrowing memory.Ram, _ offset: u64, _ width: Int = 4) -> u64 {
+    return test.expect_ok(dev.access(offset, width, false, 0, memory.dma(ram).pointee))
+}
+func descriptor(_ ram: inout memory.Ram, _ queue: u64, _ index: u64, _ address: u64, _ size: u64, _ flags: u64, _ next: u64 = 0) {
+    let entry = descriptor_base + queue * queue_stride + index * 16
+    put(&ram, entry, 8, address)
+    put(&ram, entry + 8, 4, size)
+    put(&ram, entry + 12, 2, flags)
+    put(&ram, entry + 14, 2, next)
+}
+func post(_ ram: inout memory.Ram, _ queue: u64) {
+    put(&ram, available_base + queue * queue_stride + 4, 2, 0) // ring[0] = head 0
+    put(&ram, available_base + queue * queue_stride + 2, 2, 1) // available.idx
+}
+func setup(_ dev: inout virtio.Mmio, _ ram: borrowing memory.Ram) {
+    wr(&dev, ram, status_register, 0)
+    wr(&dev, ram, status_register, 3) // ACKNOWLEDGE | DRIVER
+    wr(&dev, ram, 0x24, 1) // driver feature page 1
+    wr(&dev, ram, 0x20, 1) // VERSION_1 bit 32
+    wr(&dev, ram, 0x24, 0)
+    wr(&dev, ram, 0x20, (1 << 5) | (1 << 16)) // MAC and STATUS, no offloads
+    wr(&dev, ram, status_register, 11) // FEATURES_OK
+    for queue in 0..<2 {
+        let stride = u64(queue) * queue_stride
+        wr(&dev, ram, 0x30, u64(queue))
+        wr(&dev, ram, 0x38, 8)
+        wr(&dev, ram, 0x80, descriptor_base + stride)
+        wr(&dev, ram, 0x90, available_base + stride)
+        wr(&dev, ram, 0xa0, used_base + stride)
+        wr(&dev, ram, 0x44, 1)
+    }
+    wr(&dev, ram, status_register, 15) // DRIVER_OK
+}
+func packet(_ count: Int = 60) -> core.Array<u8> {
+    var bytes = core.buffer<u8>(capacity: count)
+    for i in 0..<count { bytes.append(u8(truncating: i)) }
+    return core.freeze(consume bytes)
+}
+func inject(_ state: sync.Shared<Mutex<HostState>>, _ count: Int = 60) {
+    core.lock_mutex(state.pointee).pointee.received = .some(packet(count))
+}
+func tx(_ ram: inout memory.Ram) {
+    let bytes = packet()
+    test.expect_ok(ram.copy(bytes.span(), at: transmit_buffer + packet_header_bytes))
+    descriptor(&ram, 1, 0, transmit_buffer, packet_header_bytes + 60, 0)
+    post(&ram, 1)
+}
+@test func network_discovery_and_link_interrupts() {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    let state = host()
+    var dev = device(state)
+    assert(rd(&dev, ram, 8) == 1) // network device identity
+    assert(rd(&dev, ram, 0x10) == (1 << 5) | (1 << 16))
+    let mac: [u64; 6] = [2, 83, 75, 0, 0, 1]
+    for i in 0..<6 { assert(rd(&dev, ram, 0x100 + u64(i), 1) == mac[i]) }
+    assert(rd(&dev, ram, 0x106, 2) == 1) // LINK_UP
+    test.expect_err(dev.access(0x108, 1, false, 0, memory.dma(ram).pointee))
+    test.expect_err(dev.access(0x100, 1, true, 9, memory.dma(ram).pointee))
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(core.lock_mutex(state.pointee).pointee.polls == 0) // not DRIVER_OK
+    setup(&dev, ram)
+    let generation = rd(&dev, ram, 0xfc)
+    core.lock_mutex(state.pointee).pointee.up = false
+    dev.poll(&memory.dma_mut(&ram).pointee) // must poll even with neither queue populated
+    assert(rd(&dev, ram, 0x106, 2) == 0 && rd(&dev, ram, 0xfc) != generation)
+    assert(rd(&dev, ram, 0x60) == 2) // config change, not used-buffer IRQ
+    wr(&dev, ram, 0x64, 2)
+    assert(!dev.irq())
+}
+@test func host_controls_before_driver_ready_do_not_poll_frames_or_dma() {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    let state = host()
+    var dev = device(state)
+    let generation = rd(&dev, ram, 0xfc)
+    core.lock_mutex(state.pointee).pointee.up = false
+    inject(state)
+    put(&ram, receive_buffer, 8, 0xffffffffffffffff)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(core.lock_mutex(state.pointee).pointee.control_polls == 1)
+    assert(core.lock_mutex(state.pointee).pointee.polls == 0)
+    assert(core.lock_mutex(state.pointee).pointee.sends == 0)
+    assert(get(ram, receive_buffer, 8) == 0xffffffffffffffff)
+    assert(rd(&dev, ram, 0x106, 2) == 0) // config exposes cable state before DRIVER_OK
+    assert(rd(&dev, ram, 0xfc) != generation)
+    assert(!dev.irq()) // driver cannot receive configuration IRQs yet
+}
+@test func network_tx_fragmented_header_and_zero_used_length() {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    let state = host()
+    var dev = device(state)
+    setup(&dev, ram)
+    tx(&ram)
+    // Unused checksum/GSO hints may be nonzero when flags and gso_type are zero.
+    put(&ram, transmit_buffer + 2, 8, 0xffffffffffffffff)
+    descriptor(&ram, 1, 0, transmit_buffer, 5, descriptor_next, 1)
+    descriptor(&ram, 1, 1, transmit_buffer + 5, 67, 0) // remaining 7 + packet 60
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    let state_view = core.lock_mutex(state.pointee)
+    guard case .some(let frame) = state_view.pointee.transmitted else { assert(false); return }
+    assert(frame.count() == 60)
+    for i in 0..<60 { assert(frame[i] == u8(i)) }
+    assert(get(ram, used_base + queue_stride + 2, 2) == 1)
+    assert(get(ram, used_base + queue_stride + 8, 4) == 0 && dev.irq())
+}
+@test func network_rx_snapshot_scatter_and_header() {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    let state = host()
+    var dev = device(state)
+    setup(&dev, ram)
+    descriptor(&ram, 0, 0, receive_buffer, 7, descriptor_next | descriptor_write, 1)
+    descriptor(&ram, 0, 1, receive_buffer + 7, 100, descriptor_write)
+    post(&ram, 0)
+    put(&ram, receive_buffer, 8, 0xffffffffffffffff) // poison; no packet yet
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(get(ram, used_base + 2, 2) == 0 && get(ram, receive_buffer, 8) == 0xffffffffffffffff)
+    // A malicious descriptor change cannot redirect an already pending RX.
+    descriptor(&ram, 0, 0, redirected_buffer, 107, descriptor_write)
+    inject(state)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(get(ram, redirected_buffer, 8) == 0)
+    assert(get(ram, receive_buffer, 8) == 0 && get(ram, receive_buffer + 8, 4) == 1 << 16)
+    for i in 0..<60 { assert(get(ram, receive_buffer + packet_header_bytes + u64(i), 1) == u64(i)) }
+    assert(get(ram, used_base + 2, 2) == 1 && get(ram, used_base + 8, 4) == 72)
+}
+@test func network_small_rx_drops_without_partial_dma() {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    let state = host()
+    var dev = device(state)
+    setup(&dev, ram)
+    descriptor(&ram, 0, 0, receive_buffer, 32, descriptor_write)
+    post(&ram, 0)
+    inject(state)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(get(ram, used_base + 2, 2) == 0 && get(ram, receive_buffer + 10, 2) == 0)
+    inject(state, 14) // next smaller frame fits in the still-posted buffer
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(get(ram, used_base + 2, 2) == 1 && get(ram, used_base + 8, 4) == 26)
+    assert((rd(&dev, ram, status_register) & needs_reset) == 0)
+}
+func bad_transmit(_ scenario: Int) {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    let state = host()
+    var dev = device(state)
+    setup(&dev, ram)
+    tx(&ram)
+    switch scenario {
+    case 0: put(&ram, transmit_buffer, 1, 1) // NEEDS_CSUM without negotiation
+    case 1: put(&ram, transmit_buffer + 1, 1, 1) // TCPv4 GSO without negotiation
+    case 2: put(&ram, transmit_buffer + 10, 2, 1) // TX num_buffers must be zero
+    case 3: descriptor(&ram, 1, 0, transmit_buffer, 25, 0) // truncated Ethernet header
+    case 4: descriptor(&ram, 1, 0, transmit_buffer, 1527, 0) // MTU + Ethernet + virtio + 1
+    case 5: descriptor(&ram, 1, 0, transmit_buffer, 72, descriptor_write) // wrong direction
+    default: assert(false)
+    }
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert((rd(&dev, ram, status_register) & needs_reset) != 0)
+    assert(get(ram, used_base + queue_stride + 2, 2) == 0)
+    assert(core.lock_mutex(state.pointee).pointee.sends == 0)
+}
+@test func network_rejects_invalid_tx_before_host_side_effects() {
+    for scenario in 0..<6 { bad_transmit(scenario) }
+}
+@test func network_reset_and_queue_stop_cancel_rx() {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    let state = host()
+    var dev = device(state)
+    setup(&dev, ram)
+    descriptor(&ram, 0, 0, receive_buffer, 1600, descriptor_write)
+    post(&ram, 0)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    wr(&dev, ram, 0x30, 0)
+    wr(&dev, ram, 0x44, 0) // QueueReady=0
+    inject(state)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(get(ram, used_base + 2, 2) == 0)
+    wr(&dev, ram, status_register, 0) // full reset discards that queued host frame
+    if let _ = core.lock_mutex(state.pointee).pointee.received { assert(false) }
+    setup(&dev, ram)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(get(ram, used_base + 2, 2) == 0)
+    inject(state)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(get(ram, used_base + 2, 2) == 1)
+}
+@test func network_host_failure_never_completes_guest_buffers() {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    let state = host()
+    var dev = device(state)
+    setup(&dev, ram)
+    tx(&ram)
+    core.lock_mutex(state.pointee).pointee.fail = true
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert((rd(&dev, ram, status_register) & needs_reset) != 0)
+    assert(get(ram, used_base + queue_stride + 2, 2) == 0)
+    assert(core.lock_mutex(state.pointee).pointee.sends == 0)
+}
+func bad_receive(_ writable: Bool) {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    let state = host()
+    var dev = device(state)
+    setup(&dev, ram)
+    // Either an undersized virtio header or a device-readable RX chain.
+    descriptor(&ram, 0, 0, receive_buffer, if writable { 11 } else { 1600 }, if writable { descriptor_write } else { 0 })
+    post(&ram, 0)
+    inject(state)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert((rd(&dev, ram, status_register) & needs_reset) != 0)
+    assert(get(ram, used_base + 2, 2) == 0 && get(ram, receive_buffer, 8) == 0)
+}
+@test func network_rejects_invalid_rx_before_dma() {
+    bad_receive(true)
+    bad_receive(false)
+}
+@test func a_configured_address_appears_in_config_space() {
+    let ram = test.expect_ok(memory.allocate(1024 * 1024))
+    // A locally administered unicast address (octet 0 bit 1 set, bit 0 clear).
+    let configured: [u8; 6] = [0x02, 0x53, 0x4b, 0xf1, 0xd1, 0xb4]
+    let net = virtio.net(Unique<any network.Backend>(core.unique(FakeNetwork(state: host()))), mac: network.MacAddress(octets: configured))
+    var dev = virtio.mmio(Unique<any virtio.Device>(core.unique(consume net)))
+    for i in 0..<6 { assert(rd(&dev, ram, 0x100 + u64(i), 1) == u64(configured[i])) }
+    assert(rd(&dev, ram, 0x100, 2) == 0x5302)
+    assert(rd(&dev, ram, 0x102, 4) == 0xb4d1f14b)
+}
+@test func a_checkpoint_resumes_only_with_the_same_address() {
+    let saved_address = network.MacAddress(octets: [0x02, 0x53, 0x4b, 0x00, 0x00, 0x01])
+    var saved = virtio.net(Unique<any network.Backend>(core.unique(FakeNetwork(state: host()))), mac: saved_address)
+    var archive = checkpoint.saving()
+    test.expect_ok(saved.checkpoint(&archive))
+    let bytes = test.expect_ok(archive.finish())
+    // The guest's driver already knows its address; a different one would
+    // silently change the interface under the resumed guest.
+    let other = network.MacAddress(octets: [0x02, 0x53, 0x4b, 0x00, 0x00, 0x02])
+    var changed = virtio.net(Unique<any network.Backend>(core.unique(FakeNetwork(state: host()))), mac: other)
+    var mismatch = test.expect_ok(checkpoint.restoring(bytes))
+    assert(test.expect_err(changed.checkpoint(&mismatch)) == "checkpoint configuration does not match this VM")
+    var same = virtio.net(Unique<any network.Backend>(core.unique(FakeNetwork(state: host()))), mac: saved_address)
+    var restore = test.expect_ok(checkpoint.restoring(bytes))
+    test.expect_ok(same.checkpoint(&restore))
+    test.expect_ok(restore.finish())
+}
+// Descriptor i (0..count-1) is one buffer of `size` bytes at `base + i * 0x800`,
+// published in ring order with available.idx = count.
+func post_buffers(_ ram: inout memory.Ram, _ queue: u64, _ base: u64, _ count: u64, _ size: u64, _ flags: u64) {
+    let buffer_stride: u64 = 0x800 // one 1514-byte frame plus header fits
+    for index in 0..<count {
+        descriptor(&ram, queue, index, base + index * buffer_stride, size, flags)
+        put(&ram, available_base + queue * queue_stride + 4 + 2 * index, 2, index) // ring[index] = head index
+    }
+    put(&ram, available_base + queue * queue_stride + 2, 2, count)
+}
+@test func a_receive_burst_fills_every_posted_buffer_in_one_poll() {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    let state = host()
+    var dev = device(state)
+    setup(&dev, ram) // queue size 8
+    let posted: u64 = 6
+    post_buffers(&ram, 0, receive_buffer, posted, 1600, descriptor_write)
+    core.lock_mutex(state.pointee).pointee.backlog = 8 // more frames than buffers
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(get(ram, used_base + 2, 2) == posted)
+    for index in 0..<posted {
+        assert(get(ram, used_base + 4 + 8 * index, 4) == index)
+        assert(get(ram, used_base + 8 + 8 * index, 4) == packet_header_bytes + 60)
+        assert(get(ram, receive_buffer + index * 0x800 + packet_header_bytes, 1) == index)
+    }
+    // The two frames without a buffer wait in the backend, not dropped.
+    assert(core.lock_mutex(state.pointee).pointee.backlog == 2)
+    // One used-buffer interrupt for the burst (InterruptStatus bit 0).
+    assert(rd(&dev, ram, 0x60) == 1 && dev.irq())
+}
+@test func a_transmit_burst_is_sent_in_one_poll() {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    let state = host()
+    var dev = device(state)
+    setup(&dev, ram)
+    let frames: u64 = 5
+    for index in 0..<frames {
+        test.expect_ok(ram.copy(packet().span(), at: transmit_buffer + index * 0x800 + packet_header_bytes))
+    }
+    post_buffers(&ram, 1, transmit_buffer, frames, packet_header_bytes + 60, 0)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(core.lock_mutex(state.pointee).pointee.sends == Int(frames))
+    assert(get(ram, used_base + queue_stride + 2, 2) == frames)
+    assert(rd(&dev, ram, 0x60) == 1 && dev.irq())
+}
+@test func the_idle_descriptor_is_offered_only_while_a_receive_buffer_waits() {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    let state = host()
+    var dev = device(state)
+    let socket: i32 = 42 // any value: the device passes it through unchanged
+    core.lock_mutex(state.pointee).pointee.descriptor = .some(socket)
+    if let _ = dev.idle_descriptor() { assert(false) } // no driver yet
+    setup(&dev, ram)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    if let _ = dev.idle_descriptor() { assert(false) } // nothing posted
+    assert(core.lock_mutex(state.pointee).pointee.idle_queries == 0)
+    descriptor(&ram, 0, 0, receive_buffer, 1600, descriptor_write)
+    post(&ram, 0)
+    dev.poll(&memory.dma_mut(&ram).pointee) // posted, no frame: the chain waits
+    guard let offered = dev.idle_descriptor() else { assert(false); return }
+    assert(offered == socket)
+    // A disconnected cable delivers nothing, so waiting for frames is useless.
+    core.lock_mutex(state.pointee).pointee.up = false
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    if let _ = dev.idle_descriptor() { assert(false) }
+    core.lock_mutex(state.pointee).pointee.up = true
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    inject(state)
+    dev.poll(&memory.dma_mut(&ram).pointee) // the frame takes the only buffer
+    assert(get(ram, used_base + 2, 2) == 1)
+    if let _ = dev.idle_descriptor() { assert(false) }
+    // Pause reaches the backend, which must stop serving host sockets.
+    dev.pause(true)
+    assert(core.lock_mutex(state.pointee).pointee.paused)
+    dev.pause(false)
+    assert(!core.lock_mutex(state.pointee).pointee.paused)
+}
+const used_no_notify: u64 = 1
+@test func receive_refills_are_unannounced_only_when_the_machine_asks() {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    let quiet = virtio.net(Unique<any network.Backend>(core.unique(FakeNetwork(state: host()))), receive_notifications: false)
+    var dev = virtio.mmio(Unique<any virtio.Device>(core.unique(consume quiet)))
+    setup(&dev, ram)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(get(ram, used_base, 2) == used_no_notify)                // receive queue 0
+    assert(get(ram, used_base + queue_stride, 2) == 0)              // transmit keeps notifications
+    // A device reset forgets the advice; the driver's fresh ring gets it again.
+    put(&ram, used_base, 2, 0)
+    wr(&dev, ram, status_register, 0)
+    setup(&dev, ram)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(get(ram, used_base, 2) == used_no_notify)
+    // A notification that still arrives is accepted, and a posted buffer is
+    // found by the poll either way.
+    descriptor(&ram, 0, 0, receive_buffer, 1600, descriptor_write)
+    post(&ram, 0)
+    wr(&dev, ram, 0x50, 0) // QueueNotify for queue 0
+    assert((rd(&dev, ram, status_register) & needs_reset) == 0)
+    var plain = test.expect_ok(memory.allocate(1024 * 1024))
+    var notified = device(host())
+    setup(&notified, plain)
+    notified.poll(&memory.dma_mut(&plain).pointee)
+    assert(get(plain, used_base, 2) == 0)
+}

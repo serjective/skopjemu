@@ -1,0 +1,149 @@
+import core
+import base.memory
+import devices.serial_port
+
+const serial_multiport: u64 = 1 << 1
+const serial_control_bytes: Int = 8 // le32 port, le16 event, le16 value
+const serial_device_ready: u16 = 0
+const serial_port_add: u16 = 1
+const serial_port_ready: u16 = 3
+const serial_port_open: u16 = 6
+const serial_port_name: u16 = 7
+const serial_chunk_bytes: Int = 4096 // bounded work per queue/checkpoint
+const serial_control_limit: Int = 8 // small FIFO; guest cannot allocate unbounded replies
+
+public struct Serial: Device {
+    private let name: core.Array<u8>
+    private var backend: Unique<any serial_port.Backend>
+    private var controls: core.Buffer<core.Array<u8>>
+    private var control_cursor: Int = 0
+    private var driver_ready: Bool = false
+    private var port_added: Bool = false
+    private var port_ready: Bool = false
+    private var guest_open: Bool = false
+    private var transmit_offset: u64 = 0
+    private var discard_transmit: Bool = false
+    public func device_id() -> u32 { return 3 }
+    public func features() -> u64 { return serial_multiport }
+    public func queue_count() -> Int { return 4 }
+    public func config_size() -> u64 { return 12 }
+    public func config_read(_ offset: u64, _ width: Int) -> Result<u64, StaticString> {
+        if (width != 1 && width != 2 && width != 4) || offset >= 12 || u64(width) > 12 - offset {
+            return .err("invalid serial config read")
+        }
+        // Only max_nr_ports at +4 is meaningful: exactly one port, id zero.
+        var value: u64 = 0
+        for index in 0..<width {
+            if offset + u64(index) == 4 { value |= u64(1) << u64(index * 8) }
+        }
+        return .ok(value)
+    }
+    public mutating func config_write(_ offset: u64, _ width: Int, _ value: u64) -> Result<(), StaticString> {
+        return .err("serial configuration is read-only; emergency write is not offered")
+    }
+    public mutating func reset() {
+        self.backend.pointee.reset()
+        self.controls.clear()
+        self.control_cursor = 0
+        self.driver_ready = false
+        self.port_added = false
+        self.port_ready = false
+        self.guest_open = false
+        self.transmit_offset = 0
+        self.discard_transmit = false
+    }
+    public mutating func stop_queue(_ queue: Int) { self.reset() }
+    public mutating func begin_retirement() { self.reset() }
+    public mutating func poll() -> Result<(), StaticString> {
+        self.backend.pointee.poll()
+        return .ok(())
+    }
+    mutating func control(_ event: u16, _ value: u16) -> Result<(), StaticString> {
+        if self.controls.count() == serial_control_limit { return .err("serial control reply queue is full") }
+        var bytes = core.buffer<u8>(capacity: serial_control_bytes + self.name.count())
+        for _ in 0..<4 { bytes.append(0) } // port zero, including DEVICE_READY's unused id
+        bytes.append(u8(truncating: event))
+        bytes.append(u8(event >> 8))
+        bytes.append(u8(truncating: value))
+        bytes.append(u8(value >> 8))
+        if event == serial_port_name { for byte in self.name.span() { bytes.append(byte) } }
+        self.controls.append(core.freeze(consume bytes))
+        return .ok(())
+    }
+    mutating func control_input(_ chain: borrowing Chain, _ ram: borrowing any memory.Dma) -> Result<(), StaticString> {
+        if chain.readable != u64(serial_control_bytes) { return .err("invalid serial control length") }
+        let bytes = chain.capture(ram, 0, serial_control_bytes)?
+        let port = bytes.read(0, 4)?
+        let event = u16(bytes.read(4, 2)?)
+        let value = bytes.read(6, 2)?
+        if value > 1 { return .err("invalid serial control value") }
+        if event == serial_device_ready {
+            if self.driver_ready { return .err("duplicate serial DEVICE_READY") }
+            if value == 0 { self.reset(); return .ok(()) }
+            self.driver_ready = true
+            self.control(serial_port_add, 0)?
+        } else if event == serial_port_ready {
+            if port != 0 || !self.port_added || self.port_ready { return .err("unexpected serial PORT_READY") }
+            if value == 1 {
+                self.port_ready = true
+                self.control(serial_port_name, 0)?
+                self.control(serial_port_open, 1)? // the host backend is attached for the epoch
+            }
+        } else if event == serial_port_open {
+            if port != 0 || !self.port_ready { return .err("unexpected serial PORT_OPEN") }
+            self.guest_open = value == 1
+            if !self.guest_open && self.transmit_offset != 0 { self.discard_transmit = true }
+        } else { return .err("unsupported driver serial control event") }
+        self.backend.pointee.connection(driver_ready: self.port_ready, open: self.guest_open)
+        return .ok(())
+    }
+    public mutating func process(_ queue: Int, _ chain: borrowing Chain, _ ram: inout any memory.Dma, _ features: u64) -> Result<Optional<u32>, StaticString> {
+        if features & serial_multiport == 0 { return .err("named serial port requires MULTIPORT negotiation") }
+        if queue == 0 || queue == 2 {
+            if chain.readable != 0 || chain.writable == 0 { return .err("serial RX requires writable buffers") }
+        } else if queue == 1 || queue == 3 {
+            if chain.writable != 0 { return .err("serial TX requires readable buffers") }
+        } else { return .err("invalid serial queue") }
+        if queue == 3 {
+            self.control_input(chain, ram)?
+            return .ok(.some(0))
+        }
+        if queue == 2 {
+            if self.control_cursor == self.controls.count() { return .ok(.none) }
+            let bytes = self.controls[self.control_cursor]
+            if chain.writable < u64(bytes.count()) { return .err("serial control receive buffer is too small") }
+            chain.scatter(&ram, 0, bytes.span())?
+            if !self.port_added { self.port_added = true }
+            self.control_cursor += 1
+            if self.control_cursor == self.controls.count() { self.controls.clear(); self.control_cursor = 0 }
+            return .ok(.some(u32(bytes.count())))
+        }
+        if queue == 0 {
+            if !self.guest_open { return .ok(.none) }
+            let bytes = self.backend.pointee.output()
+            let count = core.min(bytes.count, Int(core.min(chain.writable, u64(serial_chunk_bytes))))
+            if count == 0 { return .ok(.none) }
+            chain.scatter(&ram, 0, bytes[0..<count])?
+            self.backend.pointee.consumed(count)
+            return .ok(.some(u32(count)))
+        }
+        // Large byte streams are consumed in bounded chunks while retaining the
+        // descriptor until all bytes have been delivered. Closed-port data is
+        // discarded, preventing old stream tails from reaching a reopened agent.
+        let count = Int(core.min(chain.readable - self.transmit_offset, u64(serial_chunk_bytes)))
+        if !self.guest_open { self.discard_transmit = true }
+        if self.guest_open && !self.discard_transmit && count != 0 {
+            let bytes = chain.gather(ram, self.transmit_offset, count)?
+            self.backend.pointee.receive(bytes.span())
+        }
+        self.transmit_offset += u64(count)
+        if self.transmit_offset < chain.readable { return .ok(.none) }
+        self.transmit_offset = 0
+        self.discard_transmit = false
+        return .ok(.some(0))
+    }
+}
+public func serial(_ name: core.Array<u8>, _ backend: Unique<any serial_port.Backend>) -> Serial {
+    assert(name.count() > 0 && name.count() <= 255)
+    return Serial(name: name, backend: consume backend, controls: core.buffer<core.Array<u8>>(capacity: serial_control_limit))
+}

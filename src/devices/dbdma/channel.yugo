@@ -1,0 +1,277 @@
+import core
+import base.memory
+import devices.dma_stream
+
+struct Channel {
+    var status: u32 = 0
+    var command_physical: u32 = 0 // Zero is a valid command GPA, not an absent-list sentinel.
+    var interrupt_condition: u32 = 0
+    var branch_condition: u32 = 0
+    var wait_condition: u32 = 0
+    var reserved: [u32; 4] = [0; 4]
+    var current: Optional<Command> = .none
+    var interrupt_pending: Bool = false // Event latch consumed by the board's interrupt adapter.
+    var dma_failed: Bool = false // Diagnostic distinction from an unsupported emulator operation.
+    var abort_status: Optional<u32> = .none // Complete performed work before publishing a RUN-clear abort.
+    var waiting_stream: Bool = false
+    var pending_flush: Bool = false
+    func visible_status() -> u32 {
+        // RUN may already be cleared while status return is pending. Keep
+        // ACTIVE visible until that publication so software cannot reuse the
+        // command buffer/pointer before the worker has finished with it.
+        return if let _ = self.abort_status { self.status | status_active } else { self.status }
+    }
+    func work_ready() -> Bool {
+        if let _ = self.abort_status { return true }
+        if self.pending_flush { return true }
+        if self.status & status_active == 0 { return false }
+        if self.waiting_stream { return false }
+        if let command = self.current {
+            if command.performed {
+                return !action_requested(command.control & action_mask, selector: self.wait_condition, status: self.status)
+            }
+        }
+        return true
+    }
+    func ready_with(_ endpoint: borrowing any dma_stream.Endpoint) -> Bool {
+        if self.work_ready() { return true }
+        if self.status & status_active != 0 && self.waiting_stream {
+            if let command = self.current { return endpoint.ready(command.direction()) }
+        }
+        return false
+    }
+    func ready_from_snapshot(_ readiness: dma_stream.Readiness) -> Bool {
+        if self.work_ready() { return true }
+        if self.status & status_active != 0 && self.waiting_stream {
+            if let command = self.current { return readiness.ready(command.direction()) }
+        }
+        return false
+    }
+    func needs_poll() -> Bool {
+        // Stream readiness can change at the endpoint without a register
+        // write. Keep that channel eligible even while it is backpressured.
+        // work_ready also covers FLUSH and deferred RUN-clear status return,
+        // which remain serviceable after ACTIVE has cleared.
+        return self.work_ready() || (self.status & status_active != 0 && self.waiting_stream)
+    }
+    mutating func fail_dma(_ ram: inout any memory.Dma) {
+        self.status |= status_dead
+        self.status &= ~status_active
+        self.dma_failed = true
+        self.pending_flush = false
+        // A failed fetch has no trustworthy command to update. After a data
+        // fault, attempt status return, but never advance even if it succeeds.
+        if let command = self.current {
+            let completion = u64(command.residual) | (u64(self.status | status_active) << 16)
+            let _ = ram.store_release(u64(self.command_physical) + completion_offset, width: .word, value: completion)
+        }
+        self.interrupt_pending = true // Catastrophic errors interrupt regardless of Command.i.
+    }
+    mutating func perform_word(_ command: inout Command, _ ram: inout any memory.Dma) -> Result<(), StaticString> {
+        if command.opcode() == command_store {
+            ram.write(command.word_physical(), command.width(), u64(command.dependent))?
+        } else if command.opcode() == command_load {
+            let value = u32(ram.read(command.word_physical(), command.width())?)
+            let mask = u32(truncating: (u64(1) << u64(command.width() * 8)) - 1)
+            // A short MacIO LOAD replaces only the low bytes of cmdDep.
+            command.dependent = (command.dependent & ~mask) | value
+        }
+        return .ok(())
+    }
+    mutating func complete(_ command: Command, _ ram: inout any memory.Dma) -> Result<(), StaticString> {
+        let branches = command.opcode() == command_nop || command.streaming()
+        let branch = branches &&
+            action_requested((command.control >> branch_shift) & action_mask, selector: self.branch_condition, status: self.status)
+        var completed_status = self.status
+        if branches {
+            completed_status &= ~status_branch_taken
+            if branch { completed_status |= status_branch_taken }
+        }
+        if command.opcode() == command_load {
+            ram.write(u64(self.command_physical) + dependent_offset, 4, u64(command.dependent))?
+        }
+        // Publish resCount/xferStatus atomically after data, preserving guest edits to command inputs.
+        let completion = u64(command.residual) | (u64(completed_status | status_active) << 16)
+        ram.store_release(u64(self.command_physical) + completion_offset, width: .word, value: completion)?
+        if action_requested((command.control >> interrupt_shift) & action_mask,
+                            selector: self.interrupt_condition, status: completed_status) {
+            self.interrupt_pending = true
+        }
+        self.status = completed_status
+        self.command_physical = if branch { command.dependent }
+            else { u32(truncating: u64(self.command_physical) + u64(descriptor_bytes)) }
+        self.current = .none
+        self.waiting_stream = false
+        return .ok(())
+    }
+    mutating func step(_ ram: inout any memory.Dma, _ endpoint: inout any dma_stream.Endpoint) -> Result<(), StaticString> {
+        if self.pending_flush {
+            self.pending_flush = false
+            if let command = self.current {
+                // FLUSH publishes partial progress without advancing the command or raising normal completion IRQ.
+                let completion = u64(command.residual) | (u64(self.status | status_active | status_flush) << 16)
+                if case .err(_) = ram.store_release(u64(self.command_physical) + completion_offset, width: .word, value: completion) {
+                    self.status &= ~status_flush
+                    self.fail_dma(&ram)
+                    return .ok(())
+                }
+            }
+            self.status &= ~status_flush
+            return .ok(())
+        }
+        if let completing_status = self.abort_status {
+            self.abort_status = .none
+            if let command = self.current {
+                // Flush before applying the control write so the completion still
+                // describes the running channel.
+                let programmed_status = self.status
+                self.status = completing_status
+                let completion = self.complete(command, &ram)
+                self.status = programmed_status
+                if case .err(_) = completion { self.fail_dma(&ram) }
+            }
+            return .ok(())
+        }
+        if case .none = self.current {
+            switch fetch_command(self.command_physical, ram) {
+            case .err(_):
+                self.fail_dma(&ram)
+                return .ok(())
+            case .ok(let command): self.current = .some(command)
+            }
+            self.status &= ~status_wake
+        }
+        guard var command = self.current else { return .ok(()) }
+        let opcode = command.opcode()
+        if opcode == command_stop {
+            self.status &= ~status_active
+            self.current = .none // WAKE refetches this same GPA, including a replacement command.
+            return .ok(()) // STOP ignores i/b/w and never writes completion status.
+        }
+        if opcode > command_stop || (opcode < command_nop && command.control & command_key_mask == key_reserved) {
+            self.fail_dma(&ram)
+            return .ok(())
+        }
+        if opcode == command_store || opcode == command_load {
+            let key = command.control & command_key_mask
+            if key > key_reserved && key != key_system {
+                return .err("DBDMA register/device-space word transfers are unsupported")
+            }
+            // Illegal stream keys on word commands are treated as KEY_SYSTEM.
+            // Branch bits are ignored for LOAD/STORE, whose cmdDep holds data.
+        }
+        if !command.performed {
+            if command.streaming() {
+                let progress = transfer_stream(&command, &ram, &endpoint)?
+                command.stream_started = true
+                self.current = .some(command)
+                switch progress {
+                case .failed:
+                    self.fail_dma(&ram)
+                    return .ok(())
+                case .pending:
+                    self.waiting_stream = true
+                    return .ok(())
+                case .progress: self.waiting_stream = false
+                }
+                if !command.performed { return .ok(()) }
+            } else {
+                switch self.perform_word(&command, &ram) {
+                case .err(_):
+                    self.fail_dma(&ram)
+                    return .ok(())
+                case .ok(_):
+                    command.performed = true
+                    self.current = .some(command)
+                }
+            }
+        }
+        if action_requested(command.control & action_mask, selector: self.wait_condition, status: self.status) { return .ok(()) }
+        switch self.complete(command, &ram) {
+        case .err(_): self.fail_dma(&ram)
+        case .ok(_): return .ok(())
+        }
+        return .ok(())
+    }
+    mutating func control(_ word: u32) -> Result<(), StaticString> {
+        let mask = word >> 16
+        let value = word & 0xffff
+        var next = self.status
+        if mask & status_run != 0 {
+            if value & status_run != 0 { next |= status_run }
+            else { next &= ~(status_run | status_dead) }
+        }
+        if mask & status_pause != 0 { next = (next & ~status_pause) | (value & status_pause) }
+        if mask & value & status_wake != 0 && next & status_run != 0 { next |= status_wake }
+        let device_mask = mask & status_device
+        next = (next & ~device_mask) | (value & device_mask)
+        if next & status_run == 0 || next & status_pause != 0 { next &= ~status_active }
+        else if mask & (status_run | status_pause) != 0 || mask & value & status_wake != 0 { next |= status_active }
+        // DEAD requires RUN to be cleared before restart.
+        if next & status_dead != 0 { next &= ~status_active }
+        if mask & status_run != 0 && value & status_run == 0 {
+            if let command = self.current {
+                if (command.performed || command.stream_started) && self.status & status_dead == 0 {
+                    if self.abort_status == .none { self.abort_status = .some(self.status) }
+                }
+                else {
+                    self.current = .none
+                    self.waiting_stream = false
+                }
+            }
+            self.dma_failed = false
+        }
+        if mask & value & status_flush != 0 && self.status & status_dead == 0 {
+            if let command = self.current {
+                if command.streaming() && command.direction() == .device_to_memory {
+                    self.pending_flush = true
+                }
+            }
+        }
+        if self.pending_flush { next |= status_flush }
+        else { next &= ~status_flush }
+        self.status = next
+        return .ok(())
+    }
+    mutating func access(_ offset: u64, write: Bool, word: u32) -> Result<u64, StaticString> {
+        switch offset {
+        case channel_control:
+            if write { self.control(word)? }
+            // CONTROL readback aliases STATUS on this MacIO profile. CHRP's generic table
+            // specifies zero on a read of the control write port.
+            return .ok(if write { 0 } else { u64(self.visible_status()) })
+        case channel_status:
+            // STATUS writes have no effect.
+            return .ok(if write { 0 } else { u64(self.visible_status()) })
+        case command_pointer_low:
+            if write && self.status & status_active == 0 && self.abort_status == .none && !self.pending_flush {
+                self.command_physical = word & command_alignment_mask
+                self.current = .none
+                self.waiting_stream = false
+            }
+            // This MacIO profile permits reprogramming a paused channel (RUN=1, ACTIVE=0),
+            // unlike generic CHRP's stricter RUN=0 rule. Fetch remains deferred.
+            return .ok(if write { 0 } else { u64(self.command_physical) })
+        case interrupt_select:
+            if write { self.interrupt_condition = word }
+            return .ok(if write { 0 } else { u64(self.interrupt_condition) })
+        case branch_select:
+            if write { self.branch_condition = word }
+            return .ok(if write { 0 } else { u64(self.branch_condition) })
+        case wait_select:
+            if write { self.wait_condition = word }
+            return .ok(if write { 0 } else { u64(self.wait_condition) })
+        case command_pointer_high, transfer_mode, data_pointer_high, data_pointer_low,
+             address_high, branch_address_high:
+            // The 32-bit MacIO profile has no extended addressing or
+            // transfer mode: reads are zero and writes have no effect.
+            return .ok(0)
+        case reserved_first, reserved_second, reserved_third, reserved_fourth:
+            let index = if offset == reserved_first { 0 } else { Int((offset - reserved_second) / 4) + 1 }
+            if write { self.reserved[index] = word } // Reserved storage is readable but has no control effect.
+            return .ok(if write { 0 } else { u64(self.reserved[index]) })
+        default: return .err("unimplemented DBDMA channel register")
+        }
+    }
+}
+

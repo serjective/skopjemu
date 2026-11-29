@@ -1,0 +1,398 @@
+import base.checkpoint
+import core
+import base.memory
+import devices.storage
+import sync
+
+func identify(_ controller: borrowing Controller, _ command: Command) -> Result<core.Buffer<u8>, Status> {
+    var bytes = core.buffer_repeating<u8>(0, count: Int(page_bytes))
+    let kind = command.cdw10 & 255 // CNS; remaining Identify selectors unsupported in this profile
+    if command.cdw10 > 255 || command.cdw11 != 0 || command.cdw12 != 0 || command.cdw13 != 0 ||
+       command.cdw14 != 0 || command.cdw15 != 0 { return .err(invalid_field) }
+    if kind == 1 {
+        put(&bytes, 0, 0x1b36, 2) // VID/SSVID match the virtual PCI function
+        put(&bytes, 2, 0x1b36, 2)
+        ascii(&bytes, 4, 20, "SKOPJEMU000000000001") // SN, space padded
+        ascii(&bytes, 24, 40, "Skopjemu NVMe disk") // MN
+        ascii(&bytes, 64, 8, "0.1") // FR, no firmware download capability
+        bytes[77] = 5 // MDTS: 128 KiB = 2^5 * 4 KiB
+        put(&bytes, 78, 1, 2) // CNTLID: sole controller in this subsystem
+        put(&bytes, 80, u64(version), 4) // VER agrees with the Version register
+        bytes[111] = 1 // CNTRLTYPE: I/O controller (NVMe 1.4, Figure 251)
+        // OACS=0, ACL=0 (one Abort), AERL=3 (four outstanding AERs),
+        // FRMW=3 (one read-only firmware slot); LPA bit0 stays clear because
+        // SMART is global, while bit2 enables extended log transfers below.
+        bytes[259] = u8(asynchronous_requests - 1)
+        bytes[260] = 3
+        bytes[261] = 1 << 2 // LPA: extended Get Log Page NUMD and offset supported
+        bytes[262] = 0 // ELPE=0: one 64-byte error-log entry
+        bytes[263] = 0 // NPSS=0: only operational power state zero
+        bytes[512] = 0x66 // SQES min/max exponent 6 (64 bytes)
+        bytes[513] = 0x44 // CQES min/max exponent 4 (16 bytes)
+        put(&bytes, 516, 1, 4) // NN: one namespace, identifier 1
+        bytes[525] = 1 // VWC.Present; default enabled, explicit Flush and FUA
+        // NQN is NUL padded, unlike SN/MN/FR.
+        let prefix = core.string_bytes("nqn.2014-08.org.nvmexpress:uuid:")
+        for index in 0..<prefix.count { bytes[768 + index] = prefix[index] }
+        let digits = core.string_bytes("0123456789abcdef")
+        var position = 768 + prefix.count
+        for index in 0..<16 {
+            if index == 4 || index == 6 || index == 8 || index == 10 { bytes[position] = 45; position += 1 }
+            let byte = controller.identifier[index]
+            bytes[position] = digits[Int(byte >> 4)]
+            bytes[position + 1] = digits[Int(byte & 15)]
+            position += 2
+        }
+        // AWUN/AWUPF=0: only one LBA is claimed atomic; no multi-sector promise.
+        // One operational power state. MP is expressed in centiwatts, no claim
+        // of physical energy telemetry; 1 W is a nominal virtual-device budget.
+        put(&bytes, 2048, 100, 2)
+    } else if kind == 0 {
+        if command.nsid != namespace_id { return .err(invalid_namespace) }
+        let sectors = controller.disk.pointee.capacity_bytes() / sector_bytes
+        put(&bytes, 0, sectors, 8) // NSZE
+        put(&bytes, 8, sectors, 8) // NCAP, no thin provisioning
+        put(&bytes, 16, sectors, 8) // NUSE, every LBA allocated at the protocol level
+        bytes[24] = 1 << 4 // NSFEAT.OPTPEFT validates preferred I/O fields
+        let geometry = controller.disk.pointee.geometry()
+        let preferred = u64(geometry.physical_bytes / geometry.logical_bytes - 1)
+        put(&bytes, 64, preferred, 2) // NPWG: zero-based preferred write granularity
+        put(&bytes, 66, preferred, 2) // NPWA: zero-based preferred write alignment
+        put(&bytes, 72, preferred, 2) // NOWS: zero-based optimal write size
+        // NPDG/NPDA remain zero; deallocation is not supported. Atomic sizes
+        // remain one LBA: preferred physical I/O is not a power-loss guarantee.
+        // NLBAF=0/FLBAS=0 selects the sole format, without metadata/protection.
+        bytes[130] = 9 // LBAF0.LBADS = log2(512); MS=0, RP=0
+    } else if kind == 2 {
+        // The active list starts strictly after the input NSID and ends with zero.
+        if command.nsid >= 0xfffffffe { return .err(invalid_namespace) }
+        if command.nsid < namespace_id { put(&bytes, 0, u64(namespace_id), 4) }
+    } else if kind == 3 {
+        if command.nsid != namespace_id { return .err(invalid_namespace) }
+        bytes[0] = 3
+        bytes[1] = 16
+        for index in 0..<16 { bytes[4 + index] = controller.identifier[index] }
+    } else { return .err(invalid_field) }
+    return .ok(consume bytes)
+}
+func return_data(_ controller: inout Controller, _ command: Command, _ bytes: ReadSpan<u8>, _ ram: inout any memory.Dma) -> Result<(), StaticString> {
+    var status = success
+    switch transfer(ram, command, bytes.count) {
+    case .err(_): status = transfer_error
+    case .ok(let plan):
+        switch plan.scatter(&ram, bytes) { case .err(_): status = transfer_error; case .ok(_): {} }
+    }
+    return controller.complete(command.context, 0, status, &ram)
+}
+func create_queue(_ controller: inout Controller, _ command: Command, _ ram: borrowing any memory.Dma) -> Status {
+    let id = Int(command.cdw10 & 0xffff)
+    let depth = Int(command.cdw10 >> 16) + 1
+    let completion = command.opcode == admin_create_cq
+    if id == 0 || id > controller.allocated_queues { return invalid_queue }
+    if depth < 2 || depth > maximum_depth { return invalid_depth }
+    if command.prp1 % page_bytes != 0 { return invalid_field }
+    // CDW11.PC[0] must be one (CAP.CQR); CQ IEN[1] or SQ QPRIO[2:1].
+    // Round-robin arbitration ignores QPRIO. Other low reserved bits stay zero.
+    let flags = command.cdw11 & 0xffff
+    let allowed: u32 = if completion { 3 } else { 7 }
+    if flags & 1 == 0 || flags & ~allowed != 0 { return invalid_field }
+    let entry_bytes = if completion { completion_bytes } else { submission_bytes }
+    if !ram.contains(command.prp1, u64(depth) * entry_bytes) { return transfer_error }
+    let associated = Int(command.cdw11 >> 16)
+    if completion {
+        if controller.completions[id].enabled { return invalid_queue }
+        if associated >= queue_count { return invalid_vector }
+        controller.completions[id] = CompletionQueue(enabled: true, address: command.prp1, depth: depth,
+            interrupt: flags & 2 != 0, vector: associated)
+    } else {
+        if controller.submissions[id].enabled { return invalid_queue }
+        if associated == 0 || associated > io_queues || !controller.completions[associated].enabled { return invalid_queue }
+        controller.submissions[id] = Submission(enabled: true, address: command.prp1, depth: depth, cq: associated)
+    }
+    return success
+}
+func delete_queue(_ controller: inout Controller, _ command: Command) -> Status {
+    let id = Int(command.cdw10 & 0xffff)
+    if id == 0 || id > io_queues { return invalid_queue }
+    if command.opcode == admin_delete_sq {
+        if !controller.submissions[id].enabled { return invalid_queue }
+        // advance() finishes accepted disk work before fetching admin commands.
+        // Unconsumed SQEs have never been accepted and are simply discarded.
+        controller.submissions[id] = Submission()
+    } else {
+        if !controller.completions[id].enabled { return invalid_queue }
+        for index in 1..<queue_count {
+            if controller.submissions[index].enabled && controller.submissions[index].cq == id { return invalid_deletion }
+        }
+        controller.completions[id] = CompletionQueue()
+    }
+    return success
+}
+func feature(_ controller: inout Controller, _ command: Command) -> Result<u32, Status> {
+    let id = u8(truncating: command.cdw10)
+    let set = command.opcode == admin_set_features
+    let value = command.cdw11
+    if set && command.cdw10 & (1 << 31) != 0 { return .err(feature_not_saveable) }
+    // ONCS.Save/Select is not advertised; only current values are supported.
+    if !set && command.cdw10 & ~u32(255) != 0 { return .err(invalid_field) }
+    switch id {
+    case feature_arbitration:
+        // CAP.AMS=0: fixed round-robin. We accept only the default burst;
+        // weighted priorities would require a different scheduling contract.
+        if set && value != 0 { return .err(invalid_field) }
+        return .ok(0)
+    case feature_power:
+        if set && value != 0 { return .err(invalid_field) }
+        return .ok(0) // sole operational state zero; no APST advertised
+    case feature_temperature:
+        if set {
+            if value < 300 || value > 0xffff { return .err(invalid_field) } // no thermal event emulation
+            controller.temperature_threshold = value
+        }
+        return .ok(controller.temperature_threshold)
+    case feature_recovery:
+        if set {
+            if value != 0 { return .err(invalid_field) } // no timed error recovery
+            controller.recovery = value
+        }
+        return .ok(controller.recovery)
+    case feature_write_cache:
+        if set {
+            if value > 1 { return .err(invalid_field) }
+            controller.write_cache = value != 0
+        }
+        return .ok(if controller.write_cache { 1 } else { 0 })
+    case feature_queue_count:
+        if set {
+            for index in 1..<queue_count {
+                if controller.submissions[index].enabled || controller.completions[index].enabled { return .err(invalid_field) }
+            }
+            let requested_sq = Int(value & 0xffff) + 1
+            let requested_cq = Int(value >> 16) + 1
+            if requested_sq > 65535 || requested_cq > 65535 { return .err(invalid_field) }
+            let requested = if requested_sq < requested_cq { requested_sq } else { requested_cq }
+            controller.allocated_queues = if requested < io_queues { requested } else { io_queues }
+        }
+        let allocated = u32(controller.allocated_queues - 1)
+        return .ok(allocated | (allocated << 16))
+    case feature_coalescing:
+        if set && value != 0 { return .err(invalid_field) } // immediate notification only
+        return .ok(0)
+    case feature_vector:
+        let vector = value & 0xffff
+        if vector >= u32(queue_count) || value & ~u32(0x1ffff) != 0 { return .err(invalid_field) }
+        return .ok(vector | (1 << 16)) // coalescing disabled for every vector
+    case feature_atomicity:
+        if set {
+            if value > 1 { return .err(invalid_field) }
+            controller.atomicity = value
+        }
+        return .ok(controller.atomicity) // optional multi-LBA atomic writes are never advertised
+    case feature_async:
+        if set {
+            if value & ~u32(255) != 0 { return .err(invalid_field) }
+            controller.asynchronous_mask = value
+        }
+        return .ok(controller.asynchronous_mask)
+    default: return .err(invalid_field)
+    }
+}
+func log_page(_ controller: inout Controller, _ command: Command, _ ram: inout any memory.Dma) -> Result<(), StaticString> {
+    let id = command.cdw10 & 255
+    // NUMDU:NUMDL is zero based; LPOL/LPOU is a byte offset.
+    // RAE is accepted because no log-related events are pending.
+    let dwords = (u64(command.cdw11 & 0xffff) << 16) | u64(command.cdw10 >> 16)
+    let offset = (u64(command.cdw13) << 32) | u64(command.cdw12)
+    let page_length: u64 = if id == 1 { 64 } else { 512 }
+    let count = Int((dwords + 1) * 4)
+    if count > maximum_transfer || command.cdw11 >> 16 != 0 || command.cdw10 & 0x7f00 != 0 ||
+       command.cdw14 != 0 || command.cdw15 != 0 || offset % 4 != 0 || offset >= page_length {
+        return controller.complete(command.context, 0, invalid_field, &ram)
+    }
+    if id < 1 || id > 3 { return controller.complete(command.context, 0, invalid_log, &ram) }
+    if command.nsid != all_namespaces && command.nsid != 0 && command.nsid != namespace_id {
+        return controller.complete(command.context, 0, invalid_namespace, &ram)
+    }
+    let storage_count = core.max(count + Int(offset), 512)
+    var bytes = core.buffer_repeating<u8>(0, count: storage_count)
+    if id == 1 {
+        if let context = controller.last_error {
+            put(&bytes, 0, controller.errors, 8)
+            put(&bytes, 8, u64(context.sq), 2)
+            put(&bytes, 10, u64(context.cid), 2)
+            put(&bytes, 12, u64(controller.last_status), 2)
+            put(&bytes, 14, 0xffff, 2) // parameter error location unavailable
+        }
+    } else if id == 2 {
+        put(&bytes, 1, 300, 2) // virtual composite temperature, Kelvin; no physical sensor
+        bytes[3] = 100 // Available Spare percentage
+        bytes[4] = 10 // Available Spare Threshold percentage
+        if controller.disk.pointee.read_only() { bytes[0] = 1 << 3 } // CriticalWarning: media read only
+            // SMART uses 128-bit counters, with bytes expressed as ceil(n/512000).
+            // Our bounded u64 counters occupy the low half; the upper half is zero.
+        let unit_bytes: u64 = 512000
+        put(&bytes, 32, controller.bytes_read / unit_bytes + (if controller.bytes_read % unit_bytes != 0 { u64(1) } else { 0 }), 8)
+        put(&bytes, 48, controller.bytes_written / unit_bytes + (if controller.bytes_written % unit_bytes != 0 { u64(1) } else { 0 }), 8)
+        put(&bytes, 64, controller.reads, 8)
+        put(&bytes, 80, controller.writes, 8)
+        put(&bytes, 176, controller.errors, 8)
+    } else if id == 3 {
+        bytes[0] = 1 // AFI active firmware slot1, no pending activation
+        ascii(&bytes, 8, 8, "0.1")
+    }
+    let span = bytes.span()
+    return return_data(&controller, command, span[Int(offset)..<Int(offset) + count], &ram)
+}
+func admin(_ controller: inout Controller, _ command: Command, _ ram: inout any memory.Dma) -> Result<(), StaticString> {
+    if command.flags != 0 || command.metadata != 0 { return controller.complete(command.context, 0, invalid_field, &ram) }
+    for index in 0..<asynchronous_requests {
+        if let outstanding = controller.events[index] {
+            if outstanding.cid == command.context.cid { return controller.complete(command.context, 0, Status(code: 3), &ram) } // Command ID Conflict
+        }
+    }
+    switch command.opcode {
+    case admin_identify:
+        switch identify(controller, command) {
+        case .err(let status): return controller.complete(command.context, 0, status, &ram)
+        case .ok(let bytes): return return_data(&controller, command, bytes.span(), &ram)
+        }
+    case admin_create_cq, admin_create_sq:
+        let status = create_queue(&controller, command, ram)
+        return controller.complete(command.context, 0, status, &ram)
+    case admin_delete_cq, admin_delete_sq:
+        let status = delete_queue(&controller, command)
+        return controller.complete(command.context, 0, status, &ram)
+    case admin_get_features, admin_set_features:
+        if command.opcode == admin_set_features && command.cdw10 == u32(feature_write_cache) && command.cdw11 == 0 {
+            // Earlier writes must be durable before acknowledging cache disable.
+            controller.active = .some(Pending(context: command.context, transfer: .none,
+                request: storage.Request(operation: .flush, bytes: storage.empty_payload()), disable_cache: true))
+            return .ok(())
+        }
+        switch feature(&controller, command) {
+        case .err(let status): return controller.complete(command.context, 0, status, &ram)
+        case .ok(let value): return controller.complete(command.context, value, success, &ram)
+        }
+    case admin_log: return log_page(&controller, command, &ram)
+    case admin_async_event:
+        for index in 0..<asynchronous_requests {
+            if let _ = controller.events[index] { continue }
+            // No hotplug/firmware/thermal events in this fixed profile. Keep AER
+            // outstanding, as the protocol requires, rather than invent success.
+            controller.events[index] = .some(command.context)
+            return .ok(())
+        }
+        return controller.complete(command.context, 0, async_limit, &ram)
+    case admin_abort:
+        let sq = Int(command.cdw10 & 0xffff)
+        let cid = u16(command.cdw10 >> 16)
+        let queue = controller.completions[0]
+        if sq == 0 && queue.occupied + 2 < queue.depth {
+            for index in 0..<asynchronous_requests {
+                if let context = controller.events[index] {
+                    if context.cid == cid {
+                        controller.complete(context, 0, aborted, &ram)?
+                        controller.events[index] = .none
+                        return controller.complete(command.context, 0, success, &ram)
+                    }
+                }
+            }
+        }
+        // Disk work has drained before admin fetch; bit 0 reports "command not aborted".
+        return controller.complete(command.context, 1, success, &ram)
+    default: return controller.complete(command.context, 0, invalid_opcode, &ram)
+    }
+}
+func io(_ controller: inout Controller, _ command: Command, _ ram: inout any memory.Dma) -> Result<(), StaticString> {
+    if command.flags != 0 || command.metadata != 0 { return controller.complete(command.context, 0, invalid_field, &ram) }
+    if command.nsid != namespace_id && !(command.opcode == io_flush && command.nsid == all_namespaces) {
+        return controller.complete(command.context, 0, invalid_namespace, &ram)
+    }
+    if command.opcode == io_flush {
+        controller.active = .some(Pending(context: command.context, transfer: .none,
+            request: storage.Request(operation: .flush, bytes: storage.empty_payload())))
+        return .ok(())
+    }
+    if command.opcode != io_read && command.opcode != io_write { return controller.complete(command.context, 0, invalid_opcode, &ram) }
+    let write = command.opcode == io_write
+    if write && controller.disk.pointee.read_only() { return controller.complete(command.context, 0, write_protected, &ram) }
+    let lba = u64(command.cdw10) | (u64(command.cdw11) << 32)
+    let sectors = u64(command.cdw12 & 0xffff) + 1 // NLB is zero based
+    let capacity = controller.disk.pointee.capacity_bytes() / sector_bytes
+    if sectors > capacity || lba > capacity - sectors { return controller.complete(command.context, 0, lba_range, &ram) }
+    let count = sectors * sector_bytes
+    // No protection information or directive types. LR[31] and the low
+    // CDW13 DSM access-frequency/latency/sequential/compressed hints are
+    // advisory: raw storage has no physical placement or retry policy.
+    if count > u64(maximum_transfer) || command.cdw12 & ~(u32(0xffff) | force_unit_access | (1 << 31)) != 0 ||
+        command.cdw13 & ~u32(255) != 0 || command.cdw14 != 0 || command.cdw15 != 0 {
+        return controller.complete(command.context, 0, invalid_field, &ram)
+    }
+    switch transfer(ram, command, Int(count)) {
+    case .err(_): return controller.complete(command.context, 0, transfer_error, &ram)
+    case .ok(let plan):
+        var bytes = storage.empty_payload()
+        // The gathered bytes have no other handle, so they become the
+        // request's thread-safe payload in place.
+        if write { bytes = sync.share_array(plan.gather(ram)?) }
+        controller.active = .some(Pending(context: command.context, transfer: .some(plan),
+            request: storage.Request(operation: if write { .write } else { .read }, offset: lba * sector_bytes,
+                count: Int(count), bytes: bytes, stable: !controller.write_cache || command.cdw12 & force_unit_access != 0)))
+    }
+    return .ok(())
+}
+func advance(_ controller: inout Controller, _ ram: inout any memory.Dma) -> Result<(), StaticString> {
+    if var pending = controller.active {
+        if pending.submitted {
+            guard case .some(let result) = controller.disk.pointee.poll() else { return .ok(()) }
+            var status = if result.success { success } else { internal_error }
+            if result.success && pending.disable_cache { controller.write_cache = false }
+            if result.success && pending.request.operation == .read {
+                controller.reads &+= 1
+                controller.bytes_read &+= u64(pending.request.count)
+            } else if result.success && pending.request.operation == .write {
+                controller.writes &+= 1
+                controller.bytes_written &+= u64(pending.request.count)
+            }
+            if result.success && pending.request.operation == .read {
+                if let plan = pending.transfer {
+                    switch plan.scatter(&ram, result.bytes.span()) { case .err(_): status = transfer_error; case .ok(_): {} }
+                }
+            }
+            controller.complete(pending.context, 0, status, &ram)?
+            controller.active = .none
+        } else {
+            pending.submitted = controller.disk.pointee.submit(pending.request)
+            controller.active = .some(pending)
+            return .ok(())
+        }
+    }
+    if controller.cc & shutdown_mask != 0 {
+        if controller.status & shutdown_complete != 0 { return .ok(()) }
+        controller.status = status_ready | shutdown_processing
+        if controller.shutdown_submitted {
+            if let result = controller.disk.pointee.poll() {
+                controller.status = status_ready | (if result.success { shutdown_complete } else { status_fatal })
+            }
+        } else {
+            controller.shutdown_submitted = controller.disk.pointee.submit(storage.Request(operation: .flush, bytes: storage.empty_payload()))
+        }
+        return .ok(())
+    }
+    // A finite admin budget and one globally ordered disk operation keep device
+    // polling/cancellation bounded. Queue selection rotates for I/O fairness.
+    for _ in 0..<8 {
+        guard case .some(let command) = controller.fetch(0, ram)? else { break }
+        admin(&controller, command, &ram)?
+        if let _ = controller.active { return .ok(()) }
+    }
+    for _ in 0..<io_queues {
+        let index = controller.cursor
+        controller.cursor = if index == io_queues { 1 } else { index + 1 }
+        if let command = controller.fetch(index, ram)? {
+            io(&controller, command, &ram)?
+            break
+        }
+    }
+    return .ok(())
+}

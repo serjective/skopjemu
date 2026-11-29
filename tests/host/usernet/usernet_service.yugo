@@ -1,0 +1,142 @@
+import core
+import test
+import base.checkpoint
+import devices.network
+import services.network_control
+import host.descriptor
+import host.usernet
+import sync
+
+const guest_mac: [u8; 6] = [0x02, 0x53, 0x4b, 0x00, 0x00, 0x01] // network.default_user_mac
+const ethernet_arp: u8 = 0x06 // EtherType 0x0806, low byte
+const arp_reply: u8 = 2       // ARP opcode 2
+const reply_wait_ms: Int = 5000
+const quiet_wait_ms: Int = 50
+
+func arp_request() -> core.Array<u8> {
+    let bytes: [u8; 42] = [
+        255, 255, 255, 255, 255, 255, 2, 83, 75, 0, 0, 1, 0x08, 0x06, // broadcast from the guest, ARP
+        0, 1, 0x08, 0x00, 6, 4, 0, 1,                                 // Ethernet/IPv4, 6- and 4-byte addresses, request
+        2, 83, 75, 0, 0, 1, 10, 0, 2, 15,                             // sender: guest MAC, 10.0.2.15
+        0, 0, 0, 0, 0, 0, 10, 0, 2, 2,                                // target: 10.0.2.2, the gateway
+    ]
+    var frame = core.buffer<u8>(capacity: 42)
+    for byte in bytes { frame.append(byte) }
+    return core.freeze(consume frame)
+}
+// libslirp answers for the gateway: to the guest, opcode 2, sender 10.0.2.2.
+func is_gateway_reply(_ frame: borrowing core.Array<u8>) -> Bool {
+    if frame.count() < 42 { return false }
+    for index in 0..<6 { if frame[index] != guest_mac[index] { return false } }
+    let gateway: [u8; 4] = [10, 0, 2, 2]
+    for index in 0..<4 { if frame[28 + index] != gateway[index] { return false } }
+    return frame[13] == ethernet_arp && frame[21] == arp_reply
+}
+func open(_ control: network_control.Channel) -> Result<Unique<any network.Backend>, StaticString> {
+    let factory = usernet.factory(network.default_user_settings(), control)
+    return factory.pointee.create()
+}
+func user_channel() -> network_control.Channel {
+    let options = network.UserOptions(settings: network.default_user_settings(),
+        forwards: sync.freeze(core.buffer<network.Forward>(capacity: 0)))
+    return network_control.channel(.some(options))
+}
+// The next frame within `timeout_ms`, waiting on the backend's descriptor
+// as the idle machine worker does.
+func next_frame(_ net: inout Unique<any network.Backend>, timeout_ms: Int) -> Optional<core.Array<u8>> {
+    let microseconds_per_millisecond = 1000
+    var waiter = test.expect_ok(descriptor.waiter())
+    var waited_ms = 0
+    while waited_ms <= timeout_ms {
+        if let frame = test.expect_ok(net.pointee.receive()) { return .some(frame) }
+        guard let socket = net.pointee.idle_descriptor() else { test.fail("the client always offers its socket") }
+        let ready: [i32; 1] = [socket]
+        let _ = test.expect_ok(waiter.wait(ready[0..<1], timeout_us: microseconds_per_millisecond))
+        waited_ms += 1
+    }
+    return .none
+}
+func expect_reply(_ net: inout Unique<any network.Backend>) {
+    test.expect_ok(net.pointee.transmit(arp_request()))
+    guard let frame = next_frame(&net, timeout_ms: reply_wait_ms) else { test.fail("no ARP reply") }
+    assert(is_gateway_reply(frame))
+}
+func await_link(_ net: borrowing Unique<any network.Backend>, _ up: Bool) {
+    var waited_ms = 0
+    while net.pointee.link_up() != up {
+        assert(waited_ms < reply_wait_ms)
+        let none: [i32; 1] = [0]
+        let _ = descriptor.wait(none[0..<0], timeout_ms: 1)
+        waited_ms += 1
+    }
+}
+@test func frames_cross_the_service_thread_in_both_directions() {
+    var net = test.expect_ok(open(user_channel()))
+    assert(net.pointee.link_up())
+    expect_reply(&net)
+    // A second exchange reuses the same connection state.
+    expect_reply(&net)
+    test.expect_ok(net.pointee.poll())
+}
+@test func a_paused_service_answers_only_after_resume() {
+    var net = test.expect_ok(open(user_channel()))
+    net.pointee.pause(true)
+    test.expect_ok(net.pointee.transmit(arp_request()))
+    if let _ = next_frame(&net, timeout_ms: quiet_wait_ms) { assert(false) }
+    net.pointee.pause(false)
+    guard let frame = next_frame(&net, timeout_ms: reply_wait_ms) else { test.fail("no reply after resume") }
+    assert(is_gateway_reply(frame))
+}
+@test func a_reset_discards_frames_queued_before_it() {
+    var net = test.expect_ok(open(user_channel()))
+    test.expect_ok(net.pointee.transmit(arp_request()))
+    // Let the reply reach the worker's queue, then reset before reading it.
+    let none: [i32; 1] = [0]
+    let _ = descriptor.wait(none[0..<0], timeout_ms: quiet_wait_ms)
+    net.pointee.reset()
+    if let _ = test.expect_ok(net.pointee.receive()) { assert(false) }
+    if let _ = next_frame(&net, timeout_ms: quiet_wait_ms) { assert(false) }
+    assert(net.pointee.link_up())
+    expect_reply(&net)
+}
+@test func a_cable_edit_applies_on_the_service_thread() {
+    let control = user_channel()
+    var net = test.expect_ok(open(control))
+    test.expect_ok(control.request(.link(false)))
+    await_link(net, false)
+    assert(control.status().phase == .complete)
+    test.expect_ok(net.pointee.transmit(arp_request()))
+    if let _ = next_frame(&net, timeout_ms: quiet_wait_ms) { assert(false) }
+    test.expect_ok(control.request(.link(true)))
+    await_link(net, true)
+    expect_reply(&net)
+}
+@test func a_restore_replays_the_saved_cable_state() {
+    let source_control = user_channel()
+    var source = test.expect_ok(open(source_control))
+    test.expect_ok(source_control.request(.link(false)))
+    await_link(source, false)
+    var saving = checkpoint.saving()
+    test.expect_ok(source.pointee.checkpoint(&saving))
+    let bytes = test.expect_ok(saving.finish())
+    let control = user_channel()
+    var restored = test.expect_ok(open(control))
+    assert(restored.pointee.link_up())
+    var restoring = test.expect_ok(checkpoint.restoring(bytes))
+    test.expect_ok(restored.pointee.checkpoint(&restoring))
+    test.expect_ok(restoring.finish())
+    // The restore request finishes before checkpoint returns.
+    assert(!restored.pointee.link_up())
+    assert(!control.status().configuration.link_enabled)
+}
+@test func a_launch_failure_is_reported_by_the_factory() {
+    // An IPv6 rule without ipv6=on fails validation on the service thread
+    // when it opens libslirp; the factory must report it, not a broken backend.
+    let loopback = test.expect_ok(network.parse_ipv6(core.string_bytes("::1")))
+    let guest = test.expect_ok(network.parse_ipv6(core.string_bytes("fec0::15")))
+    var forwards = core.buffer<network.Forward>(capacity: 1)
+    forwards.append(network.Forward(transport: .tcp, host_address: .v6(loopback), host_port: 2222,
+        guest_address: .v6(guest), guest_port: 22))
+    let options = network.UserOptions(settings: network.default_user_settings(), forwards: sync.freeze(consume forwards))
+    test.expect_err(open(network_control.channel(.some(options))))
+}

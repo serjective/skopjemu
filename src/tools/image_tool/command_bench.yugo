@@ -1,0 +1,249 @@
+import core
+import system
+import devices.storage
+import host.filelock as host_filelock
+import host.clock as host_clock
+
+const default_request_count: u64 = 75000 // Default number of I/O requests (-c).
+const default_request_bytes: u64 = 4096 // Default size in bytes of each I/O request (-s).
+const largest_request_value: u64 = 2147483647 // Signed 32-bit upper bound for -c, -d, -s, -S and --flush-interval.
+const largest_pattern_byte: u64 = 0xff
+const nanoseconds_per_microsecond: u64 = 1000
+const microseconds_per_millisecond: u64 = 1000
+const milliseconds_per_second: u64 = 1000
+
+enum BenchOption: core.Equatable {
+    case help
+    case count
+    case depth
+    case format
+    case offset
+    case quiet
+    case request_bytes
+    case step
+    case write
+    case pattern
+    case flush_interval
+    case no_drain
+    case rejected(StaticString)
+}
+func bench_option_table() -> [OptionSpec<BenchOption>; 17] {
+    return [
+        OptionSpec<BenchOption>(short: b'h', long: "help", takes_value: false, id: .help),
+        OptionSpec<BenchOption>(short: b'c', long: "", takes_value: true, id: .count),
+        OptionSpec<BenchOption>(short: b'd', long: "", takes_value: true, id: .depth),
+        OptionSpec<BenchOption>(short: b'f', long: "", takes_value: true, id: .format),
+        OptionSpec<BenchOption>(short: b'o', long: "", takes_value: true, id: .offset),
+        OptionSpec<BenchOption>(short: b'q', long: "", takes_value: false, id: .quiet),
+        OptionSpec<BenchOption>(short: b's', long: "", takes_value: true, id: .request_bytes),
+        OptionSpec<BenchOption>(short: b'S', long: "", takes_value: true, id: .step),
+        OptionSpec<BenchOption>(short: b'w', long: "", takes_value: false, id: .write),
+        OptionSpec<BenchOption>(short: 0, long: "pattern", takes_value: true, id: .pattern),
+        OptionSpec<BenchOption>(short: 0, long: "flush-interval", takes_value: true, id: .flush_interval),
+        // With one request at a time every request has completed before a
+        // flush is sent, so there is never a queue to drain or leave.
+        OptionSpec<BenchOption>(short: 0, long: "no-drain", takes_value: false, id: .no_drain),
+        OptionSpec<BenchOption>(short: b'n', long: "", takes_value: false, id: .rejected("option '-n' (native AIO); requests are synchronous")),
+        OptionSpec<BenchOption>(short: b'i', long: "", takes_value: true, id: .rejected("option '-i' (AIO modes); requests are synchronous")),
+        OptionSpec<BenchOption>(short: b't', long: "", takes_value: true, id: .rejected("option '-t' (QEMU cache modes)")),
+        OptionSpec<BenchOption>(short: b'U', long: "force-share", takes_value: false, id: .rejected("option '-U' (--force-share); skopjemu-img always takes the image's advisory lock")),
+        OptionSpec<BenchOption>(short: 0, long: "image-opts", takes_value: false, id: .rejected("option '--image-opts' (block-driver option strings)")),
+    ]
+}
+
+struct BenchRequest {
+    var filename: Int = -1
+    var positionals: Int = 0
+    var format_name: Optional<OptionValue> = .none
+    var count: u64 = default_request_count
+    var depth: u64 = 1
+    var offset: u64 = 0
+    var request_bytes: u64 = default_request_bytes
+    var step: u64 = 0 // 0: the request size
+    var write: Bool = false
+    var pattern: u8 = 0
+    var flush_interval: u64 = 0
+}
+
+// Parse -c, -d, --pattern and --flush-interval as bounded integers,
+// recognizing decimal, octal and hexadecimal prefixes.
+func bounded_number(_ text: ReadSpan<u8>, _ largest: u64, _ message: StaticString) -> Result<u64, Failure> {
+    guard let value = parse_number(text) else { return .err(operation_message(message)) }
+    if value > largest { return .err(operation_message(message)) }
+    return .ok(value)
+}
+// -s and -S accept a byte size from 0 through INT_MAX.
+func bounded_size(_ name: StaticString, _ text: ReadSpan<u8>) -> Result<u64, Failure> {
+    let size = size_argument(name, text)?
+    if size > largest_request_value {
+        var message = text_of("Invalid ")
+        message.literal(name)
+        message.literal(" specified. Must be between 0 and 2147483647.")
+        return .err(operation_failure(consume message))
+    }
+    return .ok(size)
+}
+
+func apply_bench_option(_ request: inout BenchRequest, _ option: BenchOption, _ value: ReadSpan<u8>) -> Result<(), Failure> {
+    switch option {
+    case .count: request.count = bounded_number(value, largest_request_value, "Invalid request count specified")?
+    case .depth:
+        request.depth = bounded_number(value, largest_request_value, "Invalid queue depth specified")?
+        // Zero queue depth cannot make progress.
+        if request.depth == 0 { return .err(operation_message("Invalid queue depth specified")) }
+    case .offset: request.offset = size_argument("offset", value)?
+    case .request_bytes: request.request_bytes = bounded_size("buffer size", value)?
+    case .step: request.step = bounded_size("step_size", value)?
+    case .pattern: request.pattern = u8(bounded_number(value, largest_pattern_byte, "Invalid pattern byte specified")?)
+    case .flush_interval: request.flush_interval = bounded_number(value, largest_request_value, "Invalid flush interval specified")?
+    default: {}
+    }
+    return .ok(())
+}
+
+func parse_bench(_ args: borrowing core.Array<core.Array<u8>>, _ first: Int) -> Result<Optional<BenchRequest>, Failure> {
+    let table = bench_option_table()
+    var scanner = scanner(first: first)
+    var request = BenchRequest()
+    while let token = scanner.next(args, table[0..<17])? {
+        switch token {
+        case .positional(let index):
+            request.filename = index
+            request.positionals += 1
+        case .option(let option, let value):
+            switch option {
+            case .help: return .ok(.none)
+            case .format: request.format_name = value
+            case .quiet: {} // Bench still prints timing results with -q.
+            case .write: request.write = true
+            case .no_drain: {}
+            case .rejected(let message): return .err(unsupported_message(message))
+            default:
+                if let found = value { apply_bench_option(&request, option, value_bytes(args, found))? }
+            }
+        }
+    }
+    if request.positionals != 1 { return .err(usage_message("Expecting one image file name")) }
+    if !request.write && request.flush_interval != 0 { return .err(operation_message("--flush-interval is only available in write tests")) }
+    if request.flush_interval != 0 && request.flush_interval < request.depth {
+        return .err(operation_message("Flush interval can't be smaller than depth"))
+    }
+    if request.depth > 1 { return .err(unsupported_message("queue depths above 1; requests are synchronous")) }
+    return .ok(.some(request))
+}
+
+func open_bench_image(_ path: core.Array<u8>, _ format: storage.Format, _ write: Bool) -> Result<storage.OpenedImage, Failure> {
+    let locked: host_filelock.Opened
+    switch host_filelock.open_identified(path.span(), writable: write) {
+    case .err(let reason): return .err(open_failure(path.span(), reason))
+    case .ok(let found): locked = consume found
+    }
+    let host_filelock.Opened(file: file, identity: identity) = consume locked
+    let mode: storage.Mode = if write { .persistent } else { .read_only }
+    switch storage.decode_image(consume file, format: format, mode: mode, path: .some(path), identity: .some(identity)) {
+    case .err(let reason): return .err(open_failure(path.span(), reason))
+    case .ok(let opened): return .ok(consume opened)
+    }
+}
+
+func request_failed() -> Failure { return operation_message("Failed request: Input/output error") }
+
+// Issue one request at `offset`. Crossing the image's end returns EIO.
+func bench_request(_ image: inout storage.OpenedImage, _ buffer: inout core.Buffer<u8>, _ offset: u64,
+                   _ write: Bool) -> Result<(), Failure> {
+    let count = buffer.count()
+    if offset + u64(count) > u64(image.capacity) { return .err(request_failed()) }
+    var done = 0
+    while done < count {
+        var result: Result<Int, system.Error>
+        if write {
+            let bytes = buffer.span()
+            result = image.image.pointee.write_at(bytes[done..<count], offset: Int(offset) + done)
+        } else {
+            let window = buffer.mutable_span()
+            result = image.image.pointee.read_at(inout window[done..<count], offset: Int(offset) + done)
+        }
+        switch result {
+        case .err(let error): if error.kind != .interrupted { return .err(request_failed()) }
+        case .ok(let amount):
+            if amount <= 0 { return .err(request_failed()) }
+            done += amount
+        }
+    }
+    return .ok(())
+}
+
+// Format elapsed time to the nearest millisecond.
+func elapsed_line(_ nanoseconds: u64) -> Text {
+    let microseconds = nanoseconds / nanoseconds_per_microsecond
+    let milliseconds = (microseconds + microseconds_per_millisecond / 2) / microseconds_per_millisecond
+    var line = text_of("Run completed in ")
+    line.decimal(milliseconds / milliseconds_per_second)
+    line.byte(b'.')
+    let fraction = milliseconds % milliseconds_per_second
+    if fraction < 100 { line.byte(b'0') }
+    if fraction < 10 { line.byte(b'0') }
+    line.decimal(fraction)
+    line.literal(" seconds.\n")
+    return consume line
+}
+
+public func bench_command(_ args: borrowing core.Array<core.Array<u8>>, _ first: Int) -> Result<Completion, Failure> {
+    guard let request = parse_bench(args, first)? else { return .ok(.help_requested) }
+    let filename = args[request.filename]
+    var format = storage.Format.auto
+    if let name = request.format_name { format = requested_format(value_bytes(args, name), image: filename.span())? }
+    var image = open_bench_image(filename, format, request.write)?
+    if request.write && format == .auto && image.format == .raw { probed_raw_warning(filename.span()) }
+    let step = if request.step == 0 { request.request_bytes } else { request.step }
+    var header = text_of("Sending ")
+    header.decimal(request.count)
+    header.literal(if request.write { " write requests, " } else { " read requests, " })
+    header.decimal(request.request_bytes)
+    header.literal(" bytes each, ")
+    header.decimal(request.depth)
+    header.literal(" in parallel (starting at offset ")
+    header.decimal(request.offset)
+    header.literal(", step size ")
+    header.decimal(step)
+    header.literal(")\n")
+    if request.flush_interval != 0 {
+        header.literal("Sending flush every ")
+        header.decimal(request.flush_interval)
+        header.literal(" requests\n")
+    }
+    if !emit(.standard_output, header.view()) { return .err(operation_message("could not write to standard output")) }
+    var buffer: core.Buffer<u8>
+    guard let allocated = core.try_buffer_repeating<u8>(request.pattern, count: Int(request.request_bytes), allocator: core.allocator()) else {
+        return .err(operation_message("could not allocate the request buffer"))
+    }
+    buffer = consume allocated
+    let capacity = u64(image.capacity)
+    var start: u64
+    switch host_clock.monotonic_nanoseconds() {
+    case .err(let reason): return .err(operation_message(reason))
+    case .ok(let now): start = now
+    }
+    var offset = request.offset
+    var remaining = request.count
+    while remaining > 0 {
+        bench_request(&image, &buffer, offset, request.write)?
+        // Advance the offset by the step, wrapping it at the
+        // image size; a request that then crosses the end fails.
+        offset += step
+        offset = if capacity == 0 { 0 } else { offset % capacity }
+        remaining -= 1
+        // A flush follows every request after which a multiple of the
+        // interval remains, the last one included.
+        if request.flush_interval != 0 && remaining % request.flush_interval == 0 {
+            if case .err(_) = image.image.pointee.sync() { return .err(request_failed()) }
+        }
+    }
+    switch host_clock.monotonic_nanoseconds() {
+    case .err(let reason): return .err(operation_message(reason))
+    case .ok(let now):
+        let line = elapsed_line(now - start)
+        if !emit(.standard_output, line.view()) { return .err(operation_message("could not write to standard output")) }
+    }
+    return .ok(.success)
+}

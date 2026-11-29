@@ -1,0 +1,162 @@
+import core
+import sync
+import base.memory
+import devices.gpu
+import frontend.display
+import host.display as host_display
+
+const iterations: Int = 120
+const strip_height: u32 = 16 // terminal-like line damage, not a terminal emulator
+const resource_create_2d: u32 = 0x101
+const set_scanout: u32 = 0x103
+const resource_flush: u32 = 0x104
+const transfer_to_host_2d: u32 = 0x105
+const resource_attach_backing: u32 = 0x106
+const update_cursor: u32 = 0x300
+const move_cursor: u32 = 0x301
+const cursor_queue: Int = 1
+const format_b8g8r8x8_unorm: u32 = 2 // four bytes/pixel; cursor uses X as alpha
+enum Workload: Int, core.Equatable { case cursor; case pixel; case strip; case mode; case unchanged; case sparse; case full }
+func now() -> Int { unsafe { return sync.monotonic_nanoseconds() } }
+func command(_ renderer: inout gpu.Software, _ ram: inout memory.Ram,
+             _ kind: u32, _ words: ReadSpan<u32>, _ queue: Int = 0) {
+    var bytes = core.buffer_repeating<u8>(0, count: words.count * 4)
+    for i in 0..<words.count { gpu.write_word(bytes.mutable_span(), i * 4, u64(words[i])) }
+    let cmd = gpu.Command(kind: kind, flags: 0, fence: 0, context: 0, ring: 0,
+        negotiated: 0, body: core.freeze(consume bytes))
+    guard case .ok(.some(let result)) = renderer.process(queue, cmd, &memory.dma_mut(&ram).pointee) else { assert(false); return }
+    assert(result.status == .ok)
+}
+func resource(_ renderer: inout gpu.Software, _ ram: inout memory.Ram,
+              _ id: u32, _ width: u32, _ height: u32) {
+    let create: [u32; 4] = [id, format_b8g8r8x8_unorm, width, height] // zero-filled image
+    command(&renderer, &ram, resource_create_2d, create[0..<4])
+}
+func select(_ renderer: inout gpu.Software, _ ram: inout memory.Ram, _ id: u32, _ width: u32, _ height: u32) {
+    let rect: [u32; 6] = [0, 0, width, height, 0, id]
+    command(&renderer, &ram, set_scanout, rect[0..<6])
+}
+func work(_ renderer: inout gpu.Software, _ ram: inout memory.Ram,
+          _ scenario: Workload, _ iteration: Int, _ width: u32, _ height: u32) {
+    if scenario == .cursor {
+        let move: [u32; 8] = [0, u32(iteration % Int(width)), u32(iteration % Int(height)), 0, 0, 0, 0, 0]
+        command(&renderer, &ram, move_cursor, move[0..<8], cursor_queue)
+    } else if scenario == .mode {
+        if iteration % 2 == 0 { select(&renderer, &ram, 1, width, height) }
+        else { select(&renderer, &ram, 3, 800, 600) }
+    } else {
+        let dirty_width = if scenario == .pixel { u32(1) } else { width }
+        let dirty_height = if scenario == .pixel { u32(1) }
+            else if scenario == .strip { strip_height } else { height }
+        let flush: [u32; 6] = [0, 0, dirty_width, dirty_height, 1, 0]
+        command(&renderer, &ram, resource_flush, flush[0..<6])
+    }
+}
+func run_size(_ width: u32, _ height: u32) -> Result<(), StaticString> {
+    // Two immutable patterns let every measured changed flush contain new
+    // pixels. Guest backing setup and transfers stay outside the render timer.
+    var ram = memory.allocate(16 * 1024 * 1024)?
+    let image_bytes = Int(width) * Int(height) * display.bytes_per_pixel
+    // Arbitrary distinct byte patterns exercise every channel, including X.
+    for pattern in 0..<2 {
+        let pixels = core.buffer_repeating<u8>(if pattern == 0 { u8(0x25) } else { u8(0xa6) }, count: image_bytes)
+        ram.copy(pixels.span(), at: memory.ram_base + u64(pattern * image_bytes))?
+    }
+    let port = display.port()
+    var renderer = gpu.software(port)
+    // Retain the historical resizable presentation for benchmark comparisons.
+    var presenter = host_display.open(.fit)?
+    resource(&renderer, &ram, 1, width, height)
+    resource(&renderer, &ram, 2, 64, 64) // VIRTIO cursor resource
+    resource(&renderer, &ram, 3, 800, 600)
+    // One scatter entry spanning both complete images. TRANSFER's source offset
+    // selects the alternating pattern; its rectangle selects the destination.
+    let backing: [u32; 6] = [1, 1, u32(memory.ram_base), 0, u32(image_bytes * 2), 0]
+    command(&renderer, &ram, resource_attach_backing, backing[0..<6])
+    select(&renderer, &ram, 1, width, height)
+    let cursor: [u32; 8] = [0, 0, 0, 0, 2, 0, 0, 0]
+    command(&renderer, &ram, update_cursor, cursor[0..<8], cursor_queue)
+    let workloads: [Workload; 7] = [.cursor, .pixel, .strip, .mode, .unchanged, .sparse, .full]
+    for scenario in workloads[0..<7] {
+        select(&renderer, &ram, 1, width, height)
+        presenter.present(port.snapshot())?
+        let _ = presenter.poll()
+        let before = renderer.statistics()
+        let uploaded = presenter.upload_bytes()
+        presenter.profile(true)
+        renderer.profile(true)
+        var transfer_ns = 0
+        var render_ns = 0
+        var present_ns = 0
+        var submit_ns = 0
+        var pump_ns = 0
+        for iteration in 0..<iterations {
+            if scenario == .pixel || scenario == .strip || scenario == .sparse || scenario == .full {
+                let single_pixel = scenario == .pixel || scenario == .sparse
+                let transfer_width = if single_pixel { u32(1) } else { width }
+                let transfer_height = if single_pixel { u32(1) }
+                    else if scenario == .strip { strip_height } else { height }
+                let transfer: [u32; 8] = [0, 0, transfer_width, transfer_height,
+                    u32(iteration % 2 * image_bytes), 0, 1, 0]
+                let transfer_start = now()
+                command(&renderer, &ram, transfer_to_host_2d, transfer[0..<8])
+                transfer_ns += now() - transfer_start
+            }
+            let start = now()
+            work(&renderer, &ram, scenario, iteration, width, height)
+            let rendered = now()
+            presenter.present(port.snapshot())?
+            let submitted = now()
+            let _ = presenter.poll()
+            let presented = now()
+            render_ns += rendered - start
+            present_ns += presented - rendered
+            submit_ns += submitted - rendered
+            pump_ns += presented - submitted
+        }
+        let after = renderer.statistics()
+        let native = presenter.statistics()
+        // Fixed records, parsed by private/benchmarks/benchmark_graphics.py.
+        print(width)
+        print(height)
+        print(scenario.raw_value())
+        print(iterations)
+        print(render_ns)
+        print(present_ns)
+        print(after.scanout_bytes - before.scanout_bytes)
+        print(after.composition_bytes - before.composition_bytes)
+        print(presenter.upload_bytes() - uploaded)
+        print(native.image_ns)
+        print(native.draw_ns)
+        print(native.images)
+        print(native.draws)
+        print(native.tile_draws)
+        print(native.cursor_draws)
+        print(submit_ns)
+        print(pump_ns)
+        print(transfer_ns)
+        print(after.staging_prepare_ns - before.staging_prepare_ns)
+        print(after.backing_read_ns - before.backing_read_ns)
+        print(after.resource_write_ns - before.resource_write_ns)
+        print(after.tile_prepare_ns - before.tile_prepare_ns)
+        print(after.tile_write_ns - before.tile_write_ns)
+        print(native.poll_ns)
+        print(native.dispatch_ns)
+        print(native.update_ns)
+        print(native.polls)
+        print(native.events)
+        print(native.max_poll_ns)
+        print(native.layer_ns)
+        print(native.layer_updates)
+        print(native.tile_updates)
+        print(native.cursor_updates)
+    }
+    return .ok(())
+}
+func main() -> Int {
+    for width in 0..<2 {
+        let result = if width == 0 { run_size(1024, 768) } else { run_size(1920, 1080) }
+        if case .err(let reason) = result { print(reason); return 1 }
+    }
+    return 0
+}

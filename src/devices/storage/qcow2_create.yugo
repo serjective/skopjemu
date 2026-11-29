@@ -1,0 +1,539 @@
+import core
+import system
+import host.codec as host_codec
+
+const qcow_v3_written_header_bytes: Int = 112 // fields through compression_type (104), padded to 8
+const qcow_extension_header_bytes: Int = 8 // u32 extension type + u32 data length
+const qcow_extension_alignment: Int = 8 // extension data is padded to 8 bytes
+const qcow_extension_backing_format: u64 = 0xe2792aca // backing file format name
+const qcow_maximum_backing_name_bytes: Int = 1023 // Maximum byte length of the stored backing filename.
+const qcow_table_entry_bytes: u64 = 8 // L1, L2 and refcount-table entries are u64
+const qcow_refcount_entry_bytes: u64 = 2 // 16-bit refcounts (refcount_order 4)
+const qcow_refcount_bits: u64 = 16
+const qcow_validation_cluster_limit: u64 = 32 * 1024 * 1024 // image_metadata_budget / 2: runtime count map
+
+func ceiling_divide(_ value: u64, _ divisor: u64) -> u64 { return (value + divisor - 1) / divisor }
+func round_up_to(_ value: u64, _ multiple: u64) -> u64 { return ceiling_divide(value, multiple) * multiple }
+
+struct QcowRefcountClusters { let blocks: u64; let table: u64 }
+// Find the fixed point at which the refcount blocks and table also count
+// themselves.
+func qcow_refcount_clusters(_ clusters: u64, _ cluster: u64, _ refcount_bits: u64) -> QcowRefcountClusters {
+    let blocks_per_table_cluster = cluster / qcow_table_entry_bytes
+    let refcounts_per_block = cluster * 8 / refcount_bits
+    var table: u64 = 0
+    var blocks: u64 = 0
+    var total: u64 = 0
+    while true {
+        let last = total
+        blocks = ceiling_divide(clusters + table + blocks, refcounts_per_block)
+        table = ceiling_divide(blocks, blocks_per_table_cluster)
+        total = clusters + blocks + table
+        if total == last { break }
+    }
+    return QcowRefcountClusters(blocks: blocks, table: table)
+}
+
+// Size of the fully allocated layout using standard eight-byte L2 entries.
+func qcow_fully_allocated_bytes(_ capacity: u64, _ cluster: u64) -> u64 {
+    let aligned = round_up_to(capacity, cluster)
+    let entries_per_table = cluster / qcow_table_entry_bytes
+    var metadata = cluster // header
+    let l2_entries = round_up_to(aligned / cluster, entries_per_table)
+    metadata += l2_entries * qcow_table_entry_bytes
+    let l1_entries = round_up_to(l2_entries * qcow_table_entry_bytes / cluster, entries_per_table)
+    metadata += l1_entries * qcow_table_entry_bytes
+    let refcounts = qcow_refcount_clusters((metadata + aligned) / cluster, cluster, qcow_refcount_bits)
+    metadata += (refcounts.blocks + refcounts.table) * cluster
+    return metadata + aligned
+}
+
+// Measurement allows up to 32 MiB of L1 entries. Image creation enforces
+// the smaller qcow_max_table_bytes allocation bound.
+const qemu_maximum_l1_bytes: u64 = 32 * 1024 * 1024
+
+// With no source image, only metadata is required unless every cluster
+// is preallocated.
+func qcow_measure(_ options: borrowing QcowCreateOptions, _ capacity: u64) -> Result<Measurement, StaticString> {
+    let cluster = options.cluster_bytes
+    let aligned = round_up_to(capacity, cluster)
+    let l2_tables = ceiling_divide(aligned / cluster, cluster / qcow_table_entry_bytes)
+    if l2_tables * qcow_table_entry_bytes > qemu_maximum_l1_bytes {
+        return .err("The image size is too large (try using a larger cluster size)")
+    }
+    let fully = qcow_fully_allocated_bytes(capacity, cluster)
+    let data = if options.preallocation == .full { aligned } else { 0 }
+    return .ok(Measurement(required_bytes: fully - aligned + data, fully_allocated_bytes: fully))
+}
+
+// log2 of a valid cluster size: a power of two from 512 bytes to 2 MiB.
+func qcow_cluster_bits(_ cluster: u64) -> Result<u64, StaticString> {
+    var bits: u64 = 0
+    while bits < 64 && (u64(1) << bits) < cluster { bits += 1 }
+    if bits < qcow_minimum_cluster_bits || bits > qcow_maximum_cluster_bits || (u64(1) << bits) != cluster {
+        return .err("Cluster size must be a power of two between 512 and 2048k")
+    }
+    return .ok(bits)
+}
+func qcow_validate_options(_ options: borrowing QcowCreateOptions) -> Result<u64, StaticString> {
+    let bits = qcow_cluster_bits(options.cluster_bytes)?
+    if options.compat == .v0_10 {
+        if options.compression != .zlib {
+            return .err("Non-zlib compression type is only supported with compatibility level 1.1 and above (use version=v3 or greater)")
+        }
+        if options.lazy_refcounts {
+            return .err("Lazy refcounts only supported with compatibility level 1.1 and above (use version=v3 or greater)")
+        }
+    }
+    if options.preallocation != .off {
+        if let _ = options.backing { return .err("Backing file and preallocation can only be used at the same time if extended_l2 is on") }
+    }
+    return .ok(bits)
+}
+
+// Validates a new image's geometry against the runtime opener's bounds.
+// Preallocated images map every cluster, so their whole host size is known
+// up front and checked before anything is written.
+struct QcowGeometry { let cluster_bits: u64; let guest_clusters: u64; let l1_entries: u64; let l1_clusters: u64 }
+func qcow_geometry(_ options: borrowing QcowCreateOptions, _ capacity: u64) -> Result<QcowGeometry, StaticString> {
+    check_capacity(capacity)?
+    let bits = qcow_validate_options(options)?
+    let cluster = u64(1) << bits
+    let entries_per_table = cluster / qcow_table_entry_bytes
+    let guest_clusters = ceiling_divide(capacity, cluster)
+    let l1_entries = ceiling_divide(guest_clusters, entries_per_table)
+    if l1_entries * qcow_table_entry_bytes > u64(qcow_max_table_bytes) {
+        return .err("The image size is too large for Skopjemu's 8 MiB QCOW2 L1 table (try using a larger cluster size)")
+    }
+    let l1_clusters = ceiling_divide(l1_entries * qcow_table_entry_bytes, cluster)
+    if options.preallocation != .off {
+        let counted = 1 + l1_clusters + l1_entries + guest_clusters // header, L1, every L2 table and data cluster
+        let refcounts = qcow_refcount_clusters(counted, cluster, qcow_refcount_bits)
+        if refcounts.table * cluster > u64(qcow_max_table_bytes) {
+            return .err("The image needs a QCOW2 refcount table above Skopjemu's 8 MiB limit (try using a larger cluster size)")
+        }
+        if counted + refcounts.table + refcounts.blocks > qcow_validation_cluster_limit {
+            return .err("The preallocated image exceeds Skopjemu's QCOW2 validation budget (try using a larger cluster size)")
+        }
+    }
+    return .ok(QcowGeometry(cluster_bits: bits, guest_clusters: guest_clusters, l1_entries: l1_entries, l1_clusters: l1_clusters))
+}
+
+// Where the finished image's tables lie; the header records them.
+struct QcowTables {
+    let l1_offset: u64
+    let refcount_table_offset: u64
+    let refcount_table_clusters: u64
+}
+
+// Builds cluster 0: the fixed header, the backing format extension, the end
+// marker and the backing file name.
+func qcow_header_area(_ options: borrowing QcowCreateOptions, _ geometry: borrowing QcowGeometry,
+                      _ tables: borrowing QcowTables, _ capacity: u64) -> Result<core.Buffer<u8>, StaticString> {
+    let v3 = options.compat == .v1_1
+    let cluster = u64(1) << geometry.cluster_bits
+    let fixed_bytes = if v3 { qcow_v3_written_header_bytes } else { qcow_header_v2_bytes }
+    var name_bytes = 0
+    var format_bytes = 0
+    if let backing = options.backing {
+        name_bytes = backing.name.count()
+        if name_bytes == 0 || name_bytes > qcow_maximum_backing_name_bytes { return .err("Backing file name must be 1 to 1023 bytes") }
+        if let format = backing.format { format_bytes = core.string_bytes(format_name(format)).count }
+    }
+    let padded_format = (format_bytes + qcow_extension_alignment - 1) / qcow_extension_alignment * qcow_extension_alignment
+    let format_extension = if format_bytes > 0 { qcow_extension_header_bytes + padded_format } else { 0 }
+    let name_offset = fixed_bytes + format_extension + qcow_extension_header_bytes // after the end marker
+    let total = name_offset + name_bytes
+    if u64(total) > cluster { return .err("Backing file name does not fit in the QCOW2 header cluster") }
+    guard case .ok(var area) = image_buffer(total) else { return .err("Could not allocate QCOW2 header") }
+    image_put_be(&area, 0, 4, qcow_magic)
+    image_put_be(&area, qcow_header_version_offset, 4, if v3 { 3 } else { 2 })
+    if name_bytes > 0 {
+        image_put_be(&area, qcow_header_backing_name_offset, 8, u64(name_offset))
+        image_put_be(&area, qcow_header_backing_name_bytes_offset, 4, u64(name_bytes))
+    }
+    image_put_be(&area, qcow_header_cluster_bits_offset, 4, geometry.cluster_bits)
+    image_put_be(&area, qcow_header_virtual_bytes_offset, 8, capacity)
+    image_put_be(&area, qcow_header_l1_entries_offset, 4, geometry.l1_entries)
+    image_put_be(&area, qcow_header_l1_offset, 8, tables.l1_offset)
+    image_put_be(&area, qcow_header_refcount_table_offset, 8, tables.refcount_table_offset)
+    image_put_be(&area, qcow_header_refcount_table_clusters_offset, 4, tables.refcount_table_clusters)
+    // Encryption, snapshots and autoclear features stay zero.
+    if v3 {
+        let zstd = options.compression == .zstd
+        image_put_be(&area, qcow_header_incompatible_offset, 8, if zstd { qcow_compression_type } else { 0 })
+        image_put_be(&area, qcow_header_compatible_offset, 8, if options.lazy_refcounts { qcow_lazy_refcounts } else { 0 })
+        image_put_be(&area, qcow_header_refcount_order_offset, 4, qcow_refcount_order_16_bit)
+        image_put_be(&area, qcow_header_length_offset, 4, u64(qcow_v3_written_header_bytes))
+        area[qcow_header_compression_type_offset] = if zstd { qcow_codec_zstd } else { qcow_codec_zlib }
+    }
+    if let backing = options.backing {
+        if let format = backing.format {
+            let name = core.string_bytes(format_name(format))
+            image_put_be(&area, fixed_bytes, 4, qcow_extension_backing_format)
+            image_put_be(&area, fixed_bytes + 4, 4, u64(name.count))
+            for index in 0..<name.count { area[fixed_bytes + qcow_extension_header_bytes + index] = name[index] }
+        }
+        // The end-of-extensions marker is eight zero bytes, already present.
+        let stored = backing.name.span()
+        for index in 0..<name_bytes { area[name_offset + index] = stored[index] }
+    }
+    return .ok(consume area)
+}
+
+struct QcowBuilder: ImageBuilder {
+    let options: QcowCreateOptions
+    let geometry: QcowGeometry
+    let capacity: u64
+    let cluster: u64
+    var l1: core.Buffer<u8> // the whole L1 table, written in finish()
+    var table: core.Buffer<u8> // the L2 table being filled
+    let zeros: core.Buffer<u8> // one zero cluster, for filling partly stored clusters
+    var table_index: Optional<u64> = .none // its L1 index
+    var next_host_cluster: u64 = 1 // cluster 0 holds the header
+    var decided_clusters: u64 = 0 // guest clusters [0, n) are mapped or deliberately left unmapped
+    var current_guest: Optional<u64> = .none // guest cluster receiving data
+    var current_host: u64 = 0 // its host byte offset
+    var current_filled: u64 = 0 // bytes of the current cluster already written
+    var stored_end: u64 = 0 // guest bytes are stored in increasing order
+    // The new image's backing file, for convert -B. Bytes of a partly
+    // stored cluster without a source mapping come from the backing file.
+    // Without a backing file those bytes are zeros.
+    var backing: Optional<OpenedImage> = .none
+    var encoder: Optional<host_codec.Encoder> = .none
+    var compressed: core.Buffer<u8> // Compression output buffer, one byte smaller than a cluster.
+    // Host clusters holding compressed data are shared, so each one's
+    // refcount counts the compressed clusters it holds: refcounts[host
+    // cluster], kept only when compressing (every other cluster counts 1).
+    var refcounts: core.Buffer<u16>
+    var free_byte_offset: u64 = 0 // where the next compressed cluster may start; 0 when none
+
+    func entries_per_table() -> u64 { return self.cluster / qcow_table_entry_bytes }
+
+    mutating func take_cluster() -> Result<u64, StaticString> {
+        // The runtime validates refcounts with one 16-bit count per host
+        // cluster in a 64 MiB map; a larger file could never be opened.
+        if self.next_host_cluster >= qcow_validation_cluster_limit {
+            return .err("The image exceeds Skopjemu's QCOW2 validation budget (try using a larger cluster size)")
+        }
+        let host = self.next_host_cluster
+        self.next_host_cluster += 1
+        if let _ = borrow self.encoder { self.refcounts.append(1) }
+        return .ok(host)
+    }
+    func refcount_of(_ host_cluster: u64, _ total: u64) -> u64 {
+        if host_cluster >= total { return 0 }
+        if host_cluster < u64(self.refcounts.count()) { return u64(self.refcounts[Int(host_cluster)]) }
+        return 1
+    }
+    // Writes the L2 table being filled after its data and records it in L1.
+    mutating func flush_table(_ file: inout system.File) -> Result<(), StaticString> {
+        guard let index = self.table_index else { return .ok(()) }
+        let host = self.take_cluster()?
+        guard case .ok(_) = image_write(&file, self.table.span(), host * self.cluster) else { return .err("Could not write QCOW2 L2 table") }
+        image_put_be(&self.l1, Int(index * qcow_table_entry_bytes), Int(qcow_table_entry_bytes), (host * self.cluster) | qcow_copied)
+        for byte in 0..<self.table.count() { self.table[byte] = 0 }
+        self.table_index = .none
+        return .ok(())
+    }
+    // Maps guest cluster `guest` to a new host cluster and returns its offset.
+    mutating func map_cluster(_ file: inout system.File, _ guest: u64) -> Result<u64, StaticString> {
+        let index = guest / self.entries_per_table()
+        if self.table_index != .some(index) {
+            self.flush_table(&file)?
+            self.table_index = .some(index)
+        }
+        let host = self.take_cluster()? * self.cluster
+        let slot = guest % self.entries_per_table()
+        image_put_be(&self.table, Int(slot * qcow_table_entry_bytes), Int(qcow_table_entry_bytes), host | qcow_copied)
+        return .ok(host)
+    }
+    // Decides every guest cluster before `limit` that received no data:
+    // unmapped without preallocation, mapped with it, and also zero-written
+    // for full preallocation so the host allocates the space.
+    mutating func fill_gap(_ file: inout system.File, _ limit: u64) -> Result<(), StaticString> {
+        while self.decided_clusters < limit {
+            if self.options.preallocation != .off {
+                let host = self.map_cluster(&file, self.decided_clusters)?
+                if self.options.preallocation == .full {
+                    guard case .ok(_) = image_zero(&file, host, self.cluster) else { return .err("Could not preallocate QCOW2 data") }
+                }
+            }
+            self.decided_clusters += 1
+        }
+        return .ok(())
+    }
+    mutating func store(_ file: inout system.File, _ data: ReadSpan<u8>, guest_offset: u64) -> Result<(), StaticString> {
+        if guest_offset < self.stored_end || !image_range(guest_offset, u64(data.count), self.capacity) {
+            return .err("image data was stored out of order or beyond the image size")
+        }
+        if let _ = borrow self.encoder { return self.store_compressed(&file, data, guest_offset) }
+        var done = 0
+        while done < data.count {
+            let offset = guest_offset + u64(done)
+            let guest = offset / self.cluster
+            let within = offset % self.cluster
+            let count = Int(core.min(u64(data.count - done), self.cluster - within))
+            if self.current_guest != .some(guest) {
+                self.complete_cluster(&file)?
+                self.fill_gap(&file, guest)?
+                self.current_host = self.map_cluster(&file, guest)?
+                self.current_guest = .some(guest)
+                self.current_filled = 0
+                self.decided_clusters = guest + 1
+            }
+            self.zero_fill(&file, within)?
+            guard case .ok(_) = image_write(&file, data[done..<done + count], self.current_host + within) else {
+                return .err("Could not write QCOW2 data")
+            }
+            self.current_filled = within + u64(count)
+            done += count
+        }
+        self.stored_end = guest_offset + u64(data.count)
+        return .ok(())
+    }
+    // Write zeros into the current cluster up to byte `limit`. A newly allocated
+    // cluster is written in full for copy-on-write. With metadata preallocation,
+    // write only the requested bytes so the host allocation map still shows
+    // the unwritten part as sparse.
+    mutating func zero_fill(_ file: inout system.File, _ limit: u64) -> Result<(), StaticString> {
+        if self.options.preallocation == .metadata { return .ok(()) }
+        if limit <= self.current_filled { return .ok(()) }
+        let start = self.current_filled
+        if let _ = borrow self.backing { return self.backing_fill(&file, start, limit) }
+        let view = self.zeros.span()
+        guard case .ok(_) = image_write(&file, view[0..<Int(limit - start)], self.current_host + start) else {
+            return .err("Could not write QCOW2 data")
+        }
+        self.current_filled = limit
+        return .ok(())
+    }
+    mutating func backing_fill(_ file: inout system.File, _ start: u64, _ limit: u64) -> Result<(), StaticString> {
+        guard let guest_cluster = self.current_guest else { return .ok(()) }
+        guard case .ok(var bytes) = image_buffer(Int(limit - start)) else { return .err("Could not allocate a QCOW2 data buffer") }
+        let guest = guest_cluster * self.cluster + start
+        if let parent = inout self.backing {
+            let parent_bytes = u64(parent.pointee.capacity)
+            if guest < parent_bytes {
+                let count = Int(core.min(limit - start, parent_bytes - guest))
+                let window = bytes.mutable_span()
+                guard case .ok(_) = read_guest(&parent.pointee, inout window[0..<count], guest) else {
+                    return .err("Could not read the backing file")
+                }
+            }
+        }
+        guard case .ok(_) = image_write(&file, bytes.span(), self.current_host + start) else { return .err("Could not write QCOW2 data") }
+        self.current_filled = limit
+        return .ok(())
+    }
+    // Zero clusters (L2 entry bit 0, version 3) for whole clusters, which
+    // hide the backing file without storage; partial clusters, and every
+    // cluster of a version 2 image, store zeros as data to cover the backing file.
+    mutating func store_zero(_ file: inout system.File, guest_offset: u64, bytes: u64) -> Result<(), StaticString> {
+        if guest_offset < self.stored_end || !image_range(guest_offset, bytes, self.capacity) {
+            return .err("image data was stored out of order or beyond the image size")
+        }
+        let zero_clusters = self.options.compat == .v1_1
+        var offset = guest_offset
+        let end = guest_offset + bytes
+        while offset < end {
+            let guest = offset / self.cluster
+            let within = offset % self.cluster
+            let cluster_end = core.min((guest + 1) * self.cluster, self.capacity)
+            let count = core.min(end, cluster_end) - offset
+            let whole = within == 0 && offset + count == cluster_end && self.current_guest != .some(guest)
+            if zero_clusters && whole {
+                self.complete_cluster(&file)?
+                self.fill_gap(&file, guest)?
+                self.mark_zero(&file, guest)?
+                self.current_guest = .none
+                self.decided_clusters = guest + 1
+                self.stored_end = offset + count
+            } else {
+                // A separate buffer: storing borrows the builder mutably.
+                guard case .ok(let zeros) = image_buffer(Int(count)) else { return .err("Could not allocate a QCOW2 data buffer") }
+                self.store(&file, zeros.span(), guest_offset: offset)?
+            }
+            offset += count
+        }
+        return .ok(())
+    }
+    // convert -c stores whole clusters (the last one may end with the image).
+    // Zero-pad the final cluster before compression. If the compressed output
+    // does not fit in a buffer one byte smaller than the cluster, store it uncompressed.
+    mutating func store_compressed(_ file: inout system.File, _ data: ReadSpan<u8>, _ guest_offset: u64) -> Result<(), StaticString> {
+        if guest_offset % self.cluster != 0 { return .err("compressed data must start at a cluster boundary") }
+        var done = 0
+        while done < data.count {
+            let offset = guest_offset + u64(done)
+            let guest = offset / self.cluster
+            let count = Int(core.min(u64(data.count - done), self.cluster))
+            if count < Int(self.cluster) && offset + u64(count) != self.capacity {
+                return .err("compressed data must cover whole clusters")
+            }
+            self.complete_cluster(&file)?
+            self.fill_gap(&file, guest)?
+            guard case .ok(var padded) = image_buffer(Int(self.cluster)) else { return .err("Could not allocate a QCOW2 data buffer") }
+            for index in 0..<count { padded[index] = data[done + index] }
+            var produced: Optional<Int> = .none
+            if let encoder = borrow self.encoder {
+                let window = self.compressed.mutable_span()
+                produced = encoder.pointee.encode(padded.span(), consume window)
+            }
+            if let size = produced {
+                let host = self.allocate_bytes(u64(size))?
+                let view = self.compressed.span()
+                guard case .ok(_) = image_write(&file, view[0..<size], host) else { return .err("Could not write QCOW2 data") }
+                self.map_entry(&file, guest, qcow_compressed_entry(host, u64(size), self.geometry.cluster_bits))?
+            } else {
+                let host = self.map_cluster(&file, guest)?
+                guard case .ok(_) = image_write(&file, padded.span(), host) else { return .err("Could not write QCOW2 data") }
+            }
+            self.current_guest = .none
+            self.decided_clusters = guest + 1
+            done += count
+        }
+        self.stored_end = guest_offset + u64(data.count)
+        return .ok(())
+    }
+    // Pack compressed clusters by byte offset.
+    // One continues in the host cluster the previous one ended in, or runs
+    // on into the next host cluster when that is the next one allocated;
+    // otherwise it starts a new host cluster. Every host cluster it touches
+    // counts it once.
+    mutating func allocate_bytes(_ size: u64) -> Result<u64, StaticString> {
+        var offset = self.free_byte_offset
+        let maximum_refcount: u16 = 65535 // 16-bit refcounts
+        if offset != 0 && self.refcounts[Int(offset / self.cluster)] == maximum_refcount { offset = 0 }
+        let free: u64 = if offset == 0 { 0 } else { self.cluster - offset % self.cluster }
+        if offset == 0 || free < size {
+            let fresh = self.take_cluster()?
+            self.refcounts[Int(fresh)] = 0
+            let continues = offset != 0 && round_up_to(offset, self.cluster) == fresh * self.cluster
+            if !continues { offset = fresh * self.cluster }
+        }
+        for host_cluster in offset / self.cluster..<(offset + size - 1) / self.cluster + 1 {
+            self.refcounts[Int(host_cluster)] += 1
+        }
+        let end = offset + size
+        self.free_byte_offset = if end % self.cluster == 0 { 0 } else { end }
+        return .ok(offset)
+    }
+    mutating func map_entry(_ file: inout system.File, _ guest: u64, _ entry: u64) -> Result<(), StaticString> {
+        let index = guest / self.entries_per_table()
+        if self.table_index != .some(index) {
+            self.flush_table(&file)?
+            self.table_index = .some(index)
+        }
+        let slot = guest % self.entries_per_table()
+        image_put_be(&self.table, Int(slot * qcow_table_entry_bytes), Int(qcow_table_entry_bytes), entry)
+        return .ok(())
+    }
+    mutating func mark_zero(_ file: inout system.File, _ guest: u64) -> Result<(), StaticString> {
+        let index = guest / self.entries_per_table()
+        if self.table_index != .some(index) {
+            self.flush_table(&file)?
+            self.table_index = .some(index)
+        }
+        let slot = guest % self.entries_per_table()
+        image_put_be(&self.table, Int(slot * qcow_table_entry_bytes), Int(qcow_table_entry_bytes), qcow_zero)
+        return .ok(())
+    }
+    mutating func complete_cluster(_ file: inout system.File) -> Result<(), StaticString> {
+        if let _ = self.current_guest { self.zero_fill(&file, self.cluster)? }
+        return .ok(())
+    }
+    mutating func finish(_ file: inout system.File) -> Result<(), StaticString> {
+        self.complete_cluster(&file)?
+        self.fill_gap(&file, self.geometry.guest_clusters)?
+        self.flush_table(&file)?
+        let l1_host = self.next_host_cluster
+        for _ in 0..<self.geometry.l1_clusters { let _ = self.take_cluster()? }
+        let used = self.next_host_cluster
+        let refcounts = qcow_refcount_clusters(used, self.cluster, qcow_refcount_bits)
+        if refcounts.table * self.cluster > u64(qcow_max_table_bytes) {
+            return .err("The image needs a QCOW2 refcount table above Skopjemu's 8 MiB limit (try using a larger cluster size)")
+        }
+        let table_host = used
+        let blocks_host = used + refcounts.table
+        let total = blocks_host + refcounts.blocks
+        if total > qcow_validation_cluster_limit {
+            return .err("The image exceeds Skopjemu's QCOW2 validation budget (try using a larger cluster size)")
+        }
+        // Extending to the final size gives every unwritten area its zeros.
+        guard case .ok(_) = image_resize(&file, total * self.cluster) else { return .err("Could not resize QCOW2 image") }
+        guard case .ok(_) = image_write(&file, self.l1.span(), l1_host * self.cluster) else { return .err("Could not write QCOW2 L1 table") }
+        guard case .ok(_) = self.write_refcounts(&file, table_host, blocks_host, refcounts, total) else {
+            return .err("Could not write QCOW2 reference counts")
+        }
+        let tables = QcowTables(l1_offset: l1_host * self.cluster, refcount_table_offset: table_host * self.cluster,
+            refcount_table_clusters: refcounts.table)
+        let header = qcow_header_area(self.options, self.geometry, tables, self.capacity)?
+        guard case .ok(_) = image_write(&file, header.span(), 0) else { return .err("Could not write QCOW2 header") }
+        guard case .ok(_) = image_sync(file) else { return .err("Could not sync new image") }
+        return .ok(())
+    }
+    // Refcount block n counts host clusters [n * entries, (n + 1) * entries);
+    // table entry n holds block n's host offset.
+    func write_refcounts(_ file: inout system.File, _ table_host: u64, _ blocks_host: u64,
+                         _ refcounts: borrowing QcowRefcountClusters, _ total: u64) -> Result<(), system.Error> {
+        var block = image_buffer(Int(self.cluster))?
+        let per_block = self.cluster / qcow_refcount_entry_bytes
+        for index in 0..<refcounts.blocks {
+            for slot in 0..<per_block {
+                let host_cluster = index * per_block + slot
+                image_put_be(&block, Int(slot * qcow_refcount_entry_bytes), Int(qcow_refcount_entry_bytes), self.refcount_of(host_cluster, total))
+            }
+            image_write(&file, block.span(), (blocks_host + index) * self.cluster)?
+        }
+        let per_cluster = self.entries_per_table()
+        for index in 0..<refcounts.table {
+            for slot in 0..<per_cluster {
+                let block_index = index * per_cluster + slot
+                let entry = if block_index < refcounts.blocks { (blocks_host + block_index) * self.cluster } else { 0 }
+                image_put_be(&block, Int(slot * qcow_table_entry_bytes), Int(qcow_table_entry_bytes), entry)
+            }
+            image_write(&file, block.span(), (table_host + index) * self.cluster)?
+        }
+        return .ok(())
+    }
+}
+
+// Bit 62 marks compression; the next cluster_bits-8 bits encode spanned sectors minus one. COPIED stays clear.
+func qcow_compressed_entry(_ host: u64, _ size: u64, _ cluster_bits: u64) -> u64 {
+    let sectors_less_one = (host + size - 1) / sector_bytes - host / sector_bytes
+    let size_shift = 62 - (cluster_bits - 8)
+    return qcow_compressed | (sectors_less_one << size_shift) | host
+}
+
+// A builder for convert -c: compression with the options' codec.
+public func compressed_image_builder(_ options: QcowCreateOptions, virtual_bytes: u64) -> Result<Unique<any ImageBuilder & Send>, StaticString> {
+    var builder = qcow_builder(options, virtual_bytes)?
+    let codec = if options.compression == .zstd { qcow_codec_zstd } else { qcow_codec_zlib }
+    guard let encoder = host_codec.encoder(codec) else { return .err("Could not load the compression library") }
+    guard case .ok(let output) = image_buffer(Int(builder.cluster - 1)) else { return .err("Could not allocate a compression buffer") }
+    builder.encoder = .some(encoder)
+    builder.compressed = consume output
+    builder.refcounts.append(1) // cluster 0: the header
+    return .ok(Unique<any ImageBuilder & Send>(core.unique(consume builder)))
+}
+
+// A builder for convert -B: copy-on-write and zero clusters over `backing`,
+// the opened backing file the options name.
+public func backed_image_builder(_ options: QcowCreateOptions, virtual_bytes: u64,
+                                 backing: OpenedImage) -> Result<Unique<any ImageBuilder & Send>, StaticString> {
+    var builder = qcow_builder(options, virtual_bytes)?
+    builder.backing = .some(consume backing)
+    return .ok(Unique<any ImageBuilder & Send>(core.unique(consume builder)))
+}
+
+func qcow_builder(_ options: QcowCreateOptions, _ capacity: u64) -> Result<QcowBuilder, StaticString> {
+    let geometry = qcow_geometry(options, capacity)?
+    let cluster = u64(1) << geometry.cluster_bits
+    guard case .ok(let l1) = image_buffer(Int(geometry.l1_entries * qcow_table_entry_bytes)) else { return .err("Could not allocate QCOW2 L1 table") }
+    guard case .ok(let table) = image_buffer(Int(cluster)) else { return .err("Could not allocate QCOW2 L2 table") }
+    guard case .ok(let zeros) = image_buffer(Int(cluster)) else { return .err("Could not allocate QCOW2 zero cluster") }
+    return .ok(QcowBuilder(options: options, geometry: geometry, capacity: capacity, cluster: cluster,
+        l1: consume l1, table: consume table, zeros: consume zeros, compressed: core.buffer<u8>(capacity: 0),
+        refcounts: core.buffer<u16>(capacity: 0)))
+}

@@ -1,0 +1,336 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import raw
+import x86_page_fixture as fixture
+import test
+
+@test func warm_full_and_budget_tail_entries_both_revalidate_modified_source() {
+    // ADD EAX,1; ADD ECX,2; JMP back. Warm both the full three-instruction
+    // block and its one-instruction tail before changing the first immediate.
+    let code = [u8(0x83), 0xc0, 1, 0x83, 0xc1, 2, 0xeb, 0xf8]
+    for mode in [x86.PagingMode.legacy32, .pae32, .long64] {
+        var ram = fixture.ram()
+        let cpu = fixture.engine(&ram, mode)
+        test.expect_ok(ram.copy(code[0..<8], at: fixture.code_physical))
+        var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+        assert(jit.run(&ram, budget: 1).kind == .timeslice)
+        jit.machine.cpu.rip = fixture.code_linear
+        assert(jit.run(&ram, budget: 3).kind == .timeslice)
+        let compiled = jit.statistics.compilations
+        assert(jit.run(&ram, budget: 1).kind == .timeslice)
+        assert(jit.machine.cpu.gpr[0] == 3 && jit.machine.cpu.gpr[1] == 2)
+        assert(jit.statistics.compilations == compiled && jit.statistics.cache_hits > 0)
+        test.expect_ok(ram.write(fixture.code_physical + 2, 1, 9))
+        jit.machine.cpu.rip = fixture.code_linear
+        assert(jit.run(&ram, budget: 1).kind == .timeslice && jit.machine.cpu.gpr[0] == 12)
+        jit.machine.cpu.rip = fixture.code_linear
+        assert(jit.run(&ram, budget: 3).kind == .timeslice)
+        assert(jit.machine.cpu.gpr[0] == 21 && jit.machine.cpu.gpr[1] == 4)
+        assert(jit.statistics.compilations == compiled + 2 && jit.statistics.invalidations >= 2)
+        assert(jit.machine.cpu.retired == 9 && jit.machine.counter() == 9)
+        assert(jit.pc() == fixture.code_linear && jit.statistics.fallback_instructions == 0)
+    }
+}
+
+@test func fetch_hash_collisions_require_the_full_instruction_address() {
+    // The 4,096-entry fetch hash folds the page number into the byte
+    // address: slot = (pc ^ pc / 4 KiB ^ context) mod 4,096. Within a page it
+    // is injective, so the colliding MOV is on the next linear page, one byte
+    // in: 0x400000 gives 0x000 ^ 0x400 and 0x401001 gives 0x001 ^ 0x401, both
+    // 0x400. The fetch_hits check below proves the two keys share a slot.
+    // Full keys must reject the other MOV's immediate.
+    const collision_distance: u64 = fixture.page_bytes + 1
+    let first = [u8(0xb8), 11, 0, 0, 0] // MOV EAX,11
+    let second = [u8(0xb8), 22, 0, 0, 0] // MOV EAX,22
+    var ram = fixture.ram()
+    let cpu = fixture.engine(&ram, .long64)
+    fixture.map(&ram, .long64, linear: fixture.code_linear + fixture.page_bytes, physical: fixture.other_code)
+    test.expect_ok(ram.copy(first[0..<5], at: fixture.code_physical))
+    test.expect_ok(ram.copy(second[0..<5], at: fixture.other_code + 1))
+    var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+    for index in 0..<6 {
+        let other = index % 2 != 0
+        jit.machine.cpu.rip = fixture.code_linear + (if other { collision_distance } else { 0 })
+        assert(jit.run(&ram, budget: 1).kind == .timeslice)
+        assert(jit.machine.cpu.gpr[0] == (if other { 22 } else { 11 }))
+    }
+    assert(jit.statistics.fetch_hits == 0 && jit.statistics.fetch_misses == 6)
+    jit.machine.cpu.rip = fixture.code_linear + collision_distance
+    assert(jit.run(&ram, budget: 1).kind == .timeslice && jit.statistics.fetch_hits == 1)
+}
+
+@test func certified_fetches_survive_walk_flag_updates_and_unrelated_watched_writes() {
+    // MOV EAX,[RBX]. The data PTE starts without A, in the same leaf table as
+    // the code PTE. The first load completes canonically, and its walk's A
+    // update writes a page the certified fetch depends on but changes no
+    // translation: every later fetch hits.
+    let code = [u8(0x8b), 0x03]
+    for mode in [x86.PagingMode.legacy32, .pae32, .long64] {
+        var ram = fixture.ram()
+        let cpu = fixture.engine(&ram, mode)
+        test.expect_ok(ram.copy(code[0..<2], at: fixture.code_physical))
+        test.expect_ok(ram.write(fixture.data_physical, 4, 73))
+        let data_leaf = fixture.leaf_address(mode, fixture.data_linear)
+        var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+        assert(jit.run(&ram, budget: 1).kind == .timeslice && jit.machine.cpu.gpr[0] == 73)
+        assert(test.expect_ok(ram.read(data_leaf, fixture.entry_bytes(mode))) & fixture.accessed != 0)
+        // The second run refills the RAM window and refetches after the exit.
+        jit.machine.cpu.rip = fixture.code_linear
+        assert(jit.run(&ram, budget: 1).kind == .timeslice && jit.machine.cpu.gpr[0] == 73)
+        assert(jit.statistics.fetch_misses == 1 && jit.statistics.fetch_scans >= 1)
+        let hits = jit.statistics.fetch_hits
+        let exits = jit.statistics.memory_exits
+        // A write to another watched page cannot change this fetch.
+        guard let _ = ram.watch_page(fixture.other_code, bytes: 4) else { assert(false); return }
+        test.expect_ok(ram.write(fixture.other_code, 4, 0))
+        jit.machine.cpu.rip = fixture.code_linear
+        assert(jit.run(&ram, budget: 1).kind == .timeslice && jit.machine.cpu.gpr[0] == 73)
+        assert(jit.statistics.fetch_misses == 1 && jit.statistics.fetch_hits == hits + 1)
+        assert(jit.statistics.memory_exits == exits)
+        // A guest write to the shared leaf table, even of an equal value, may
+        // change the code translation: the fetch is dropped and repeated, and
+        // the RAM window that walked the same table is revoked.
+        let value = test.expect_ok(ram.read(data_leaf, fixture.entry_bytes(mode)))
+        test.expect_ok(ram.write(data_leaf, fixture.entry_bytes(mode), value))
+        jit.machine.cpu.rip = fixture.code_linear
+        assert(jit.run(&ram, budget: 1).kind == .timeslice && jit.machine.cpu.gpr[0] == 73)
+        assert(jit.statistics.fetch_misses == 2 && jit.statistics.memory_exits == exits + 1)
+        assert(jit.statistics.fetch_invalidations == 0)
+    }
+}
+
+@test func certified_fetches_survive_data_writes_but_repeat_cleared_accessed_updates() {
+    let code = [u8(0xb8), 11, 0, 0, 0] // MOV EAX,11; no operand translation.
+    for mode in [x86.PagingMode.legacy32, .pae32, .long64] {
+        var ram = fixture.ram()
+        let cpu = fixture.engine(&ram, mode)
+        test.expect_ok(ram.copy(code[0..<5], at: fixture.code_physical))
+        var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+        assert(jit.run(&ram, budget: 1).kind == .timeslice)
+        assert(jit.statistics.fetch_misses == 1 && jit.statistics.fetch_hits == 0)
+        test.expect_ok(ram.write(fixture.data_physical, 4, 73))
+        jit.machine.cpu.paging.cr2 = 99 // Diagnostic state is not a translation input.
+        jit.machine.cpu.rip = fixture.code_linear
+        assert(jit.run(&ram, budget: 1).kind == .timeslice)
+        assert(jit.statistics.fetch_hits == 1 && jit.statistics.fetch_misses == 1)
+        // Clear only leaf A. Reusing the old fetch would skip the required
+        // architectural update even though bytes, PFN and permissions match.
+        let leaf = fixture.leaf_address(mode, fixture.code_linear)
+        let value = test.expect_ok(ram.read(leaf, fixture.entry_bytes(mode)))
+        assert(value & fixture.accessed != 0)
+        test.expect_ok(ram.write(leaf, fixture.entry_bytes(mode), value & ~fixture.accessed))
+        jit.machine.cpu.rip = fixture.code_linear
+        assert(jit.run(&ram, budget: 1).kind == .timeslice)
+        assert(test.expect_ok(ram.read(leaf, fixture.entry_bytes(mode))) & fixture.accessed != 0)
+        assert(jit.statistics.fetch_misses == 2 && jit.statistics.fetch_hits == 1)
+        assert(jit.machine.cpu.gpr[0] == 11 && jit.machine.cpu.paging.cr2 == 99)
+        assert(jit.machine.counter() == 3 && jit.machine.cpu.retired == 3)
+    }
+}
+
+@test func escaped_raw_writer_disables_fetch_retention_even_after_an_initial_hit() {
+    var ram = fixture.ram()
+    let cpu = fixture.engine(&ram, .long64)
+    let code = [u8(0xb8), 11, 0, 0, 0] // MOV EAX,imm32.
+    test.expect_ok(ram.copy(code[0..<5], at: fixture.code_physical))
+    var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+    assert(jit.run(&ram, budget: 1).kind == .timeslice)
+    jit.machine.cpu.rip = fixture.code_linear
+    assert(jit.run(&ram, budget: 1).kind == .timeslice && jit.statistics.fetch_hits == 1)
+    unsafe {
+        // Deliberately bypass canonical writes to exercise the lifetime-wide
+        // raw-export rejection, not just ordinary page generation invalidation.
+        let pointer = ram.host_pointer(0)
+        raw.offset(pointer, by: Int(fixture.code_physical + 1)).pointee = 22
+    }
+    for _ in 0..<2 {
+        jit.machine.cpu.rip = fixture.code_linear
+        assert(jit.run(&ram, budget: 1).kind == .timeslice && jit.machine.cpu.gpr[0] == 22)
+    }
+    assert(jit.statistics.fetch_hits == 1 && jit.statistics.fetch_misses == 3)
+}
+
+@test func narrowed_cs_cannot_reuse_an_admitted_flat_fetch() {
+    var ram = fixture.ram()
+    let cpu = fixture.engine(&ram, .legacy32)
+    let code = [u8(0xb8), 11, 0, 0, 0] // MOV EAX,11 needs five CS bytes.
+    test.expect_ok(ram.copy(code[0..<5], at: fixture.code_physical))
+    var jit = test.expect_ok(x86_jit.create(consume cpu))
+    assert(jit.run(&ram, budget: 1).kind == .timeslice)
+    jit.machine.cpu.rip = fixture.code_linear
+    assert(jit.run(&ram, budget: 1).kind == .timeslice && jit.statistics.fetch_hits == 1)
+    jit.machine.cpu.rip = fixture.code_linear
+    jit.machine.cpu.cs.limit = fixture.code_linear + 3
+    let fault = jit.run(&ram, budget: 1)
+    assert(fault.kind == .guest_trap && fault.value == 13 && fault.argument2 == 0)
+    assert(jit.machine.cpu.retired == 2 && jit.machine.counter() == 3)
+    assert(jit.statistics.fetch_hits == 1 && jit.machine.cpu.gpr[0] == 11)
+}
+
+@test func large_source_pages_use_bounded_subpages_and_recheck_nx() {
+    let loop: [u8; 2] = [0xeb, 0xfe] // JMP to itself.
+    for mode in [x86.PagingMode.legacy32, .pae32, .long64] {
+        var ram = fixture.ram()
+        var cpu = fixture.engine(&ram, mode)
+        // A large leaf maps virtual 4 MiB to physical zero. Keep the code in
+        // the 32-KiB subpage so it cannot overlap the paging structures.
+        let pc = fixture.code_linear + fixture.code_physical
+        cpu.cpu.rip = pc
+        cpu.cpu.paging.legacy_large_pages = true
+        let directory_entry = if mode == .legacy32 { fixture.root_physical + 4 }
+            else { fixture.root_physical + (if mode == .pae32 { 1 } else { 2 }) * fixture.page_bytes + 16 }
+        test.expect_ok(ram.write(directory_entry, fixture.entry_bytes(mode), fixture.user_rw | fixture.large))
+        test.expect_ok(ram.copy(loop[0..<2], at: fixture.code_physical))
+        var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+        assert(jit.run(&ram, budget: 20).kind == .timeslice && jit.pc() == pc)
+        assert(jit.statistics.native_entries == 1 && jit.statistics.linked_blocks == 19)
+        if mode != .legacy32 {
+            test.expect_ok(ram.write(directory_entry, 8, fixture.user_rw | fixture.large | fixture.nx))
+            let fault = jit.run(&ram, budget: 1)
+            assert(fault.kind == .guest_trap && fault.value == 14 && fault.argument2 == 17)
+            assert(jit.machine.cpu.paging.cr2 == pc && jit.machine.cpu.retired == 20)
+        }
+    }
+}
+
+@test func translated_code_witnesses_do_not_survive_ram_owner_replacement() {
+    let first: [u8; 5] = [0xb8, 11, 0, 0, 0]
+    let second: [u8; 5] = [0xb8, 22, 0, 0, 0]
+    var ram = fixture.ram()
+    var replacement = fixture.ram()
+    let cpu = fixture.engine(&ram, .long64)
+    let _ = fixture.install(&replacement, .long64)
+    test.expect_ok(ram.copy(first[0..<5], at: fixture.code_physical))
+    test.expect_ok(replacement.copy(second[0..<5], at: fixture.code_physical))
+    var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+    assert(jit.run(&ram, budget: 1).kind == .timeslice && jit.machine.cpu.gpr[0] == 11)
+    jit.machine.cpu.rip = fixture.code_linear
+    assert(jit.run(&replacement, budget: 1).kind == .timeslice && jit.machine.cpu.gpr[0] == 22)
+}
+
+@test func translated_register_loops_link_natively_in_every_paging_regime() {
+    // INC EAX; SUB ECX,1; JNZ -7. Both zero and nonzero physical frames work.
+    let bytes: [u8; 7] = [0xff, 0xc0, 0x83, 0xe9, 1, 0x75, 0xf9]
+    for mode in [x86.PagingMode.legacy32, .pae32, .long64] {
+        for physical in [u64(0), fixture.code_physical] {
+            var ram = fixture.ram()
+            test.expect_ok(ram.copy(bytes[0..<7], at: physical))
+            var cpu = fixture.engine(&ram, mode, code: physical)
+            cpu.cpu.gpr[1] = 30
+            var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+            assert(jit.run(&ram, budget: 90).kind == .timeslice)
+            assert(jit.machine.cpu.gpr[0] == 30 && jit.machine.cpu.gpr[1] == 0 && jit.pc() == fixture.code_linear + 7)
+            assert(jit.machine.cpu.retired == 90 && jit.machine.counter() == 90)
+            assert(jit.statistics.native_instructions == 90 && jit.statistics.fallback_instructions == 0)
+            assert(jit.statistics.linked_blocks == 29 && jit.statistics.native_entries == 1)
+        }
+    }
+}
+
+@test func translated_fetch_revalidates_physical_sources_permissions_and_root_changes() {
+    let first: [u8; 5] = [0xb8, 11, 0, 0, 0] // MOV EAX,11.
+    let second: [u8; 5] = [0xb8, 22, 0, 0, 0] // MOV EAX,22.
+    for mode in [x86.PagingMode.legacy32, .pae32, .long64] {
+        var ram = fixture.ram()
+        test.expect_ok(ram.copy(first[0..<5], at: fixture.code_physical))
+        test.expect_ok(ram.copy(second[0..<5], at: fixture.other_code))
+        var jit = test.expect_ok(x86_jit.create(fixture.engine(&ram, mode), fallback: .error))
+        assert(jit.run(&ram, budget: 1).kind == .timeslice && jit.machine.cpu.gpr[0] == 11)
+        fixture.map(&ram, mode, linear: fixture.code_linear, physical: fixture.other_code)
+        jit.machine.cpu.rip = fixture.code_linear
+        assert(jit.run(&ram, budget: 1).kind == .timeslice && jit.machine.cpu.gpr[0] == 22)
+        // A same-physical-page write must invalidate the translated code image.
+        test.expect_ok(ram.copy(first[0..<5], at: fixture.other_code))
+        jit.machine.cpu.rip = fixture.code_linear
+        assert(jit.run(&ram, budget: 1).kind == .timeslice && jit.machine.cpu.gpr[0] == 11)
+        test.expect_ok(ram.copy(second[0..<5], at: fixture.code_physical))
+        jit.machine.cpu.paging = fixture.install(&ram, mode, root: fixture.alternate_root)
+        jit.machine.cpu.rip = fixture.code_linear
+        assert(jit.run(&ram, budget: 1).kind == .timeslice && jit.machine.cpu.gpr[0] == 22)
+        assert(jit.statistics.context_changes == 1)
+        // Supervisor code cannot be entered through a retained CPL0 link at CPL3.
+        fixture.map(&ram, mode, linear: fixture.code_linear, physical: fixture.code_physical,
+            flags: fixture.present, root: fixture.alternate_root)
+        jit.machine.cpu.privilege = 3
+        jit.machine.cpu.rip = fixture.code_linear
+        let fault = jit.run(&ram, budget: 1)
+        let expected: u64 = if mode == .legacy32 { 5 } else { 21 } // P|U, plus I/D when NXE is enabled.
+        assert(fault.kind == .guest_trap && fault.value == 14 && fault.argument2 == expected)
+        assert(jit.machine.cpu.paging.cr2 == fixture.code_linear && jit.machine.cpu.retired == 4)
+        assert(jit.machine.cpu.gpr[0] == 22 && jit.machine.counter() == 5)
+    }
+}
+
+@test func lookahead_neither_walks_the_next_page_nor_reports_its_fault_early() {
+    let nops: [u8; 2] = [0x90, 0x90]
+    for mode in [x86.PagingMode.legacy32, .pae32, .long64] {
+        for mapped in [false, true] {
+            var ram = fixture.ram()
+            var cpu = fixture.engine(&ram, mode)
+            cpu.cpu.rip = fixture.code_linear + fixture.page_bytes - 2
+            cpu.cpu.paging.cr2 = 73
+            test.expect_ok(ram.copy(nops[0..<2], at: fixture.code_physical + fixture.page_bytes - 2))
+            test.expect_ok(ram.copy(nops[0..<2], at: fixture.other_code))
+            let next_linear = fixture.code_linear + fixture.page_bytes
+            if mapped { fixture.map(&ram, mode, linear: next_linear, physical: fixture.other_code) }
+            var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+            assert(jit.run(&ram, budget: 2).kind == .timeslice)
+            assert(jit.pc() == next_linear && jit.machine.cpu.retired == 2 && jit.machine.cpu.paging.cr2 == 73)
+            let next_entry = fixture.leaf_address(mode, next_linear)
+            assert(test.expect_ok(ram.read(next_entry, fixture.entry_bytes(mode))) & fixture.accessed == 0)
+            let event = jit.run(&ram, budget: 1)
+            if mapped {
+                assert(event.kind == .timeslice && jit.machine.cpu.retired == 3)
+                assert(test.expect_ok(ram.read(next_entry, fixture.entry_bytes(mode))) & fixture.accessed != 0)
+            } else {
+                assert(event.kind == .guest_trap && event.value == 14 && jit.machine.cpu.retired == 2)
+                assert(jit.machine.cpu.paging.cr2 == next_linear && jit.pc() == next_linear)
+            }
+            assert(jit.machine.counter() == 3)
+        }
+    }
+}
+
+@test func straddling_instruction_uses_both_physical_pages_and_preserves_fetch_fault_order() {
+    let bytes: [u8; 5] = [0xb8, 0x44, 0x33, 0x22, 0x11] // MOV EAX,0x11223344 across noncontiguous frames.
+    for mode in [x86.PagingMode.legacy32, .pae32, .long64] {
+        var ram = fixture.ram()
+        var cpu = fixture.engine(&ram, mode)
+        let pc = fixture.code_linear + fixture.page_bytes - 3
+        cpu.cpu.rip = pc
+        test.expect_ok(ram.copy(bytes[0..<3], at: fixture.code_physical + fixture.page_bytes - 3))
+        test.expect_ok(ram.copy(bytes[3..<5], at: fixture.other_code))
+        let second_linear = fixture.code_linear + fixture.page_bytes
+        fixture.map(&ram, mode, linear: second_linear, physical: fixture.other_code)
+        var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+        assert(jit.run(&ram, budget: 1).kind == .timeslice && jit.machine.cpu.gpr[0] == 0x11223344)
+        assert(jit.statistics.native_instructions == 1 && jit.statistics.linked_blocks == 0)
+        test.expect_ok(ram.write(fixture.other_code, 1, 0x55))
+        jit.machine.cpu.rip = pc
+        assert(jit.run(&ram, budget: 1).kind == .timeslice && jit.machine.cpu.gpr[0] == 0x11553344)
+        assert(jit.statistics.fetch_hits == 0 && jit.statistics.fetch_misses == 2)
+        fixture.map(&ram, mode, linear: second_linear, physical: 0, flags: 0)
+        jit.machine.cpu.rip = pc
+        let fault = jit.run(&ram, budget: 1)
+        assert(fault.kind == .guest_trap && fault.value == 14 && jit.machine.cpu.paging.cr2 == second_linear)
+        assert(jit.machine.cpu.retired == 2 && jit.machine.counter() == 3 && jit.machine.cpu.gpr[0] == 0x11553344)
+    }
+}
+
+@test func separate_translated_code_pages_link_after_their_dependencies_are_registered() {
+    let first: [u8; 7] = [0xff, 0xc0, 0xe9, 0xf9, 0x0f, 0, 0] // INC EAX; JMP next virtual page.
+    let second: [u8; 9] = [0x83, 0xe9, 1, 0x0f, 0x85, 0xf7, 0xef, 0xff, 0xff] // SUB ECX,1; JNZ first page.
+    for mode in [x86.PagingMode.legacy32, .pae32, .long64] {
+        var ram = fixture.ram()
+        var cpu = fixture.engine(&ram, mode)
+        fixture.map(&ram, mode, linear: fixture.code_linear + fixture.page_bytes, physical: fixture.other_code)
+        test.expect_ok(ram.copy(first[0..<7], at: fixture.code_physical))
+        test.expect_ok(ram.copy(second[0..<9], at: fixture.other_code))
+        cpu.cpu.gpr[1] = 20
+        var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+        assert(jit.run(&ram, budget: 80).kind == .timeslice)
+        assert(jit.machine.cpu.gpr[0] == 20 && jit.machine.cpu.gpr[1] == 0)
+        assert(jit.pc() == fixture.code_linear + fixture.page_bytes + 9 && jit.statistics.fallback_instructions == 0)
+        assert(jit.statistics.native_entries <= 4 && jit.statistics.linked_blocks >= 36)
+    }
+}

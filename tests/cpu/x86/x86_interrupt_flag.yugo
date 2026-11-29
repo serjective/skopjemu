@@ -1,0 +1,313 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import base.memory
+import test
+import x86_exception_fixture as fixture
+
+const enabled: u64 = 1<<9 // EFLAGS.IF; independent expected bit positions.
+const resume: u64 = 1<<16 // RF is consumed by retirement, not a faulting attempt.
+const virtual_mode: u64 = 1<<17
+const protected_virtual_interrupts: u64 = 1<<1 // CR4.PVI, deliberately unsupported owner state.
+const virtual_mode_extensions: u64 = 1<<0 // CR4.VME, also outside the implemented profile.
+// EFLAGS.DF/NT/AC/VIF/VIP/ID, which neither instruction may change.
+const preserved: u64 = (1<<10) | (1<<14) | (1<<18) | (1<<19) | (1<<20) | (1<<21)
+const register_witness: u64 = (1<<32) | 1 // Mark both halves of otherwise untouched GPRs.
+
+func same_tuple(_ actual: x86.Flags, _ expected: x86.Flags) {
+    assert(actual.operation == expected.operation && actual.width == expected.width && actual.changed == expected.changed)
+    assert(actual.left == expected.left && actual.right == expected.right && actual.result == expected.result && actual.carry == expected.carry)
+}
+func snapshot(_ mode: x86.Mode, compatibility: Bool = false) -> x86.Cpu {
+    var cpu = x86.interpreter(entry: fixture.entry,mode: mode).cpu
+    if compatibility { cpu.controls = .some(x86.ControlRegisters(efer: x86.efer_lma)) }
+    return cpu
+}
+@test func cli_sti_decode_ignores_sizes_segments_and_rex_but_rejects_lock_and_rep() {
+    for mode in [x86.Mode.real16,.protected32,.long64] {
+        for opcode in [u8(0xfa),0xfb] {
+            let prefixes: [u8;5] = [0x66,0x67,0x64,0x2e,0x48]
+            for count in 0..<(if mode == .long64 { 6 } else { 5 }) {
+                var bytes: [u8;6] = [0;6]
+                for index in 0..<count { bytes[index] = prefixes[index] }
+                bytes[count] = opcode
+                let instruction = test.expect_ok(x86.decode(bytes[0..<count+1],mode: mode))
+                assert(instruction.length == count+1 && instruction.operation == (if opcode == 0xfa { .clear_interrupt } else { .set_interrupt }))
+                for cut in 0..<count+1 { assert(test.expect_err(x86.decode(bytes[0..<cut],mode: mode)) == .need_byte) }
+            }
+            for prefix in [u8(0xf0),0xf2,0xf3] {
+                let bytes = [prefix,opcode]
+                assert(test.expect_err(x86.decode(bytes[0..<2],mode: mode)) == (if prefix == 0xf0 { .invalid } else { .unsupported }))
+            }
+        }
+    }
+}
+@test func cli_sti_check_live_iopl_at_all_privileges_and_preserve_deferred_arithmetic() {
+    for profile in 0..<3 {
+        let mode: x86.Mode = if profile == 2 { .long64 } else { .protected32 }
+        var ram = fixture.ram()
+        var jit = test.expect_ok(x86_jit.create(x86.interpreter(),fallback: .error))
+        for privilege in 0..<4 {
+            for iopl in 0..<4 {
+                for old_if in [false,true] {
+                    for enable in [false,true] {
+                        for native in [false,true] {
+                            test.expect_ok(ram.write(fixture.entry,1,if enable { 0xfb } else { 0xfa }))
+                            var cpu = snapshot(mode,compatibility: profile == 1)
+                            cpu.privilege = u8(privilege)
+                            cpu.flags.set(preserved | (u64(iopl)<<12) | (if old_if { enabled } else { 0 }))
+                            cpu.flags.defer_arithmetic(x86.flags_subtract,width: 2,left: 0,right: 1,result: 65535)
+                            for register in 0..<16 { cpu.gpr[register] = u64(register)*register_witness }
+                            let before = cpu
+                            jit.machine.cpu = cpu
+                            let native_before = jit.statistics.native_instructions
+                            let helpers = jit.statistics.predicate_helpers
+                            let event = if native { jit.run(&ram,budget: 1) } else { jit.machine.run(&ram,budget: 1) }
+                            let actual = jit.machine.cpu
+                            same_tuple(actual.flags,before.flags)
+                            for register in 0..<16 { assert(actual.gpr[register] == before.gpr[register]) }
+                            if privilege > iopl {
+                                assert(event.kind == .guest_trap && event.value == 13 && event.argument2 == 0)
+                                assert(actual.rip == before.rip && actual.retired == 0 && actual.flags.stored == before.flags.stored)
+                                assert(!actual.sti_inhibit)
+                                if native { assert(jit.statistics.predicate_helpers == helpers+1) }
+                            } else {
+                                let expected = (before.flags.read() & ~enabled) | (if enable { enabled } else { 0 })
+                                assert(event.kind == .timeslice && actual.rip == before.rip+1 && actual.retired == 1)
+                                assert(actual.flags.read() == expected && actual.sti_inhibit == (enable && !old_if))
+                                assert(actual.flags.stored == (before.flags.stored & ~enabled) | (if enable { enabled } else { 0 }))
+                                if native {
+                                    assert(jit.statistics.native_instructions == native_before+(if enable && !old_if { 0 } else { 1 }))
+                                    assert(jit.statistics.predicate_helpers == helpers+(if enable && !old_if { 1 } else { 0 }))
+                                }
+                            }
+                            assert(jit.statistics.fallback_instructions == 0)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+@test func bounded_sti_completion_resumes_native_flags_and_never_replays_a_committed_prefix() {
+    // ADD AL,1; CLI; STI; NOP; STI; ADC EAX,0. The first STI creates a
+    // shadow, the second sees IF=1. ADC consumes carry across both paths.
+    let bytes: [u8;9] = [0x04,1,0xfa,0xfb,0x90,0xfb,0x83,0xd0,0]
+    for sliced in [false,true] {
+        var ram = fixture.ram()
+        test.expect_ok(ram.copy(bytes[0..<9],at: fixture.entry))
+        var engine = x86.interpreter(entry: fixture.entry)
+        engine.cpu.gpr[0] = 255
+        var jit = test.expect_ok(x86_jit.create(consume engine,fallback: .error))
+        assert(jit.run(&ram,budget: 0).kind == .timeslice && jit.machine.cpu.retired == 0)
+        if sliced {
+            for index in 0..<6 {
+                assert(jit.run(&ram,budget: 1).kind == .timeslice)
+                assert(jit.machine.cpu.sti_inhibit == (index == 2))
+                assert(jit.machine.cpu.retired == u64(index+1))
+            }
+        } else { assert(jit.run(&ram,budget: 6).kind == .timeslice) }
+        assert(jit.machine.cpu.gpr[0] == 1 && jit.machine.cpu.flags.read() == 2 | enabled)
+        assert(jit.machine.cpu.rip == fixture.entry+9 && !jit.machine.cpu.sti_inhibit)
+        assert(jit.statistics.native_instructions == 4 && jit.statistics.predicate_helpers == 1 && jit.statistics.shadow_helpers == 1)
+        assert(jit.statistics.fallback_instructions == 0)
+    }
+    // A long sequence of already-enabled STI remains entirely native across
+    // block limits; neither IF nor IOPL is baked into a retained block.
+    var ram = fixture.ram()
+    for index in 0..<160 { test.expect_ok(ram.write(fixture.entry+u64(index),1,0xfb)) }
+    var jit = test.expect_ok(x86_jit.create(x86.interpreter(entry: fixture.entry),fallback: .error))
+    for budget in [0,1,17,63,64,79,160] {
+        jit.machine.cpu = snapshot(.long64)
+        jit.machine.cpu.flags.set(enabled)
+        let native = jit.statistics.native_instructions
+        assert(jit.run(&ram,budget: budget).kind == .timeslice)
+        assert(jit.machine.cpu.retired == u64(budget) && jit.machine.cpu.rip == fixture.entry+u64(budget))
+        assert(jit.statistics.native_instructions == native+u64(budget) && !jit.machine.cpu.sti_inhibit)
+    }
+}
+@test func popf_cli_sti_forward_if_and_iopl_inside_the_same_native_block() {
+    // POPFQ; CLI; STI; NOP; PUSHFQ. POPF changes live IOPL and IF before
+    // CLI and STI consume them; the final packed image includes the new IF.
+    let bytes: [u8;5] = [0x9d,0xfa,0xfb,0x90,0x9c]
+    var ram = fixture.ram()
+    test.expect_ok(ram.copy(bytes[0..<5],at: fixture.entry))
+    var jit = test.expect_ok(x86_jit.create(x86.interpreter(entry: fixture.entry),fallback: .error))
+    for iopl in 0..<4 {
+        jit.machine.cpu = snapshot(.long64)
+        jit.machine.cpu.gpr[4] = fixture.stack_top
+        test.expect_ok(ram.write(fixture.stack_top,8,2 | enabled | (u64(iopl)<<12) | 1))
+        assert(jit.run(&ram,budget: 5).kind == .timeslice)
+        assert(jit.machine.cpu.flags.read() == 3 | enabled | (u64(iopl)<<12))
+        assert(test.expect_ok(ram.read(fixture.stack_top,8)) == jit.machine.cpu.flags.read())
+        assert(jit.machine.cpu.gpr[4] == fixture.stack_top && !jit.machine.cpu.sti_inhibit)
+    }
+}
+@test func sti_shadow_survives_deferred_port_completion_and_partial_rep_work() {
+    for input in [false,true] {
+        var ram = fixture.ram()
+        let bytes: [u8;4] = [0xfb,if input { 0xec } else { 0xee },0x90,0xf4] // STI; IN/OUT AL,DX; NOP; HLT.
+        test.expect_ok(ram.copy(bytes[0..<4],at: fixture.entry))
+        var jit = test.expect_ok(x86_jit.create(x86.interpreter(entry: fixture.entry),fallback: .error))
+        jit.machine.cpu.gpr[2] = 0xe9
+        let event = jit.run(&ram,budget: 4)
+        assert(event.kind == (if input { .port_read } else { .port_write }) && event.address == 0xe9)
+        assert(jit.machine.cpu.sti_inhibit && jit.machine.cpu.retired == 1 && jit.machine.cpu.rip == fixture.entry+1)
+        assert(jit.run(&ram,budget: 1).kind == .fault && jit.machine.cpu.sti_inhibit)
+        test.expect_ok(jit.machine.complete(0x71))
+        assert(!jit.machine.cpu.sti_inhibit && jit.machine.cpu.retired == 2)
+        assert(jit.run(&ram,budget: 1).kind == .timeslice && jit.statistics.native_instructions == 1)
+        if input { assert(jit.machine.cpu.gpr[0] == 0x71) }
+    }
+    var ram = fixture.ram()
+    let repeated: [u8;4] = [0xfb,0xf3,0xaa,0x90] // STI; REP STOSB; NOP.
+    test.expect_ok(ram.copy(repeated[0..<4],at: fixture.entry))
+    var jit = test.expect_ok(x86_jit.create(x86.interpreter(entry: fixture.entry),fallback: .error))
+    jit.machine.cpu.gpr[0] = 0x55
+    jit.machine.cpu.gpr[1] = 3
+    jit.machine.cpu.gpr[7] = fixture.stack_top
+    assert(jit.run(&ram,budget: 1).kind == .timeslice && jit.machine.cpu.sti_inhibit)
+    for iteration in 0..<3 {
+        assert(jit.run(&ram,budget: 1).kind == .timeslice)
+        assert(jit.machine.cpu.sti_inhibit == (iteration != 2))
+        assert(jit.machine.cpu.retired == (if iteration == 2 { 2 } else { 1 }))
+        assert(jit.machine.cpu.gpr[1] == u64(2-iteration))
+    }
+    assert(test.expect_ok(ram.read(fixture.stack_top,4)) == 0x555555)
+    assert(jit.run(&ram,budget: 1).kind == .timeslice && jit.statistics.native_instructions == 1)
+}
+@test func faults_retain_sti_shadow_until_successful_exception_delivery_or_retry() {
+    for mode in [x86.Mode.protected32,.long64] {
+        for deliver in [false,true] {
+            var ram = fixture.ram()
+            let bytes: [u8;4] = [0xfb,0x0f,0x0b,0x90] // STI; UD2; NOP.
+            test.expect_ok(ram.copy(bytes[0..<4],at: fixture.entry))
+            test.expect_ok(ram.write(fixture.handler,1,0x90))
+            var engine = x86.interpreter(exceptions: if deliver { .deliver } else { .exit })
+            engine.cpu = fixture.cpu(&ram,mode: mode)
+            fixture.gate(&ram,mode: mode,vector: 6,trap: true)
+            var jit = test.expect_ok(x86_jit.create(consume engine,fallback: .error))
+            let event = jit.run(&ram,budget: 2)
+            assert(jit.machine.cpu.retired == 1 && jit.machine.cpu.flags.read() & enabled != 0)
+            if deliver {
+                assert(event.kind == .timeslice && !jit.machine.cpu.sti_inhibit && jit.machine.cpu.rip == fixture.handler)
+                let word = if mode == .long64 { 8 } else { 4 }
+                assert(test.expect_ok(ram.read(jit.machine.cpu.gpr[4],word)) == fixture.entry+1)
+                assert(test.expect_ok(ram.read(jit.machine.cpu.gpr[4]+u64(2*word),word)) == 2 | enabled | resume)
+            } else {
+                assert(event.kind == .guest_trap && event.value == 6 && jit.machine.cpu.sti_inhibit && jit.machine.cpu.rip == fixture.entry+1)
+                test.expect_ok(ram.write(fixture.entry+1,2,0x9090)) // Repair with two separate NOPs.
+            }
+            let native = jit.statistics.native_instructions
+            assert(jit.run(&ram,budget: 2).kind == .timeslice && !jit.machine.cpu.sti_inhibit)
+            assert(jit.statistics.native_instructions == native+(if deliver { 2 } else { 1 }))
+        }
+    }
+}
+@test func ss_and_sti_shadows_remain_distinct_and_overlap_rf_without_duplicate_completion() {
+    for resume_set in [false,true] {
+        var ram = fixture.ram()
+        let bytes: [u8;3] = [0xfb,0xfa,0x90] // STI; CLI; NOP after stopped-owner MOV/POP SS state.
+        test.expect_ok(ram.copy(bytes[0..<3],at: fixture.entry))
+        var engine = x86.interpreter(entry: fixture.entry)
+        engine.cpu.ss_inhibit = true
+        engine.cpu.flags.set(if resume_set { resume } else { 0 })
+        var jit = test.expect_ok(x86_jit.create(consume engine,fallback: .error))
+        assert(jit.run(&ram,budget: 1).kind == .timeslice)
+        assert(!jit.machine.cpu.ss_inhibit && jit.machine.cpu.sti_inhibit && jit.machine.cpu.flags.read() == 2 | enabled)
+        assert(jit.run(&ram,budget: 2).kind == .timeslice)
+        assert(!jit.machine.cpu.ss_inhibit && !jit.machine.cpu.sti_inhibit && jit.machine.cpu.flags.read() == 2)
+        assert(jit.machine.cpu.retired == 3 && jit.statistics.native_instructions == 1)
+        assert(jit.statistics.resume_helpers == (if resume_set { 1 } else { 0 }))
+        assert(jit.statistics.shadow_helpers == (if resume_set { 1 } else { 2 }))
+        assert(jit.statistics.fallback_instructions == 0)
+    }
+    // STI does not suppress the debug boundary as MOV/POP SS can. Debug
+    // delivery is unsupported, so the owner gets an explicit fault at entry.
+    var ram = fixture.ram()
+    test.expect_ok(ram.write(fixture.entry,1,0x90))
+    var jit = test.expect_ok(x86_jit.create(x86.interpreter(entry: fixture.entry),fallback: .error))
+    jit.machine.cpu.sti_inhibit = true
+    jit.machine.cpu.flags.set(1<<8) // TF.
+    assert(jit.run(&ram,budget: 1).kind == .fault && jit.machine.cpu.retired == 0 && jit.machine.cpu.sti_inhibit)
+}
+@test func virtual_interrupt_extensions_stay_explicitly_unsupported_and_lock_faults_first() {
+    for opcode in [u8(0xfa),0xfb] {
+        for virtual in [false,true] {
+            var ram = fixture.ram()
+            test.expect_ok(ram.write(fixture.entry,1,u64(opcode)))
+            var engine = x86.interpreter(entry: fixture.entry,mode: .protected32)
+            engine.cpu.privilege = 3
+            engine.cpu.flags.set(if virtual { virtual_mode } else { 0 })
+            engine.cpu.controls = .some(x86.ControlRegisters(cr4: if virtual { virtual_mode_extensions } else { protected_virtual_interrupts }))
+            var jit = test.expect_ok(x86_jit.create(consume engine,fallback: .error))
+            let before = jit.machine.cpu
+            assert(jit.run(&ram,budget: 1).kind == .fault && jit.machine.cpu.retired == 0)
+            assert(jit.machine.cpu.flags.stored == before.flags.stored && jit.machine.cpu.rip == before.rip)
+            test.expect_ok(ram.write(fixture.entry,2,(u64(opcode)<<8) | 0xf0))
+            // Strict JIT rejects the entire VM86 context; the interpreter's
+            // architectural decode still gives LOCK #UD before the VME limit.
+            let locked = if virtual { jit.machine.run(&ram,budget: 1) } else { jit.run(&ram,budget: 1) }
+            assert(locked.kind == .guest_trap && locked.value == 6 && jit.machine.cpu.retired == 0)
+        }
+        var ram = fixture.ram()
+        var cpu = x86.real_mode_cpu()
+        let bytes = [opcode]
+        let instruction = test.expect_ok(x86.decode(bytes[0..<1],mode: .real16))
+        test.expect_ok(x86.execute(&cpu,&ram,instruction))
+        let enable = opcode == 0xfb // STI; the other opcode is CLI.
+        assert(cpu.retired == 1 && cpu.sti_inhibit == enable)
+        assert((cpu.flags.read() & x86.interrupt_flag != 0) == enable)
+    }
+}
+@test func protected_instruction_fetch_and_data_faults_keep_the_shadow_until_retry_retires() {
+    for mode in [x86.Mode.protected32,.long64] {
+        for fetch_fault in [false,true] {
+            var ram = fixture.ram()
+            var engine = x86.interpreter()
+            engine.cpu = fixture.cpu(&ram,mode: mode)
+            fixture.enable_paging(&engine.cpu,&ram)
+            let fault_address = if fetch_fault { fixture.entry+fixture.page_bytes } else { fixture.stack_top }
+            if fetch_fault {
+                // STI is the last byte of a present page; the first protected
+                // instruction cannot even be fetched until its page is restored.
+                engine.cpu.rip = fault_address-1
+                test.expect_ok(ram.write(fault_address-1,1,0xfb))
+                test.expect_ok(ram.write(fault_address,2,0x9090))
+            } else {
+                let bytes: [u8;4] = [0xfb,0x8b,0x03,0x90] // STI; MOV EAX,[EBX/RBX]; NOP.
+                test.expect_ok(ram.copy(bytes[0..<4],at: fixture.entry))
+                engine.cpu.gpr[3] = fault_address
+                test.expect_ok(ram.write(fault_address,4,0x12345678))
+            }
+            fixture.page(&ram,mode: mode,linear: fault_address,flags: 0)
+            var jit = test.expect_ok(x86_jit.create(consume engine,fallback: .error))
+            let failed = jit.run(&ram,budget: 2)
+            assert(failed.kind == .guest_trap && failed.value == 14 && jit.machine.cpu.paging.cr2 == fault_address)
+            assert(jit.machine.cpu.retired == 1 && jit.machine.cpu.sti_inhibit && jit.machine.cpu.flags.read() == 2 | enabled)
+            fixture.page(&ram,mode: mode,linear: fault_address,flags: 7) // P|R/W|U/S; software repair is visible on retry.
+            assert(jit.run(&ram,budget: 2).kind == .timeslice && !jit.machine.cpu.sti_inhibit)
+            assert(jit.machine.cpu.retired == 3 && jit.statistics.predicate_helpers == 1 && jit.statistics.native_instructions == 1)
+            if !fetch_fault { assert(jit.machine.cpu.gpr[0] == 0x12345678) }
+            assert(jit.statistics.shadow_helpers == 2 && jit.statistics.fallback_instructions == 0)
+        }
+    }
+}
+@test func sti_hlt_and_sti_pop_ss_retire_the_protected_instruction_once() {
+    var ram = fixture.ram()
+    let halted: [u8;2] = [0xfb,0xf4] // Canonical HLT is the instruction protected by STI.
+    test.expect_ok(ram.copy(halted[0..<2],at: fixture.entry))
+    var jit = test.expect_ok(x86_jit.create(x86.interpreter(entry: fixture.entry),fallback: .error))
+    assert(jit.run(&ram,budget: 2).kind == .idle)
+    assert(jit.machine.cpu.retired == 2 && jit.machine.cpu.halted && !jit.machine.cpu.sti_inhibit)
+    assert(jit.run(&ram,budget: 1).kind == .idle && jit.machine.cpu.retired == 2)
+    // A successful POP SS under STI ends STI inhibition and creates its own
+    // distinct SS shadow. Its following NOP retires once before native entry.
+    let loaded: [u8;4] = [0xfb,0x17,0x90,0x90] // STI; POP SS; NOP; NOP, in protected32.
+    test.expect_ok(ram.copy(loaded[0..<4],at: fixture.entry))
+    jit.machine.cpu = fixture.cpu(&ram,mode: .protected32)
+    test.expect_ok(ram.write(fixture.stack_top,4,u64(fixture.data_selector)))
+    assert(jit.run(&ram,budget: 2).kind == .timeslice && jit.machine.cpu.ss_inhibit && !jit.machine.cpu.sti_inhibit)
+    assert(jit.machine.cpu.gpr[4] == fixture.stack_top+4 && jit.machine.cpu.retired == 2)
+    assert(jit.run(&ram,budget: 2).kind == .timeslice && !jit.machine.cpu.ss_inhibit && jit.machine.cpu.retired == 4)
+    assert(jit.statistics.native_instructions == 1 && jit.statistics.fallback_instructions == 0)
+}

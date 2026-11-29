@@ -1,0 +1,205 @@
+import core
+import base.memory
+import cpu.x86
+import test
+import sync
+
+const ram_bytes: u64 = 2 * 1024 * 1024 // Includes both sides of physical A20.
+const code_base: u64 = 0x10000 // A paragraph-aligned DOS code segment.
+const code_offset: u64 = 0x101 // Deliberately unaligned IP.
+const physical_code: u64 = code_base + code_offset
+const a20_bit: u64 = 1 << 20 // The PC gate clears only physical address bit 20.
+const code_page_bytes: u64 = 4096 // x86 instruction translation subpage.
+func fixture() -> memory.Ram {
+    let ranges = [memory.Range(base: 0, bytes: ram_bytes)]
+    return test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+}
+func engine() -> x86.Interpreter {
+    var result = x86.interpreter(entry: code_offset, mode: .real16)
+    result.cpu.cs.base = code_base
+    result.cpu.cs.selector = u16(code_base >> 4)
+    return consume result
+}
+func put_mov(_ ram: inout memory.Ram, at address: u64, value: u16) {
+    // MOV AX,imm16, independent of the production decoder's encoding tables.
+    let bytes = [u8(0xb8), u8(truncating: value), u8(value >> 8)]
+    test.expect_ok(ram.copy(bytes[0..<3], at: address))
+}
+func expect_mov(_ cpu: inout x86.Interpreter, _ ram: inout memory.Ram, _ value: u64) -> x86.FetchedInstruction {
+    let fetched = test.expect_ok(cpu.fetch_observed(&ram))
+    assert(fetched.instruction.operation == .move && fetched.instruction.source.immediate == value)
+    return fetched
+}
+
+@test func segmented_hits_preserve_fetch_metadata_and_ignore_unrelated_data_writes() {
+    var ram = fixture()
+    var cpu = engine()
+    put_mov(&ram, at: physical_code, value: 73)
+    let first = expect_mov(&cpu, &ram, 73)
+    test.expect_ok(ram.write(0, 1, 0x90)) // Another physical page cannot change code.
+    let hit = expect_mov(&cpu, &ram, 73)
+    assert(cpu.decode_hits == 1 && cpu.decode_misses == 1)
+    assert(first.linear == physical_code && hit.linear == first.linear)
+    assert(hit.first.physical == physical_code && hit.last.physical == physical_code + 2 && hit.single_page)
+    assert(hit.first.table_count == 0 && hit.first.accessed && hit.first.executable)
+    assert(hit.instruction.length == 3 && hit.bytes[0] == 0xb8 && hit.bytes[1] == 73 && hit.bytes[2] == 0)
+    assert(cpu.run(&ram, budget: 1).kind == .timeslice && cpu.cpu.gpr[0] == 73)
+    assert(cpu.cpu.rip == code_offset + 3 && cpu.cpu.retired == 1 && cpu.counter() == 1)
+}
+
+@test func hidden_cs_base_and_defaults_select_distinct_decodes_at_the_same_ip() {
+    var ram = fixture()
+    var cpu = engine()
+    put_mov(&ram, at: physical_code, value: 73)
+    put_mov(&ram, at: physical_code + code_base, value: 91)
+    let _ = expect_mov(&cpu, &ram, 73)
+    cpu.cpu.cs.base += code_base // Hidden base matters even without changing the selector.
+    let _ = expect_mov(&cpu, &ram, 91)
+    test.expect_ok(ram.write(physical_code + code_base + 3, 2, 0x1234))
+    cpu.cpu.cs.default32 = true // Same mode/base/IP, now MOV EAX,1234005Bh.
+    let wide = expect_mov(&cpu, &ram, 0x1234005b)
+    assert(wide.instruction.length == 5 && wide.instruction.destination.width == 4)
+    cpu.cpu.cs.default32 = false
+    let narrow = expect_mov(&cpu, &ram, 91)
+    assert(narrow.instruction.length == 3 && narrow.instruction.destination.width == 2)
+    cpu.cpu.mode = .protected32 // PE changes leave the hidden CS.D=0 intact.
+    let _ = expect_mov(&cpu, &ram, 91)
+    let _ = expect_mov(&cpu, &ram, 91)
+    assert(cpu.decode_misses == 5 && cpu.decode_hits == 1)
+}
+
+@test func narrowed_cs_limit_faults_without_reusing_a_previously_valid_instruction() {
+    var ram = fixture()
+    var cpu = engine()
+    put_mov(&ram, at: physical_code, value: 73)
+    let _ = expect_mov(&cpu, &ram, 73)
+    cpu.cpu.cs.limit = code_offset + 1 // Only opcode and the first immediate byte fit.
+    let fault = cpu.run(&ram, budget: 1)
+    assert(fault.kind == .guest_trap && fault.value == 13 && fault.argument2 == 0)
+    assert(cpu.cpu.rip == code_offset && cpu.cpu.retired == 0 && cpu.cpu.gpr[0] == 0)
+    assert(cpu.decode_hits == 0 && cpu.decode_misses == 2)
+    cpu.cpu.cs.limit = code_offset + 2 // Exact inclusive end is sufficient.
+    let _ = expect_mov(&cpu, &ram, 73)
+    let _ = expect_mov(&cpu, &ram, 73)
+    assert(cpu.decode_hits == 1 && cpu.decode_misses == 3)
+}
+
+@test func retained_last_byte_wraps_ip_only_after_successful_execution() {
+    var ram = fixture()
+    var cpu = engine()
+    const last_offset: u64 = 0xffff // Inclusive real-mode CS limit and final 16-bit IP.
+    cpu.cpu.rip = last_offset
+    test.expect_ok(ram.write(code_base + last_offset, 1, 0x90)) // NOP.
+    let _ = test.expect_ok(cpu.fetch(&ram))
+    assert(cpu.run(&ram, budget: 1).kind == .timeslice && cpu.cpu.rip == 0)
+    assert(cpu.decode_hits == 1 && cpu.cpu.retired == 1)
+    cpu.cpu.rip = last_offset
+    test.expect_ok(ram.write(code_base + last_offset, 1, 0xb8)) // MOV needs bytes beyond CS.
+    let fault = cpu.run(&ram, budget: 1)
+    assert(fault.kind == .guest_trap && fault.value == 13 && cpu.cpu.rip == last_offset)
+    assert(cpu.cpu.retired == 1 && cpu.decode_hits == 1)
+}
+
+@test func physical_page_boundaries_determine_retention_not_ip_page_boundaries() {
+    for crosses in [false, true] {
+        var ram = fixture()
+        var cpu = engine()
+        cpu.cpu.cs.base = code_base + 1 // Exercise a hidden non-paragraph base.
+        cpu.cpu.rip = code_page_bytes - (if crosses { u64(2) } else { 1 })
+        let physical = cpu.cpu.cs.base + cpu.cpu.rip
+        put_mov(&ram, at: physical, value: 73)
+        let _ = expect_mov(&cpu, &ram, 73)
+        let repeated = expect_mov(&cpu, &ram, 73)
+        assert(repeated.single_page == !crosses)
+        assert(cpu.decode_hits == (if crosses { u64(0) } else { 1 }))
+        test.expect_ok(ram.write(physical + 2, 1, 1)) // Includes the second page for the crossing case.
+        let _ = expect_mov(&cpu, &ram, 0x149)
+    }
+}
+
+@test func a20_mapping_and_alias_writes_validate_the_actual_physical_source_including_zero() {
+    var ram = fixture()
+    var cpu = engine()
+    cpu.cpu.cs.base = a20_bit
+    cpu.cpu.rip = 0
+    put_mov(&ram, at: 0, value: 73)
+    put_mov(&ram, at: a20_bit, value: 91)
+    let _ = expect_mov(&cpu, &ram, 91)
+    ram.mask_cpu_addresses(~a20_bit)
+    let aliased = expect_mov(&cpu, &ram, 73)
+    assert(aliased.linear == a20_bit && aliased.first.physical == 0 && aliased.last.physical == 2)
+    let _ = expect_mov(&cpu, &ram, 73)
+    test.expect_ok(ram.cpu_write(a20_bit + 1, 1, 42)) // CPU store aliases physical page zero.
+    let _ = expect_mov(&cpu, &ram, 42)
+    ram.mask_cpu_addresses(~u64(0))
+    let _ = expect_mov(&cpu, &ram, 91)
+    let _ = expect_mov(&cpu, &ram, 91)
+    assert(cpu.decode_misses == 4 && cpu.decode_hits == 2)
+}
+
+@test func dma_replacement_ram_and_raw_exports_revoke_segmented_decode() {
+    var ram = fixture()
+    var cpu = engine()
+    put_mov(&ram, at: physical_code, value: 73)
+    let _ = expect_mov(&cpu, &ram, 73)
+    let replacement: [u8; 3] = [0xb8, 91, 0] // DMA replaces MOV AX's immediate.
+    test.expect_ok(memory.dma_mut(&ram).pointee.copy(replacement[0..<3], at: physical_code))
+    let _ = expect_mov(&cpu, &ram, 91)
+    var other = fixture()
+    put_mov(&other, at: physical_code, value: 42)
+    let _ = expect_mov(&cpu, &other, 42)
+    unsafe { let _ = other.host_pointer(0) } // Export the backing region; untracked writers disable retention permanently.
+    let _ = expect_mov(&cpu, &other, 42)
+    let _ = expect_mov(&cpu, &other, 42)
+    assert(cpu.decode_hits == 0 && cpu.decode_misses == 5)
+}
+
+@test func enabling_paging_bypasses_cached_unpaged_bytes_and_preserves_walk_faults() {
+    var ram = fixture()
+    var cpu = engine()
+    cpu.cpu.mode = .protected32
+    put_mov(&ram, at: physical_code, value: 73)
+    let _ = expect_mov(&cpu, &ram, 73)
+    const directory: u64 = 0x4000
+    const table: u64 = 0x5000
+    const target: u64 = 0x6000
+    const present: u64 = 1 << 0 // PDE/PTE.P.
+    const accessed: u64 = 1 << 5 // PDE/PTE.A, set by an architectural fetch.
+    let leaf = table + (physical_code / code_page_bytes) * 4
+    test.expect_ok(ram.write(directory, 4, table | present))
+    test.expect_ok(ram.write(leaf, 4, target | present))
+    put_mov(&ram, at: target + code_offset, value: 91)
+    cpu.cpu.paging = x86.paging(mode: .legacy32, root: directory)
+    let paged = expect_mov(&cpu, &ram, 91)
+    assert(paged.first.physical == target + code_offset && paged.first.table_count == 2)
+    assert(test.expect_ok(ram.read(directory, 4)) & accessed != 0 && test.expect_ok(ram.read(leaf, 4)) & accessed != 0)
+    test.expect_ok(ram.write(leaf, 4, 0)) // A retained unpaged entry cannot hide #PF.
+    let fault = cpu.run(&ram, budget: 1)
+    assert(fault.kind == .guest_trap && fault.value == 14 && cpu.cpu.paging.cr2 == physical_code)
+    assert(cpu.cpu.rip == code_offset && cpu.cpu.retired == 0 && cpu.decode_hits == 0)
+}
+
+@test func rom_and_pam_routing_remain_canonical_after_repeated_segmented_fetches() {
+    // Shadow apertures cannot overlap ordinary RAM; construct a separate map.
+    let ranges = [memory.Range(base: 0, bytes: code_page_bytes * 4)]
+    var ram = test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+    const aperture: u64 = 0xc0000 // First option-ROM PAM segment.
+    const aperture_bytes: u64 = 16 * 1024
+    test.expect_ok(ram.install_shadow(memory.Range(base: aperture, bytes: aperture_bytes)))
+    let rom = core.freeze(core.buffer_repeating<u8>(0x40, count: Int(aperture_bytes))) // INC AX.
+    test.expect_ok(ram.install_readonly(aperture, bytes: sync.share_array(rom)))
+    var cpu = engine()
+    cpu.cpu.cs.base = aperture
+    cpu.cpu.rip = 0
+    for _ in 0..<2 { assert(test.expect_ok(cpu.fetch(&ram)).operation == .increment) }
+    test.expect_ok(ram.configure_shadow(aperture, read_from_ram: false, write_to_ram: true))
+    test.expect_ok(ram.cpu_write(aperture, 1, 0x48)) // DEC AX into hidden RAM.
+    assert(test.expect_ok(cpu.fetch(&ram)).operation == .increment)
+    test.expect_ok(ram.configure_shadow(aperture, read_from_ram: true, write_to_ram: true))
+    for _ in 0..<2 { assert(test.expect_ok(cpu.fetch(&ram)).operation == .decrement) }
+    test.expect_ok(ram.cpu_write(aperture, 1, 0x90))
+    assert(test.expect_ok(cpu.fetch(&ram)).operation == .nop)
+    test.expect_ok(ram.configure_shadow(aperture, read_from_ram: false, write_to_ram: false))
+    assert(test.expect_ok(cpu.fetch(&ram)).operation == .increment)
+    assert(cpu.decode_hits == 0 && cpu.decode_misses == 7)
+}

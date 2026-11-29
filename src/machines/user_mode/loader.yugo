@@ -1,0 +1,111 @@
+import core
+import base.memory
+import base.loader
+import system
+
+public const maximum_image_bytes: Int = 64 * 1024 * 1024
+const maximum_mapped_bytes: u64 = 256 * 1024 * 1024
+public const stack_top: u64 = 0x80000000 // fixed test-ABI VA, independent of any board GPA
+const stack_bytes: u64 = 1024 * 1024
+const elf_header_bytes: Int = 64
+const elf_program_header_bytes: u64 = 56
+const elf_load: u64 = 1 // ELF gABI PT_LOAD
+const elf_dynamic: u64 = 2 // PT_DYNAMIC, no process dynamic linker
+const elf_interpreter: u64 = 3 // PT_INTERP
+const elf_aarch64: u64 = 183 // EM_AARCH64
+const maximum_program_headers: u64 = 128
+struct Segment {
+    let address: u64
+    let size: u64
+    let offset: u64
+    let file_bytes: u64
+    let permissions: u64
+}
+public struct Image { public var ram: memory.Ram; public let entry: u64 }
+public func load(_ bytes: ReadSpan<u8>) -> Result<Image, StaticString> {
+    if bytes.count < elf_header_bytes || loader.word(bytes, 0, 4) != 0x464c457f { return .err("expected an ELF64 user test image") }
+    // EI_CLASS=64, EI_DATA=little endian, EI_VERSION=EV_CURRENT; ET_EXEC only.
+    if bytes[4] != 2 || bytes[5] != 1 || bytes[6] != 1 || loader.word(bytes, 16, 2) != 2 || loader.word(bytes, 18, 2) != elf_aarch64 || loader.word(bytes, 20, 4) != 1 {
+        return .err("user mode requires a little-endian AArch64 ET_EXEC ELF64")
+    }
+    if loader.word(bytes, 52, 2) != u64(elf_header_bytes) || loader.word(bytes, 54, 2) != elf_program_header_bytes { return .err("invalid user ELF header sizes") }
+    let entry = loader.word(bytes, 24, 8)
+    let table = loader.word(bytes, 32, 8)
+    let count = loader.word(bytes, 56, 2)
+    if count == 0 || count > maximum_program_headers || table > u64(bytes.count) || count * elf_program_header_bytes > u64(bytes.count) - table {
+        return .err("invalid user ELF program headers")
+    }
+    let page = u64(system.page_size())
+    let stack_base = stack_top - stack_bytes
+    var segments = core.buffer<Segment>(capacity: Int(count) + 1)
+    var ranges = core.buffer<memory.Range>(capacity: Int(count) + 1)
+    var executable = false
+    for index in 0..<Int(count) {
+        let at = Int(table + u64(index) * elf_program_header_bytes)
+        let kind = loader.word(bytes, at, 4)
+        if kind == elf_dynamic || kind == elf_interpreter { return .err("dynamic user ELF images are unsupported") }
+        if kind != elf_load { continue }
+        let offset = loader.word(bytes, at + 8, 8)
+        let address = loader.word(bytes, at + 16, 8) // p_vaddr; p_paddr has no process meaning
+        let file_bytes = loader.word(bytes, at + 32, 8)
+        let size = loader.word(bytes, at + 40, 8)
+        let alignment = loader.word(bytes, at + 48, 8)
+        let permissions = loader.word(bytes, at + 4, 4)
+        if file_bytes > size || offset > u64(bytes.count) || file_bytes > u64(bytes.count) - offset { return .err("truncated user ELF segment") }
+        // Restrict the test ABI to the lower 48-bit VA range. Also bounds all
+        // additions below, including host-page rounding and guarded stack tests.
+        let user_limit: u64 = u64(1) << 48
+        if address >= user_limit || size > user_limit - address || permissions & ~u64(7) != 0 { return .err("invalid user ELF virtual range or permissions") }
+        if alignment > 1 && ((alignment & (alignment - 1)) != 0 || address % alignment != offset % alignment) { return .err("invalid user ELF segment alignment") }
+        if size == 0 { continue }
+        if address < stack_top + page && stack_base - page < address + size { return .err("user ELF overlaps the guarded stack") }
+        for other in segments.span() {
+            if address < other.address + other.size && other.address < address + size { return .err("overlapping user ELF segments") }
+        }
+        if entry >= address && entry - address < size && permissions & 1 != 0 { executable = true }
+        segments.append(Segment(address: address, size: size, offset: offset, file_bytes: file_bytes, permissions: permissions))
+        let begin = address & ~(page - 1)
+        let end = (address + size + page - 1) & ~(page - 1)
+        ranges.append(memory.Range(base: begin, bytes: end - begin))
+    }
+    if !executable || entry & 3 != 0 { return .err("user entry must be aligned and executable") }
+    ranges.append(memory.Range(base: stack_base, bytes: stack_bytes))
+    // ELF segments may share a host page even when their guest permissions are
+    // distinct. Merge backing ranges, but keep exact segment permission ranges.
+    for i in 1..<ranges.count() {
+        var j = i
+        while j > 0 && ranges[j].base < ranges[j - 1].base {
+            let previous = ranges[j - 1]
+            ranges[j - 1] = ranges[j]
+            ranges[j] = previous
+            j -= 1
+        }
+    }
+    var merged = core.buffer<memory.Range>(capacity: ranges.count())
+    for range in ranges.span() {
+        if merged.count() > 0 {
+            let last = merged.count() - 1
+            let previous = merged[last]
+            if range.base <= previous.base + previous.bytes {
+                let end = range.base + range.bytes
+                let previous_end = previous.base + previous.bytes
+                merged[last] = memory.Range(base: previous.base, bytes: (if end > previous_end { end } else { previous_end }) - previous.base)
+                continue
+            }
+        }
+        merged.append(range)
+    }
+    var total: u64 = 0
+    for range in merged.span() {
+        if range.bytes > maximum_mapped_bytes - total { return .err("user image exceeds mapped-memory limit") }
+        total += range.bytes
+    }
+    var ram = memory.allocate_ranges(merged.span())?
+    for segment in segments.span() {
+        // Newly mapped memory is zero-filled, including ELF BSS and padding.
+        ram.copy(bytes[Int(segment.offset)..<Int(segment.offset + segment.file_bytes)], at: segment.address)?
+        ram.protect(memory.Range(base: segment.address, bytes: segment.size), permissions: segment.permissions)?
+    }
+    ram.protect(memory.Range(base: stack_base, bytes: stack_bytes), permissions: 6)? // PF_R | PF_W, NX
+    return .ok(Image(ram: consume ram, entry: entry))
+}

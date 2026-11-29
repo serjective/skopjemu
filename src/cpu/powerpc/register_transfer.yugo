@@ -1,0 +1,139 @@
+import core
+import base.memory
+
+// At most all 32 GPRs: lmw/stmw transfer up to 128 bytes; indexed strings use
+// the seven-bit XER byte count (0..127). Strings wrap from r31 to r0.
+const register_transfer_bytes: Int = 128
+const segment_address_shift: u32 = 28 // 256-MiB segment boundary.
+public struct RegisterTransfer {
+    public let effective_address: u32
+    public let first_register: Int
+    public let bytes: Int
+    public let store: Bool
+    public let string: Bool
+}
+
+func decode_register_transfer(_ cpu: borrowing Cpu, _ instruction: u32) -> MemoryDecode {
+    let opcode = instruction >> 26
+    let first = Int((instruction >> 21) & 31)
+    let ra = Int((instruction >> 16) & 31)
+    var address = base_register(cpu, ra)
+    var count = (32 - first) * 4
+    var store = opcode == 47
+    let string = opcode == 31
+    var indexed = false
+    let rb = Int((instruction >> 11) & 31)
+    if string {
+        if instruction & 1 != 0 { return .invalid } // Rc is reserved for all four forms.
+        let extended = (instruction >> 1) & 1023
+        indexed = extended == 533 || extended == 661 // lswx / stswx.
+        store = extended == 661 || extended == 725 // stswx / stswi.
+        if indexed {
+            address &+= cpu.gpr[rb]
+            count = Int(cpu.xer & 127) // XER[25:31]; zero means no access.
+        } else {
+            count = if rb == 0 { 32 } else { rb } // NB field; encoded zero means 32 bytes.
+        }
+    } else {
+        address &+= immediate_signed(instruction)
+    }
+    // Address-register overlap includes RA=0; indexed strings reject RD=RA/RB even with zero byte count.
+    if !store {
+        if indexed && (first == ra || first == rb) { return .invalid }
+        let registers = (count + 3) / 4
+        for offset in 0..<registers {
+            let destination = (first + offset) % 32
+            if destination == ra || (indexed && destination == rb) {
+                return .invalid
+            }
+        }
+    }
+    return .multiple(RegisterTransfer(effective_address: address, first_register: first,
+        bytes: count, store: store, string: string))
+}
+
+public func execute_register_transfer(_ cpu: inout Cpu, _ ram: inout memory.Ram,
+                                      _ transfer: RegisterTransfer) -> Result<Decoded, TranslationError> {
+    var translations = uncached_translations()
+    return execute_register_transfer_with_rom(&cpu, &ram, transfer, rom: .none, cache: &translations)
+}
+
+// A ROM snapshot is ordinary immutable physical storage, so these loads need
+// no deferred bus-completion state. The semantic-only entry above has no ROM;
+// the interpreter supplies its owned snapshot without exposing host pointers.
+func execute_register_transfer_with_rom(_ cpu: inout Cpu, _ ram: inout memory.Ram,
+                                        _ transfer: RegisterTransfer,
+                                        rom: Optional<Rom>, cache: inout TranslationCache) -> Result<Decoded, TranslationError> {
+    assert(transfer.bytes >= 0 && transfer.bytes <= register_transfer_bytes)
+    if cpu.msr & msr_le != 0 { return .ok(.unsupported) }
+    let address = transfer.effective_address
+    if !transfer.string && address & 3 != 0 { return .err(.alignment(address)) }
+    if transfer.string && transfer.bytes != 0 {
+        // Unaligned strings cannot cross 4 KiB; aligned strings may cross pages but not segments.
+        let last = address &+ u32(transfer.bytes - 1)
+        let boundary_shift: u32 = if address & 3 != 0 { 12 } else { segment_address_shift }
+        if address >> boundary_shift != last >> boundary_shift { return .err(.alignment(address)) }
+    }
+    var translations: [Translation; register_transfer_bytes] = [Translation(physical_address: 0); register_transfer_bytes]
+    let access: AccessKind = if transfer.store { .write } else { .read }
+    cache.resolve_span(cpu, ram, effective: address, access: access,
+        into: inout translations[0..<transfer.bytes])?
+    // Match only after every translation succeeds. Stage the whole transfer as
+    // before: a later-word breakpoint must not partially update GPRs or RAM.
+    // Zero-length strings make no access and therefore cannot match.
+    check_data_breakpoint(cpu, effective: address, bytes: transfer.bytes, access: access)?
+    for index in 0..<transfer.bytes {
+        let translated = translations[index]
+        if !ram.contains(u64(translated.physical_address), 1) {
+            let in_rom = if let source = rom { source.contains(translated.physical_address, 1) } else { false }
+            if !in_rom {
+                // Preflight avoids partial device effects. Deferred multi-access
+                // MMIO still needs an ordered restart/completion protocol.
+                return .err(.unsupported("PowerPC multiple/string transfer outside RAM or ROM"))
+            }
+            if transfer.store { return .err(.unsupported("PowerPC multiple/string write to immutable ROM")) }
+        }
+    }
+    // RAM/ROM transfers are committed as a whole, a permitted restartable outcome
+    // for a faulting multiple/string operation. No GPR, data or PTE history is
+    // modified if any translation fails. Keep loads staged until all reads pass.
+    guard case .ok(_) = commit_histories(&ram, translations[0..<transfer.bytes]) else {
+        return .err(.host("PowerPC multiple/string history write failed"))
+    }
+    var loaded: [u32; 32] = [0; 32]
+    for index in 0..<transfer.bytes {
+        let register = (transfer.first_register + index / 4) % 32
+        let shift = u32((3 - index % 4) * 8) // First byte is the GPR's most significant byte.
+        let physical = u64(translations[index].physical_address)
+        if transfer.store {
+            let byte = u64((cpu.gpr[register] >> shift) & 255)
+            guard case .ok(_) = ram.write(physical, 1, byte) else {
+                return .err(.host("preflighted PowerPC multiple/string store failed"))
+            }
+        } else {
+            let byte: u64
+            if ram.contains(physical, 1) {
+                guard case .ok(let value) = ram.read(physical, 1) else {
+                    return .err(.host("preflighted PowerPC multiple/string RAM load failed"))
+                }
+                byte = value
+            } else {
+                guard let source = rom else { return .err(.host("preflighted PowerPC multiple/string ROM is absent")) }
+                assert(source.contains(u32(physical), 1))
+                byte = source.read(u32(physical), 1)
+            }
+            loaded[register] |= u32(byte) << shift
+        }
+    }
+    if transfer.store {
+        if transfer.bytes != 0 { cpu.reservation = .none }
+    } else {
+        for offset in 0..<((transfer.bytes + 3) / 4) {
+            let register = (transfer.first_register + offset) % 32
+            // Unused low bytes of the final string destination are zero.
+            cpu.gpr[register] = loaded[register]
+        }
+    }
+    cpu.pc &+= 4
+    return .ok(.completed)
+}

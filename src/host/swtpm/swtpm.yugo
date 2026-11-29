@@ -1,0 +1,304 @@
+import core
+import base.checkpoint
+import net
+import system
+import sync
+import devices.tpm
+
+// swtpm socket control protocol, include/swtpm/tpm_ioctl.h (v0.10.2).
+// All integers are network byte order; these are protocol command IDs, not
+// platform-dependent ioctl numbers. The data socket carries raw TPM2 packets.
+const get_capabilities: u32 = 1
+const initialize: u32 = 2
+const get_established: u32 = 4
+const set_locality: u32 = 5
+const cancel_command: u32 = 9
+// Socket command IDs and blob types from swtpm 0.10.2 tpm_ioctl.h.
+const get_state_blob: u32 = 12
+const set_state_blob: u32 = 13
+const blob_permanent: u32 = 1
+const blob_volatile: u32 = 2
+const state_decrypted: u32 = 1 // PTM_STATE_FLAG_DECRYPTED on GET
+const maximum_blob_bytes: Int = 16 * 1024 * 1024 // local allocation bound
+const stop_engine: u32 = 14
+const set_buffer_size: u32 = 17
+const required_capabilities: u64 = (1 << 0) | (1 << 2) | (1 << 3) | (1 << 5) | (1 << 10) | (1 << 13)
+// INIT, GET_ESTABLISHED, SET_LOCALITY, CANCEL, STOP and SET_BUFFERSIZE.
+const startup_nanoseconds: Int = 3 * 1000 * 1000 * 1000
+const command_nanoseconds: Int = 90 * 1000 * 1000 * 1000 // bounds a stalled engine, including key generation
+const control_nanoseconds: Int = 3 * 1000 * 1000 * 1000
+
+func now() -> Int { unsafe { return sync.monotonic_nanoseconds() } }
+func remaining(_ deadline: Int) -> Result<Int, StaticString> {
+    let left = deadline - now()
+    if left <= 0 { return .err("swtpm control operation timed out") }
+    return .ok(left)
+}
+func append_word(_ bytes: inout core.Buffer<u8>, _ value: u32) {
+    for index in 0..<4 { bytes.append(u8(truncating: value >> u32((3 - index) * 8))) }
+}
+func connect(_ path: ReadSpan<u8>, _ deadline: Int) -> Result<net.Stream, StaticString> uses net.Network, system.Clock {
+    let address = switch net.unix_address(path) {
+    case .ok(let address): address
+    case .err(_): return .err("invalid swtpm Unix socket path")
+    }
+    switch net.connect(.unix(address), timeout_nanoseconds: remaining(deadline)?, allocator: core.allocator()) {
+    case .ok(let stream): return .ok(consume stream)
+    case .err(_): return .err("could not connect to swtpm Unix socket")
+    }
+}
+func exchange(_ stream: inout net.Stream, _ command: u32, _ payload: ReadSpan<u8>, _ count: Int, _ deadline: Int) -> Result<core.Array<u8>, StaticString> uses system.Clock {
+    var request = core.buffer<u8>(capacity: 4 + payload.count)
+    append_word(&request, command)
+    for byte in payload { request.append(byte) }
+    if case .err(_) = stream.write_all(request.span(), timeout_nanoseconds: remaining(deadline)?) {
+        return .err("could not send swtpm control request")
+    }
+    var response = core.buffer_repeating<u8>(0, count: count)
+    var received = 0
+    while received < count {
+        let destination = response.mutable_span()
+        switch stream.read(inout destination[received..<count], timeout_nanoseconds: remaining(deadline)?) {
+        case .err(_): return .err("could not read swtpm control response")
+        case .ok(let size):
+            if size == 0 { return .err("swtpm closed its control socket") }
+            received += size
+        }
+    }
+    if tpm.big_endian(response.span(), 0, 4) != 0 { return .err("swtpm rejected a control request") }
+    return .ok(core.freeze(consume response))
+}
+func retryable(_ error: system.Error) -> Bool { return error.kind == .would_block || error.kind == .interrupted }
+
+public struct Engine: tpm.Backend {
+    public mutating func checkpoint(_ archive: inout checkpoint.Archive) -> Result<(), StaticString> {
+        if self.active || self.cancelling { return .err("TPM command must complete before suspend") }
+        unsafe {
+            provide system.Clock = system.os_clock() { return self.checkpoint_engine(&archive) }
+        }
+    }
+    mutating func checkpoint_engine(_ archive: inout checkpoint.Archive) -> Result<(), StaticString> uses system.Clock {
+        archive.tag("swtpm-state-v1")?
+        archive.expect(self.buffer_bytes)?
+        archive.field(&self.establishment)?
+        let empty: [u8; 0] = []
+        let deadline = now() + control_nanoseconds
+        let capabilities = exchange(&self.control, get_capabilities, empty[0..<0], 8, deadline)?
+        // PTM_CAP_GET_STATEBLOB/SET_STATEBLOB are bits 8 and 9 in swtpm's
+        // tpm_ioctl.h. CPU pause alone does not preserve volatile TPM sessions.
+        let migration_capabilities: u64 = (1 << 8) | (1 << 9)
+        if tpm.big_endian(capabilities.span(), 4, 4) & migration_capabilities != migration_capabilities {
+            return .err("swtpm lacks state migration support")
+        }
+        var permanent = core.freeze(core.buffer<u8>(capacity: 0))
+        var volatile_state = core.freeze(core.buffer<u8>(capacity: 0))
+        if !archive.restoring() {
+            permanent = self.read_blob(blob_permanent)?
+            volatile_state = self.read_blob(blob_volatile)?
+        }
+        archive.field(&permanent)?
+        archive.field(&volatile_state)?
+        if permanent.count() == 0 || permanent.count() > maximum_blob_bytes ||
+            volatile_state.count() == 0 || volatile_state.count() > maximum_blob_bytes {
+            return .err("invalid saved TPM engine state")
+        }
+        if archive.restoring() {
+            let _ = exchange(&self.control, stop_engine, empty[0..<0], 4, now() + control_nanoseconds)?
+            self.write_blob(blob_permanent, permanent.span())?
+            self.write_blob(blob_volatile, volatile_state.span())?
+            let flags: [u8; 4] = [0; 4]
+            let _ = exchange(&self.control, initialize, flags[0..<4], 4, now() + control_nanoseconds)?
+            let locality: [u8; 1] = [0]
+            let _ = exchange(&self.control, set_locality, locality[0..<1], 4, now() + control_nanoseconds)?
+        }
+        return .ok(())
+    }
+    mutating func read_blob(_ kind: u32) -> Result<core.Array<u8>, StaticString> uses system.Clock {
+        var request = core.buffer<u8>(capacity: 12)
+        append_word(&request, state_decrypted)
+        append_word(&request, kind)
+        append_word(&request, 0) // start offset; socket variant returns the full blob
+        let deadline = now() + control_nanoseconds
+        let header = exchange(&self.control, get_state_blob, request.span(), 16, deadline)?
+        let flags = tpm.big_endian(header.span(), 4, 4)
+        let total = tpm.big_endian(header.span(), 8, 4)
+        let count = tpm.big_endian(header.span(), 12, 4)
+        if flags != 0 || count != total || count > u64(maximum_blob_bytes) {
+            return .err("unsupported swtpm state blob")
+        }
+        var bytes = core.buffer_repeating<u8>(0, count: Int(count))
+        var received = 0
+        while received < Int(count) {
+            let destination = bytes.mutable_span()
+            guard case .ok(let amount) = self.control.read(inout destination[received..<Int(count)], timeout_nanoseconds: remaining(deadline)?) else {
+                return .err("could not read swtpm state blob")
+            }
+            if amount == 0 { return .err("truncated swtpm state blob") }
+            received += amount
+        }
+        return .ok(core.freeze(consume bytes))
+    }
+    mutating func write_blob(_ kind: u32, _ bytes: ReadSpan<u8>) -> Result<(), StaticString> uses system.Clock {
+        var request = core.buffer<u8>(capacity: 12 + bytes.count)
+        append_word(&request, 0) // plaintext blob, no PTM_STATE_FLAG_ENCRYPTED
+        append_word(&request, kind)
+        append_word(&request, u32(bytes.count))
+        if !core.try_append_bytes(&request, bytes) { return .err("could not allocate TPM restore request") }
+        let _ = exchange(&self.control, set_state_blob, request.span(), 4, now() + control_nanoseconds)?
+        return .ok(())
+    }
+    private var data: net.Stream
+    private var control: net.Stream
+    private let buffer_bytes: Int
+    private var establishment: Bool
+    private var outgoing: core.Array<u8>
+    private var sent: Int = 0
+    private var incoming: core.Buffer<u8>
+    private var received: Int = 0
+    private var expected: Int = tpm.header_bytes
+    private var active: Bool = false
+    private var deadline: Int = 0
+    private var cancelling: Bool = false
+    private var cancel_sent: Int = 0
+    private var cancel_received: Int = 0
+    private var cancel_reply: [u8; 4] = [0; 4]
+    private var cancel_deadline: Int = 0
+    public func established() -> Bool { return self.establishment }
+    public mutating func submit(_ command: core.Array<u8>) -> Result<(), StaticString> {
+        if self.active || self.cancelling { return .err("swtpm already has an outstanding command") }
+        if command.count() < tpm.header_bytes || command.count() > self.buffer_bytes {
+            return .err("swtpm command exceeds negotiated buffer")
+        }
+        self.outgoing = command
+        self.sent = 0
+        self.received = 0
+        self.expected = tpm.header_bytes
+        self.active = true
+        self.deadline = now() + command_nanoseconds
+        return .ok(())
+    }
+    public mutating func cancel() -> Result<(), StaticString> {
+        if self.active && !self.cancelling {
+            self.cancelling = true
+            self.cancel_sent = 0
+            self.cancel_received = 0
+            self.cancel_deadline = now() + control_nanoseconds
+        }
+        return .ok(())
+    }
+    mutating func poll_cancel() -> Result<(), StaticString> {
+        if !self.cancelling { return .ok(()) }
+        // Send the complete command before requesting cancellation. Separate
+        // sockets cannot guarantee the engine has dispatched those bytes yet;
+        // cancellation is best effort, and completion still requires the real
+        // TPM response. A control acknowledgement alone never completes a CRB.
+        if self.sent < self.outgoing.count() { return .ok(()) }
+        let request: [u8; 4] = [0, 0, 0, u8(cancel_command)]
+        if self.cancel_sent < 4 {
+            switch self.control.try_write(request[self.cancel_sent..<4]) {
+            case .ok(let count):
+                if count == 0 { return .err("swtpm closed control socket during cancellation") }
+                self.cancel_sent += count
+            case .err(let error): if !retryable(error) { return .err("swtpm cancellation write failed") }
+            }
+        }
+        if self.cancel_sent == 4 && self.cancel_received < 4 {
+            switch self.control.try_read(inout self.cancel_reply[self.cancel_received..<4]) {
+            case .ok(let count):
+                if count == 0 { return .err("swtpm closed control socket during cancellation") }
+                self.cancel_received += count
+            case .err(let error): if !retryable(error) { return .err("swtpm cancellation read failed") }
+            }
+        }
+        if self.cancel_received == 4 {
+            if tpm.big_endian(self.cancel_reply[0..<4], 0, 4) != 0 { return .err("swtpm rejected cancellation") }
+            self.cancelling = false
+        } else if now() >= self.cancel_deadline { return .err("swtpm cancellation timed out") }
+        return .ok(())
+    }
+    public mutating func poll() -> Result<Optional<core.Array<u8>>, StaticString> {
+        if !self.active { return .ok(.none) }
+        // Each poll makes at most one send and two receives. No blocking socket
+        // wait enters the machine worker; pause/reset/stop keep their bounds.
+        if self.sent < self.outgoing.count() {
+            let outgoing = self.outgoing.span()
+            switch self.data.try_write(outgoing[self.sent..<outgoing.count]) {
+            case .ok(let count):
+                if count == 0 { return .err("swtpm closed command socket") }
+                self.sent += count
+            case .err(let error): if !retryable(error) { return .err("swtpm command write failed") }
+            }
+        }
+        self.poll_cancel()?
+        if self.sent == self.outgoing.count() {
+            for _ in 0..<2 {
+                if self.received < self.expected {
+                    let incoming = self.incoming.mutable_span()
+                    switch self.data.try_read(inout incoming[self.received..<self.expected]) {
+                    case .ok(let count):
+                        if count == 0 { return .err("swtpm closed response socket") }
+                        self.received += count
+                    case .err(let error):
+                        if !retryable(error) { return .err("swtpm response read failed") }
+                        break
+                    }
+                }
+                if self.received >= tpm.header_bytes {
+                    let length = tpm.big_endian(self.incoming.span(), 2, 4)
+                    if length < u64(tpm.header_bytes) || length > u64(self.buffer_bytes) {
+                        return .err("swtpm response has an invalid length")
+                    }
+                    self.expected = Int(length)
+                }
+            }
+        }
+        if self.received == self.expected && !self.cancelling {
+            var response = core.buffer<u8>(capacity: self.expected)
+            for index in 0..<self.expected { response.append(self.incoming[index]) }
+            self.active = false
+            self.outgoing = core.freeze(core.buffer<u8>(capacity: 0))
+            return .ok(.some(core.freeze(consume response)))
+        }
+        // Check after reading: a completed response waiting through VM pause is
+        // still valid, even if the host's monotonic deadline passed while paused.
+        if now() >= self.deadline { return .err("swtpm command timed out") }
+        return .ok(.none)
+    }
+}
+func open_engine(_ data_path: ReadSpan<u8>, _ control_path: ReadSpan<u8>, _ buffer_bytes: Int) -> Result<Engine, StaticString> uses net.Network, system.Clock {
+    if buffer_bytes < tpm.header_bytes || buffer_bytes > 65536 { return .err("invalid swtpm buffer limit") }
+    let deadline = now() + startup_nanoseconds
+    var control = connect(control_path, deadline)?
+    let empty: [u8; 0] = []
+    let capabilities = exchange(&control, get_capabilities, empty[0..<0], 8, deadline)?
+    if tpm.big_endian(capabilities.span(), 4, 4) & required_capabilities != required_capabilities {
+        return .err("swtpm lacks required lifecycle/buffer/cancellation capabilities")
+    }
+    // A dedicated swtpm instance belongs to this VM. STOP/INIT power-cycle the
+    // engine on every epoch, retaining persistent NV while discarding PCR/session
+    // state. No TPM2_Startup is sent here: guest firmware must perform it.
+    let _ = exchange(&control, stop_engine, empty[0..<0], 4, deadline)?
+    var size = core.buffer<u8>(capacity: 4)
+    append_word(&size, u32(buffer_bytes))
+    let negotiated = exchange(&control, set_buffer_size, size.span(), 16, deadline)?
+    if tpm.big_endian(negotiated.span(), 4, 4) != u64(buffer_bytes) {
+        return .err("swtpm cannot use the CRB buffer size")
+    }
+    let flags: [u8; 4] = [0; 4] // no saved-state migration or automatic guest Startup
+    let _ = exchange(&control, initialize, flags[0..<4], 4, deadline)?
+    let locality: [u8; 1] = [0]
+    let _ = exchange(&control, set_locality, locality[0..<1], 4, deadline)?
+    let established = exchange(&control, get_established, empty[0..<0], 8, deadline)?
+    let data = connect(data_path, deadline)?
+    return .ok(Engine(data: consume data, control: consume control, buffer_bytes: buffer_bytes, establishment: established[4] != 0,
+        outgoing: core.freeze(core.buffer<u8>(capacity: 0)), incoming: core.buffer_repeating<u8>(0, count: buffer_bytes)))
+}
+
+// Explicit OS authority remains here. CRB and tests use only the Backend protocol.
+public func open(_ data_path: ReadSpan<u8>, _ control_path: ReadSpan<u8>, buffer_bytes: Int) -> Result<Engine, StaticString> {
+    unsafe {
+        provide net.Network = net.os_network() {
+            provide system.Clock = system.os_clock() { return open_engine(data_path, control_path, buffer_bytes) }
+        }
+    }
+}

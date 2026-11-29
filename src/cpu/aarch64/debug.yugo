@@ -1,0 +1,188 @@
+import core
+import base.memory
+import base.diagnostics
+
+// Debug translation must neither set Access Flags nor register TLB dependencies;
+// AF=0 reports an access-flag fault.
+public enum Privilege: core.Equatable { case current; case el0; case el1 }
+const page_size: u64 = page_offset + 1 // 4 KiB translation granule (TCR_EL1.TG0/TG1)
+public struct DebugFault {
+    public let kind: StaticString // "address-size", "translation", "access-flag", "permission", "unsupported"
+    public let level: Int // walk level 0..3 for aborts; -1 when not a walk abort
+    public let message: StaticString
+}
+public enum DebugTranslation {
+    case mapped(Translation)
+    case fault(DebugFault)
+}
+public func snapshot(_ values: ReadSpan<diagnostics.Value>, cpu: u64) -> Optional<Cpu> {
+    var result = Cpu()
+    var found: u8 = 0
+    let have_pstate: u8 = 1
+    let have_sctlr: u8 = 2
+    let have_tcr: u8 = 4
+    let have_ttbr0: u8 = 8
+    let have_ttbr1: u8 = 16
+    let have_mair: u8 = 32
+    let have_pc: u8 = 64
+    let complete = have_pstate | have_sctlr | have_tcr | have_ttbr0 | have_ttbr1 | have_mair | have_pc
+    for value in values {
+        if value.instance != cpu || !same(value.section, "aarch64.cpu") { continue }
+        if same(value.name, "PSTATE") { result.pstate = value.value; found |= have_pstate }
+        else if same(value.name, "SCTLR_EL1") { result.sctlr = value.value; found |= have_sctlr }
+        else if same(value.name, "TCR_EL1") { result.tcr = value.value; found |= have_tcr }
+        else if same(value.name, "TTBR0_EL1") { result.ttbr0 = value.value; found |= have_ttbr0 }
+        else if same(value.name, "TTBR1_EL1") { result.ttbr1 = value.value; found |= have_ttbr1 }
+        else if same(value.name, "MAIR_EL1") { result.mair = value.value; found |= have_mair }
+        else if same(value.name, "PC") { result.pc = value.value; found |= have_pc }
+        else if same(value.name, "X") && value.index < 31 { result.x[Int(value.index)] = value.value }
+        else if same(value.name, "SP_EL0") { result.sp0 = value.value }
+        else if same(value.name, "SP_EL1") { result.sp = value.value }
+    }
+    return if found == complete { .some(result) } else { .none }
+}
+func same(_ left: StaticString, _ right: StaticString) -> Bool {
+    let a = core.string_bytes(left)
+    let b = core.string_bytes(right)
+    if a.count != b.count { return false }
+    for index in 0..<a.count { if a[index] != b[index] { return false } }
+    return true
+}
+func fault_of(_ error: TranslationError) -> DebugFault {
+    switch error {
+    case .unsupported(let message): return DebugFault(kind: "unsupported", level: -1, message: message)
+    case .abort(let fault):
+        // FSC[5:2] selects the abort class and FSC[1:0] the walk level.
+        let level = fault.status & 3
+        let abort_class = fault.status & ~3
+        let kind: StaticString = if abort_class == fsc_translation { "translation" }
+            else if abort_class == fsc_access_flag { "access-flag" }
+            else if abort_class == fsc_permission { "permission" } else { "address-size" }
+        return DebugFault(kind: kind, level: level, message: "stage-1 translation fault")
+    }
+}
+// PSTATE.M[3:2] holds the exception level; M[0] selects SP_ELx. Only the
+// privilege used for permission checks changes; the snapshot is a copy.
+func at_privilege(_ cpu: Cpu, _ privilege: Privilege) -> Cpu {
+    var view = cpu
+    let exception_level_bits: u64 = 15 // PSTATE.M[3:0]
+    if privilege == .el0 { view.pstate = (view.pstate & ~exception_level_bits) | pstate_el0t }
+    if privilege == .el1 { view.pstate = (view.pstate & ~exception_level_bits) | pstate_el1h }
+    return view
+}
+const tcr_tbi0: u64 = 1 << 37 // top byte ignored for TTBR0 addresses
+const tcr_tbi1: u64 = 1 << 38 // top byte ignored for TTBR1 addresses
+const tcr_hpd0: u64 = 1 << 41 // hierarchical permission disables, TTBR0
+const tcr_hpd1: u64 = 1 << 42 // hierarchical permission disables, TTBR1
+const tcr_ds: u64 = 1 << 59 // 52-bit output addresses with 4 KiB granules
+const tcr_ips_shift: u64 = 32
+const tcr_ips_mask: u64 = 7 // IPS[34:32]
+const tcr_ips_48_bits: u64 = 5
+const va_select_bit: u64 = 1 << 55 // VA[55] selects TTBR1 when tagged addresses are ignored
+const top_byte: u64 = 0xff << 56
+struct View {
+    let cpu: Cpu
+    let address: u64
+}
+// The interpreter's translation check rejects every control outside its
+// baseline profile. A hardware CPU (HVF) reports a full SCTLR_EL1 and may set
+// TCR_EL1 extensions, so inspection keeps only what changes a 4 KiB stage-1
+// walk: SCTLR_EL1.M and WXN, TCR sizes/EPD/granules/IPS, and TBI. Controls
+// that would change the answer and are not modelled are refused, never
+// ignored. TCR_EL1.HA (hardware Access Flag) is not modelled: a clear AF is
+// still reported as an access-flag fault.
+func inspection_view(_ cpu: Cpu, _ address: u64) -> Result<View, DebugFault> {
+    if cpu.sctlr & sctlr_endian != 0 {
+        return .err(DebugFault(kind: "unsupported", level: -1, message: "big-endian translation tables are not supported by inspection"))
+    }
+    var view = cpu
+    view.sctlr = sctlr_res1 | (cpu.sctlr & (sctlr_m | sctlr_wxn))
+    if cpu.sctlr & sctlr_m == 0 { return .ok(View(cpu: view, address: address)) }
+    let tcr = cpu.tcr
+    if tcr & tcr_ds != 0 || (tcr >> tcr_ips_shift) & tcr_ips_mask > tcr_ips_48_bits {
+        return .err(DebugFault(kind: "unsupported", level: -1, message: "52-bit physical addressing is not supported by inspection"))
+    }
+    let high = address & va_select_bit != 0
+    if (high && tcr & tcr_hpd1 != 0) || (!high && tcr & tcr_hpd0 != 0) {
+        return .err(DebugFault(kind: "unsupported", level: -1, message: "hierarchical permission disables (TCR_EL1.HPD) are not supported by inspection"))
+    }
+    var tagged = address
+    if high && tcr & tcr_tbi1 != 0 { tagged |= top_byte }
+    if !high && tcr & tcr_tbi0 != 0 { tagged &= ~top_byte }
+    view.tcr = tcr & tcr_base_fields
+    return .ok(View(cpu: view, address: tagged))
+}
+public func debug_translate<M: memory.Dma>(_ cpu: Cpu, _ ram: borrowing M, _ address: u64, _ access: AccessKind,
+                                           _ privilege: Privilege) -> DebugTranslation {
+    let view = switch inspection_view(at_privilege(cpu, privilege), address) {
+    case .ok(let value): value
+    case .err(let fault): return .fault(fault)
+    }
+    var ignored = IgnoreTables()
+    switch walk_translation(view.cpu, ram, view.address, access, false, &ignored) {
+    case .ok(let translation): return .mapped(translation)
+    case .err(let error): return .fault(fault_of(error))
+    }
+}
+// Which stage-1 memory types an inspection access accepts. Either way only
+// guest RAM is touched: `ram` has no MMIO, so a device page fails in RAM.
+public enum MemoryTypes: core.Equatable {
+    // Refuse Device-attributed mappings.
+    case normal_only
+    // Debug reads must accept RAM even when MMU-off data attributes classify it as Device.
+    case any_ram
+}
+func refused(_ translation: Translation, _ types: MemoryTypes) -> Bool { return translation.device && types == .normal_only }
+// Reads `count` bytes at a virtual address, translating each 4 KiB page
+// separately (a buffer may span unrelated physical pages). Device-attributed
+// pages are refused unless `types` is `.any_ram`.
+public func read_virtual<M: memory.Dma>(_ cpu: Cpu, _ ram: borrowing M, _ address: u64, count: Int,
+                                        _ privilege: Privilege, types: MemoryTypes = .normal_only) -> Result<core.Array<u8>, DebugFault> {
+    var bytes = core.buffer<u8>(capacity: count)
+    var offset = 0
+    while offset < count {
+        let virtual = address &+ u64(offset)
+        let in_page = core.min(count - offset, Int(page_size - virtual % page_size))
+        switch debug_translate(cpu, ram, virtual, .read, privilege) {
+        case .fault(let fault): return .err(fault)
+        case .mapped(let translation):
+            if refused(translation, types) { return .err(DebugFault(kind: "device", level: -1, message: "virtual address maps device memory")) }
+            if case .err(let reason) = ram.append_bytes(translation.address, count: in_page, to: &bytes) {
+                return .err(DebugFault(kind: "physical", level: -1, message: reason))
+            }
+        }
+        offset += in_page
+    }
+    return .ok(core.freeze(consume bytes))
+}
+// Writes bytes at a virtual address after translating every page for write
+// permission first, so a fault on a later page leaves memory unchanged.
+public func write_virtual<M: memory.Dma>(_ cpu: Cpu, _ ram: inout M, _ address: u64, _ data: ReadSpan<u8>,
+                                         _ privilege: Privilege, types: MemoryTypes = .normal_only) -> Result<(), DebugFault> {
+    var physical = core.buffer<u64>(capacity: 4)
+    var lengths = core.buffer<Int>(capacity: 4)
+    var offset = 0
+    while offset < data.count {
+        let virtual = address &+ u64(offset)
+        let in_page = core.min(data.count - offset, Int(page_size - virtual % page_size))
+        switch debug_translate(cpu, ram, virtual, .write, privilege) {
+        case .fault(let fault): return .err(fault)
+        case .mapped(let translation):
+            if refused(translation, types) { return .err(DebugFault(kind: "device", level: -1, message: "virtual address maps device memory")) }
+            if !ram.contains(translation.address, u64(in_page)) {
+                return .err(DebugFault(kind: "physical", level: -1, message: "physical address is not guest RAM"))
+            }
+            physical.append(translation.address)
+            lengths.append(in_page)
+        }
+        offset += in_page
+    }
+    offset = 0
+    for index in 0..<physical.count() {
+        if case .err(let reason) = ram.copy(data[offset..<offset + lengths[index]], at: physical[index]) {
+            return .err(DebugFault(kind: "physical", level: -1, message: reason))
+        }
+        offset += lengths[index]
+    }
+    return .ok(())
+}

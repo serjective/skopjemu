@@ -1,0 +1,225 @@
+import core
+import base.checkpoint
+import devices.network
+import sync
+
+// Session-owned configuration survives board epochs. Only the device owner
+// applies edits to its backend; this mailbox contains no sockets or guest RAM.
+// A request names a rule as written; the channel resolves it against the
+// session's fixed user settings before the edit becomes pending.
+public enum Command {
+    case link(Bool)
+    case add(network.ForwardRule)
+    case remove(network.Listener)
+}
+// The resolved change the device owner applies to its backend.
+public enum Change {
+    case link(Bool)
+    case add(network.Forward)
+    case remove(network.Listener)
+}
+public enum Phase: core.Equatable { case idle; case pending; case complete; case failed }
+public struct Configuration: checkpoint.Record, core.Equatable {
+    public var link_enabled: Bool = true
+    public var forwards: sync.Array<network.Forward>
+}
+// Traffic a datagram link dropped or carried, for diagnosing a link that
+// passes nothing. Totals since the session started; they survive resets.
+public struct DatagramCounters: core.Equatable {
+    public var sent: u64 = 0
+    public var received: u64 = 0
+    public var dropped_foreign: u64 = 0     // from a socket other than `remote`, or an anonymous one
+    public var dropped_size: u64 = 0        // shorter than an Ethernet header or longer than 1514 bytes
+    public var dropped_congested: u64 = 0   // the peer's receive queue was full
+    public var dropped_unreachable: u64 = 0 // nothing usable was bound at `remote`
+}
+public struct DatagramStatus {
+    public let local: sync.Array<u8>
+    public let remote: sync.Array<u8>
+    public var counters: DatagramCounters
+    // The last bound path whose frames were rejected, as the kernel reported
+    // it. Empty when none was rejected, or only anonymous senders were.
+    public var last_foreign_sender: sync.Array<u8>
+}
+public struct Status {
+    public let enabled: Bool
+    public let backend: network.Kind
+    public var mac: Optional<network.MacAddress> = .none
+    // The user network's fixed settings; .none for any other backend.
+    public var user: Optional<network.UserSettings>
+    public var datagram: Optional<DatagramStatus>
+    public var available: Bool = false
+    public var configuration: Configuration
+    public var phase: Phase = .idle
+    public var generation: u64 = 0
+    public var revision: u64 = 0
+    public var message: StaticString = "network disabled"
+    public var backend_message: StaticString = "network not active"
+}
+public struct Edit {
+    public let generation: u64
+    public let change: Change
+    public let configuration: Configuration
+}
+struct State {
+    var status: Status
+    var queued: Optional<Edit> = .none
+}
+// The configuration after `command`, and the change that produces it.
+// Forwarding commands need the user network's settings, which fix the
+// default guest address and which rules are valid. `reserved` holds the
+// listeners other network adapters of the same VM have committed; host
+// sockets are shared by the process, so a new rule must not overlap them.
+public func edited(_ user: borrowing Optional<network.UserSettings>, _ configuration: Configuration, _ command: Command,
+                   reserved: ReadSpan<network.Listener>) -> Result<(Configuration, Change), StaticString> {
+    var next = configuration
+    switch command {
+    case .link(let enabled):
+        next.link_enabled = enabled
+        return .ok((next, .link(enabled)))
+    case .add(let rule):
+        guard let settings = user else { return .err("port forwarding requires --net user") }
+        let forward = network.resolve_forward(rule, settings)?
+        var rules = core.buffer<network.Forward>(capacity: network.forward_limit)
+        for old in configuration.forwards.span() { rules.append(old) }
+        rules.append(forward)
+        network.validate_forwards(settings, rules.span())?
+        for other in reserved {
+            if network.listeners_overlap(network.listener(forward), other) {
+                return .err("hostfwd listener overlaps one on another network adapter")
+            }
+        }
+        next.forwards = sync.freeze(consume rules)
+        return .ok((next, .add(forward)))
+    case .remove(let listener):
+        if !core.is_some(user) { return .err("port forwarding requires --net user") }
+        network.validate_listener(listener)?
+        var rules = core.buffer<network.Forward>(capacity: network.forward_limit)
+        var found = false
+        for rule in configuration.forwards.span() {
+            if network.same_listener(network.listener(rule), listener) { found = true }
+            else { rules.append(rule) }
+        }
+        if !found { return .err("network forwarding listener does not exist") }
+        next.forwards = sync.freeze(consume rules)
+        return .ok((next, .remove(listener)))
+    }
+}
+public struct Channel {
+    private let state: sync.Shared<Mutex<State>>
+    public func status() -> Status { return core.lock_mutex(self.state.pointee).pointee.status }
+    public func request(_ command: Command) -> Result<(), StaticString> {
+        let none = core.freeze(core.buffer<network.Listener>(capacity: 0))
+        return self.request_avoiding(command, reserved: none.span())
+    }
+    // The caller serializes edits across adapters and reserves their active listeners.
+    public func request_avoiding(_ command: Command, reserved: ReadSpan<network.Listener>) -> Result<(), StaticString> {
+        let state = core.lock_mutex(self.state.pointee)
+        if !state.pointee.status.enabled || !state.pointee.status.available { return .err("network backend is not available") }
+        // Only libslirp's NAT has host listeners. Refuse before the edit is
+        // pending, so no backend ever receives a forwarding change it cannot apply.
+        if state.pointee.status.backend != .user && forwarding_command(command) { return .err("port forwarding requires --net user") }
+        if state.pointee.status.phase == .pending { return .err("a network change is already pending") }
+        let (next, change) = edited(state.pointee.status.user, state.pointee.status.configuration, command, reserved: reserved)?
+        state.pointee.status.generation += 1
+        state.pointee.status.phase = .pending
+        state.pointee.status.message = "waiting for network owner"
+        state.pointee.queued = .some(Edit(generation: state.pointee.status.generation, change: change, configuration: next))
+        return .ok(())
+    }
+    public func take() -> Optional<Edit> {
+        let state = core.lock_mutex(self.state.pointee)
+        let result = state.pointee.queued
+        state.pointee.queued = .none
+        return result
+    }
+    public func complete(_ edit: Edit, _ result: Result<(), StaticString>) {
+        let state = core.lock_mutex(self.state.pointee)
+        if state.pointee.status.phase != .pending || state.pointee.status.generation != edit.generation { return }
+        switch result {
+        case .ok(_):
+            state.pointee.status.configuration = edit.configuration
+            state.pointee.status.phase = .complete
+            state.pointee.status.message = "network change applied"
+        case .err(let reason):
+            state.pointee.status.phase = .failed
+            state.pointee.status.message = reason
+        }
+        state.pointee.status.revision += 1
+    }
+    // The adapter's address, for status. The launcher chooses it before start.
+    public func set_mac(_ mac: network.MacAddress) {
+        let state = core.lock_mutex(self.state.pointee)
+        state.pointee.status.mac = .some(mac)
+    }
+    // Datagram counters change with every frame, so publishing them does not
+    // advance `revision`: monitors read them with status but get no event per
+    // frame. Ignored for any other backend.
+    public func publish_datagram(_ counters: DatagramCounters, _ last_foreign_sender: core.Array<u8>) {
+        let state = core.lock_mutex(self.state.pointee)
+        if let datagram = inout state.pointee.status.datagram {
+            datagram.pointee.counters = counters
+            datagram.pointee.last_foreign_sender = sync.share_array(last_foreign_sender)
+        }
+    }
+    public func restore_configuration(_ configuration: Configuration) {
+        let state = core.lock_mutex(self.state.pointee)
+        state.pointee.status.configuration = configuration
+        state.pointee.queued = .none
+        state.pointee.status.phase = .idle
+        state.pointee.status.message = "network restored; previous host connections are closed"
+        state.pointee.status.revision += 1
+    }
+    public func available() {
+        let state = core.lock_mutex(self.state.pointee)
+        state.pointee.status.available = true
+        state.pointee.status.backend_message = "network backend ready"
+        state.pointee.status.revision += 1
+        if state.pointee.status.phase == .idle { state.pointee.status.message = "network ready" }
+    }
+    public func retire(_ reason: StaticString) {
+        let state = core.lock_mutex(self.state.pointee)
+        state.pointee.status.available = false
+        state.pointee.status.backend_message = reason
+        state.pointee.queued = .none
+        if state.pointee.status.phase == .pending {
+            state.pointee.status.phase = .failed
+            state.pointee.status.message = reason
+        } else if state.pointee.status.phase == .idle { state.pointee.status.message = reason }
+        state.pointee.status.revision += 1
+    }
+}
+func forwarding_command(_ command: Command) -> Bool {
+    return switch command {
+    case .link(_): false
+    case .add(_), .remove(_): true
+    }
+}
+// A user-network channel, or a disabled one for .none.
+public func channel(_ options: Optional<network.UserOptions>) -> Channel {
+    guard let settings = options else { return selected_channel(.none) }
+    return selected_channel(.some(network.Selection(attachment: .user(settings), mac: .none)))
+}
+// The channel for whichever adapter the launcher selected. Forwarding rules
+// exist only for the user network; a datagram link starts with none.
+public func selected_channel(_ selection: borrowing Optional<network.Selection>) -> Channel {
+    var forwards = core.freeze(core.buffer<network.Forward>(capacity: 0))
+    var user: Optional<network.UserSettings> = .none
+    var datagram: Optional<DatagramStatus> = .none
+    let kind = network.kind(selection)
+    if let chosen = selection {
+        switch chosen.attachment {
+        case .user(let options):
+            forwards = sync.local_array(options.forwards)
+            user = .some(options.settings)
+        case .datagram(let settings):
+            datagram = .some(DatagramStatus(local: settings.local, remote: settings.remote, counters: DatagramCounters(),
+                last_foreign_sender: sync.freeze(core.buffer<u8>(capacity: 0))))
+        }
+    }
+    let enabled = kind != .none
+    var status = Status(enabled: enabled, backend: kind, user: user, datagram: datagram, configuration: Configuration(forwards: sync.share_array(forwards)),
+        message: if enabled { "network starting" } else { "network disabled" })
+    if let chosen = selection { status.mac = chosen.mac }
+    return Channel(state: sync.shared(core.mutex(State(status: status))))
+}

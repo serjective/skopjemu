@@ -1,0 +1,288 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import x86_page_fixture as paged
+import x86_exception_fixture as exception
+import x86_task_fixture as task
+import base.memory
+import test
+
+const data: u64 = 0x14000 // Bounds pair, outside code, descriptor and stack pages.
+const poison: u64 = 0xfedcba9876540000 // Preserve all unexamined register bits.
+const resume_flag: u64 = 1<<16
+struct Encoding {
+    var bytes: [u8;8] = [0;8]
+    var length: Int = 0
+}
+func code(_ width: Int, register: Int = 0, address16: Bool = false, segment: u8 = 0x3e) -> Encoding {
+    var result = Encoding()
+    result.bytes[0] = segment // DS unless a test selects FS/SS/CS.
+    result.length = 1
+    if width == 2 {
+        result.bytes[result.length] = 0x66
+        result.length += 1
+    }
+    if address16 {
+        result.bytes[result.length] = 0x67
+        result.length += 1
+    }
+    result.bytes[result.length] = 0x62 // BOUND r16/32,[BX] or [EBX], never a register bounds source.
+    result.bytes[result.length+1] = u8(register*8+(if address16 { 7 } else { 3 }))
+    result.length += 2
+    return result
+}
+func store_pair(_ ram: inout memory.Ram, address: u64, width: Int, lower: u64, upper: u64) {
+    test.expect_ok(ram.write(address,width,lower))
+    test.expect_ok(ram.write(address+u64(width),width,upper))
+}
+func same_flags(_ actual: x86.Flags, _ expected: x86.Flags) {
+    assert(actual.read() == expected.read() && actual.stored == expected.stored && actual.changed == expected.changed)
+    assert(actual.operation == expected.operation && actual.left == expected.left && actual.right == expected.right && actual.result == expected.result)
+}
+@test func bound_decode_distinguishes_memory_pairs_from_the_unimplemented_evex_family() {
+    for mode in [x86.Mode.real16,.protected32] {
+        for narrow in [false,true] {
+            for modrm in 0..<256 {
+                // Zero SIB/displacements make every memory form complete;
+                // length comes from decode so every shorter prefix can be checked.
+                var bytes: [u8;15] = [0;15]
+                let start = if narrow { 1 } else { 0 }
+                if narrow { bytes[0] = 0x66 }
+                bytes[start] = 0x62
+                bytes[start+1] = u8(modrm)
+                if modrm >= 192 {
+                    assert(test.expect_err(x86.decode(bytes[0..<15],mode: mode)) == .unsupported)
+                } else {
+                    let instruction = test.expect_ok(x86.decode(bytes[0..<15],mode: mode))
+                    let width = if narrow == (mode == .protected32) { 2 } else { 4 }
+                    assert(instruction.operation == .check_bounds && instruction.destination.register == (modrm>>3)&7)
+                    assert(instruction.destination.width == width && instruction.source.width == 2*width && instruction.source.kind == .memory)
+                    for cut in 0..<instruction.length { assert(test.expect_err(x86.decode(bytes[0..<cut],mode: mode)) == .need_byte) }
+                }
+                assert(test.expect_err(x86.decode(bytes[0..<15],mode: .long64)) == .unsupported)
+            }
+        }
+    }
+    for prefix in [u8(0xf0),0xf2,0xf3] {
+        let bytes: [u8;3] = [prefix,0x62,0x03]
+        assert(test.expect_err(x86.decode(bytes[0..<3],mode: .protected32)) == (if prefix == 0xf0 { .invalid } else { .unsupported }))
+    }
+}
+@test func bound_uses_inclusive_signed_limits_without_writing_registers_or_deferred_flags() {
+    for width in [2,4] {
+        let sign = u64(1)<<u64(width*8-1)
+        let maximum = sign-1
+        let negative_one = 2*sign-1
+        // (index,lower,upper,passes): extremes, equality, reversed limits,
+        // just beyond upper (no operand-byte addition), and negative indices.
+        let cases: [[u64;4];10] = [[sign,sign,maximum,1],[maximum,sign,maximum,1],
+            [0,0,0,1],[1,0,0,0],[negative_one,0,maximum,0],
+            [negative_one,sign,negative_one,1],[0,sign,negative_one,0],
+            [sign,negative_one,maximum,0],[0,1,negative_one,0],[maximum,maximum,maximum,1]]
+        for row in cases {
+            for register in 0..<8 {
+                if register == 3 { continue } // EBX is the independent source address; alias tested separately.
+                for native in [false,true] {
+                    var ram = exception.ram()
+                    let encoding = code(width,register: register)
+                    test.expect_ok(ram.copy(encoding.bytes[0..<encoding.length],at: exception.entry))
+                    store_pair(&ram,address: data,width: width,lower: row[1],upper: row[2])
+                    var engine = x86.interpreter(entry: exception.entry,mode: .protected32)
+                    for index in 0..<16 { engine.cpu.gpr[index] = poison | u64(index) }
+                    engine.cpu.gpr[3] = data
+                    engine.cpu.gpr[register] = (poison & ~x86.width_mask(width)) | row[0]
+                    engine.cpu.flags.defer_arithmetic(x86.flags_add,width: 1,left: 127,right: 1,result: 128)
+                    let before = engine.cpu
+                    var jit = test.expect_ok(x86_jit.create(x86.interpreter(),fallback: .error))
+                    jit.machine.cpu = before
+                    let event = if native { jit.run(&ram,budget: 1) } else { engine.run(&ram,budget: 1) }
+                    let actual = if native { jit.machine.cpu } else { engine.cpu }
+                    assert(event.kind == (if row[3] == 1 { .timeslice } else { .guest_trap }))
+                    if row[3] == 0 { assert(event.value == 5 && event.argument2 == 0) }
+                    assert(actual.retired == row[3] && actual.rip == exception.entry+(if row[3] == 1 { u64(encoding.length) } else { 0 }))
+                    for index in 0..<16 { assert(actual.gpr[index] == before.gpr[index]) }
+                    same_flags(actual.flags,before.flags)
+                    if native {
+                        assert(jit.statistics.native_instructions == row[3] && jit.statistics.fallback_instructions == 0)
+                        assert(jit.statistics.predicate_helpers == 1-row[3])
+                    }
+                }
+            }
+        }
+    }
+}
+@test func bound_validates_both_bounds_before_range_failure_and_keeps_page_walk_side_effects() {
+    for paging in [x86.PagingMode.legacy32,.pae32,.long64] {
+        for width in [2,4] {
+            for privilege in [u8(0),3] {
+                for native in [false,true] {
+                    var ram = paged.ram()
+                    var engine = paged.engine(&ram,paging)
+                    engine.cpu.mode = .protected32
+                    engine.cpu.cs.long_code = false
+                    engine.cpu.cs.default32 = true
+                    engine.cpu.privilege = privilege
+                    let lower_address = paged.data_linear+paged.page_bytes-u64(width)
+                    engine.cpu.gpr[0] = 0 // Already below lower bound, but upper fetch must occur first.
+                    engine.cpu.gpr[3] = lower_address
+                    test.expect_ok(ram.write(paged.data_physical+paged.page_bytes-u64(width),width,1))
+                    let encoding = code(width)
+                    test.expect_ok(ram.copy(encoding.bytes[0..<encoding.length],at: paged.code_physical))
+                    var jit = test.expect_ok(x86_jit.create(x86.interpreter(),fallback: .error))
+                    jit.machine.cpu = engine.cpu
+                    let event = if native { jit.run(&ram,budget: 1) } else { engine.run(&ram,budget: 1) }
+                    let actual = if native { jit.machine.cpu } else { engine.cpu }
+                    assert(event.kind == .guest_trap && event.value == 14 && event.argument2 == (if privilege == 3 { 4 } else { 0 }))
+                    assert(actual.paging.cr2 == lower_address+u64(width) && actual.retired == 0 && actual.gpr[0] == 0)
+                    let lower_leaf = test.expect_ok(ram.read(paged.leaf_address(paging,lower_address),paged.entry_bytes(paging)))
+                    assert(lower_leaf & paged.accessed != 0 && lower_leaf & paged.dirty == 0)
+                    paged.map(&ram,paging,linear: lower_address+u64(width),physical: paged.other_data,flags: paged.present | paged.user)
+                    test.expect_ok(ram.write(paged.other_data,width,2))
+                    let retry = if native { jit.run(&ram,budget: 1) } else { engine.run(&ram,budget: 1) }
+                    assert(retry.kind == .guest_trap && retry.value == 5)
+                    let stopped = if native { jit.machine.cpu } else { engine.cpu }
+                    assert(stopped.retired == 0 && stopped.rip == paged.code_linear)
+                }
+            }
+        }
+    }
+}
+@test func bound_segment_limits_cover_the_complete_pair_and_address16_wrap_precedes_fs_base() {
+    for width in [2,4] {
+        for segment in [u8(0x36),0x3e,0x2e] { // SS, DS, readable CS overrides.
+            var ram = exception.ram()
+            var engine = x86.interpreter(entry: exception.entry,mode: .protected32)
+            engine.cpu.gpr[0] = 0
+            engine.cpu.gpr[3] = data
+            let limit = data+u64(width)-1 // Only the lower bound fits the segment.
+            if segment == 0x36 { engine.cpu.ss.limit = limit }
+            else if segment == 0x3e { engine.cpu.ds.limit = limit }
+            else { engine.cpu.cs.limit = limit }
+            let encoding = code(width,segment: segment)
+            let instruction = test.expect_ok(x86.decode(encoding.bytes[0..<encoding.length],mode: .protected32))
+            guard case .guest(let fault) = test.expect_err(x86.execute(&engine.cpu,&ram,instruction)) else { assert(false); continue }
+            assert(fault.vector == (if segment == 0x36 { 12 } else { 13 }) && engine.cpu.retired == 0)
+        }
+        for native in [false,true] {
+            var ram = exception.ram()
+            let encoding = code(width,register: 3,address16: true,segment: 0x64)
+            test.expect_ok(ram.copy(encoding.bytes[0..<encoding.length],at: exception.entry))
+            const low_offset: u64 = 7
+            store_pair(&ram,address: data+low_offset,width: width,lower: low_offset,upper: low_offset)
+            var engine = x86.interpreter(entry: exception.entry,mode: .protected32)
+            // BX is both the index and the address base. Its unexamined high
+            // bits must neither alter address16 nor be cleared on success.
+            engine.cpu.gpr[3] = (if width == 2 { poison } else { poison & ~x86.width_mask(4) }) | low_offset
+            engine.cpu.fs.base = data
+            let before = engine.cpu.gpr[3]
+            var jit = test.expect_ok(x86_jit.create(x86.interpreter(),fallback: .error))
+            jit.machine.cpu = engine.cpu
+            let event = if native { jit.run(&ram,budget: 1) } else { engine.run(&ram,budget: 1) }
+            assert(event.kind == .timeslice)
+            assert((if native { jit.machine.cpu.gpr[3] } else { engine.cpu.gpr[3] }) == before)
+        }
+    }
+}
+@test func bound_fault_delivery_ignores_gate_dpl_preserves_fault_pc_and_retries_after_iret() {
+    for privilege in [u8(0),3] {
+        for width in [2,4] {
+            for native in [false,true] {
+                var ram = exception.ram()
+                var engine = x86.interpreter(exceptions: .deliver)
+                engine.cpu = if privilege == 3 { task.user(&ram,mode: .protected32) } else { task.cpu(&ram,mode: .protected32) }
+                let initial_retired = engine.cpu.retired
+                engine.cpu.gpr[0] = 3
+                engine.cpu.gpr[3] = data
+                engine.cpu.flags.set(2 | x86.interrupt_flag)
+                store_pair(&ram,address: data,width: width,lower: 0,upper: 2)
+                let encoding = code(width)
+                test.expect_ok(ram.copy(encoding.bytes[0..<encoding.length],at: exception.entry))
+                exception.gate(&ram,mode: .protected32,vector: 5,privilege: 0)
+                // MOV EAX,2; IRETD repairs the index without modifying flags.
+                let handler: [u8;6] = [0xb8,2,0,0,0,0xcf]
+                test.expect_ok(ram.copy(handler[0..<6],at: exception.handler))
+                let before = engine.cpu
+                var jit = test.expect_ok(x86_jit.create(x86.interpreter(),fallback: .error))
+                jit.machine = consume engine
+                let event = if native { jit.run(&ram,budget: 1) } else { jit.machine.run(&ram,budget: 1) }
+                assert(event.kind == .timeslice && jit.machine.exception_entries == 1)
+                let cpu = jit.machine.cpu
+                assert(cpu.retired == initial_retired && cpu.privilege == 0 && cpu.rip == exception.handler)
+                let top = if privilege == 3 { task.kernel_stack } else { before.gpr[4] }
+                let fields: u64 = if privilege == 3 { 5 } else { 3 }
+                assert(cpu.gpr[4] == top-fields*4)
+                assert(test.expect_ok(ram.read(cpu.gpr[4],4)) == exception.entry)
+                assert(test.expect_ok(ram.read(cpu.gpr[4]+4,4)) == u64(before.cs.selector))
+                assert(test.expect_ok(ram.read(cpu.gpr[4]+8,4)) == before.flags.read() | resume_flag)
+                let retry = if native { jit.run(&ram,budget: 3) } else { jit.machine.run(&ram,budget: 3) }
+                assert(retry.kind == .timeslice && jit.machine.cpu.rip == exception.entry+u64(encoding.length))
+                assert(jit.machine.cpu.privilege == privilege && jit.machine.cpu.gpr[4] == before.gpr[4])
+                assert(jit.machine.cpu.gpr[0] == 2 && jit.machine.cpu.retired == initial_retired+3)
+                if native { assert(jit.statistics.fallback_instructions == 0) }
+            }
+        }
+    }
+}
+
+@test func bound_native_prefix_faults_and_dense_budget_tails_keep_exact_retirement_and_flags() {
+    for width in [2,4] {
+        var ram = exception.ram()
+        let encoding = code(width)
+        let prefix: [u8;3] = [0x83,0xc0,1] // ADD EAX,1: the later #BR must not roll this back or repeat it.
+        test.expect_ok(ram.copy(prefix[0..<3],at: exception.entry))
+        test.expect_ok(ram.copy(encoding.bytes[0..<encoding.length],at: exception.entry+3))
+        store_pair(&ram,address: data,width: width,lower: 0,upper: 0)
+        var engine = x86.interpreter(entry: exception.entry,mode: .protected32)
+        engine.cpu.gpr[3] = data
+        var jit = test.expect_ok(x86_jit.create(consume engine,fallback: .error))
+        let event = jit.run(&ram,budget: 2)
+        assert(event.kind == .guest_trap && event.value == 5 && jit.machine.cpu.retired == 1)
+        assert(jit.machine.cpu.gpr[0] == 1 && jit.machine.cpu.rip == exception.entry+3)
+        assert(jit.machine.cpu.flags.read() == 2 && jit.machine.cpu.flags.operation == x86.flags_add)
+        // Repair only the upper bound, then retry the same native candidate.
+        test.expect_ok(ram.write(data+u64(width),width,1))
+        assert(jit.run(&ram,budget: 1).kind == .timeslice && jit.machine.cpu.retired == 2 && jit.machine.cpu.gpr[0] == 1)
+        assert(jit.statistics.fallback_instructions == 0)
+        for cut in [0,1,17,63,64,79,160] {
+            var dense_ram = exception.ram()
+            const count: Int = 160 // Multiple IR-limited blocks and arbitrary budget tails.
+            for index in 0..<count { test.expect_ok(dense_ram.copy(encoding.bytes[0..<encoding.length],at: exception.entry+u64(index*encoding.length))) }
+            store_pair(&dense_ram,address: data,width: width,lower: 0,upper: 0)
+            var dense = x86.interpreter(entry: exception.entry,mode: .protected32)
+            dense.cpu.gpr[3] = data
+            dense.cpu.flags.defer_arithmetic(x86.flags_subtract,width: 1,left: 0,right: 1,result: 255)
+            let original_flags = dense.cpu.flags
+            var compiled = test.expect_ok(x86_jit.create(consume dense,fallback: .error))
+            assert(compiled.run(&dense_ram,budget: cut).kind == .timeslice)
+            assert(compiled.run(&dense_ram,budget: count-cut).kind == .timeslice)
+            assert(compiled.machine.cpu.retired == u64(count) && compiled.machine.cpu.rip == exception.entry+u64(count*encoding.length))
+            same_flags(compiled.machine.cpu.flags,original_flags)
+            assert(compiled.statistics.native_instructions == u64(count) && compiled.statistics.fallback_instructions == 0)
+        }
+    }
+}
+
+@test func absent_bound_gate_sets_external_bit_on_the_replacing_not_present_fault() {
+    for privilege in [u8(0),3] {
+        for native in [false,true] {
+            var ram = exception.ram()
+            var engine = x86.interpreter(exceptions: .deliver)
+            engine.cpu = if privilege == 3 { task.user(&ram,mode: .protected32) } else { task.cpu(&ram,mode: .protected32) }
+            engine.cpu.gpr[0] = 1
+            engine.cpu.gpr[3] = data
+            let before = engine.cpu
+            store_pair(&ram,address: data,width: 4,lower: 0,upper: 0)
+            let encoding = code(4)
+            test.expect_ok(ram.copy(encoding.bytes[0..<encoding.length],at: exception.entry))
+            exception.gate(&ram,mode: .protected32,vector: 5,available: false)
+            exception.gate(&ram,mode: .protected32,vector: 11)
+            var jit = test.expect_ok(x86_jit.create(consume engine,fallback: .error))
+            let event = if native { jit.run(&ram,budget: 1) } else { jit.machine.run(&ram,budget: 1) }
+            assert(event.kind == .timeslice && jit.machine.exception_entries == 1 && jit.machine.cpu.retired == before.retired)
+            let frame = jit.machine.cpu.gpr[4]
+            assert(test.expect_ok(ram.read(frame,4)) == 5*8+2+1)
+            assert(test.expect_ok(ram.read(frame+4,4)) == exception.entry)
+            assert(test.expect_ok(ram.read(frame+12,4)) == before.flags.read() | resume_flag)
+            assert(jit.machine.cpu.gpr[0] == 1 && jit.machine.cpu.gpr[3] == data)
+        }
+    }
+}

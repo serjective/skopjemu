@@ -1,0 +1,140 @@
+import core
+import raw
+import jit.ir as jit_ir
+import jit.ir.optimize as jit_ir_optimize
+import jit.aarch64 as jit_aarch64
+import jit.dispatch as jit_dispatch
+import jit.memory as jit_memory
+import jit.host as host_jit
+import test
+
+const field_bytes: Int = 8 // One u64 context field.
+const context_bytes: Int = 3 * field_bytes // PC, an input and an output.
+
+func equal_words(_ left: borrowing core.Buffer<u32>, _ right: borrowing core.Buffer<u32>) {
+    assert(left.count() == right.count())
+    for index in 0..<left.count() { assert(left[index] == right[index]) }
+}
+
+@test func validated_optimization_preserves_native_words_and_results() {
+    var program = jit_ir.program()
+    let input = program.load(field_bytes)
+    let increment = program.constant(7)
+    let result = program.emit(.add, input, increment)
+    program.store(2 * field_bytes, result)
+    for cache_state in [false, true] {
+        let checked = test.expect_ok(jit_ir_optimize.optimize_validated(program,
+            state_bytes: context_bytes, cache_state: cache_state))
+        assert(checked.state_bytes() == context_bytes)
+        let view = checked.program()
+        let direct = test.expect_ok(jit_aarch64.emit(view.pointee, state_bytes: context_bytes))
+        let certified = test.expect_ok(jit_aarch64.emit_validated(checked))
+        equal_words(direct, certified)
+        var code = test.expect_ok(host_jit.allocate())
+        let entry = test.expect_ok(code.publish(certified.span()))
+        var state: [u64; 3] = [0, 35, 0]
+        unsafe { code.execute(entry, state: raw.erase(&state)) }
+        assert(state[0] == 0 && state[1] == 35 && state[2] == 42)
+    }
+}
+
+@test func malformed_dead_inputs_cannot_be_hidden_by_optimization() {
+    for cache_state in [false, true] {
+        var program = jit_ir.program()
+        let constant = program.constant(42)
+        program.store(0, constant)
+        // This otherwise dead node reads the result of a store, which has none.
+        let _ = program.emit(.add, 1, constant)
+        test.expect_err(jit_ir_optimize.optimize_validated(program,
+            state_bytes: field_bytes, cache_state: cache_state))
+        test.expect_err(jit_ir.validate_owned(consume program, state_bytes: field_bytes))
+    }
+    var outside = jit_ir.program()
+    let _ = outside.load(field_bytes)
+    test.expect_err(jit_ir.validate_owned(consume outside, state_bytes: field_bytes))
+    test.expect_err(jit_ir.validate_owned(jit_ir.program(), state_bytes: field_bytes))
+    var negative = jit_ir.program()
+    let _ = negative.constant(0)
+    test.expect_err(jit_ir.validate_owned(consume negative, state_bytes: -1))
+}
+
+@test func context_promotion_is_checked_before_bounded_value_scratch() {
+    var program = jit_ir.program()
+    let value = program.constant(42)
+    for _ in 1..<jit_ir.maximum_nodes { program.store32(0, value) }
+    // Each promoted STORE32 inserts a mask and AND before the final flush.
+    // The valid input fits; its expanded intermediate exceeds maximum_nodes.
+    // Reject it before the next pass uses fixed-size mapping/liveness arrays.
+    let _ = test.expect_ok(jit_ir_optimize.optimize_validated(program, state_bytes: field_bytes))
+    test.expect_err(jit_ir_optimize.optimize_validated(program, state_bytes: field_bytes, cache_state: true))
+}
+
+@test func returning_to_mutable_ir_discards_its_validation() {
+    var original = jit_ir.program()
+    let _ = original.constant(42)
+    let checked = test.expect_ok(jit_ir.validate_owned(consume original, state_bytes: field_bytes))
+    var editable = jit_ir.into_program(consume checked)
+    editable.nodes[0] = jit_ir.Node(operation: .add, left: 0, right: 0)
+    test.expect_err(jit_aarch64.emit(editable, state_bytes: field_bytes))
+    test.expect_err(jit_ir.validate_owned(consume editable, state_bytes: field_bytes))
+}
+
+@test func certified_ir_still_checks_host_encoding_and_dispatch_contracts() {
+    // The context permits this load, but A64's scaled imm12 cannot encode it.
+    const unencodable_offset: Int = 4096 * field_bytes
+    var far = jit_ir.program()
+    let _ = far.load(unencodable_offset)
+    let checked_far = test.expect_ok(jit_ir.validate_owned(consume far,
+        state_bytes: unencodable_offset + field_bytes))
+    test.expect_err(jit_aarch64.emit_validated(checked_far))
+
+    var guarded = jit_ir.program()
+    let condition = guarded.constant(1)
+    let _ = guarded.emit(.predicate_guard, condition, value: 1)
+    let checked = test.expect_ok(jit_ir.validate_owned(consume guarded, state_bytes: context_bytes))
+    test.expect_err(jit_aarch64.emit_validated(checked)) // No dispatch frame.
+    test.expect_err(jit_aarch64.emit_validated(checked,
+        link: .some(jit_dispatch.Block(instructions: 1, key_offset: 0)))) // Prefix equals block length.
+    test.expect_err(jit_aarch64.emit_validated(checked,
+        link: .some(jit_dispatch.Block(instructions: 2, key_offset: 0)),
+        guard_layout: jit_memory.GuardLayout(index_bits: 0))) // Outside supported table sizes.
+    let _ = test.expect_ok(jit_aarch64.emit_validated(checked,
+        link: .some(jit_dispatch.Block(instructions: 2, key_offset: 0))))
+}
+
+@test func recovery_certificates_preserve_snapshots_and_guard_checks() {
+    var program = jit_ir.program()
+    let value = program.constant(42)
+    program.store(field_bytes, value)
+    let condition = program.load(2 * field_bytes)
+    let guard_node = program.emit(.predicate_guard, condition, value: 1)
+    let next = program.constant(43)
+    program.store(field_bytes, next)
+    // A direct self-link avoids successor lookup. The two-instruction budget
+    // admits only one execution before the entry guard returns to the runtime.
+    let descriptor = jit_dispatch.Block(instructions: 2, key_offset: 0, self_key: .some(0), self_only: true)
+    for recover in [false, true] {
+        let checked = test.expect_ok(jit_ir_optimize.optimize_validated(program,
+            state_bytes: context_bytes, cache_state: true, recover_state: recover))
+        let view = checked.program()
+        assert((view.pointee.recovery.count() != 0) == recover)
+        let raw_words = test.expect_ok(jit_aarch64.emit(view.pointee,
+            state_bytes: context_bytes, link: .some(descriptor)))
+        let certified = test.expect_ok(jit_aarch64.emit_validated(checked, link: .some(descriptor)))
+        equal_words(raw_words, certified)
+        var code = test.expect_ok(host_jit.allocate())
+        let entry = test.expect_ok(code.publish(certified.span()))
+        for succeeds in [false, true] {
+            var state: [u64; 3] = [0, 0, if succeeds { 1 } else { 0 }]
+            var frame = jit_dispatch.Frame(entries: nil, ram: nil, store_guards: nil, epoch: 1, remaining: 2)
+            unsafe { code.execute_linked(entry, state: raw.erase(&state), frame: &frame) }
+            assert(state[1] == (if succeeds { 43 } else { 42 }))
+            assert(frame.executed == (if succeeds { 2 } else { 1 }))
+            assert(frame.predicate_exit == (if succeeds { 0 } else { 1 }))
+        }
+    }
+    // A guard snapshot must source an earlier value, not its guard itself.
+    program.recovery.append(jit_ir.RecoveryValue(guard_node: guard_node, offset: field_bytes,
+        bytes: field_bytes, source: guard_node))
+    test.expect_err(jit_ir.validate_owned(consume program, state_bytes: context_bytes))
+}

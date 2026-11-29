@@ -1,0 +1,108 @@
+import cpu.x86
+import raw
+import jit.ir as jit_ir
+import jit.memory as jit_memory
+
+// Invalid selectors recover before any descriptor access. The canonical
+// query distinguishes a failed query from an architectural memory fault.
+func load_query_descriptor(_ program: inout jit_ir.Program, selector: Int, prefix: Int) -> Int {
+    let local = flag_value(&program,selector,2) // Selector.TI chooses the cached LDT.
+    let index = immediate(&program,.bit_and,selector,0xfff8) // Selector[15:3] gives an eight-byte offset.
+    let last = immediate(&program,.add,index,7) // Inclusive end of an ordinary descriptor.
+    let gdt = raw.offset_of<x86.Cpu>("gdtr")
+    let ldt = raw.offset_of<x86.Cpu>("ldtr")
+    let gdt_base = program.load(gdt+raw.offset_of<x86.DescriptorTable>("base"))
+    let gdt_limit = program.load16(gdt+raw.offset_of<x86.DescriptorTable>("limit"))
+    let ldt_base = program.load(ldt+raw.offset_of<x86.LocalDescriptorTable>("base"))
+    let ldt_limit = program.load(ldt+raw.offset_of<x86.LocalDescriptorTable>("limit"))
+    let ldt_valid = program.load8(ldt+raw.offset_of<x86.LocalDescriptorTable>("valid"))
+    let base = program.emit(.select,local,ldt_base,third: gdt_base)
+    let limit = program.emit(.select,local,ldt_limit,third: gdt_limit)
+    let yes = program.constant(1)
+    let table_valid = program.emit(.select,local,ldt_valid,third: yes)
+    let null_selector = immediate(&program,.less_unsigned,selector,4)
+    let nonnull = immediate(&program,.bit_xor,null_selector,1)
+    let beyond_limit = program.emit(.less_unsigned,limit,last)
+    let bounded = immediate(&program,.bit_xor,beyond_limit,1)
+    let usable = program.emit(.bit_and,nonnull,table_valid)
+    let valid = program.emit(.bit_and,usable,bounded)
+    // A failed query must not touch a descriptor. Recover before the RAM
+    // read so canonical execution can clear ZF without speculative accesses.
+    let _ = program.emit(.predicate_guard,valid,value: u64(prefix))
+    let all_bits = program.constant(~u64(0))
+    let available = program.emit(.subtract,all_bits,base)
+    let wraps = program.emit(.less_unsigned,available,last)
+    let no_wrap = immediate(&program,.bit_xor,wraps,1)
+    let _ = program.emit(.predicate_guard,no_wrap,value: u64(prefix))
+    let linear = program.emit(.add,base,index)
+    let unused_stack = program.constant(0)
+    // An ordinary RAM window proves at least the executing CPL's read rights.
+    // At CPL3 this is conservative: a supervisor-only descriptor falls back
+    // to the canonical query, which reads with U=0 and reports the proper #PF.
+    // Never install a supervisor window usable by later explicit user reads.
+    // Implicit descriptor reads are exempt from #AC, regardless of CPL.
+    let checked = program.emit(.ram_check_read,linear,unused_stack,
+        value: jit_memory.range_descriptor(8,bytes: 8,stack: false,prefix: prefix,alignment: 1))
+    return program.emit(.checked_load,checked)
+}
+
+func lower_descriptor_query(_ program: inout jit_ir.Program, _ flags: inout LoweringFlags,
+                            _ instruction: x86.Instruction, next: u64, prefix: Int, mode: x86.Mode,
+                            privilege: u8, controls: Optional<x86.ControlRegisters>) {
+    guard_not_virtual8086(&program,prefix: prefix)
+    let selector = read(&program,instruction.source,next: next,prefix: prefix)
+    let descriptor = load_query_descriptor(&program,selector: selector,prefix: prefix)
+    let application = flag_value(&program,descriptor,44) // S=1 denotes ordinary code/data.
+    let shifted_type = immediate(&program,.shift_right,descriptor,40)
+    let kind = immediate(&program,.bit_and,shifted_type,15) // Descriptor Type[43:40].
+    var active = mode == .long64
+    if let state = controls { active = state.efer & x86.efer_lma != 0 }
+    let type_bits = program.constant(x86.descriptor_query_system_types(instruction.operation,active: active))
+    let selected_type = program.emit(.shift_right,type_bits,kind)
+    let system_type_allowed = immediate(&program,.bit_and,selected_type,1)
+    if active {
+        // Valid IA-32e system types need upper-descriptor validation, which
+        // remains an explicit canonical unsupported boundary. Invalid system
+        // types still report ZF=0 under IA-32e rules.
+        let system = immediate(&program,.bit_xor,application,1)
+        let extended = program.emit(.bit_and,system,system_type_allowed)
+        let supported = immediate(&program,.bit_xor,extended,1)
+        let _ = program.emit(.predicate_guard,supported,value: u64(prefix))
+    }
+    let accepted_type = program.emit(.bit_or,application,system_type_allowed)
+    let code = flag_value(&program,descriptor,43)
+    let conforming_bit = flag_value(&program,descriptor,42)
+    let code_type = program.emit(.bit_and,application,code)
+    let conforming = program.emit(.bit_and,code_type,conforming_bit)
+    let shifted_dpl = immediate(&program,.shift_right,descriptor,45)
+    let dpl = immediate(&program,.bit_and,shifted_dpl,3) // Descriptor DPL[46:45].
+    let rpl = immediate(&program,.bit_and,selector,3)
+    let cpl_denied = immediate(&program,.less_unsigned,dpl,u64(privilege))
+    let rpl_denied = program.emit(.less_unsigned,dpl,rpl)
+    let denied = program.emit(.bit_or,cpl_denied,rpl_denied)
+    let ordinary_visible = immediate(&program,.bit_xor,denied,1)
+    let visible = program.emit(.bit_or,conforming,ordinary_visible)
+    let allowed = program.emit(.bit_and,accepted_type,visible)
+    var value: Int
+    if instruction.operation == .load_access_rights {
+        let access = immediate(&program,.shift_right,descriptor,32)
+        value = immediate(&program,.bit_and,access,x86.descriptor_query_access_mask)
+    } else {
+        // Raw limit[19:16] lives at descriptor[51:48], while its low word
+        // is descriptor[15:0]. G=1 scales by 4 KiB and includes the final page.
+        let low = immediate(&program,.bit_and,descriptor,65535)
+        let upper = immediate(&program,.shift_right,descriptor,32)
+        let high = immediate(&program,.bit_and,upper,0xf0000)
+        let limit = program.emit(.bit_or,low,high)
+        let pages = immediate(&program,.shift_left,limit,12)
+        let byte_limit = immediate(&program,.bit_or,pages,4095)
+        let granularity = flag_value(&program,descriptor,55)
+        value = program.emit(.select,granularity,byte_limit,third: limit)
+    }
+    // Preserve the complete destination on failure, including an r32 query's
+    // high dword. Source aliases have already been read before this commit.
+    write_conditional_register(&program,instruction.destination,value,when: allowed)
+    flags.zero = allowed
+    let zero_bit = immediate(&program,.shift_left,allowed,6)
+    store_partial_flags(&program,zero_bit,changed: x86.zero_flag)
+}

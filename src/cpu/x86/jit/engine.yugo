@@ -1,0 +1,1452 @@
+import core
+import raw
+import cpu.x86
+import base.memory
+import base.execution
+import jit.ir as jit_ir
+import jit.ir.optimize as jit_ir_optimize
+import jit.aarch64 as jit_aarch64
+import jit.dispatch as jit_dispatch
+import jit.runtime.links as jit_links
+import jit.runtime.policy as jit_policy
+import jit.runtime.native as jit_native
+import jit.host as host_jit
+import base.mapped_memory
+import base.diagnostics
+
+// Two arena slots avoid repeated code eviction during desktop boot without the memory cost of four.
+const x86_lease_slots: Int = 2
+// Cover the executable lease with metadata slack; early metadata eviction recompiles still-resident code.
+const block_slots: Int = 131072
+const block_ways: Int = 8 // Independently keyed entries per set, with least-recently-used replacement.
+const block_sets: Int = block_slots / block_ways
+// Context retention needs room for process/CPL and segmented-code working sets to avoid readmitting hot identities.
+public const retained_context_slots: Int = 256
+// Compilation identities: a translation context without its address space
+// (x86.TranslationContext.compiles_like), which keys compiled blocks. CS
+// base/limit/default size belong to it. Legacy programs switch among many code
+// segments within one address space; eight slots caused recurring Windows 3.x
+// segments to evict one another, and 64 still evicted Windows 95's. An
+// evicted identity's blocks can never match again, so keep the working set.
+// Must divide block_sets (compilation_slot_stride).
+public const retained_compilation_slots: Int = 256
+// Spread identical PCs from retained compilation identities across metadata
+// sets. Full key checks still distinguish every way, including budget-tail
+// variants and physical sources.
+const compilation_slot_stride: Int = block_sets / retained_compilation_slots
+// Separate full-block and single-instruction sets by half the set count.
+// Complete key comparison below still distinguishes colliding source PCs.
+const single_block_salt: u64 = u64(block_sets / 2)
+const maximum_instructions: Int = 64
+// Per-instruction IR nodes, including source guards and flag publication.
+// scripts/tests/check_x86_string_ir.py checks these against measured growth and
+// the separate initial flag state; word bounds permit denser native blocks.
+const string_each_byte_nodes: Int = 512 // Measured maximum 498.
+const string_each_word_nodes: Int = 320 // Measured maximum 290.
+const string_any_byte_nodes: Int = 768 // Measured maximum 706.
+const string_any_word_nodes: Int = 448 // Measured maximum 440.
+const string_range_byte_nodes: Int = 640 // Measured maximum 605.
+const string_range_word_nodes: Int = 416 // Measured maximum 395.
+const string_ordered_byte_nodes: Int = 576 // Measured maximum 562.
+const string_ordered_word_nodes: Int = 384 // Measured maximum 366.
+func instruction_node_reserve(_ instruction: x86.Instruction) -> Int {
+    // Dynamic leaf/subleaf selection, four dword results and retirement.
+    // Keep CPUID queries native without specializing on mutable input GPRs.
+    if instruction.operation == .identify_cpu { return 192 }
+    // Dynamic MSR selection plus coupled TSC/ADJUST updates and exact work
+    // accounting. The isolated MSR IR probe checks the complete reservation.
+    if instruction.operation == .msr_write { return 160 }
+    // Measured <=27 nodes for register-controlled SSE4a fields, including
+    // the unavailable-SIMD guard. Small reservations keep dense routing native.
+    if x86.vector_field_operation(instruction.operation) { return 32 }
+    // Flat operand/SS.B-width measurements include RAM guards, all GPR
+    // publication and retirement. Segmented address checks are reserved separately.
+    if instruction.operation == .push_all { return 64 }
+    if instruction.operation == .pop_all { return 112 }
+    // ENTER's independent operand/stack-width IR matrix measures at most
+    // 46 nodes for native levels 0/1, and four for deeper canonical recovery.
+    if instruction.operation == .enter_frame {
+        return if instruction.second_source.immediate <= 1 { 48 } else { 4 }
+    }
+    // The 448-case descriptor-query IR check measures maxima of 133 nodes
+    // for LAR and 145 for LSL, including complex FS addresses and word GPR
+    // publication. Separate bounds avoid ending a dense block prematurely.
+    if instruction.operation == .load_access_rights { return 144 }
+    if instruction.operation == .load_segment_limit { return 160 }
+    // Sixteen character comparisons, implicit/explicit validity, result packing
+    // and flags, including complete unaligned legacy m128 address guards.
+    if x86.packed_string_operation(instruction.operation) {
+        // Word strings need half as many lanes. Keep their reservations
+        // smaller so adjacent word comparisons can share a native block.
+        // The direct IR test includes null scans and full legacy guards.
+        let words = instruction.vector_element_bytes == 2
+        let aggregation = instruction.second_source.immediate & x86.string_aggregation_mask
+        if aggregation == x86.string_equal_any { return if words { string_any_word_nodes } else { string_any_byte_nodes } }
+        if aggregation == x86.string_equal_ordered { return if words { string_ordered_word_nodes } else { string_ordered_byte_nodes } }
+        if aggregation == x86.string_ranges { return if words { string_range_word_nodes } else { string_range_byte_nodes } }
+        return if words { string_each_word_nodes } else { string_each_byte_nodes }
+    }
+    // Four SHA-1 rounds, with the selected Boolean function fixed at
+    // translation time and complete legacy aligned m128 guards.
+    if instruction.operation == .vector_sha1_rounds { return 256 }
+    // SHA1MSG2 has four word rotations plus full legacy aligned m128 guards.
+    // MSG1 and NEXTE route qwords directly and retain the default 128 bound.
+    if instruction.operation == .vector_sha1_message_second { return 160 }
+    // Two SHA-256 compression rounds, including implicit XMM0 and m128 guards.
+    if instruction.operation == .vector_sha256_rounds { return 256 }
+    // Four SHA-256 schedule words, two rotations per word and full legacy
+    // aligned m128 guards. Keep ordinary integer blocks at their smaller bound.
+    if x86.sha256_schedule_operation(instruction.operation) { return 192 }
+    // Key assistance shares substitution but only routes two dwords, with
+    // no ShiftRows or column mixing. Include full legacy aligned m128 guards.
+    if instruction.operation == .vector_aes_key_assist { return 512 }
+    // A shared sixteen-byte field inversion, fixed ShiftRows and optional
+    // MixColumns, including a complete aligned legacy source guard.
+    if x86.aes_round_operation(instruction.operation) { return 768 }
+    // AESIMC transforms four columns using byte-parallel integer arithmetic.
+    // Include both qwords and the complete legacy m128 address guards.
+    if instruction.operation == .vector_aes_inverse_mix { return 256 }
+    // Sixteen conditional byte stores, both source snapshots and full legacy
+    // address/availability guards. MMX's eight-byte form fits the default 128.
+    if instruction.operation == .vector_mask_store { return 192 }
+    // Full-image RAM checks, physical/logical x87 permutation and tag
+    // reconstruction, environment fields and up to sixteen XMM transfers.
+    if x86.fx_state_operation(instruction.operation) { return 768 }
+    // Full extended-state images add live mask and standard-header guards to
+    // FX lowering. The 192-case probe measures <=346 save / <=498 restore
+    // nodes, including both pointer layouts and worst-case address forms.
+    if x86.extended_state_operation(instruction.operation) { return 512 }
+    // Measured packed 80-bit transfers include word pieces, logical/physical
+    // permutation and delayed reset/publication: FNSAVE <=519, FRSTOR <=555.
+    if instruction.operation == .save_fpu_state { return 544 }
+    if instruction.operation == .restore_fpu_state { return 576 }
+    // Seven image slots plus classification of eight unchanged physical x87
+    // registers, complete memory/pending guards and status publication.
+    if x86.fpu_environment_operation(instruction.operation) { return 384 }
+    // Bounded live-TOP selection: exchange writes two 80-bit slots; ordinary
+    // moves write one. Sign changes avoid wide transfers and tag rebuilding.
+    if instruction.operation == .exchange_fpu { return 384 }
+    // One bounded live-TOP read and all raw extended-format classifications.
+    if instruction.operation == .examine_fpu { return 192 }
+    // Measured <=293 nodes: live TOP, exact rounding and deferred precision.
+    if instruction.operation == .round_fpu { return 304 }
+    // Measured <=283 nodes: two live-TOP writes, exponent encoding and guards.
+    if instruction.operation == .extract_fpu { return 288 }
+    // FSCALE measures at most 278 nodes with two live stack inputs,
+    // guarded exponent arithmetic and one sign-word write.
+    if instruction.operation == .scale_fpu { return 288 }
+    if x86.fpu_arithmetic_operation(instruction.operation) {
+        // Memory arithmetic peaks at 286 real / 274 integer nodes; three fit.
+        if instruction.source.kind == .memory { return 288 }
+        return if x86.fpu_arithmetic_pops(instruction.operation) { 320 } else { 304 }
+    }
+    // Measured maxima: FPREM 308, FPREM1 327, including partial reductions
+    // and disabled-FPU guards; checked by the remainder IR probe.
+    if x86.fpu_remainder_operation(instruction.operation) { return if instruction.operation == .remainder_fpu { 320 } else { 336 } }
+    // Full FSQRT power-of-two paths, including precision/deferred-error publication,
+    // reach 253 nodes over all eight measured forms.
+    if instruction.operation == .square_root_fpu { return 256 }
+    // Measured <=162 nodes: guarded scalar load, exact conversion and stack push.
+    if instruction.operation == .load_integer_fpu { return 176 }
+    // Full integer conversion, guarded store and metadata: 248 nodes without
+    // a pop, 269 with one. Both reservations retain three stores per block.
+    if instruction.operation == .store_integer_fpu { return 256 }
+    if instruction.operation == .pop_integer_fpu || instruction.operation == .truncate_integer_pop_fpu { return 288 }
+    // Measured <=188 nodes: binary32/64 classification, exact conversion and push.
+    if instruction.operation == .load_real_fpu { return 192 }
+    // Measured <=378 nodes: decimal conversion, complete range guard and pop.
+    // This reservation retains two packed stores per block.
+    if instruction.operation == .pop_bcd_fpu { return 384 }
+    // Measured <=144 nodes, retaining six raw extended stores per block.
+    if instruction.operation == .pop_real_fpu && instruction.destination.width == x86.fpu_register_image_stride { return 144 }
+    // Measured <=213/233 nodes with rounding/range guards. These reservations
+    // retain four non-popping or three popping binary real stores per block.
+    if instruction.operation == .store_real_fpu { return 216 }
+    if instruction.operation == .pop_real_fpu { return 240 }
+    if instruction.operation == .load_bcd_fpu { return 304 } // Measured maximum 298, including segment/address checks.
+    // Full memory conversion/comparison: measured 231 nodes without a pop,
+    // 255 with one. Keep four non-popping comparisons within the block budget.
+    if x86.fpu_compare_operation(instruction.operation) && instruction.source.kind == .memory {
+        return if x86.fpu_comparison_pops(instruction.operation) == 0 { 240 } else { 256 }
+    }
+    // Measured complete x87 comparisons, including live TOP and recovery.
+    // Smaller non-popping reservations permit four comparisons per block.
+    if instruction.operation == .compare_flags_fpu { return 256 } // Maximum 251 nodes, including integer flag publication.
+    if instruction.operation == .compare_flags_pop_fpu { return 288 } // Maximum 275 nodes.
+    if instruction.operation == .compare_quiet_flags_fpu { return 272 } // Maximum 266 nodes.
+    if instruction.operation == .compare_quiet_flags_pop_fpu { return 304 } // Maximum 290 nodes.
+    if instruction.operation == .compare_quiet_fpu { return 240 } // Maximum 233 nodes, including QNaN selection.
+    if instruction.operation == .compare_quiet_pop_fpu { return 272 } // Maximum 257 nodes.
+    if instruction.operation == .compare_quiet_pop_twice_fpu { return 288 } // Maximum 270 nodes.
+    if instruction.operation == .test_fpu { return 128 } // Maximum 117 nodes; unary ST(0) read only.
+    if instruction.operation == .compare_fpu { return 224 } // Maximum 218 nodes.
+    if instruction.operation == .compare_pop_fpu { return 256 } // Maximum 242 nodes.
+    if instruction.operation == .compare_pop_twice_fpu { return 272 } // Maximum 255 nodes.
+    if instruction.operation == .push_fpu || instruction.operation == .store_fpu || instruction.operation == .pop_fpu ||
+       instruction.operation == .move_fpu_condition || instruction.operation == .push_fpu_constant { return 256 }
+    // Up to four selected multiplies and three separately checked additions,
+    // plus all input/result guards and complete aligned FS/SIB source access.
+    if instruction.operation == .float_dot_product { return 768 }
+    // Inline special-value selection, one/two FP operations per lane, and
+    // complete FS/SIB source guards, with no numeric recovery for estimates.
+    if x86.float_estimate_operation(instruction.operation) { return if x86.packed_float_estimate_operation(instruction.operation) { 384 } else { 192 } }
+    // Two classified inputs and a result-range guard per lane, plus complete
+    // packed source addressing and one atomic status/destination publication.
+    if x86.packed_float_arithmetic_operation(instruction.operation) { return 512 }
+    // Four guarded scalar lanes, whole m128/FS/SIB source validation and a
+    // single status/destination commit must fit before appending packed SQRT.
+    if instruction.operation == .packed_float_square_root { return 384 }
+    // Scalar FP input classification, dynamic environment/status and complete
+    // FS/SIB operand guards must fit before this instruction is appended.
+    if x86.float_arithmetic_operation(instruction.operation) { return 192 }
+    // At most six compaction stages (prefix parity plus masked moves), with
+    // reverse moves for deposit. Include full scalar address/commit guards.
+    if x86.parallel_bits_operation(instruction.operation) { return 384 }
+    // 63 branchless carry-less product steps at eight nodes each, plus
+    // snapshots and complete m128 address/alignment/commit guards.
+    if instruction.operation == .vector_carryless_multiply { return 768 }
+    // Five branchless CRC nodes per source bit plus scalar address/commit
+    // guards: byte fits 128, word/dword 256, qword 512.
+    if instruction.operation == .crc32 {
+        return if instruction.source.width == 8 { 512 } else { if instruction.source.width == 1 { 128 } else { 256 } }
+    }
+    // Eight sliding four-byte SAD windows reuse extracted inputs but still
+    // emit 32 absolute differences. Include complete aligned m128 guards.
+    if instruction.operation == .vector_multiple_sad { return 512 }
+    // Eight unsigned word comparisons retain both the minimum and its first
+    // index, then pack the defined 19-bit result and clear the remaining XMM.
+    if instruction.operation == .vector_minimum_position { return 256 }
+    // Narrowing may clamp and pack sixteen lanes; reserve before lowering so
+    // even mixed blocks and full legacy address guards remain within capacity.
+    if x86.packed_narrow_operation(instruction.operation) { return 512 }
+    // MMX narrows at most eight lanes rather than XMM's sixteen. Reserve
+    // 256 IR nodes for their clamps, full legacy address guards and MMX commit.
+    if x86.mmx_pack_operation(instruction.operation) { return 256 }
+    // Sixteen mixed-sign byte products and eight signed saturation checks,
+    // including complete m128 address guards, exceed the word-product bound.
+    if instruction.operation == .vector_multiply_add_bytes { return 512 }
+    // MMX has eight mixed-sign byte products and four saturated pair sums,
+    // plus the same complete address/availability guards and raw MMX commit.
+    if instruction.operation == .mmx_multiply_add_bytes { return 256 }
+    // Gather both operands' even/odd lanes before packed arithmetic. Signed
+    // saturation additionally expands overflow masks for each gathered half.
+    if x86.packed_horizontal_operation(instruction.operation) {
+        return if x86.packed_saturation_operation(x86.horizontal_lane_operation(instruction.operation)) { 512 } else { 256 }
+    }
+    // MMX gathers old DEST/SRC into one result qword, half of XMM's work.
+    if x86.mmx_horizontal_operation(instruction.operation) {
+        return if x86.packed_saturation_operation(x86.mmx_horizontal_lane_operation(instruction.operation)) { 256 } else { 128 }
+    }
+    // Sixteen dynamic byte selectors choose either source qword, then
+    // shift/zero/pack a byte. Include the complete aligned m128 preflight.
+    if instruction.operation == .vector_shuffle_bytes { return 512 }
+    // Eight dynamic MMX byte selectors need only one source qword. Include
+    // the complete legacy address guards and shared MMX state publication.
+    if instruction.operation == .mmx_shuffle_bytes { return 256 }
+    // Four independently rounded binary32 lanes share one atomic MXCSR guard.
+    // Include complete m128 address/alignment checks before appending any IR.
+    if instruction.operation == .packed_integer_single {
+        // CVTPI2PS converts two physical MMX dwords, requiring half the
+        // rounding IR and no memory preflight; include its pending-x87 guard.
+        return if instruction.source.kind == .mmx_register { 256 } else { 512 }
+    }
+    // Four binary32 comparisons classify both operands and compose lane
+    // masks or extrema, sharing one guard after the aligned m128 preflight.
+    if x86.packed_float_compare_operation(instruction.operation) { return 512 }
+    // Up to four floating lanes require range, rounding, and exception-stage
+    // selection; keep room for the complete aligned source guard as well.
+    if x86.packed_float_integer_operation(instruction.operation) {
+        // MMX destinations always have exactly two dword results. Include
+        // pending-x87 and full m64/m128 guards plus the physical MMX write.
+        return if instruction.destination.kind == .mmx_register { 384 } else { 768 }
+    }
+    // Narrowing rounds once at full precision for exception classification
+    // and independently at subnormal precision for the committed result.
+    if instruction.operation == .float_narrow { return 384 }
+    if instruction.operation == .packed_float_narrow { return 768 }
+    // Signed dword -> binary64 is exact: its specialized lowering needs no
+    // rounding or MXCSR guards and fits the ordinary scalar memory bound.
+    if instruction.operation == .integer_convert_float && instruction.source.width == 4 && instruction.destination.width == 8 { return 128 }
+    // Two exact dword normalizations also fit 128, including MMX register
+    // state transitions or a complete legacy m64 guard. No MXCSR rounding IR.
+    if instruction.operation == .packed_integer_double { return 128 }
+    // FP operations classify/normalize up to two widening lanes; integer
+    // conversions also round and check the signed range. The 256-node bound
+    // includes complete scalar m32/m64 address and numeric commit guards.
+    if x86.float_precision_operation(instruction.operation) || x86.float_compare_operation(instruction.operation) || x86.float_integer_operation(instruction.operation) { return 256 }
+    // Integral FP rounding classifies NaNs and implements guest RC/DAZ/PE
+    // in integer IR, including scalar address and numeric commit guards.
+    if instruction.operation == .float_round { return 256 }
+    // Four rounded singles require twice the classification/rounding IR of
+    // two doubles. Both bounds include aligned m128 and aggregate FP guards.
+    if instruction.operation == .packed_float_round { return if instruction.vector_element_bytes == 4 { 512 } else { 256 } }
+    // Ordinary lowering fits within 128 nodes. Eight independently extracted
+    // products, widening/unpack lanes, saturation, sign or shift masks plus guards
+    // fit within 256 nodes.
+    // Select the bound before appending; ordinary blocks retain their density.
+    return if x86.packed_multiply_operation(instruction.operation) || x86.vector_unpack_operation(instruction.operation) ||
+        x86.vector_shift_operation(instruction.operation) || x86.packed_saturation_operation(instruction.operation) || x86.packed_sign_operation(instruction.operation) ||
+        x86.packed_widen_operation(instruction.operation) ||
+        instruction.operation == .vector_sum_absolute_bytes { 256 } else { 128 }
+}
+// Column storage keeps set keys together and avoids copying shared image/witness owners on lookup.
+struct Block: core.Columnar, ZeroValid {
+    var pc: u64 = 0
+    var mode: x86.Mode = .real16 // Unused when count is zero.
+    // The compilation identity, shared by every address space whose context
+    // compiles alike; physical_start then names the source in that space.
+    var compile_id: u64 = 0
+    // A first-instruction WRMSR specialization, guarded on native entry.
+    // None also covers sites that have varied and now use dynamic selection.
+    var msr_selector: Optional<u32> = .none
+    var single: Bool = false
+    var repeated_string: Bool = false // Isolated REP entry; retirement is conditional.
+    var repeat_link: Bool = false // Certified source permits budgeted native repetition.
+    var count: Int = 0
+    var entry: Int = 0
+    var source_bytes: Int = 0
+    // At most maximum_instructions * maximum_instruction_bytes per block;
+    // immutable byte images share ownership when metadata is copied.
+    var source_image: Optional<core.Array<u8>> = .none
+    var physical_start: u64 = 0
+    var witness: Optional<memory.CpuCodeWitness> = .none
+    var code_generation: u64 = 0 // host_jit.Code.generation of `entry`'s region at publication.
+    var last_use: u64 = 0 // Replacement recency only; never a source/translation validity witness.
+}
+// What the run loop needs from a cached or newly compiled block. It holds no
+// source image or witness, so handing it over copies a few words and touches
+// no reference count.
+struct NativeBlock {
+    var pc: u64 = 0
+    var entry: Int = 0
+    var count: Int = 0
+    var single: Bool = false
+    var repeated_string: Bool = false
+    var repeat_link: Bool = false
+    // Retained source with a code witness: the block may become a dispatch
+    // target. Cross-page source without one never does.
+    var linkable: Bool = false
+    // The block-table way holding this block, which a direct entry through
+    // its link touches (Jit.link_blocks).
+    var slot: Int = 0
+}
+// The result of looking up or compiling a block at the current PC.
+enum Compiled {
+    case block(NativeBlock)
+    case cold
+}
+struct RetainedContext: ZeroValid {
+    var state: Optional<x86.TranslationContext> = .none
+    var id: u64 = 0 // Zero means unused; a replacement always receives a fresh identity.
+    // The compilation identity selected when this context was admitted. An id
+    // names one identity for its lifetime, even after its retained slot is
+    // replaced, so blocks under it stay valid for this context.
+    var compile_id: u64 = 0
+    var compile_slot: Int = 0
+    var readmitted: Bool = false
+    var last_use: u64 = 0 // Jit.retention_serial when last selected; the least recent is replaced.
+}
+struct RetainedCompilation: ZeroValid {
+    var state: Optional<x86.TranslationContext> = .none // Any context admitted with this identity.
+    var id: u64 = 0 // Zero means unused; a replacement always receives a fresh identity.
+    // Measurement only (--jit-stats): created for a context that compiles like
+    // a recently evicted identity (CompileCauses.readmitted_identities).
+    var readmitted: Bool = false
+    // The latest use of any context with this identity: an identity is as
+    // recent as its most recently selected context. The least recent is replaced.
+    var last_use: u64 = 0
+}
+// Evicted compilation identities remembered for CompileCauses under
+// --jit-stats: enough to recognize re-admission across many evictions, at
+// about 150 bytes per remembered translation context.
+const evicted_identity_slots: Int = 1024
+// Save link and RAM-window tables per context so user/kernel switches retain both working sets.
+const native_banks: Int = 8
+// The live state of a bank that is not selected. A bank is resumable only for
+// the same compilation context and only while the dependency witness taken
+// when it was saved is unchanged: any watched write or new registration since
+// then (code, page tables, protections) makes every saved bank unusable.
+struct SavedBank: ZeroValid {
+    var live: Bool = false
+    var context_id: u64 = 0
+    var epoch: u64 = 0
+    var dependencies: Optional<memory.DependencyWitness> = .none
+    var last_use: u64 = 0 // Recycling order only.
+}
+public struct Jit: execution.Backend {
+    public var machine: x86.Interpreter
+    public var statistics: Statistics = Statistics()
+    // Measurement only (--jit-stats): classify each native return from the
+    // returned frame and next dispatch slot. Never changes execution.
+    public var profile: Bool = false
+    public var fallback: execution.Fallback = .allow
+    // Effective policy: strict fallback (.error) always runs eager, so cold
+    // execution can never hide a missing lowering.
+    public let policy: jit_policy.Policy = .eager
+    private let interpreted: Bool = false
+    private var code: Optional<host_jit.Code>
+    private var optimizer: jit_ir_optimize.Workspace
+    private var blocks: core.Columns<Block>
+    private var block_use_serial: u64 = 0
+    private var links: jit_links.LinkTable
+    // Direct reentry bypasses compile(), so touch its block way or hot blocks age as unused.
+    // Read a saved way only for a live link whose code still matches.
+    private var link_blocks: core.Buffer<u32>
+    // Source of fresh epochs for every bank. A new epoch is always larger than
+    // any epoch used before, so a recycled bank's stale entries never match;
+    // `link_epoch` is the selected bank's live epoch, which a resumed bank
+    // restores. Wrap clears every bank and saved state.
+    private var epoch: jit_links.Epoch = jit_links.Epoch()
+    private var link_epoch: u64 = 1
+    private var bank: Int = 0
+    private var saved_banks: core.Buffer<SavedBank>
+    private var bank_use_serial: u64 = 0
+    // Watched pages each bank's links depend on (bank_pages.yugo; RAM windows
+    // record theirs in RamCache.tables), and scratch for the change logs' lists.
+    private var bank_dependencies: BankDependencies
+    private var changed_writes: core.Buffer<memory.WatchedWrite>
+    private var registered_pages: core.Buffer<u64>
+    private var context: Optional<x86.TranslationContext> = .none
+    // Full context: keys banks and decoded fetches.
+    private var context_id: u64 = 0
+    private var compile_slot: Int = 0 // The compilation identity's retained slot (block-set salt).
+    // Heap storage avoids multiplying inline context-array temporaries across the Debug worker stack.
+    private var retained_contexts: core.Buffer<RetainedContext>
+    private var last_context_id: u64 = 0
+    private var dependencies: Optional<memory.DependencyWitness> = .none
+    private var ram_cache: RamCache
+    private var fetch_cache: FetchCache
+    private var history: Optional<jit_policy.AdmissionHistory> = .none
+    // Keep these fields after the existing state: native-loop performance is sensitive to owner layout.
+    private var compile_id: u64 = 0
+    private var retained_compilations: core.Buffer<RetainedCompilation>
+    private var last_compile_id: u64 = 0
+    private var evicted_identities: core.Buffer<x86.TranslationContext>
+    private var next_evicted_identity: Int = 0
+    private var identity_readmitted: Bool = false
+    // Recency for retained contexts and identities, advanced on every context
+    // selection. At one step per context change a u64 never wraps in
+    // practice; wrapping would only misorder replacement, never reuse a block.
+    private var retention_serial: u64 = 0
+    public func capabilities() -> execution.Capabilities { return self.machine.capabilities() }
+    public func pc() -> u64 { return self.machine.pc() }
+    public func counter() -> u64 { return self.machine.counter() }
+    public func frequency() -> u64 { return self.machine.frequency() }
+    public mutating func set_irq(_ asserted: Bool) { self.machine.set_irq(asserted) }
+    public mutating func advance_idle(_ deadline: u64) { self.machine.advance_idle(deadline) }
+    public mutating func pause(_ paused: Bool) -> Result<(), StaticString> { return self.machine.pause(paused) }
+    public mutating func complete(_ value: u64) -> Result<(), StaticString> { return self.machine.complete(value) }
+    public mutating func complete_interrupt(_ ram: inout memory.Ram, vector: u8) -> Result<(), StaticString> {
+        // Entry changes privilege/segments and writes an exception frame. No
+        // retirement here: the translation context is compared before the
+        // next native entry and retires links and RAM windows if entry changed
+        // it; the frame stores go through the dependency witness. Decoded
+        // fetches stay, validated by context keys and watched code/table bytes.
+        self.statistics.interrupt_entries &+= 1
+        return self.machine.complete_interrupt(&ram, vector: vector)
+    }
+    public mutating func complete_with_ram(_ ram: inout memory.Ram, _ value: u64) -> Result<(), StaticString> {
+        return self.machine.complete_with_ram(&ram,value)
+    }
+    public mutating func capture_state(_ report: inout diagnostics.Report) -> Result<(), StaticString> {
+        self.machine.capture_state(&report)?
+        // An interpreter-only owner has no native statistics to report.
+        if !self.interpreted { self.statistics.capture(&report) }
+        return .ok(())
+    }
+    public mutating func discard_ram(_ ram: inout memory.Ram, _ range: memory.Range) -> Result<(), StaticString> {
+        // Called at a stopped CPU checkpoint. The replacement may erase code
+        // or page tables as well as data: retire native blocks, links, fetch
+        // certificates and cached host addresses before the next execution.
+        self.clear()
+        self.ram_cache.clear()
+        unsafe { return ram.discard(range) }
+    }
+    public mutating func map_readonly(_ region: borrowing mapped_memory.Region, executable: Bool) -> Result<(), StaticString> {
+        return self.machine.map_readonly(region, executable: executable)
+    }
+    public mutating func unmap_readonly(_ base: u64, _ size: u64) -> Result<(), StaticString> {
+        return self.machine.unmap_readonly(base, size)
+    }
+    public mutating func close() -> Result<(), StaticString> {
+        self.optimizer = jit_ir_optimize.workspace()
+        self.links.entries.clear() // Release link storage with the executable lease.
+        self.blocks.clear()
+        self.fetch_cache.entries.clear()
+        self.code = .none // Release executable storage before the CPU/RAM owner.
+        return self.machine.close()
+    }
+    mutating func clear() {
+        // Compiled identities and context ids may be reset: no saved bank may
+        // be resumed afterwards.
+        self.forget_saved_banks()
+        self.retire_links(.clear)
+        self.invalidate_fetches()
+        for index in 0..<self.blocks.count() { self.blocks[index] = Block() }
+        self.block_use_serial = 0
+        if let code = inout self.code { code.pointee.clear() }
+        self.statistics.flushes &+= 1
+    }
+    mutating func retire_links(_ reason: Retirement) {
+        self.statistics.retired(reason)
+        if self.epoch.advance() {
+            // Never revive a link or window from before the wrap, in any bank.
+            self.links.clear()
+            self.ram_cache.clear()
+            self.forget_saved_banks()
+            self.statistics.retirements_wrap &+= 1
+        }
+        self.link_epoch = self.epoch.value
+        self.dependencies = .none
+        // The bank's previous links and windows are dead: so are their pages.
+        self.bank_dependencies.clear(self.bank)
+    }
+    // Whether a cached block's code is still published (its region has not
+    // been recycled or cleared since).
+    func code_current(_ slot: Int) -> Bool {
+        guard let code = borrow self.code else { return false }
+        return code.pointee.generation(self.blocks[slot].entry) == self.blocks[slot].code_generation
+    }
+    // The same guest site: PC, mode and compilation identity, full or tail.
+    // Reads only key columns, never the whole record.
+    func site_matches(_ slot: Int, pc: u64, mode: x86.Mode, single: Bool) -> Bool {
+        return self.blocks[slot].count != 0 && self.blocks[slot].pc == pc && self.blocks[slot].mode == mode &&
+            self.blocks[slot].compile_id == self.compile_id && self.blocks[slot].single == single
+    }
+    // The same site with its first instruction at the same physical address.
+    // Address spaces sharing a compilation identity may map one PC to different
+    // frames (two programs at one load address); each frame keeps its own block
+    // instead of the two recompiling over each other.
+    func key_matches(_ slot: Int, pc: u64, mode: x86.Mode, single: Bool, physical: u64) -> Bool {
+        return self.site_matches(slot, pc: pc, mode: mode, single: single) && self.blocks[slot].physical_start == physical
+    }
+    // The run loop's view of a cached block, read field by field.
+    func native_block(_ slot: Int) -> NativeBlock {
+        var linkable = false
+        if let _ = borrow self.blocks[slot].witness { linkable = true }
+        return NativeBlock(pc: self.blocks[slot].pc, entry: self.blocks[slot].entry, count: self.blocks[slot].count,
+            single: self.blocks[slot].single, repeated_string: self.blocks[slot].repeated_string,
+            repeat_link: self.blocks[slot].repeat_link, linkable: linkable, slot: slot)
+    }
+    // The lease is full: recycle its oldest region instead of discarding every
+    // compiled block. Links and saved banks may target the region, so they
+    // are retired first; blocks elsewhere stay cached and are relinked.
+    mutating func recycle_code_region() {
+        self.forget_saved_banks()
+        self.retire_links(.code_region)
+        if let code = inout self.code { code.pointee.recycle_oldest_region() }
+        self.statistics.code_region_recycles &+= 1
+    }
+    mutating func forget_saved_banks() {
+        for index in 0..<self.saved_banks.count() { self.saved_banks[index] = SavedBank() }
+    }
+    mutating func select_bank(_ bank: Int) {
+        self.bank = bank
+        self.links.select(bank)
+        self.ram_cache.windows.select(bank)
+    }
+    // Keep the bank being left if its links and windows are still sound: the
+    // dependency observation that validated them must be current, or the
+    // changes since then absorbable. Canonical helpers run after the last
+    // native entry (a page walk's A update, a store to watched code) are such
+    // changes. A bank with no observation has published nothing in its epoch
+    // (links and RAM windows are installed only after refresh_links
+    // observes), so it is saved with a fresh one; a context that ran only
+    // helpers stays resumable.
+    mutating func save_bank(_ ram: borrowing memory.Ram) {
+        if !core.is_some(self.dependencies) { self.dependencies = .some(ram.observe_dependencies()) }
+        guard let dependencies = self.dependencies else { return }
+        if !dependencies.unchanged(ram) {
+            if !self.absorbable(ram, dependencies, bank: self.bank) { return }
+            self.absorb(ram, dependencies)
+            self.statistics.changes_absorbed &+= 1
+        }
+        self.bank_use_serial &+= 1
+        self.saved_banks[self.bank] = SavedBank(live: true, context_id: self.context_id, epoch: self.link_epoch,
+            dependencies: .some(ram.observe_dependencies()), last_use: self.bank_use_serial)
+        self.statistics.bank_saves &+= 1
+    }
+    // After the compilation context is selected: resume the bank saved for it,
+    // or recycle the least recently saved bank with a fresh epoch.
+    mutating func enter_bank(_ ram: borrowing memory.Ram) {
+        for index in 0..<native_banks {
+            let saved = self.saved_banks[index]
+            if !saved.live || saved.context_id != self.context_id { continue }
+            guard let dependencies = saved.dependencies else { continue }
+            // A saved bank survives watched writes to pages its links do not
+            // depend on; it absorbs them once selected.
+            if !dependencies.unchanged(ram) && !self.absorbable(ram, dependencies, bank: index) { continue }
+            self.select_bank(index)
+            self.link_epoch = saved.epoch
+            self.absorb(ram, dependencies)
+            self.dependencies = .some(ram.observe_dependencies())
+            self.saved_banks[index] = SavedBank()
+            self.statistics.bank_resumes &+= 1
+            return
+        }
+        var victim = 0
+        for index in 0..<native_banks {
+            if !self.saved_banks[index].live { victim = index; break }
+            if self.saved_banks[index].last_use < self.saved_banks[victim].last_use { victim = index }
+        }
+        self.select_bank(victim)
+        self.saved_banks[victim] = SavedBank()
+        self.retire_links(.context)
+    }
+    mutating func invalidate_fetches() {
+        self.fetch_cache.invalidate()
+        self.statistics.fetch_invalidations &+= 1
+    }
+    mutating func complete_checked(_ ram: inout memory.Ram, _ instruction: borrowing x86.Instruction) -> execution.Exit {
+        let event = self.machine.step_decoded(&ram,instruction)
+        if event.kind != .cpu_local { return event }
+        // A typed recovery may complete a control-changing operation, notably
+        // WRMSR EFER. Apply exactly the same barriers as ordinary helpers,
+        // including a same-value write whose translation identity is unchanged.
+        if x86.native_context_barrier(instruction) {
+            self.statistics.barriers.record(instruction)
+            // Rare (descriptor tables, MSRs, LMSW): also drop the saved banks
+            // instead of proving that no other context depended on the
+            // changed state.
+            self.forget_saved_banks()
+            self.retire_links(.barrier)
+        }
+        if fetch_invalidation(instruction) { self.invalidate_fetches() }
+        return event
+    }
+    mutating func complete_boundary(_ ram: inout memory.Ram) -> execution.Exit {
+        // RF/STI/SS requires exactly one canonical work unit. Keep its decoded
+        // operation so only actual maintenance invalidates fetch certificates;
+        // clearing every certificate on each interrupt return can starve the
+        // interrupted program behind a periodic timer on a software CPU.
+        if let event = self.machine.ready() { return event }
+        self.machine.account(1)
+        switch self.machine.fetch_observed(&ram) {
+        case .err(let error): return self.machine.handle_error(&ram, error)
+        case .ok(let fetched): return self.complete_checked(&ram, fetched.instruction)
+        }
+    }
+    mutating func refresh_context(_ ram: borrowing memory.Ram) {
+        if let context = self.context {
+            if context.matches(self.machine.cpu) { return }
+            self.statistics.context_changes &+= 1
+            self.save_bank(ram)
+        }
+        self.select_context()
+        // Native links and RAM permissions follow the context's bank: resumed
+        // only with an unchanged dependency witness, else a fresh epoch.
+        self.enter_bank(ram)
+    }
+    mutating func select_context() {
+        for index in 0..<retained_context_slots {
+            if let retained = self.retained_contexts[index].state {
+                if retained.matches(self.machine.cpu) {
+                    self.context = .some(retained)
+                    self.context_id = self.retained_contexts[index].id
+                    self.compile_id = self.retained_contexts[index].compile_id
+                    self.compile_slot = self.retained_contexts[index].compile_slot
+                    self.identity_readmitted = self.retained_contexts[index].readmitted
+                    self.statistics.context_reuses &+= 1
+                    self.retained_contexts[index].last_use = self.touch_compilation()
+                    return
+                }
+            }
+        }
+        if self.last_context_id == ~u64(0) || self.last_compile_id == ~u64(0) {
+            // Clear every compiled identity before allowing numeric reuse.
+            // Executable-cache flushes otherwise leave context admission intact.
+            self.clear()
+            for index in 0..<retained_context_slots { self.retained_contexts[index] = RetainedContext() }
+            for index in 0..<retained_compilation_slots { self.retained_compilations[index] = RetainedCompilation() }
+            self.last_context_id = 0
+            self.last_compile_id = 0
+        }
+        self.last_context_id += 1
+        self.context_id = self.last_context_id
+        let context_slot = self.least_recent_context_slot()
+        self.context = .some(x86.translation_context(self.machine.cpu))
+        self.select_compilation()
+        if self.retained_contexts[context_slot].id != 0 { self.statistics.context_evictions &+= 1 }
+        self.retained_contexts[context_slot] = RetainedContext(state: self.context, id: self.context_id,
+            compile_id: self.compile_id, compile_slot: self.compile_slot, readmitted: self.identity_readmitted,
+            last_use: self.touch_compilation())
+    }
+    // Advance recency for the selected context and refresh its identity. The
+    // identity's slot may since hold a newer identity; touch only its own.
+    mutating func touch_compilation() -> u64 {
+        self.retention_serial &+= 1
+        if self.retained_compilations[self.compile_slot].id == self.compile_id {
+            self.retained_compilations[self.compile_slot].last_use = self.retention_serial
+        }
+        return self.retention_serial
+    }
+    // An unused slot (id zero) if any, else the least recently used one.
+    func least_recent_context_slot() -> Int {
+        var victim = 0
+        for index in 0..<retained_context_slots {
+            if self.retained_contexts[index].id == 0 { return index }
+            if self.retained_contexts[index].last_use < self.retained_contexts[victim].last_use { victim = index }
+        }
+        return victim
+    }
+    func least_recent_compilation_slot() -> Int {
+        var victim = 0
+        for index in 0..<retained_compilation_slots {
+            if self.retained_compilations[index].id == 0 { return index }
+            if self.retained_compilations[index].last_use < self.retained_compilations[victim].last_use { victim = index }
+        }
+        return victim
+    }
+    // A newly admitted context compiles like a retained one when only the
+    // address space differs (a process switch): share its blocks.
+    @cold mutating func select_compilation() {
+        for index in 0..<retained_compilation_slots {
+            if let retained = self.retained_compilations[index].state {
+                if retained.compiles_like(self.machine.cpu) {
+                    self.compile_id = self.retained_compilations[index].id
+                    self.compile_slot = index
+                    self.identity_readmitted = self.retained_compilations[index].readmitted
+                    self.statistics.compilation_shares &+= 1
+                    return
+                }
+            }
+        }
+        self.last_compile_id += 1
+        self.compile_id = self.last_compile_id
+        self.compile_slot = self.least_recent_compilation_slot()
+        self.identity_readmitted = self.compiles_like_evicted_identity()
+        if self.identity_readmitted { self.statistics.compile_causes.readmitted_identities &+= 1 }
+        if let evicted = self.retained_compilations[self.compile_slot].state { self.remember_evicted_identity(evicted) }
+        self.retained_compilations[self.compile_slot] = RetainedCompilation(state: self.context, id: self.compile_id,
+            readmitted: self.identity_readmitted)
+        self.statistics.compilation_identities &+= 1
+    }
+    // Measurement only (--jit-stats). Remembering costs nothing otherwise:
+    // the ring stays empty and the scan below finds nothing.
+    mutating func remember_evicted_identity(_ state: x86.TranslationContext) {
+        if !self.profile { return }
+        if self.evicted_identities.count() < evicted_identity_slots {
+            self.evicted_identities.append(state)
+            return
+        }
+        self.evicted_identities[self.next_evicted_identity] = state
+        self.next_evicted_identity = (self.next_evicted_identity + 1) % evicted_identity_slots
+    }
+    func compiles_like_evicted_identity() -> Bool {
+        for index in 0..<self.evicted_identities.count() {
+            if self.evicted_identities[index].compiles_like(self.machine.cpu) { return true }
+        }
+        return false
+    }
+    // With one owner, a witness current before registration can change only through those registrations.
+    // Protect newly watched pages before renewing it; saved banks must still reject the changed witness.
+    func dependencies_current(_ ram: borrowing memory.Ram) -> Bool {
+        guard let dependencies = borrow self.dependencies else { return false }
+        return dependencies.pointee.unchanged(ram)
+    }
+    mutating func renew_own_registrations(_ ram: borrowing memory.Ram, current_before: Bool) {
+        if !current_before { return }
+        guard let dependencies = borrow self.dependencies else { return }
+        if dependencies.pointee.change(ram) != .registration { return }
+        self.dependencies = .some(ram.observe_dependencies())
+        self.statistics.registrations_renewed &+= 1
+    }
+    // Absorb only complete, nonglobal histories that leave every linked page intact.
+    // Keep this off the run-loop hit path to avoid shifting hot native code.
+    @inline(.never) mutating func absorbable(_ ram: borrowing memory.Ram, _ witness: borrowing memory.DependencyWitness, bank: Int) -> Bool {
+        self.changed_writes.clear()
+        if ram.dependency_pages(since: witness, into: &self.changed_writes) == .global { return false }
+        if self.bank_dependencies.invalidated(bank, by: self.changed_writes.span()) { return false }
+        self.registered_pages.clear()
+        return ram.registered_pages(since: witness, into: &self.registered_pages) != .global
+    }
+    // Bring the selected bank's windows up to date with every change since
+    // `witness`. Call only after absorbable() returned true for this witness,
+    // so both logs cover every change. Windows whose translation walked a
+    // written page-table page are revoked (Accessed/Dirty updates change no
+    // translation). Every page registered since then is guarded in the bank's
+    // epoch: no older writable window or fast write tag may then complete a
+    // native store to a newly watched page.
+    @cold mutating func absorb(_ ram: borrowing memory.Ram, _ witness: borrowing memory.DependencyWitness) {
+        self.changed_writes.clear()
+        let _ = ram.dependency_pages(since: witness, into: &self.changed_writes)
+        for index in 0..<self.changed_writes.count() {
+            let write = self.changed_writes[index]
+            if write.translation_flags || self.written_earlier(write.page, before: index) { continue }
+            self.ram_cache.revoke_translations(through: write.page)
+        }
+        self.registered_pages.clear()
+        let _ = ram.registered_pages(since: witness, into: &self.registered_pages)
+        for index in 0..<self.registered_pages.count() {
+            self.ram_cache.protect(self.registered_pages[index], epoch: self.link_epoch)
+        }
+    }
+    // Whether changed_writes already listed a revoking write to this page
+    // before `index`: one window scan per page suffices.
+    func written_earlier(_ page: u64, before index: Int) -> Bool {
+        for earlier in 0..<index {
+            let write = self.changed_writes[earlier]
+            if write.page == page && !write.translation_flags { return true }
+        }
+        return false
+    }
+    mutating func refresh_links(_ ram: borrowing memory.Ram) {
+        var reason: Retirement = .unobserved
+        if let dependencies = self.dependencies {
+            switch dependencies.change(ram) {
+            case .unchanged: return
+            case .registration: reason = .registration
+            case .dependency: reason = .dependency
+            }
+            if self.absorbable(ram, dependencies, bank: self.bank) {
+                self.absorb(ram, dependencies)
+                self.dependencies = .some(ram.observe_dependencies())
+                self.statistics.changes_absorbed &+= 1
+                return
+            }
+        }
+        self.retire_links(reason)
+        self.dependencies = .some(ram.observe_dependencies())
+    }
+    // Record what a published link's block depends on: its instruction pages
+    // and the table pages of their translations.
+    @inline(.never) mutating func record_fetch_pages(_ fetched: borrowing x86.FetchedInstruction) {
+        self.bank_dependencies.code.insert(self.bank, fetched.first.physical)
+        self.bank_dependencies.code.insert(self.bank, fetched.last.physical)
+        for index in 0..<fetched.first.table_count { self.bank_dependencies.tables.insert(self.bank, fetched.first.table_pages[index]) }
+        for index in 0..<fetched.last.table_count { self.bank_dependencies.tables.insert(self.bank, fetched.last.table_pages[index]) }
+    }
+    mutating func publish_link(_ block: NativeBlock) {
+        // A budget-tail entry must never displace a full target. Cross-page
+        // source without a complete witness cannot become a linked target.
+        if block.single || block.repeated_string || !block.linkable { return }
+        if let code = borrow self.code {
+            unsafe {
+                self.links.publish(pc: block.pc, host_entry: code.pointee.entry_address(block.entry),
+                    instructions: block.count, epoch: self.link_epoch)
+            }
+            self.link_blocks[self.links.slot(block.pc)] = u32(block.slot)
+        }
+    }
+    // A cold site's fetch: architectural fetch only, never retained or
+    // certified (fetch_source does that for compilation).
+    mutating func fetch_plain(_ ram: inout memory.Ram, into fetched: inout x86.FetchedInstruction) -> Result<Bool, x86.CpuError> {
+        // The interpreter's decoded-instruction cache may watch the fetched
+        // code page: guard it and renew, as fetch_source does.
+        let current_before = self.dependencies_current(ram)
+        fetched = self.machine.fetch_observed(&ram)?
+        self.ram_cache.protect_fetch(fetched, epoch: self.link_epoch)
+        self.renew_own_registrations(ram, current_before: current_before)
+        return .ok(false)
+    }
+    // Reuse the large fetch record to avoid copying it through Result.
+    // On failure it still contains an earlier instruction and must not be read.
+    mutating func fetch_source(_ ram: inout memory.Ram, into fetched: inout x86.FetchedInstruction) -> Result<Bool, x86.CpuError> {
+        // The selected context includes the hidden CS base, limit and default
+        // width as well as paging/CPL. Native chains cannot change those fields
+        // before returning to checked completion and context selection.
+        let pc = self.machine.pc()
+        let found = self.fetch_cache.lookup(ram, pc: pc, context_id: self.context_id)
+        self.statistics.fetch_scans = self.fetch_cache.scans
+        self.statistics.fetch_entries_dropped = self.fetch_cache.dropped
+        self.statistics.fetch_index_visits = self.fetch_cache.visits
+        if let index = found {
+            self.statistics.fetch_hits &+= 1
+            fetched = self.fetch_cache.entries[index].fetched
+            return .ok(true)
+        }
+        self.statistics.fetch_misses &+= 1
+        self.statistics.fetch_miss_causes.record(self.fetch_cache.last_miss)
+        // Observe before fetching: the interpreter's decoded-instruction cache
+        // may also watch the fetched code page, which protect_fetch guards.
+        let current_before = self.dependencies_current(ram)
+        fetched = self.machine.fetch_observed(&ram)?
+        // Register after architectural A-bit updates and recheck exact bytes:
+        // a page-table write may alias the instruction being decoded. Faults,
+        // split-page instructions and escaped raw writers never enter the cache.
+        let retained = watch_fetch(&ram, fetched)
+        // watch_fetch registers exactly the code and table pages that
+        // protect_fetch guards, including on partial failure.
+        self.ram_cache.protect_fetch(fetched, epoch: self.link_epoch)
+        self.renew_own_registrations(ram, current_before: current_before)
+        if retained { self.fetch_cache.insert(pc: pc, context_id: self.context_id, fetched: fetched) }
+        else { self.statistics.fetch_miss_causes.unretained &+= 1 }
+        return .ok(retained)
+    }
+    mutating func cold_site(single: Bool) -> Bool {
+        let pc = self.machine.pc()
+        let mode = self.machine.cpu.mode
+        let first = self.block_set(pc: pc, single: single)
+        for slot in first..<(first + block_ways) {
+            // Any physical source counts: compile() selects or adds its own.
+            if self.site_matches(slot, pc: pc, mode: mode, single: single) { return false }
+        }
+        guard let history = inout self.history else { return false }
+        return history.pointee.visit(pc: pc, context: self.compile_id, work: self.machine.counter()) == .interpret
+    }
+    // The first way of the metadata set holding this site's blocks.
+    func block_set(pc: u64, single: Bool) -> Int {
+        // Fold the source page number into its byte offset so equal offsets
+        // on different pages need not compete for one metadata set.
+        let source_hash = pc ^ (pc / memory.tracking_page_bytes)
+        let compilation_salt = u64(self.compile_slot * compilation_slot_stride)
+        let budget_salt = if single { single_block_salt } else { u64(0) }
+        return Int((source_hash ^ compilation_salt ^ budget_salt) & u64(block_sets - 1)) * block_ways
+    }
+    func block_slot(pc: u64, mode: x86.Mode, single: Bool, physical: u64) -> Int {
+        let first = self.block_set(pc: pc, single: single)
+        var replacement = first
+        // A direct-mapped table made kernel foreground and interrupt paths
+        // repeatedly recompile each other's blocks. Search a bounded set before
+        // replacement, reading only key and recency columns.
+        for slot in first..<(first + block_ways) {
+            if self.key_matches(slot, pc: pc, mode: mode, single: single, physical: physical) { return slot }
+            if self.blocks[slot].last_use < self.blocks[replacement].last_use { replacement = slot }
+        }
+        // Unused ways have recency zero, so they precede any occupied victim.
+        return replacement
+    }
+    mutating func touch_block(_ slot: Int) {
+        if self.block_use_serial == ~u64(0) {
+            // Recency wrap discards ordering, not executable validity. All
+            // occupied ways remain newer than unused ways until touched again.
+            for index in 0..<self.blocks.count() {
+                self.blocks[index].last_use = if self.blocks[index].count == 0 { 0 } else { 1 }
+            }
+            self.block_use_serial = 1
+        }
+        self.block_use_serial += 1
+        self.blocks[slot].last_use = self.block_use_serial
+    }
+    // `admit` is false only for a budget tail, whose full block already exists:
+    // every other visit is subject to adaptive admission.
+    mutating func compile(_ ram: inout memory.Ram, first: borrowing x86.FetchedInstruction,
+                         retained_source: Bool, single: Bool, admit: Bool) -> Result<Compiled, StaticString> {
+        let pc = self.machine.pc()
+        let mode = self.machine.cpu.mode
+        let physical = first.first.physical
+        let slot = self.block_slot(pc: pc, mode: mode, single: single, physical: physical)
+        // The key includes the first instruction's physical address in the
+        // current address space, so a matching block's source is these bytes'
+        // frame, whichever address space compiled it.
+        let matching_key = self.key_matches(slot, pc: pc, mode: mode, single: single, physical: physical)
+        // Specialize only the first instruction: preceding guest work may
+        // change ECX. Native entry also guards linked calls, which bypass
+        // this stopped-owner lookup. Other CPU GPRs are never cache keys.
+        var known_msr: Optional<u32> = if first.instruction.operation == .msr_write {
+            .some(u32(truncating: self.machine.cpu.gpr[x86.count_register]))
+        } else { .none }
+        var selector_matches = true
+        if let old_selector = self.blocks[slot].msr_selector {
+            selector_matches = old_selector == u32(truncating: self.machine.cpu.gpr[x86.count_register])
+            if !selector_matches && matching_key {
+                // Once this site varies, retain a dynamic block instead of
+                // compiling a new selector variant on every loop iteration.
+                known_msr = .none
+            }
+        }
+        // A cached block whose checked source bytes changed (not merely its
+        // mapping or executable residency) backs off adaptive admission.
+        var source_changed = false
+        if selector_matches && matching_key && retained_source && self.code_current(slot) {
+            var unchanged = false
+            if let witness = borrow self.blocks[slot].witness { unchanged = witness.pointee.unchanged(ram, at: physical) }
+            if unchanged {
+                self.statistics.cache_hits &+= 1
+                self.touch_block(slot)
+                return .ok(.block(self.native_block(slot)))
+            }
+            self.statistics.invalidations &+= 1
+            // Re-watching registers the block's single source page, which is
+            // the fetched first page: guard it before renewing. Rare: only
+            // here is the whole record copied out of its columns.
+            let current_before = self.dependencies_current(ram)
+            let cached = self.blocks[slot]
+            let revalidated = revalidate_source(cached, &ram)
+            self.ram_cache.protect_fetch(first, epoch: self.link_epoch)
+            self.renew_own_registrations(ram, current_before: current_before)
+            if let renewed = revalidated {
+                self.blocks[slot].witness = .some(renewed)
+                self.statistics.source_revalidations &+= 1
+                self.statistics.cache_hits &+= 1
+                self.touch_block(slot)
+                return .ok(.block(self.native_block(slot)))
+            }
+            source_changed = true
+        }
+        // Adaptive admission: a site whose compiled source bytes changed backs
+        // off. Its stale block is evicted, so its next visits run cold
+        // (cold_site) until the doubled threshold admits it again. Budget
+        // tails (admit false) always compile.
+        if admit && source_changed {
+            var backed_off = false
+            if let history = inout self.history {
+                history.pointee.changed(pc: pc, context: self.compile_id, work: self.machine.counter())
+                backed_off = true
+            }
+            if backed_off {
+                self.blocks[slot] = Block()
+                return .ok(.cold)
+            }
+        }
+        // Classified before the slot is replaced; recorded with the count.
+        let cause = self.compile_cause(slot, matching_key: matching_key, source_changed: source_changed)
+        var program = jit_ir.program()
+        var flags = initial_flags(&program)
+        var instruction = first.instruction
+        var current = pc
+        var count = 0
+        var source_bytes = 0
+        let limit = if single { 1 } else { maximum_instructions }
+        let segments = segmented_memory(self.machine.cpu)
+        while count < limit && context_candidate(instruction, pc: current, cpu: self.machine.cpu) {
+            let reservation = instruction_node_reserve(instruction) + segmented_node_reserve(instruction, segments: segments)
+            if program.nodes.count() > jit_ir.maximum_nodes - reservation { break }
+            // REP elements consume budget without necessarily retiring an
+            // instruction. Isolate them from ordinary linked-block accounting.
+            if count != 0 && x86.repeated_string(instruction) { break }
+            lower(&program, &flags, instruction, pc: current, mode: mode,
+                pointer_bytes: x86.stack_width(self.machine.cpu), privilege: self.machine.cpu.privilege, prefix: count,
+                vector_enabled: x86.vector_access_enabled(self.machine.cpu),
+                segment_base_enabled: x86.segment_base_access_enabled(self.machine.cpu), controls: self.machine.cpu.controls,
+                known_msr: if count == 0 { known_msr } else { .none },
+                fs_native: x86.native_segment_access(self.machine.cpu,segment: .fs),
+                gs_native: x86.native_segment_access(self.machine.cpu,segment: .gs),
+                code_bytes: x86.code_width(self.machine.cpu), code_limit: self.machine.cpu.cs.limit, segments: segments, profile: self.machine.cpu.profile)
+            count += 1
+            source_bytes += instruction.length
+            let previous = current
+            current = (current &+ u64(instruction.length)) & x86.width_mask(x86.code_width(self.machine.cpu))
+            if ends_block(instruction.operation) || x86.repeated_string(instruction) || single || !first.single_page { break }
+            // Source witnesses cover a contiguous physical extent. End before
+            // IP or linear wrap, and use linear pages: paragraph CS bases need
+            // not be page aligned. Never borrow the next page's permissions.
+            if current <= previous { break }
+            // Lookahead is advisory: failure terminates the valid prefix. Only
+            // the canonical fetch at actual execution may report that failure.
+            var bytes: [u8; x86.maximum_instruction_bytes] = [0; x86.maximum_instruction_bytes]
+            var decoded: Optional<x86.Instruction> = .none
+            for length in 1..<(x86.maximum_instruction_bytes + 1) {
+                let address = current &+ u64(length - 1)
+                guard case .ok(let linear) = x86.code_linear(self.machine.cpu, offset: address, bytes: 1) else { break }
+                if linear < first.linear || linear / memory.tracking_page_bytes != first.linear / memory.tracking_page_bytes { break }
+                // Same certified virtual subpage, hence the same physical
+                // frame and permissions. Lookahead performs no page walk.
+                let physical = first.first.physical + (linear - first.linear)
+                // The CPU bus can contain adjacent ROM regions with different
+                // execute policy inside the same translated physical page.
+                if !ram.cpu_contains(physical, 1, access: .execute) { break }
+                guard case .ok(let byte) = ram.cpu_read(physical, 1) else { break }
+                bytes[length - 1] = u8(byte)
+                switch x86.decode(bytes[0..<length], mode: mode, default32: .some(self.machine.cpu.cs.default32)) {
+                case .ok(let next): decoded = .some(next)
+                case .err(let error): if error == .need_byte { continue }
+                }
+                break
+            }
+            guard let next = decoded else { break }
+            instruction = next
+        }
+        // A candidate must fit after initial flag state. Never publish or
+        // execute an empty block if a future reservation violates that bound.
+        if count == 0 { return .err("x86 JIT instruction exceeds block capacity") }
+        // Blocks never leave the first fetched page, so protect_fetch guards
+        // every page this source watch can register.
+        let current_before = self.dependencies_current(ram)
+        let witness = if retained_source { ram.watch_cpu_code(first.first.physical, bytes: source_bytes) } else { .none }
+        self.ram_cache.protect_fetch(first, epoch: self.link_epoch)
+        self.renew_own_registrations(ram, current_before: current_before)
+        var retained_block = false
+        if let _ = witness { retained_block = true }
+        let image = if retained_block { capture_source(ram, address: first.first.physical, bytes: source_bytes) } else { .none }
+        let optimized = self.optimizer.optimize_validated(program, state_bytes: raw.size_of<x86.Cpu>(), cache_state: true)?
+        var self_key: Optional<u64> = .none
+        let repeat_link = retained_block && x86.repeated_string(first.instruction)
+        if repeat_link { self_key = .some(pc) }
+        if retained_block && !single && instruction.source.kind == .immediate &&
+           (instruction.operation == .branch || instruction.operation == .jump) {
+            let target_width = if mode == .long64 { 8 } else { instruction.source.width }
+            let target = (current &+ instruction.source.immediate) & x86.width_mask(target_width)
+            if target == pc { self_key = .some(pc) }
+        }
+        // This owner cannot mutate code concurrently. Source-page guards are
+        // installed before entry, and every code store returns to the runtime.
+        let words = jit_aarch64.emit_validated(optimized,
+            link: .some(jit_dispatch.Block(instructions: count, key_offset: rip_offset(), index_shift: 0,
+                self_key: self_key, self_only: repeat_link)),
+            guard_layout: store_guard_layout())?
+        var fits = false
+        if let code = borrow self.code { fits = code.pointee.fits(words.count()) }
+        else { return .err("x86 JIT is closed") }
+        if !fits { self.recycle_code_region() }
+        var entry = 0
+        var code_generation: u64 = 0
+        if let writable = inout self.code {
+            entry = writable.pointee.publish(words.span())?
+            code_generation = writable.pointee.generation(entry)
+        }
+        self.statistics.published_bytes &+= u64(words.count() * 4) // A64 instruction words are four bytes.
+        let native = NativeBlock(pc: pc, entry: entry, count: count, single: single,
+                                 repeated_string: x86.repeated_string(first.instruction), repeat_link: repeat_link,
+                                 linkable: retained_block, slot: slot)
+        let block = Block(pc: pc, mode: mode, compile_id: self.compile_id,
+                          msr_selector: known_msr, single: single, repeated_string: native.repeated_string, repeat_link: repeat_link,
+                          count: count, entry: entry, source_bytes: source_bytes, source_image: image,
+                          physical_start: physical,
+                          witness: witness, code_generation: code_generation)
+        if self.blocks[slot].count != 0 && !matching_key { self.statistics.cache_evictions &+= 1 }
+        self.blocks[slot] = block
+        self.touch_block(slot)
+        self.statistics.compilations &+= 1
+        self.statistics.compile_causes.record(cause, readmitted: self.identity_readmitted)
+        return .ok(.block(native))
+    }
+    func compile_cause(_ slot: Int, matching_key: Bool, source_changed: Bool) -> CompileCause {
+        if !matching_key { return .new_site }
+        if source_changed { return .changed_source }
+        if !self.code_current(slot) { return .recycled_code }
+        return .variant
+    }
+    // Reentry may trust a live link only after selecting the current context/bank and completing interrupt-shadow boundaries.
+    mutating func linked_block(_ ram: borrowing memory.Ram, remaining: Int) -> Optional<NativeBlock> {
+        // Links are published only after refresh_links observes the epoch's
+        // dependencies: a bank with no observation has none to find.
+        if !core.is_some(self.dependencies) { return .none }
+        let pc = self.machine.pc()
+        let entry = self.links.entry(pc)
+        // A target longer than the remaining budget needs a budget tail.
+        if entry.key != pc || entry.epoch != self.link_epoch || entry.instructions > u64(remaining) { return .none }
+        // Helpers, refills and devices may have written watched code or page
+        // tables since the epoch was observed. An absorbable change keeps the
+        // epoch and its links; any other retires both.
+        self.refresh_links(ram)
+        if entry.epoch != self.link_epoch { return .none }
+        guard let code = borrow self.code else { return .none }
+        var offset = 0
+        unsafe { offset = code.pointee.entry_offset(entry.host_entry) }
+        // The way may since hold another block, whose code is elsewhere: a
+        // link can outlive its block-table entry until the epoch retires.
+        let slot = Int(self.link_blocks[self.links.slot(pc)])
+        if self.blocks[slot].entry == offset { self.touch_block(slot) }
+        // publish_link links only full, linkable, non-REP blocks: such a
+        // block's retirement counts are its executed instructions.
+        return .some(NativeBlock(pc: pc, entry: offset, count: Int(entry.instructions), linkable: true, slot: slot))
+    }
+    // Enter native code at `block` with the remaining budget, commit what it
+    // retired, and recover a memory or predicate exit. Both run-loop entries
+    // share it: after a fetch and block lookup, and directly through a live
+    // link (linked_block). The caller has already protected and published the
+    // block's source in the current epoch. Returns an exit for the owner, or
+    // none to continue the slice; `refills` keeps its pages only when a RAM
+    // refill asks for an immediate retry of the same instruction.
+    @inline(.never) mutating func enter_native(_ ram: inout memory.Ram, _ block: NativeBlock, remaining: inout Int,
+                                               refills: inout RamRefills, fetched: inout x86.FetchedInstruction) -> Optional<execution.Exit> {
+        // The selected bank's windows and guards, and its RAM tag fast
+        // path table and tag for this frame's epoch (jit_memory.FastEntry).
+        let selection = self.ram_cache.windows.native_selection(self.link_epoch)
+        var outcome = jit_native.NativeResult()
+        if let code = borrow self.code {
+            self.statistics.native_entries &+= 1
+            let links = self.links.entries.span()
+            let mappings = self.ram_cache.windows.entries.span()
+            let guards = self.ram_cache.windows.guards.span()
+            unsafe {
+                // Certified REP sources may self-repeat, but cannot
+                // dispatch to another block on completion. Uncertified
+                // sources execute one element before canonical fetch.
+                let native_budget = if block.repeated_string && !block.repeat_link { 1 } else { remaining }
+                var frame = jit_dispatch.Frame(entries: &links[self.links.offset()], ram: &mappings[selection.entry_offset],
+                    store_guards: &guards[selection.guard_offset],
+                    epoch: self.link_epoch, remaining: u64(native_budget), fp_allowed: 1,
+                    fp_status_offset: jit_dispatch.detached_fp_status, ram_fast: selection.fast_table, ram_tag: selection.fast_tag)
+                outcome = jit_native.invoke(code.pointee, entry: block.entry, state: raw.erase(&self.machine.cpu), frame: &frame)
+                self.statistics.native_memory &+= outcome.native_memory
+                self.statistics.native_float &+= outcome.native_float
+                self.statistics.linked_blocks &+= outcome.linked_blocks()
+                if self.profile {
+                    // x86 dispatch indexes by byte address (index_shift 0).
+                    let next_pc = self.machine.pc()
+                    self.statistics.native_returns.classify(frame, next: links[self.links.slot(next_pc)], pc: next_pc)
+                }
+            }
+        }
+        let executed = Int(outcome.executed)
+        assert((executed > 0 || outcome.memory_exit || outcome.predicate_exit) && executed <= remaining)
+        assert(!outcome.memory_exit || !outcome.predicate_exit)
+        let retired = if block.repeated_string {
+            if executed > 0 && self.machine.pc() != block.pc { 1 } else { 0 }
+        } else { executed }
+        if block.repeated_string {
+            self.statistics.native_string_iterations &+= u64(executed)
+            if retired != 0 { self.machine.cpu.string_comparison.active = false }
+        }
+        self.machine.cpu.retired &+= u64(retired)
+        self.machine.account(executed)
+        self.statistics.native_instructions &+= u64(retired)
+        remaining -= executed
+        let _ = jit_native.complete_native_stores(&ram, outcome)
+        if executed > 0 {
+            // Guest progress starts a new retry budget, including a
+            // later REP element at the same RIP. Retrying a failing
+            // instruction commits no prefix twice and reports zero
+            // progress, so its previous refill pages remain bounded.
+            refills.clear()
+        }
+        if outcome.memory_exit || outcome.predicate_exit {
+            let fault_pc = self.machine.pc()
+            if outcome.memory_exit {
+                self.statistics.memory_exits &+= 1
+                if refills.permits(pc: fault_pc,address: outcome.memory_address) {
+                    let current_before = self.dependencies_current(ram)
+                    if let prepared = prepare_ram(self.machine.cpu, &ram, address: outcome.memory_address,
+                                                  bytes: outcome.memory_bytes, store: outcome.memory_store) {
+                        // prepare_ram watched exactly these table pages:
+                        // revoke older writable aliases, then renew.
+                        self.ram_cache.protect_tables(prepared.mapping, epoch: self.link_epoch)
+                        self.renew_own_registrations(ram, current_before: current_before)
+                        self.refresh_links(ram)
+                        if self.ram_cache.install(ram, address: outcome.memory_address, prepared: prepared,
+                                                  store: outcome.memory_store, epoch: self.link_epoch) {
+                            refills.record(pc: fault_pc,address: outcome.memory_address)
+                            // Retry at once, keeping this instruction's refill budget.
+                            return .none
+                        }
+                    }
+                }
+                self.statistics.memory_helpers &+= 1
+            } else {
+                self.statistics.predicate_helpers &+= 1
+            }
+            // The failing instruction has not retired. A predicate may
+            // follow a successful ordinary RAM read; single ownership
+            // makes rereading it safe. MMIO never reaches that guard.
+            // Complete once, including in strict mode: these are typed
+            // recovery exits, not missing instruction lowerings.
+            self.machine.account(1)
+            // Nothing reads the fetch record again before the next fetch
+            // overwrites it (after a direct entry it may hold an older
+            // instruction), so reuse it for the failing instruction.
+            switch self.fetch_source(&ram, into: &fetched) {
+            case .err(let error):
+                let event = self.machine.handle_error(&ram, error)
+                if event.kind != .cpu_local { return .some(event) }
+            case .ok(_):
+                let event = self.complete_checked(&ram, fetched.instruction)
+                if event.kind != .cpu_local { return .some(event) }
+            }
+            remaining -= 1
+        }
+        refills.clear()
+        return .none
+    }
+    public mutating func run(_ ram: inout memory.Ram, budget: Int) -> execution.Exit {
+        if self.interpreted { return self.machine.run(&ram, budget: budget) }
+        if let event = self.machine.ready() { return event }
+        var remaining = core.max(0, budget)
+        var refills = RamRefills()
+        // Each fetch overwrites this one record; the loop borrows it.
+        var fetched = x86.FetchedInstruction()
+        while remaining > 0 {
+            if self.machine.irq_asserted() {
+                // Native STI/POPF recover before enabling IF, and IRET is a
+                // checked helper. Masked work may therefore retain ordinary
+                // native chains; every operation that can admit an interrupt
+                // returns here before its successor executes.
+                self.statistics.interrupt_checks &+= 1
+                if let stopped = self.machine.ready() { return stopped }
+            }
+            let resume = self.machine.cpu.flags.stored & x86.resume_flag != 0
+            let shadow = self.machine.cpu.ss_inhibit || self.machine.cpu.sti_inhibit
+            if resume || shadow {
+                // RF and interrupt shadows are instruction-boundary state,
+                // never native block contexts. Complete one work unit so faults,
+                // partial REP and deferred I/O retain them until retirement or
+                // exception delivery. This helper is available in strict mode.
+                // RF and either interrupt shadow may overlap. Complete the
+                // instruction once; count RF first when both are present.
+                if resume { self.statistics.resume_helpers &+= 1 }
+                else { self.statistics.shadow_helpers &+= 1 }
+                let event = self.complete_boundary(&ram)
+                if event.kind != .cpu_local { return event }
+                if let stopped = self.machine.ready() { return stopped }
+                remaining -= 1
+                refills.clear()
+                continue
+            }
+            // Public stopped-owner state changes and canonical helpers share
+            // this check. Native code cannot alter these fields within a chain.
+            self.refresh_context(ram)
+            if !ram.cpu_addresses_unmasked() {
+                // Physical address aliases (including A20) still require a
+                // canonical slice. Reconsider native entry on the next slice.
+                if self.fallback == .error {
+                    return execution.fault(self.machine.pc(), 0, "x86 physical address masking requires interpreter fallback")
+                }
+                // Address masking changes physical aliasing that no saved
+                // bank's windows can observe: discard them all.
+                self.forget_saved_banks()
+                self.retire_links(.masking)
+                self.invalidate_fetches()
+                let before = self.machine.counter()
+                let event = self.machine.run(&ram, budget: remaining)
+                self.statistics.fallback_instructions &+= self.machine.counter() &- before
+                return event
+            }
+            if let linked = self.linked_block(ram, remaining: remaining) {
+                self.statistics.direct_entries &+= 1
+                // The fetch path's prepare_string_comparison would clear an
+                // unfinished comparison here: a linked block never starts
+                // with a repeated string instruction.
+                self.machine.cpu.string_comparison.active = false
+                if let event = self.enter_native(&ram, linked, remaining: &remaining, refills: &refills, fetched: &fetched) {
+                    return event
+                }
+                continue
+            }
+            var retained_source = false
+            let cold_visit = self.policy == .adaptive && self.cold_site(single: remaining == 1)
+            switch (if cold_visit { self.fetch_plain(&ram, into: &fetched) } else { self.fetch_source(&ram, into: &fetched) }) {
+            case .err(let error):
+                self.machine.account(1)
+                remaining -= 1
+                let event = self.machine.handle_error(&ram, error)
+                if event.kind != .cpu_local { return event }
+                refills.clear()
+                continue
+            case .ok(let retained): retained_source = retained
+            }
+            // Save original flags once per repeated comparison, outside its
+            // native self-loop. Recovery helpers share this continuation.
+            x86.prepare_string_comparison(&self.machine.cpu, fetched.instruction)
+            if context_candidate(fetched.instruction, pc: self.machine.pc(), cpu: self.machine.cpu) {
+                var block = NativeBlock()
+                var cold = cold_visit
+                if !cold {
+                    switch self.compile(&ram, first: fetched, retained_source: retained_source, single: remaining == 1, admit: true) {
+                    case .err(let message): return execution.fault(self.machine.pc(), 0, message)
+                    case .ok(let compiled):
+                        switch compiled {
+                        case .block(let compiled_block): block = compiled_block
+                        case .cold: cold = true
+                        }
+                    }
+                }
+                if cold {
+                    // A cold site's instruction completes exactly as checked
+                    // fallback does, including faults, REP continuation and
+                    // MMIO. It is counted separately and never hides a missing
+                    // lowering: strict fallback runs eager.
+                    self.machine.account(1)
+                    self.statistics.cold_instructions &+= 1
+                    let event = self.complete_checked(&ram, fetched.instruction)
+                    if event.kind != .cpu_local { return event }
+                    if let stopped = self.machine.ready() { return stopped }
+                    remaining -= 1
+                    refills.clear()
+                    continue
+                }
+                if block.count > remaining {
+                    self.statistics.budget_tails &+= 1
+                    // Tail code has a separate key; it must not replace the
+                    // reusable full block simply because a budget ends here.
+                    switch self.compile(&ram, first: fetched, retained_source: retained_source, single: true, admit: false) {
+                    case .err(let message): return execution.fault(self.machine.pc(), 0, message)
+                    case .ok(let compiled):
+                        // Single-instruction entries are never declined.
+                        guard case .block(let tail) = compiled else { return execution.fault(self.machine.pc(), 0, "x86 JIT declined a budget tail") }
+                        block = tail
+                    }
+                }
+                // Refresh after fetch/compile, which may register a new page.
+                // Every source page is protected before any RAM store can run,
+                // including a page-straddling instruction with no cached witness.
+                self.refresh_links(ram)
+                self.ram_cache.protect_fetch(fetched, epoch: self.link_epoch)
+                self.record_fetch_pages(fetched)
+                self.publish_link(block)
+                if let event = self.enter_native(&ram, block, remaining: &remaining, refills: &refills, fetched: &fetched) {
+                    return event
+                }
+            } else {
+                let operation = fetched.instruction.operation
+                let exception_helper = operation == .invalid || operation == .breakpoint ||
+                    operation == .software_interrupt || operation == .interrupt_return
+                let port_helper = x86.port_operation(operation)
+                // A system owner opts into device/controller boundaries. Raw
+                // CPU fixtures retain their strict missing-lowering contract;
+                // attaching a board does not redefine their fallback counters.
+                let system_devices = if let _ = self.machine.cpu.local_apic { true } else { self.machine.device_memory }
+                let device_helper = system_devices && (operation == .halt ||
+                    operation == .control_read || operation == .control_write ||
+                    operation == .msr_read || operation == .msr_write)
+                let system_helper = device_helper || x86.legacy_fpu_boundary(self.machine.cpu, fetched.instruction) || operation == .system_call || operation == .system_return ||
+                    x86.extended_control_operation(operation) || x86.extended_state_operation(operation) ||
+                    operation == .fast_system_call || operation == .fast_system_return ||
+                    operation == .swap_gs || operation == .pop_segment || operation == .far_return || operation == .far_call || operation == .far_jump ||
+                    operation == .invalidate_page || operation == .load_machine_status ||
+                    operation == .read_timestamp || operation == .read_timestamp_aux
+                // Timestamp reads sample after this attempt is accounted. The
+                // preceding native chain has already committed its work ticks;
+                // a live CPU field load inside that chain would be stale.
+                // Checked transitions complete exactly once. LMSW may change
+                // x87/SSE availability; even same-value LMSW must expire native
+                // RAM/link and fetch certificates before re-entry. INVLPG keeps
+                // fetches, windows and links: each watches its page tables
+                // (x86.native_context_barrier). Segment loads and far
+                // JMP/CALL/RET are not barriers either; the context check
+                // before native entry covers them.
+                // Device I/O is a deliberate exit boundary. The checked helper
+                // validates permissions and memory before publishing an event;
+                // only the stopped owner's completion commits its progress.
+                if self.fallback == .error && !exception_helper && !system_helper && !port_helper {
+                    return x86.encoded_exit(.fault, pc: self.machine.pc(), instruction: fetched.instruction,
+                                            detail: "x86 instruction requires interpreter fallback")
+                }
+                self.machine.account(1)
+                if exception_helper { self.statistics.exception_helpers &+= 1 }
+                else if system_helper { self.statistics.system_helpers &+= 1 }
+                else if port_helper { self.statistics.port_helpers &+= 1 }
+                else { self.statistics.fallback_instructions &+= 1 }
+                let event = self.complete_checked(&ram, fetched.instruction)
+                if event.kind != .cpu_local { return event }
+                // Checked POPF/IRET can restore TF or enable interrupts. Every
+                // helper, including segmented fallback, preserves admission
+                // before native execution resumes within the same slice.
+                if let stopped = self.machine.ready() { return stopped }
+                remaining -= 1
+            }
+        }
+        // Preserve admission at an exhausted budget too, including a final
+        // checked POPF that enabled IF. No following instruction may slip past.
+        if let stopped = self.machine.ready() { return stopped }
+        return execution.Exit(kind: .timeslice, pc: self.machine.pc())
+    }
+}
+// Every slot starts empty (count zero, recency zero). The table is filled
+// once, in bulk, and never grows afterwards, so no row view outlives a
+// reallocation.
+func block_table() -> core.Columns<Block> {
+    return core.columns_zeroed<Block>(count: block_slots)
+}
+public func create(_ machine: x86.Interpreter, fallback: execution.Fallback = .allow,
+                   engine: execution.Engine = .jit, policy: jit_policy.Policy = .eager) -> Result<Jit, StaticString> {
+    if engine == .hvf { return .err("x86 HVF is unavailable on this host") }
+    // An interpreter system session must not allocate executable host memory.
+    // Keep one architectural owner and completion interface for both engines.
+    let code: Optional<host_jit.Code> = if engine == .jit { .some(host_jit.allocate(slots: x86_lease_slots)?) } else { .none }
+    // x86 PCs are byte-addressed: dispatch keeps both low address bits.
+    let links = jit_links.link_table(banks: native_banks, byte_addressed: true)
+    let effective = if engine == .jit && fallback == .allow { policy } else { jit_policy.Policy.eager }
+    return .ok(Jit(machine: consume machine, fallback: fallback, policy: effective, interpreted: engine == .interp, code: consume code, optimizer: jit_ir_optimize.workspace(),
+                   blocks: block_table(), links: consume links,
+                   link_blocks: core.buffer_zeroed<u32>(count: native_banks * jit_dispatch.slots),
+                   saved_banks: core.buffer_zeroed<SavedBank>(count: native_banks),
+                   bank_dependencies: bank_dependencies(banks: native_banks),
+                   changed_writes: core.buffer<memory.WatchedWrite>(capacity: memory.dependency_log_slots),
+                   registered_pages: core.buffer<u64>(capacity: memory.dependency_log_slots),
+                   retained_contexts: core.buffer_zeroed<RetainedContext>(count: retained_context_slots),
+                   ram_cache: ram_cache(banks: native_banks), fetch_cache: fetch_cache(),
+                   history: if effective == .adaptive { .some(jit_policy.admission_history()) } else { .none },
+                   retained_compilations: core.buffer_zeroed<RetainedCompilation>(count: retained_compilation_slots),
+                   evicted_identities: core.buffer<x86.TranslationContext>(capacity: 0)))
+}

@@ -1,0 +1,222 @@
+import core
+import base.memory
+import base.mapped_memory
+import cpu.powerpc
+import system
+import test
+
+const instruction_address: u32 = 0x1000 // RAM code separate from the low exception vectors.
+const virtual_segment: u32 = 0x20000000 // Nonidentity IBAT mapping to physical zero.
+const breakpoint_vector: u32 = 0x1300
+const breakpoint_enable: u32 = 2
+const breakpoint_translation: u32 = 1
+const read_iabr: u32 = 0x7c72faa6 // mfspr r3,IABR (SPR1010), XO339.
+const write_iabr: u32 = 0x7c72fba6 // mtspr IABR,r3, XO467.
+const load_immediate: u32 = 0x3860002a // li r3,42; must not execute when matched.
+
+func ram_fixture() -> memory.Ram {
+    let ranges = [memory.Range(base: 0, bytes: 1024 * 1024)]
+    return test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+}
+func put(_ ram: inout memory.Ram, _ address: u32, _ word: u32) {
+    test.expect_ok(powerpc.write_big(&ram, physical: address, width: 4, value: u64(word)))
+}
+
+@test func iabr_retains_every_defined_bit_and_faults_before_privileged_or_malformed_access() {
+    for index in 0..<34 {
+        let value: u32 = if index < 32 { u32(1) << u32(index) } else if index == 32 { 0 } else { 0xffffffff }
+        var cpu = powerpc.Cpu(pc: instruction_address, msr: 0)
+        cpu.gpr[3] = value
+        assert(powerpc.execute_system(&cpu, write_iabr) == .completed)
+        assert(cpu.iabr == value && cpu.pc == instruction_address + 4)
+        cpu.gpr[3] = 0
+        assert(powerpc.execute_system(&cpu, read_iabr) == .completed)
+        assert(cpu.gpr[3] == value && cpu.pc == instruction_address + 8)
+    }
+    for instruction in [read_iabr, write_iabr] {
+        for mode in [u32(0), powerpc.msr_pr] {
+            var cpu = powerpc.Cpu(pc: instruction_address, msr: mode, iabr: 0x1234567b)
+            cpu.gpr[3] = 0xabcdef01
+            assert(powerpc.execute_system(&cpu, instruction | 1) == .invalid) // Reserved Rc.
+            assert(cpu.pc == instruction_address && cpu.iabr == 0x1234567b && cpu.gpr[3] == 0xabcdef01)
+            if mode != 0 {
+                assert(powerpc.execute_system(&cpu, instruction) == .exception)
+                assert(cpu.pc == 0x700 && cpu.srr0 == instruction_address)
+                assert(cpu.srr1 == 0x44000 && cpu.iabr == 0x1234567b && cpu.gpr[3] == 0xabcdef01)
+            }
+        }
+    }
+    assert(powerpc.Cpu().iabr == 0)
+}
+
+@test func iabr_compares_effective_address_enable_and_translation_mode_in_both_privilege_levels() {
+    var ram = ram_fixture()
+    put(&ram, instruction_address, load_immediate)
+    for translated in [false, true] {
+        for user in [false, true] {
+            for flags in 0..<4 {
+                for same_word in [false, true] {
+                    let entry = instruction_address + (if translated { virtual_segment } else { u32(0) })
+                    var machine = powerpc.interpreter(entry: entry)
+                    machine.cpu.msr = (if translated { powerpc.msr_ir } else { u32(0) }) |
+                        (if user { powerpc.msr_pr } else { u32(0) })
+                    let old_msr = machine.cpu.msr
+                    // 128-KiB BAT, valid in supervisor and problem state, PP=10.
+                    machine.cpu.ibat[0] = powerpc.Bat(upper: virtual_segment | 3, lower: 2)
+                    let target = if same_word { entry } else if translated { instruction_address } else { entry + 4 }
+                    machine.cpu.iabr = target | u32(flags)
+                    machine.cpu.gpr[3] = 99
+                    let event = machine.run(&ram, budget: 1)
+                    let matches = same_word && flags & 2 != 0 && (flags & 1 != 0) == translated
+                    if matches {
+                        assert(event.kind == .progress && machine.pc() == u64(breakpoint_vector))
+                        assert(machine.cpu.srr0 == entry && machine.cpu.srr1 == old_msr)
+                        assert(machine.cpu.msr == 0 && machine.cpu.gpr[3] == 99)
+                    } else {
+                        assert(event.kind == .timeslice && machine.pc() == u64(entry + 4))
+                        assert(machine.cpu.gpr[3] == 42 && machine.cpu.msr == old_msr)
+                    }
+                    assert(machine.cpu.iabr == target | u32(flags))
+                    assert(machine.instruction_attempts() == 1 && machine.counter() == 1)
+                }
+            }
+        }
+    }
+}
+
+@test func instruction_breakpoint_precedes_decode_operand_faults_and_all_instruction_side_effects() {
+    let words: [u32; 9] = [
+        load_immediate,
+        0x94640000, // stwu r3,0(r4): translated operand is unmapped.
+        0x84640000, // lwzu r3,0(r4): no load or update-register commit.
+        0xfc64282a, // fadd f3,f4,f5: FP-unavailable must not precede IABR.
+        0x44000002, // sc: no syscall exception or following-PC save.
+        0x7c6000a6, // mfmsr r3: privileged in this fixture's problem state.
+        0x7fe00008, // tw 31,r0,r0: unconditional trap.
+        0x00000000, // Primary opcode0 is reserved, deliberately invalid.
+        write_iabr, // Must not disable/replace its own matched breakpoint.
+    ]
+    var ram = ram_fixture()
+    for word in words {
+        put(&ram, instruction_address, word)
+        var machine = powerpc.interpreter(entry: instruction_address)
+        machine.cpu.msr = powerpc.msr_pr | powerpc.msr_dr
+        machine.cpu.iabr = instruction_address | breakpoint_enable
+        machine.cpu.gpr[3] = 0x12345678
+        machine.cpu.gpr[4] = 0x40000001 // Also deliberately misaligned for word access.
+        machine.cpu.fpr[3] = 0x1122334455667788
+        machine.cpu.cr = 0x76543210
+        machine.cpu.fpscr = 0x40000000
+        machine.cpu.dar = 0xfeed0000
+        machine.cpu.dsisr = 0xabcdef01
+        machine.cpu.reservation = .some(0)
+        assert(machine.run(&ram, budget: 1).kind == .progress)
+        assert(machine.cpu.pc == breakpoint_vector && machine.cpu.srr0 == instruction_address)
+        assert(machine.cpu.srr1 == 0x4010 && machine.cpu.msr == 0)
+        assert(machine.cpu.gpr[3] == 0x12345678 && machine.cpu.gpr[4] == 0x40000001)
+        assert(machine.cpu.fpr[3] == 0x1122334455667788 && machine.cpu.fpscr == 0x40000000)
+        assert(machine.cpu.cr == 0x76543210 && machine.cpu.dar == 0xfeed0000 && machine.cpu.dsisr == 0xabcdef01)
+        assert(machine.cpu.reservation == .none && machine.cpu.iabr == instruction_address | breakpoint_enable)
+        test.expect_err(machine.complete(0)) // No bus transaction was published.
+        assert(test.expect_ok(powerpc.read_big(ram, physical: instruction_address, width: 4)) == u64(word))
+    }
+}
+
+@test func fetch_fault_precedes_iabr_and_successful_fetch_commits_reference_only() {
+    let table: u32 = 0x10000 // Minimum 64-KiB hashed page table, SDR1 mask zero.
+    let vsid: u32 = 0x123
+    let page: u32 = 0x20000
+    let effective = virtual_segment | instruction_address // Virtual page index1, API0.
+    let pteg = table + ((vsid ^ 1) & 1023) * 64
+    let tag = u32(0x80000000) | (vsid << 7) // V=1, H=0, API=0.
+    let descriptor = page | 2 // PP10 read/write; R/C initially clear.
+    var ram = ram_fixture()
+    put(&ram, pteg, tag)
+    put(&ram, pteg + 4, descriptor)
+    put(&ram, page, load_immediate)
+    for executable in [false, true] {
+        var machine = powerpc.interpreter(entry: effective)
+        machine.cpu.msr = powerpc.msr_ir
+        machine.cpu.sdr1 = table
+        machine.cpu.segment[2] = vsid | (if executable { u32(0) } else { u32(1) << 28 }) // SR[N].
+        machine.cpu.iabr = effective | breakpoint_enable | breakpoint_translation
+        assert(machine.run(&ram, budget: 1).kind == .progress)
+        assert(machine.cpu.pc == (if executable { breakpoint_vector } else { u32(0x400) }))
+        assert(machine.cpu.srr0 == effective && machine.cpu.gpr[3] == 0)
+        let expected_srr1: u32 = powerpc.msr_ir | (if executable { 0 } else { 0x10000000 }) // ISI no-execute syndrome.
+        assert(machine.cpu.srr1 == expected_srr1)
+        let expected_history = descriptor | (if executable { u32(0x100) } else { u32(0) }) // PTE1[R], never C.
+        assert(test.expect_ok(powerpc.read_big(ram, physical: pteg + 4, width: 4)) == u64(expected_history))
+    }
+}
+
+@test func breakpoint_at_zero_can_resume_through_a_guest_disable_and_rfi_handler() {
+    var ram = ram_fixture()
+    put(&ram, 0, load_immediate)
+    put(&ram, breakpoint_vector, 0x38000000) // li r0,0.
+    put(&ram, breakpoint_vector + 4, 0x7c12fba6) // mtspr IABR,r0: disable before returning.
+    put(&ram, breakpoint_vector + 8, 0x4c000064) // rfi retries the same saved PC.
+    var machine = powerpc.interpreter(entry: 0)
+    machine.cpu.msr = 0
+    machine.cpu.iabr = breakpoint_enable
+    assert(machine.run(&ram, budget: 1).kind == .progress)
+    assert(machine.cpu.srr0 == 0 && machine.cpu.gpr[3] == 0 && machine.cpu.iabr == breakpoint_enable)
+    assert(machine.run(&ram, budget: 4).kind == .timeslice)
+    assert(machine.pc() == 4 && machine.cpu.gpr[3] == 42 && machine.cpu.iabr == 0)
+    assert(machine.instruction_attempts() == 5)
+}
+
+@test func high_rom_breakpoint_precedes_trace_and_unmapped_fetch_remains_a_host_boundary_fault() {
+    let rom_base: u32 = 0xfff00000 // MSR[IP]'s high prefix, also the fixed firmware window.
+    let reset_address = rom_base + 0x100
+    var ram = ram_fixture()
+    var rom = test.expect_ok(mapped_memory.allocate_region(u64(rom_base), system.page_size()))
+    let bytes: [u8; 4] = [0x38, 0x60, 0, 42] // li r3,42, big-endian ROM bytes.
+    rom.write(0x100, bytes[0..<4])
+    for trace in [u32(0), powerpc.msr_se, powerpc.msr_be] {
+        var machine = powerpc.interpreter()
+        machine.cpu.msr |= trace
+        machine.cpu.iabr = reset_address | breakpoint_enable
+        // An absent backing is not a completed fetch and must not fabricate
+        // a breakpoint. Physical fetch bus faults are still outside this profile.
+        assert(machine.run(&ram, budget: 1).kind == .fault)
+        assert(machine.pc() == u64(reset_address))
+        test.expect_ok(machine.map_readonly(rom, executable: true))
+        assert(machine.run(&ram, budget: 1).kind == .progress)
+        assert(machine.pc() == u64(rom_base + breakpoint_vector))
+        assert(machine.cpu.srr0 == reset_address && machine.cpu.srr1 == powerpc.msr_ip | trace)
+        assert(machine.cpu.msr == powerpc.msr_ip && machine.cpu.gpr[3] == 0)
+        if trace != 0 {
+            // Without the breakpoint, SE traces after li commits; BE alone
+            // permits this non-branch instruction to complete normally.
+            machine.cpu.pc = reset_address
+            machine.cpu.msr = powerpc.msr_ip | trace
+            machine.cpu.iabr = 0
+            assert(machine.run(&ram, budget: 1).kind == (if trace == powerpc.msr_se { .progress } else { .timeslice }))
+            assert(machine.cpu.gpr[3] == 42)
+            if trace == powerpc.msr_se {
+                assert(machine.pc() == u64(rom_base + 0xd00) && machine.cpu.srr0 == reset_address + 4)
+                assert(machine.cpu.srr1 == (powerpc.msr_ip | powerpc.msr_se))
+            } else { assert(machine.pc() == u64(reset_address + 4)) }
+        }
+    }
+}
+
+@test func breakpoint_waits_for_preceding_mmio_completion_and_then_prevents_the_next_access() {
+    var ram = ram_fixture()
+    put(&ram, 0, 0x84640004) // lwzu r3,4(r4).
+    put(&ram, 4, 0x94640004) // stwu r3,4(r4), must never reach the board.
+    var machine = powerpc.interpreter(entry: 0)
+    machine.cpu.msr = 0
+    machine.cpu.gpr[4] = 0x80000000 // Device address outside RAM.
+    machine.cpu.iabr = 4 | breakpoint_enable
+    assert(machine.run(&ram, budget: 1).kind == .read)
+    assert(machine.run(&ram, budget: 1).kind == .fault) // Pending operation blocks all execution.
+    assert(machine.pc() == 0 && machine.cpu.gpr[4] == 0x80000000)
+    test.expect_ok(machine.complete(0x78563412)) // Physical bytes 12 34 56 78.
+    assert(machine.cpu.gpr[3] == 0x12345678 && machine.cpu.gpr[4] == 0x80000004)
+    assert(machine.run(&ram, budget: 1).kind == .progress)
+    assert(machine.pc() == u64(breakpoint_vector) && machine.cpu.srr0 == 4)
+    assert(machine.cpu.gpr[4] == 0x80000004 && machine.instruction_attempts() == 2)
+    test.expect_err(machine.complete(0))
+}

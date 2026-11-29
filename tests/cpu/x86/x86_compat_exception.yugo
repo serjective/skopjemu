@@ -1,0 +1,315 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import base.memory
+import test
+import x86_exception_fixture as fixture
+import x86_task_fixture as task
+
+const long_code: u64 = u64(1)<<53 // CS.L; clear for compatibility code.
+const default32: u64 = u64(1)<<54 // CS.D selects 32-bit default operands and addresses.
+const dpl_mask: u64 = u64(3)<<45 // Code/data descriptor privilege field.
+const conforming: u64 = u64(1)<<42 // Code type bit 2 bypasses an inner privilege switch.
+const present: u64 = u64(1)<<47
+const resume: u64 = 1<<16 // Saved RF for a processor fault, consumed by the resumed instruction.
+const entry_flags: u64 = 2 | (1<<9) // Fixed-one flag and IF; interrupt gates clear IF in the handler.
+const user_pointer: u64 = task.user_stack+7 // Unaligned pointer must round down only for frame construction.
+const noncanonical: u64 = 0x0000800000000000 // First noncanonical 48-bit linear address.
+const frame_bytes: u64 = 40 // Five qword slots: RIP, CS, RFLAGS, RSP, SS.
+
+func compatibility(_ ram: inout memory.Ram, privilege: u8 = 3) -> x86.Cpu {
+    var cpu = task.cpu(&ram,mode: .long64)
+    cpu.controls = .some(x86.ControlRegisters(efer: x86.efer_lma))
+    test.expect_ok(x86.load_task_register(&cpu, &ram,selector: task.task_selector))
+    for level in [u8(0),u8(1),u8(2)] {
+        task.kernel_stack_pointer(&ram,mode: .long64,privilege: level,pointer: task.kernel_stack+11)
+    }
+    let code_address = fixture.gdt+u64(task.user_code & ~u16(7))
+    let data_address = fixture.gdt+u64(task.user_data & ~u16(7))
+    let code = test.expect_ok(ram.read(code_address,8))
+    let data = test.expect_ok(ram.read(data_address,8))
+    test.expect_ok(ram.write(code_address,8,(code & ~(long_code | dpl_mask)) | default32 | (u64(privilege)<<45)))
+    test.expect_ok(ram.write(data_address,8,(data & ~dpl_mask) | (u64(privilege)<<45)))
+    fixture.enable_paging(&cpu, &ram) // Build four-level tables while CS is still 64-bit.
+    task.user_return_frame(&cpu, &ram,pointer: user_pointer,flags: entry_flags)
+    let code_selector = (task.user_code & ~u16(3)) | u16(privilege)
+    let data_selector = (task.user_data & ~u16(3)) | u16(privilege)
+    test.expect_ok(ram.write(cpu.gpr[4]+8,8,u64(code_selector)))
+    test.expect_ok(ram.write(cpu.gpr[4]+32,8,u64(data_selector)))
+    test.expect_ok(x86.execute(&cpu, &ram,task.return_instruction(.long64)))
+    for segment in [x86.Segment.ds,.es,.fs,.gs] {
+        test.expect_ok(x86.load_segment(&cpu, &ram,segment: segment,selector: data_selector))
+    }
+    return cpu
+}
+func handler_privilege(_ ram: inout memory.Ram, privilege: u8, is_conforming: Bool = false) {
+    let code = test.expect_ok(ram.read(fixture.gdt+8,8))
+    test.expect_ok(ram.write(fixture.gdt+8,8,(code & ~dpl_mask) | (u64(privilege)<<45) |
+        (if is_conforming { conforming } else { 0 })))
+}
+func enter(_ cpu: inout x86.Cpu, _ ram: inout memory.Ram, software: Bool = false) -> Result<(), x86.CpuError> {
+    return x86.enter_exception(&cpu, &ram,x86.GuestFault(vector: 6),return_pc: fixture.entry,source: if software { .software } else { .fault })
+}
+func fault(_ error: x86.CpuError, vector: u64, code: u32) {
+    switch error {
+    case .guest(let actual): assert(actual.vector == vector && actual.error_code == .some(code))
+    default: assert(false)
+    }
+}
+func unchanged(_ cpu: borrowing x86.Cpu, _ old: borrowing x86.Cpu) {
+    assert(cpu.mode == old.mode && cpu.rip == old.rip && cpu.privilege == old.privilege && cpu.retired == old.retired)
+    assert(cpu.cs.selector == old.cs.selector && cpu.ss.selector == old.ss.selector && cpu.ss.base == old.ss.base)
+    assert(cpu.flags.read() == old.flags.read())
+    for register in 0..<16 { assert(cpu.gpr[register] == old.gpr[register]) }
+}
+@test func compatibility_exceptions_use_qword_tss_stacks_and_return_through_iretq() {
+    for old_privilege in 1..<4 {
+        for privilege in 0..<old_privilege {
+            var ram = fixture.ram()
+            var cpu = compatibility(&ram,privilege: u8(old_privilege))
+            let old = cpu
+            handler_privilege(&ram,privilege: u8(privilege))
+            fixture.gate(&ram,mode: .long64,vector: 6)
+            // High qword half is zero, which would be an invalid legacy SS.
+            // The current compatibility CS must not select a 32-bit TSS layout.
+            test.expect_ok(enter(&cpu, &ram))
+            let frame = task.kernel_stack-frame_bytes
+            assert(cpu.mode == .long64 && cpu.cs.selector == 8 | u16(privilege) && cpu.privilege == u8(privilege))
+            assert(cpu.gpr[4] == frame && cpu.ss.selector == u16(privilege) && !cpu.ss.usable)
+            assert(cpu.rip == fixture.handler && cpu.flags.read() == 2 && cpu.retired == old.retired)
+            let fields = [fixture.entry,u64(old.cs.selector),entry_flags | resume,user_pointer,u64(old.ss.selector)]
+            for index in 0..<5 { assert(test.expect_ok(ram.read(frame+u64(index*8),8)) == fields[index]) }
+            test.expect_ok(x86.execute(&cpu, &ram,task.return_instruction(.long64)))
+            assert(cpu.mode == .protected32 && cpu.cs.selector == old.cs.selector && cpu.ss.selector == old.ss.selector)
+            assert(cpu.rip == fixture.entry && cpu.gpr[4] == user_pointer && cpu.privilege == u8(old_privilege))
+            // IRET from a CPL1/2 handler cannot restore IF while IOPL=0.
+            let restored_flags = (if privilege == 0 { entry_flags } else { 2 }) | resume
+            assert(cpu.flags.read() == restored_flags)
+        }
+    }
+}
+@test func same_privilege_compatibility_entry_ignores_old_stack_base_and_limit_for_64_bit_frame() {
+    for privilege in [u8(0),u8(3)] {
+        for is_conforming in [false,true] {
+            var ram = fixture.ram()
+            var cpu = compatibility(&ram,privilege: privilege)
+            handler_privilege(&ram,privilege: if is_conforming { 0 } else { privilege },is_conforming: is_conforming)
+            fixture.gate(&ram,mode: .long64,vector: 6,trap: true)
+            cpu.tr.valid = false // Same-CPL, IST0 never reads a TSS.
+            cpu.ss.base = 0x4000
+            cpu.ss.limit = 31 // Neither old SS base nor bounds constrain the 64-bit frame.
+            let selector = cpu.ss.selector
+            test.expect_ok(enter(&cpu, &ram))
+            assert(cpu.mode == .long64 && cpu.privilege == privilege && cpu.ss.selector == selector)
+            assert(cpu.ss.base == 0x4000 && cpu.gpr[4] == task.user_stack-frame_bytes)
+            assert(cpu.flags.read() == entry_flags)
+            assert(test.expect_ok(ram.read(cpu.gpr[4]+24,8)) == user_pointer)
+            assert(test.expect_ok(ram.read(cpu.gpr[4]+32,8)) == u64(selector))
+            // IRETQ reloads the original return SS descriptor, restoring its
+            // actual flat base/limit instead of this deliberately stale cache.
+            test.expect_ok(x86.execute(&cpu, &ram,task.return_instruction(.long64)))
+            assert(cpu.mode == .protected32 && cpu.gpr[4] == user_pointer && cpu.ss.base == 0)
+        }
+    }
+}
+@test func every_ist_slot_switches_compatibility_stacks_without_accessing_old_rsp() {
+    for privilege in [u8(0),u8(3)] {
+        for ist in 1..<8 {
+            var ram = fixture.ram()
+            var cpu = compatibility(&ram,privilege: privilege)
+            handler_privilege(&ram,privilege: privilege)
+            fixture.gate(&ram,mode: .long64,vector: 6,ist: u64(ist))
+            test.expect_ok(ram.write(task.tss+36+u64(ist-1)*8,8,task.alternate_stack+15))
+            cpu.gpr[4] = noncanonical // Old RSP is saved as data; only the IST pointer is used.
+            test.expect_ok(enter(&cpu, &ram))
+            assert(cpu.mode == .long64 && cpu.privilege == privilege && cpu.gpr[4] == task.alternate_stack-frame_bytes)
+            assert(cpu.ss.selector == u16(privilege) && !cpu.ss.usable)
+            assert(test.expect_ok(ram.read(cpu.gpr[4]+24,8)) == noncanonical)
+        }
+    }
+}
+@test func compatibility_entry_metadata_faults_preserve_mode_and_implicit_supervisor_access() {
+    for missing in 0..<3 {
+        var ram = fixture.ram()
+        var cpu = compatibility(&ram)
+        fixture.gate(&ram,mode: .long64,vector: 6)
+        let page = if missing == 0 { fixture.idt } else { if missing == 1 { fixture.gdt } else { task.tss } }
+        fixture.page(&ram,mode: .long64,linear: page,flags: 0)
+        let old = cpu
+        fault(test.expect_err(enter(&cpu, &ram)),vector: 14,code: 0) // Implicit supervisor read even from CPL3.
+        unchanged(cpu,old)
+        assert(cpu.paging.cr2 >= page && cpu.paging.cr2 < page+fixture.page_bytes)
+        assert(test.expect_ok(ram.read(task.kernel_stack-8,8)) == 0)
+    }
+}
+@test func partial_compatibility_frame_write_preserves_old_cpu_and_completed_words() {
+    var ram = fixture.ram()
+    var cpu = compatibility(&ram)
+    fixture.gate(&ram,mode: .long64,vector: 6)
+    // RSP is aligned to +32, so four pushes fit before the saved RIP faults
+    // on the preceding absent page. New-stack accesses use destination CPL0.
+    task.kernel_stack_pointer(&ram,mode: .long64,pointer: task.alternate_stack+39)
+    fixture.page(&ram,mode: .long64,linear: task.kernel_stack,flags: 0)
+    fixture.page(&ram,mode: .long64,linear: task.alternate_stack,flags: 3)
+    let old = cpu
+    fault(test.expect_err(enter(&cpu, &ram)),vector: 14,code: 2)
+    unchanged(cpu,old)
+    assert(cpu.paging.cr2 == task.alternate_stack-8)
+    let fields = [u64(old.cs.selector),entry_flags | resume,user_pointer,u64(old.ss.selector)]
+    for index in 0..<4 { assert(test.expect_ok(ram.read(task.alternate_stack+u64(index*8),8)) == fields[index]) }
+    fixture.page(&ram,mode: .long64,linear: task.kernel_stack,flags: 3)
+    test.expect_ok(enter(&cpu, &ram))
+    assert(cpu.mode == .long64 && cpu.gpr[4] == task.alternate_stack-8)
+    test.expect_ok(x86.execute(&cpu, &ram,task.return_instruction(.long64)))
+    assert(cpu.mode == .protected32 && cpu.rip == fixture.entry && cpu.gpr[4] == user_pointer)
+}
+@test func invalid_compatibility_handler_and_stack_never_commit_a_mode_change() {
+    for invalid in 0..<5 {
+        var ram = fixture.ram()
+        var cpu = compatibility(&ram)
+        fixture.gate(&ram,mode: .long64,vector: 6)
+        var vector: u64 = 13
+        var code: u32 = 9 // Offending CS selector 8 plus EXT for a processor fault.
+        let handler = test.expect_ok(ram.read(fixture.gdt+8,8))
+        if invalid == 0 { test.expect_ok(ram.write(fixture.gdt+8,8,(handler & ~long_code) | default32)) }
+        if invalid == 1 { test.expect_ok(ram.write(fixture.gdt+8,8,handler | default32)) }
+        if invalid == 2 {
+            test.expect_ok(ram.write(fixture.gdt+8,8,handler & ~present))
+            vector = 11
+        }
+        if invalid == 3 {
+            cpu.tr.limit = 10 // RSP0 occupies bytes 4..11, so its final byte is missing.
+            vector = 10
+            code = u32(task.task_selector) | 1
+        }
+        if invalid == 4 {
+            task.kernel_stack_pointer(&ram,mode: .long64,pointer: noncanonical)
+            vector = 12
+            code = 1 // #SS(EXT), not a return-selector fault.
+        }
+        let old = cpu
+        fault(test.expect_err(enter(&cpu, &ram)),vector: vector,code: code)
+        unchanged(cpu,old)
+    }
+}
+@test func compatibility_software_gate_checks_dpl_and_saves_flags_without_fault_rf() {
+    var ram = fixture.ram()
+    var cpu = compatibility(&ram)
+    handler_privilege(&ram,privilege: 3)
+    fixture.gate(&ram,mode: .long64,vector: 6,trap: true)
+    cpu.flags.stored |= resume
+    let old = cpu
+    fault(test.expect_err(enter(&cpu, &ram,software: true)),vector: 13,code: 6*8+2) // IDT=1, EXT=0.
+    unchanged(cpu,old)
+    fixture.gate(&ram,mode: .long64,vector: 6,trap: true,privilege: 3)
+    test.expect_ok(x86.enter_exception(&cpu, &ram,x86.GuestFault(vector: 6),return_pc: fixture.entry+2,source: .software))
+    assert(cpu.mode == .long64 && cpu.privilege == 3 && cpu.flags.read() == entry_flags)
+    assert(test.expect_ok(ram.read(cpu.gpr[4],8)) == fixture.entry+2)
+    assert(test.expect_ok(ram.read(cpu.gpr[4]+16,8)) == entry_flags)
+    test.expect_ok(x86.execute(&cpu, &ram,task.return_instruction(.long64)))
+    assert(cpu.mode == .protected32 && cpu.rip == fixture.entry+2 && cpu.flags.read() == entry_flags)
+}
+@test func strict_jit_compatibility_fault_and_return_match_every_budget_boundary() {
+    // The saved compatibility EIP is an offset. The 64-bit handler advances
+    // its qword slot past UD2; IRETQ restores RF for exactly one resumed ADD.
+    let user: [u8;10] = [0x83,0xc0,1,0x0f,0x0b,0x83,0xc0,2,0xeb,0xfe]
+    let handler: [u8;7] = [0x48,0x83,0x04,0x24,2,0x48,0xcf]
+    for budget in 0..<18 {
+        var reference_ram = fixture.ram()
+        var native_ram = fixture.ram()
+        var reference = x86.interpreter(exceptions: .deliver)
+        var native = x86.interpreter(exceptions: .deliver)
+        reference.cpu = compatibility(&reference_ram)
+        native.cpu = compatibility(&native_ram)
+        fixture.gate(&reference_ram,mode: .long64,vector: 6)
+        fixture.gate(&native_ram,mode: .long64,vector: 6)
+        test.expect_ok(reference_ram.copy(user[0..<10],at: fixture.entry))
+        test.expect_ok(native_ram.copy(user[0..<10],at: fixture.entry))
+        test.expect_ok(reference_ram.copy(handler[0..<7],at: fixture.handler))
+        test.expect_ok(native_ram.copy(handler[0..<7],at: fixture.handler))
+        for page in [fixture.gdt,fixture.idt,task.tss,fixture.handler,task.kernel_stack-fixture.page_bytes] {
+            fixture.page(&reference_ram,mode: .long64,linear: page,flags: 3)
+            fixture.page(&native_ram,mode: .long64,linear: page,flags: 3)
+        }
+        var jit = test.expect_ok(x86_jit.create(consume native,fallback: .error))
+        assert(reference.run(&reference_ram,budget: budget).kind == .timeslice)
+        assert(jit.run(&native_ram,budget: budget).kind == .timeslice)
+        let actual = jit.machine.cpu
+        let expected = reference.cpu
+        assert(actual.mode == expected.mode && actual.privilege == expected.privilege && actual.rip == expected.rip)
+        assert(actual.cs.selector == expected.cs.selector && actual.ss.selector == expected.ss.selector)
+        assert(actual.flags.read() == expected.flags.read() && actual.retired == expected.retired)
+        assert(jit.machine.counter() == reference.counter() && jit.machine.exception_entries == reference.exception_entries)
+        for register in 0..<16 { assert(actual.gpr[register] == expected.gpr[register]) }
+        if budget >= 5 { assert(actual.mode == .protected32 && actual.privilege == 3 && actual.gpr[0] == 3) }
+        assert(jit.statistics.fallback_instructions == 0)
+    }
+}
+@test func compatibility_delivery_double_fault_uses_ist_or_shuts_down_without_partial_mode_commit() {
+    for usable_ist in [false,true] {
+        var ram = fixture.ram()
+        var cpu = compatibility(&ram)
+        fixture.gate(&ram,mode: .long64,vector: 6)
+        fixture.gate(&ram,mode: .long64,vector: 12)
+        fixture.gate(&ram,mode: .long64,vector: 8,ist: 1)
+        task.kernel_stack_pointer(&ram,mode: .long64,pointer: noncanonical)
+        test.expect_ok(ram.write(task.tss+36,8,if usable_ist { task.alternate_stack } else { noncanonical }))
+        let old = cpu
+        let delivered = test.expect_ok(x86.deliver_exception(&cpu, &ram,x86.GuestFault(vector: 6),return_pc: fixture.entry))
+        if usable_ist {
+            if case .replaced = delivered {} else { assert(false) }
+            assert(!cpu.shutdown && cpu.mode == .long64 && cpu.privilege == 0)
+            assert(cpu.gpr[4] == task.alternate_stack-frame_bytes-8)
+            assert(test.expect_ok(ram.read(cpu.gpr[4],8)) == 0) // #DF always pushes a zero error code.
+            assert(test.expect_ok(ram.read(cpu.gpr[4]+8,8)) == fixture.entry)
+            assert(test.expect_ok(ram.read(cpu.gpr[4]+16,8)) == u64(old.cs.selector))
+        } else {
+            if case .shutdown = delivered {} else { assert(false) }
+            assert(cpu.shutdown)
+            unchanged(cpu,old)
+        }
+    }
+}
+@test func ia32e_noncanonical_entry_metadata_preserves_gate_selector_and_external_identity() {
+    for compatibility_mode in [false,true] {
+        for software in [false,true] {
+            for region in 0..<4 {
+                for split in [false,true] {
+                    var ram = fixture.ram()
+                    var cpu = compatibility(&ram)
+                    if !compatibility_mode {
+                        cpu.mode = .long64
+                        cpu.cs.long_code = true
+                        cpu.cs.default32 = false
+                    }
+                    fixture.gate(&ram,mode: .long64,vector: 6,privilege: 3)
+                    var vector: u64 = 13
+                    var error_code: u32 = 8 // Default: code selector from GDT slot 1.
+                    if region == 0 {
+                        // Include a gate with its low qword canonical and its
+                        // high qword noncanonical; validate the complete extent.
+                        cpu.idtr.base = noncanonical-6*16-(if split { 8 } else { 0 })
+                        error_code = 6*8+2
+                    }
+                    if region == 1 { cpu.gdtr.base = noncanonical-8-(if split { 4 } else { 0 }) }
+                    if region == 2 {
+                        test.expect_ok(ram.write(fixture.idt+6*16+2,2,4)) // Nonnull LDT selector, index zero.
+                        cpu.ldtr = x86.LocalDescriptorTable(base: noncanonical-(if split { 4 } else { 0 }),limit: 7,valid: true)
+                        error_code = 4
+                    }
+                    if region == 3 {
+                        // RSP0 starts at TSS byte 4 and occupies eight bytes.
+                        cpu.tr.base = noncanonical-4-(if split { 4 } else { 0 })
+                        vector = 10
+                        error_code = u32(task.task_selector)
+                    }
+                    cpu.paging.cr2 = 123 // No paging access should overwrite this witness.
+                    let old = cpu
+                    fault(test.expect_err(enter(&cpu, &ram,software: software)),vector: vector,
+                        code: error_code | (if software { 0 } else { 1 }))
+                    unchanged(cpu,old)
+                    assert(cpu.paging.cr2 == 123 && test.expect_ok(ram.read(task.kernel_stack-8,8)) == 0)
+                }
+            }
+        }
+    }
+}

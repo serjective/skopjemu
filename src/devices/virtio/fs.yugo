@@ -1,0 +1,179 @@
+import core
+import base.diagnostics
+import base.memory
+import base.lifecycle
+import base.checkpoint
+import services.shared_fs
+import sync
+
+// Without NOTIFICATION, queue 0 is hiprio and queue 1 carries requests; this profile has no DAX BAR.
+public struct Fs: Device {
+    private let tag: core.Array<u8>
+    private var connection: Unique<any shared_fs.Connection>
+    private let profile: Optional<shared_fs.Profile>
+    private var opcode: u32 = 0
+    private var submitted: Bool = false
+    // Request snapshots are thread-safe arrays: a normal request is handed to
+    // the export's worker thread as it is.
+    private var captured: Optional<sync.Array<u8>> = .none
+    private var priority_captured: Optional<sync.Array<u8>> = .none
+    private var forget_cursor: Int = 0
+    private var retiring: Bool = false
+    public func capture_state(_ report: inout diagnostics.Report) {
+        report.flag("fs_submitted", self.submitted)
+        report.value("fs_tag_bytes", u64(self.tag.count()))
+        self.connection.pointee.capture_state(&report)
+    }
+    public func device_id() -> u32 { return 26 }
+    public func features() -> u64 { return 0 }
+    public func queue_count() -> Int { return 2 }
+    public func config_size() -> u64 { return 40 } // tag[36], le32 num_request_queues.
+    public func config_read(_ offset: u64, _ width: Int) -> Result<u64, StaticString> {
+        if (width != 1 && width != 2 && width != 4 && width != 8) || offset >= 40 || u64(width) > 40 - offset {
+            return .err("invalid filesystem config read")
+        }
+        var result: u64 = 0
+        for lane in 0..<width {
+            let index = Int(offset) + lane
+            var byte: u8 = 0
+            if index < self.tag.count() { byte = self.tag[index] }
+            if index == shared_fs.tag_bytes { byte = 1 }
+            result |= u64(byte) << u64(lane * 8)
+        }
+        return .ok(result)
+    }
+    public mutating func config_write(_ offset: u64, _ width: Int, _ value: u64) -> Result<(), StaticString> {
+        return .err("filesystem configuration is read-only")
+    }
+    public mutating func checkpoint(_ archive: inout checkpoint.Archive) -> Result<(), StaticString> {
+        return .err("suspend with shared folders is not implemented")
+    }
+    public mutating func reset() {
+        self.connection.pointee.reset()
+        self.submitted = false
+        self.captured = .none
+        self.priority_captured = .none
+        self.forget_cursor = 0
+    }
+    public mutating func stop_queue(_ queue: Int) { self.reset() }
+    public mutating func begin_retirement() {
+        self.retiring = true
+        self.reset()
+    }
+    public mutating func poll_retirement() -> Result<lifecycle.Retirement, StaticString> {
+        // Reset revoked guest completions synchronously. The worker owns only
+        // copied bytes and host descriptors, so RAM retirement need not wait
+        // for a slow syscall. Its mailbox drains old I/O before new-epoch work;
+        // the retained Owner joins it on final close.
+        return .ok(.retired)
+    }
+    mutating func priority(_ chain: borrowing Chain, _ ram: inout any memory.Dma) -> Result<Optional<u32>, StaticString> {
+        // A batch may contain many releases, but only 64 are applied in one
+        // device checkpoint. Header/payload validation precedes every release.
+        if let _ = self.priority_captured {} else {
+            self.priority_captured = .some(capture_fs_request(chain, ram)?)
+        }
+        guard let bytes = self.priority_captured else { return .err("missing FUSE priority snapshot") }
+        let wire = bytes.span()
+        if shared_fs.little(wire, 0, 4) != u64(wire.count) { return .err("invalid FUSE priority length") }
+        let opcode = u32(shared_fs.little(wire, 4, 4))
+        if opcode == shared_fs.opcode_interrupt {
+            if wire.count != shared_fs.input_header_bytes + 8 || chain.writable < u64(shared_fs.output_header_bytes) {
+                return .err("invalid FUSE_INTERRUPT framing")
+            }
+            let reply = shared_fs.failure(shared_fs.little(wire, 8, 8), .not_implemented)
+            chain.scatter(&ram, 0, reply.span())?
+            self.priority_captured = .none
+            return .ok(.some(u32(reply.count())))
+        }
+        if chain.writable != 0 { return .err("FUSE forget must not provide a response buffer") }
+        if opcode == shared_fs.opcode_forget {
+            if wire.count != shared_fs.input_header_bytes + 8 { return .err("invalid FUSE_FORGET length") }
+            self.connection.pointee.forget(shared_fs.Forget(node: shared_fs.little(wire, 16, 8), count: shared_fs.little(wire, 40, 8)))?
+            self.priority_captured = .none
+            return .ok(.some(0))
+        }
+        if opcode != shared_fs.opcode_batch_forget || wire.count < 48 { return .err("normal request on FUSE priority queue") }
+        let count = shared_fs.little(wire, 40, 4)
+        if count > u64(shared_fs.node_limit) || u64(wire.count) != 48 + count * 16 { return .err("invalid FUSE_BATCH_FORGET length") }
+        let end = core.min(Int(count), self.forget_cursor + 64)
+        for index in self.forget_cursor..<end {
+            let offset = 48 + index * 16
+            self.connection.pointee.forget(shared_fs.Forget(node: shared_fs.little(wire, offset, 8), count: shared_fs.little(wire, offset + 8, 8)))?
+        }
+        self.forget_cursor = end
+        if end != Int(count) { return .ok(.none) }
+        self.forget_cursor = 0
+        self.priority_captured = .none
+        return .ok(.some(0))
+    }
+    public mutating func process(_ queue: Int, _ chain: borrowing Chain, _ ram: inout any memory.Dma, _ features: u64) -> Result<Optional<u32>, StaticString> {
+        if queue < 0 || queue > 1 || self.retiring { return .err("invalid filesystem queue state") }
+        if chain.readable < u64(shared_fs.input_header_bytes) || chain.readable > u64(shared_fs.request_limit) {
+            return .err("filesystem request exceeds framing bounds")
+        }
+        if queue == 0 {
+            return self.priority(chain, &ram)
+        }
+        if !self.submitted {
+            if let _ = self.captured {} else {
+                // Header and payload are snapshotted once; retries never reread
+                // guest bytes after a side effect has been accepted by the host.
+                let started = shared_fs.profile_now(self.profile)
+                let captured = capture_fs_request(chain, ram)?
+                self.opcode = u32(shared_fs.little(captured.span(), 4, 4))
+                if let profile = self.profile {
+                    profile.time(self.opcode, stage: .gather,
+                        nanoseconds: shared_fs.profile_elapsed(started, shared_fs.profile_now(self.profile)))
+                }
+                self.captured = .some(captured)
+            }
+            guard let bytes = self.captured else { return .err("missing filesystem request snapshot") }
+            if shared_fs.little(bytes.span(), 0, 4) != chain.readable { return .err("invalid FUSE input length") }
+            let opcode = u32(shared_fs.little(bytes.span(), 4, 4))
+            if opcode == shared_fs.opcode_forget || opcode == shared_fs.opcode_batch_forget || opcode == shared_fs.opcode_interrupt {
+                return .err("priority FUSE request on normal queue")
+            }
+            if chain.writable < u64(shared_fs.output_header_bytes) { return .err("missing FUSE response header") }
+            let capacity = Int(core.min(chain.writable, u64(shared_fs.request_limit)))
+            if !self.connection.pointee.submit(bytes, capacity: capacity) { return .ok(.none) }
+            self.submitted = true
+            self.captured = .none
+        }
+        guard let completed = self.connection.pointee.take() else { return .ok(.none) }
+        let bytes = completed?
+        // A maximum payload plus its header is copied as separate bounded DMA
+        // operations, keeping each operation within memory's one-MiB contract.
+        if u64(bytes.count()) > chain.writable { return .err("filesystem response exceeds writable chain") }
+        let header = core.min(shared_fs.output_header_bytes, bytes.count())
+        let output = bytes.span()
+        let started = shared_fs.profile_now(self.profile)
+        chain.scatter(&ram, 0, output[0..<header])?
+        if bytes.count() > header { chain.scatter(&ram, u64(header), output[header..<bytes.count()])? }
+        if let profile = self.profile {
+            profile.time(self.opcode, stage: .scatter,
+                nanoseconds: shared_fs.profile_elapsed(started, shared_fs.profile_now(self.profile)))
+        }
+        self.submitted = false
+        return .ok(.some(u32(bytes.count())))
+    }
+}
+func capture_fs_request(_ chain: borrowing Chain, _ ram: borrowing any memory.Dma) -> Result<sync.Array<u8>, StaticString> {
+    let count = Int(chain.readable)
+    let first = core.min(count, shared_fs.data_limit)
+    let prefix = chain.gather(ram, 0, first)?
+    // `prefix` is the only handle to the gathered bytes, so this changes its
+    // family in place.
+    if count == first { return .ok(sync.share_array(consume prefix)) }
+    let suffix = chain.gather(ram, u64(first), count - first)?
+    var result = core.buffer<u8>(capacity: count)
+    if !core.try_append_bytes(&result, prefix.span()) || !core.try_append_bytes(&result, suffix.span()) {
+        return .err("could not snapshot filesystem request")
+    }
+    return .ok(sync.freeze(consume result))
+}
+public func fs(_ tag: core.Array<u8>, _ connection: Unique<any shared_fs.Connection>) -> Fs {
+    assert(tag.count() > 0 && tag.count() <= shared_fs.tag_bytes)
+    let profile = connection.pointee.profiler()
+    return Fs(tag: tag, connection: consume connection, profile: profile)
+}

@@ -1,0 +1,272 @@
+import base.execution
+import core
+import devices.ide
+import base.memory
+import devices.ohci
+import cpu.powerpc
+import machines.powermac
+import test
+import writeback_fixture as storage_fixture
+import sync
+
+const mib: u64 = 1024 * 1024
+const entry: u32 = 0x1000 // Synthetic RAM instruction, outside low exception vectors.
+const macio_base: u64 = 0x80000000 // Independently assigned PCI BAR0 bases.
+const usb_base: u64 = 0x80100000
+const pic_base: u64 = macio_base + 0x40000
+const processor_priority: u64 = pic_base + 0x20080 // OpenPIC CPU0 CTPR.
+const interrupt_acknowledge: u64 = pic_base + 0x200a0 // CPU0 IACK; consuming read.
+const nvram_base: u64 = 0xffe00000 // 8192 cells at byte stride2 in a 16-KiB window.
+const nvram_end: u64 = nvram_base + 0x4000
+const external_vector: u64 = 0x500
+const trace_vector: u64 = 0xd00
+struct Fixture {
+    var ram: memory.Ram
+    var board: powermac.BoardBus
+    var nvram: powermac.Nvram
+    let interrupt: powermac.InterruptLine
+}
+func access(_ fixture: inout Fixture, _ address: u64, width: Int = 4,
+            write: Bool = false, value: u64 = 0) -> u64 {
+    return test.expect_some(test.expect_ok(fixture.board.access(&fixture.nvram, physical: address,
+        width: width, write: write, value: value, ram: memory.dma(fixture.ram).pointee)))
+}
+func fixture() -> Fixture {
+    let line = powermac.interrupt_line()
+    let ports = powermac.BoardPorts(console: powermac.serial_console(), interrupt: line)
+    let ranges = [memory.Range(base: 0, bytes: mib)]
+    let board = test.expect_ok(powermac.construct_board(powermac.BoardOptions(), ports: ports,
+        primary: ide.empty_channel(), secondary: ide.empty_channel(), usb: ohci.controller()))
+    var result = Fixture(ram: test.expect_ok(memory.allocate_ranges(ranges[0..<1])),
+        board: consume board, nvram: powermac.nvram(), interrupt: line)
+    let config_selector: u64 = 0xf2800000 // Main UniNorth selector/data pair.
+    let config_data: u64 = 0xf2c00000
+    for slot in 12..<14 { // KeyLargo MacIO and Apple OHCI.
+        let selection = (u64(1) << 31) | (u64(slot) << 11) // Bus0/function0, enable bit31.
+        let _ = access(&result, config_selector, write: true, value: selection | 0x10) // BAR0.
+        let _ = access(&result, config_data, write: true, value: if slot == 12 { macio_base } else { usb_base })
+        let _ = access(&result, config_selector, write: true, value: selection | 4) // PCI Command.
+        let _ = access(&result, config_data, write: true, value: 2) // Memory decoding, no DMA.
+    }
+    let source_vector = pic_base + 0x10000 + 28 * 32 // OHCI's root INTx route maps to source28.
+    let _ = access(&result, source_vector, write: true, value: 0x0045005c) // Level, priority5, vector0x5c.
+    let _ = access(&result, source_vector + 16, write: true, value: 1) // CPU0 destination mask.
+    let _ = access(&result, usb_base + 0x10, write: true, value: 0x40) // Root-hub-status-change interrupt enable.
+    let _ = access(&result, usb_base + 0x54, write: true, value: 2) // Enable absent port1: latches change.
+    assert(!result.interrupt.asserted()) // Reset CTPR15 still masks the pending source.
+    return consume result
+}
+func start(_ fixture: inout Fixture, _ instruction: u32, _ address: u32) -> powerpc.Interpreter {
+    test.expect_ok(powerpc.write_big(&fixture.ram, physical: entry, width: 4, value: u64(instruction)))
+    var cpu = powerpc.interpreter(entry: entry)
+    cpu.cpu.gpr[4] = address
+    cpu.cpu.msr = powerpc.msr_se | powerpc.msr_ee | powerpc.msr_fp
+    return consume cpu
+}
+func complete(_ fixture: inout Fixture, _ cpu: inout powerpc.Interpreter,
+              _ event: execution.Exit) -> Result<powermac.BusCompletion, StaticString> {
+    // These fixtures use volatile NVRAM, so every valid access finishes in one
+    // poll. The gated tests below retain this same transaction across retries.
+    var transaction = powermac.bus_transaction(event)?
+    return transaction.poll(&cpu, board: &fixture.board, nvram: &fixture.nvram,
+        ram: memory.dma(fixture.ram).pointee, interrupt: fixture.interrupt)
+}
+
+@test func interrupt_asserted_by_the_bus_write_outranks_completion_trace() {
+    var fixture = fixture()
+    var cpu = start(&fixture, 0x94640004, u32(processor_priority - 4)) // stwu r3,4(r4), r3=0 lowers CTPR.
+    let event = cpu.run(&fixture.ram, budget: 1)
+    assert(event.kind == .write && !fixture.interrupt.asserted())
+    assert(test.expect_ok(complete(&fixture, &cpu, event)) == .completed)
+    assert(fixture.interrupt.asserted())
+    assert(cpu.pc() == external_vector && cpu.cpu.srr0 == entry + 4)
+    assert(cpu.cpu.gpr[4] == u32(processor_priority) && cpu.instruction_attempts() == 1)
+    assert(cpu.cpu.srr1 == (powerpc.msr_se | powerpc.msr_ee | powerpc.msr_fp))
+}
+
+@test func interrupt_acknowledgment_clears_a_previously_sampled_irq_before_trace() {
+    var fixture = fixture()
+    var cpu = start(&fixture, 0x80640000, u32(interrupt_acknowledge)) // lwz r3,0(r4).
+    let event = cpu.run(&fixture.ram, budget: 1)
+    assert(event.kind == .read)
+    // Model the worker's board poll after run(): a line can become asserted
+    // before this consuming IACK read. The final line must replace that sample.
+    let _ = access(&fixture, processor_priority, write: true, value: 0)
+    assert(fixture.interrupt.asserted())
+    cpu.set_irq(true)
+    assert(test.expect_ok(complete(&fixture, &cpu, event)) == .completed)
+    assert(!fixture.interrupt.asserted())
+    assert(cpu.pc() == trace_vector && cpu.cpu.srr0 == entry + 4)
+    assert(cpu.cpu.gpr[3] == 0x5c000000) // lwz converts OpenPIC's LE physical vector bytes.
+}
+
+@test func pair_completion_samples_irq_after_both_words_and_commits_the_floating_result() {
+    var fixture = fixture()
+    let _ = access(&fixture, nvram_base + 4, width: 4, write: true, value: 0x22114433)
+    let _ = access(&fixture, nvram_base + 8, width: 4, write: true, value: 0x66558877)
+    var cpu = start(&fixture, 0xcc640004, u32(nvram_base)) // lfdu f3,4(r4), two physical words.
+    let event = cpu.run(&fixture.ram, budget: 1)
+    assert(event.kind == .read)
+    let _ = test.expect_some(event.second)
+    let _ = access(&fixture, processor_priority, write: true, value: 0)
+    assert(test.expect_ok(complete(&fixture, &cpu, event)) == .completed)
+    assert(cpu.pc() == external_vector && cpu.cpu.srr0 == entry + 4 && cpu.cpu.gpr[4] == u32(nvram_base + 4))
+    // Each NVRAM cell aliases its two physical byte lanes; writes use the
+    // later lane in address order. Two completed LE bus words become one BE FPR value.
+    assert(cpu.cpu.fpr[3] == 0x4444222288886666)
+}
+
+@test func second_word_failure_keeps_first_bus_effect_without_committing_or_retrying_cpu() {
+    var fixture = fixture()
+    var cpu = start(&fixture, 0xdc640004, u32(nvram_end - 8)) // stfdu f3,4(r4), last backed word then a hole.
+    cpu.cpu.fpr[3] = 0x123456789abcdef0
+    let event = cpu.run(&fixture.ram, budget: 1)
+    assert(event.kind == .write)
+    test.expect_err(complete(&fixture, &cpu, event))
+    assert(cpu.pc() == u64(entry) && cpu.cpu.gpr[4] == u32(nvram_end - 8))
+    assert(cpu.cpu.srr0 == 0 && cpu.instruction_attempts() == 1)
+    assert(access(&fixture, nvram_end - 4) == 0x78783434) // First word's two NVRAM cells did commit.
+    assert(cpu.run(&fixture.ram, budget: 1).kind == .fault) // Pending instruction cannot be run/reissued.
+}
+
+@test func unmapped_and_nonmemory_exits_have_no_completion_or_board_effects() {
+    var fixture = fixture()
+    let hole: u32 = 0xfe000000 // Outside RAM, mapped devices and the approved inert range.
+    var cpu = start(&fixture, 0x80640000, hole) // lwz r3,0(r4).
+    let event = cpu.run(&fixture.ram, budget: 1)
+    assert(test.expect_ok(complete(&fixture, &cpu, event)) == .unmapped)
+    assert(cpu.pc() == u64(entry) && cpu.cpu.gpr[3] == 0)
+    for wrong_cpu in [false, true] {
+        let invalid = execution.Exit(kind: if wrong_cpu { .write } else { .progress },
+            cpu: if wrong_cpu { 1 } else { 0 }, address: processor_priority, value: 0, width: 4)
+        test.expect_err(complete(&fixture, &cpu, invalid))
+        assert(!fixture.interrupt.asserted()) // Invalid request never lowers CTPR.
+    }
+}
+
+func poll(_ transaction: inout powermac.BusTransaction, _ fixture: inout Fixture,
+          _ cpu: inout powerpc.Interpreter) -> Result<powermac.BusCompletion, StaticString> {
+    return transaction.poll(&cpu, board: &fixture.board, nvram: &fixture.nvram,
+        ram: memory.dma(fixture.ram).pointee, interrupt: fixture.interrupt)
+}
+func finish(_ transaction: inout powermac.BusTransaction, _ fixture: inout Fixture,
+            _ cpu: inout powerpc.Interpreter) -> Result<powermac.BusCompletion, StaticString> {
+    let deadline = storage_fixture.now() + storage_fixture.deadline_ns
+    while true {
+        let result = poll(&transaction, &fixture, &cpu)
+        if case .ok(.pending) = result {
+            assert(storage_fixture.now() < deadline)
+            storage_fixture.pause()
+            continue
+        }
+        return result
+    }
+}
+func deferred(_ fixture: inout Fixture) -> sync.Shared<storage_fixture.Control> {
+    let control = storage_fixture.control(8192) // Independent PowerMac cell count.
+    fixture.nvram = test.expect_ok(powermac.deferred_nvram(test.expect_ok(
+        powermac.backed_nvram(storage_fixture.image(control)))))
+    return control
+}
+
+@test func deferred_scalar_commit_waits_for_sync_and_resamples_irq_before_trace() {
+    var fixture = fixture()
+    let control = deferred(&fixture)
+    var cpu = start(&fixture, 0x94640004, u32(nvram_base)) // stwu r3,4(r4).
+    cpu.cpu.gpr[3] = 0x12345678
+    let event = cpu.run(&fixture.ram, budget: 1)
+    var transaction = test.expect_ok(powermac.bus_transaction(event))
+    assert(test.expect_ok(poll(&transaction, &fixture, &cpu)) == .pending)
+    storage_fixture.wait_calls(control, 1)
+    for _ in 0..<8 {
+        assert(test.expect_ok(poll(&transaction, &fixture, &cpu)) == .pending)
+        assert(cpu.pc() == u64(entry) && cpu.cpu.gpr[4] == u32(nvram_base))
+        assert(cpu.instruction_attempts() == 1 && cpu.counter() == 1)
+    }
+    storage_fixture.allow(control, 1)
+    storage_fixture.wait_calls(control, 2)
+    assert(test.expect_ok(poll(&transaction, &fixture, &cpu)) == .pending)
+    let _ = access(&fixture, processor_priority, write: true, value: 0) // IRQ arrives during host wait.
+    storage_fixture.allow(control, 2)
+    assert(test.expect_ok(finish(&transaction, &fixture, &cpu)) == .completed)
+    assert(cpu.pc() == external_vector && cpu.cpu.srr0 == entry + 4)
+    assert(cpu.cpu.gpr[4] == u32(nvram_base + 4) && cpu.instruction_attempts() == 1)
+    for _ in 0..<3 { assert(test.expect_ok(poll(&transaction, &fixture, &cpu)) == .completed) }
+    assert(cpu.pc() == external_vector && core.lock_mutex(control.pointee.state).pointee.calls.count() == 2)
+}
+
+@test func deferred_second_word_never_reissues_first_and_only_final_sync_commits_cpu() {
+    var fixture = fixture()
+    let control = deferred(&fixture)
+    var cpu = start(&fixture, 0xdc640004, u32(nvram_base)) // stfdu f3,4(r4), word-aligned pair.
+    cpu.cpu.fpr[3] = 0x123456789abcdef0
+    var transaction = test.expect_ok(powermac.bus_transaction(cpu.run(&fixture.ram, budget: 1)))
+    assert(test.expect_ok(poll(&transaction, &fixture, &cpu)) == .pending)
+    storage_fixture.wait_calls(control, 1)
+    storage_fixture.allow(control, 2) // First write+sync; second write must wait for its own permit.
+    let deadline = storage_fixture.now() + storage_fixture.deadline_ns
+    while core.lock_mutex(control.pointee.state).pointee.calls.count() < 3 {
+        assert(test.expect_ok(poll(&transaction, &fixture, &cpu)) == .pending)
+        assert(storage_fixture.now() < deadline)
+        storage_fixture.pause()
+    }
+    for _ in 0..<8 { assert(test.expect_ok(poll(&transaction, &fixture, &cpu)) == .pending) }
+    assert(cpu.pc() == u64(entry) && cpu.cpu.gpr[4] == u32(nvram_base))
+    assert(cpu.instruction_attempts() == 1 && cpu.counter() == 1)
+    {
+        let state = core.lock_mutex(control.pointee.state)
+        assert(state.pointee.calls.count() == 3)
+        assert(state.pointee.bytes[2] == 0x34 && state.pointee.bytes[3] == 0x78 && state.pointee.bytes[4] == 0)
+    }
+    storage_fixture.allow(control, 3)
+    storage_fixture.wait_calls(control, 4)
+    assert(test.expect_ok(poll(&transaction, &fixture, &cpu)) == .pending)
+    storage_fixture.allow(control, 4)
+    assert(test.expect_ok(finish(&transaction, &fixture, &cpu)) == .completed)
+    assert(cpu.pc() == trace_vector && cpu.cpu.srr0 == entry + 4 && cpu.cpu.gpr[4] == u32(nvram_base + 4))
+    assert(test.expect_ok(poll(&transaction, &fixture, &cpu)) == .completed)
+    let cells = test.expect_ok(fixture.nvram.snapshot())
+    assert(cells[2] == 0x34 && cells[3] == 0x78 && cells[4] == 0xbc && cells[5] == 0xf0)
+    assert(core.lock_mutex(control.pointee.state).pointee.calls.count() == 4)
+}
+
+@test func deferred_second_word_hole_latches_failure_after_first_durability() {
+    var fixture = fixture()
+    let control = deferred(&fixture)
+    var cpu = start(&fixture, 0xdc640004, u32(nvram_end - 8)) // stfdu: last mapped word, then hole.
+    cpu.cpu.fpr[3] = 0x123456789abcdef0
+    var transaction = test.expect_ok(powermac.bus_transaction(cpu.run(&fixture.ram, budget: 1)))
+    assert(test.expect_ok(poll(&transaction, &fixture, &cpu)) == .pending)
+    storage_fixture.wait_calls(control, 1)
+    storage_fixture.allow(control, 2)
+    test.expect_err(finish(&transaction, &fixture, &cpu))
+    for _ in 0..<3 { test.expect_err(poll(&transaction, &fixture, &cpu)) }
+    assert(cpu.pc() == u64(entry) && cpu.cpu.gpr[4] == u32(nvram_end - 8) && cpu.instruction_attempts() == 1)
+    let cells = test.expect_ok(fixture.nvram.snapshot())
+    assert(cells[8190] == 0x34 && cells[8191] == 0x78) // Last two cells, independent stride expectation.
+    assert(core.lock_mutex(control.pointee.state).pointee.calls.count() == 2)
+}
+
+@test func deferred_transaction_rejects_invalid_origins_and_retired_bus_does_not_complete_cpu() {
+    var fixture = fixture()
+    let control = deferred(&fixture)
+    test.expect_err(powermac.bus_transaction(execution.Exit(kind: .write, cpu: 1, address: nvram_base, width: 1)))
+    test.expect_err(powermac.bus_transaction(execution.Exit(kind: .progress, address: nvram_base, width: 1)))
+    var cpu = start(&fixture, 0x94640004, u32(nvram_base)) // stwu r3,4(r4).
+    var transaction = test.expect_ok(powermac.bus_transaction(cpu.run(&fixture.ram, budget: 1)))
+    assert(test.expect_ok(poll(&transaction, &fixture, &cpu)) == .pending)
+    storage_fixture.wait_calls(control, 1)
+    fixture.board.begin_retirement()
+    test.expect_err(poll(&transaction, &fixture, &cpu))
+    test.expect_ok(fixture.nvram.reset())
+    storage_fixture.allow(control, 2)
+    let deadline = storage_fixture.now() + storage_fixture.deadline_ns
+    while test.expect_ok(fixture.nvram.poll_durability()) == .pending {
+        assert(storage_fixture.now() < deadline)
+        storage_fixture.pause()
+    }
+    test.expect_err(poll(&transaction, &fixture, &cpu))
+    assert(cpu.pc() == u64(entry) && cpu.cpu.gpr[4] == u32(nvram_base))
+    assert(test.expect_ok(fixture.board.poll_retirement()) == .retired)
+    test.expect_ok(cpu.close())
+}

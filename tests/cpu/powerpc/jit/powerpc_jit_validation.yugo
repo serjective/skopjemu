@@ -1,0 +1,175 @@
+import base.memory
+import base.mapped_memory
+import system
+import cpu.powerpc
+import cpu.powerpc.jit as powerpc_jit
+import test
+
+const entry: u32 = 0x1000
+const multiply_identity: u32 = 0x1c630001 // mulli r3,r3,1: a register-only canonical helper.
+func ram_fixture() -> memory.Ram {
+    let ranges = [memory.Range(base: 0, bytes: 1024 * 1024)]
+    return test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+}
+func put(_ ram: inout memory.Ram, _ address: u32, _ word: u32) {
+    test.expect_ok(powerpc.write_big(&ram, physical: address, width: 4, value: u64(word)))
+}
+func expect_cpu(_ actual: borrowing powerpc.Cpu, _ expected: borrowing powerpc.Cpu) {
+    for index in 0..<32 { assert(actual.gpr[index] == expected.gpr[index]) }
+    assert(actual.pc == expected.pc && actual.msr == expected.msr)
+    assert(actual.cr == expected.cr && actual.xer == expected.xer)
+    assert(actual.lr == expected.lr && actual.ctr == expected.ctr)
+    assert(actual.timebase == expected.timebase && actual.decrementer == expected.decrementer)
+    assert(actual.decrementer_pending == expected.decrementer_pending)
+    assert(actual.srr0 == expected.srr0 && actual.srr1 == expected.srr1)
+}
+@test func protected_source_is_reused_after_helpers_but_nonfirst_word_edits_between_runs_are_observed() {
+    var ram = ram_fixture()
+    // The helper interrupts native linking on every iteration. The branch
+    // block must be reusable without rereading its source in this guard epoch.
+    put(&ram, entry, multiply_identity)
+    put(&ram, entry + 4, 0x38630001) // addi r3,r3,1.
+    put(&ram, entry + 8, 0x38840002) // addi r4,r4,2: deliberately not the first word of its block.
+    put(&ram, entry + 12, 0x4bfffff4) // b entry.
+    var jit = test.expect_ok(powerpc_jit.create(powerpc.interpreter(entry: entry)))
+    jit.machine.cpu.msr = 0
+    assert(jit.run(&ram, budget: 128).kind == .timeslice)
+    assert(jit.machine.cpu.gpr[3] == 32 && jit.machine.cpu.gpr[4] == 64)
+    assert(jit.statistics.validation_hits >= 30 && jit.statistics.source_checks <= 1)
+    put(&ram, entry + 8, 0x38840007) // Board/DMA-style edit: first word, PC and backing remain identical.
+    assert(jit.run(&ram, budget: 128).kind == .timeslice)
+    assert(jit.machine.cpu.gpr[3] == 64 && jit.machine.cpu.gpr[4] == 288)
+    assert(jit.statistics.invalidations == 1 && jit.instruction_attempts() == 256)
+}
+@test func protected_nonfirst_code_word_written_through_an_alias_retires_validation() {
+    var ram = ram_fixture()
+    // Three iterations establish reuse, then the scalar store replaces the
+    // second native instruction. Code and store use different effective aliases.
+    let words: [u32; 6] = [0x38630001, 0x39080001, multiply_identity,
+        0x4200fff4, 0x90c70000, 0x4bffffec] // addi/addi/helper/bdnz -12/stw r6,0(r7)/b -20.
+    for index in 0..<6 { put(&ram, entry + u32(index * 4), words[index]) }
+    var jit = test.expect_ok(powerpc_jit.create(powerpc.interpreter(entry: entry)))
+    jit.machine.cpu.msr = powerpc.msr_dr
+    jit.machine.cpu.dbat[0] = powerpc.Bat(upper: 0x20000002, lower: 2) // 128-KiB alias to PA0, supervisor RW.
+    jit.machine.cpu.ctr = 3
+    jit.machine.cpu.gpr[6] = 0x39080007 // addi r8,r8,7.
+    jit.machine.cpu.gpr[7] = 0x20001004
+    assert(jit.run(&ram, budget: 16).kind == .timeslice)
+    assert(jit.machine.cpu.gpr[3] == 4 && jit.machine.cpu.gpr[8] == 10)
+    assert(jit.statistics.validation_hits > 0 && jit.statistics.invalidations == 1)
+    assert(jit.instruction_attempts() == 16 && jit.pc() == u64(entry + 8))
+}
+@test func hashed_code_remap_with_an_unchanged_first_word_retires_validation() {
+    var ram = ram_fixture()
+    let effective: u32 = 0x20003040
+    let old_table: u32 = 0x10000
+    let new_table: u32 = 0x20000
+    let old_code: u32 = 0x30040
+    let new_code: u32 = 0x40040
+    let group_offset: u32 = ((u32(0x123) ^ 3) & 1023) * 64
+    let tag: u32 = 0x80000000 | (0x123 << 7) // Valid primary PTE, VSID0x123/API0.
+    put(&ram, old_table + group_offset, tag)
+    put(&ram, old_table + group_offset + 4, 0x30102) // Old PA page, R set, PP10 read/write.
+    put(&ram, new_table + group_offset, tag)
+    put(&ram, new_table + group_offset + 4, 0x40102)
+    let words: [u32; 6] = [0x38630001, 0x39080001, multiply_identity,
+        0x4200fff4, 0x7cd903a6, 0x4bffffec] // Three loops, then mtspr SDR1,r6 and b back.
+    for index in 0..<6 {
+        put(&ram, old_code + u32(index * 4), words[index])
+        put(&ram, new_code + u32(index * 4), words[index])
+    }
+    put(&ram, new_code + 4, 0x39080007) // Same first word, different instruction suffix.
+    var jit = test.expect_ok(powerpc_jit.create(powerpc.interpreter(entry: effective)))
+    jit.machine.cpu.msr = powerpc.msr_ir
+    jit.machine.cpu.segment[2] = 0x123
+    jit.machine.cpu.sdr1 = old_table
+    jit.machine.cpu.gpr[6] = new_table
+    jit.machine.cpu.ctr = 3
+    assert(jit.run(&ram, budget: 16).kind == .timeslice)
+    assert(jit.machine.cpu.gpr[3] == 4 && jit.machine.cpu.gpr[8] == 10)
+    assert(jit.statistics.validation_hits > 0 && jit.statistics.invalidations == 1)
+    assert(jit.machine.cpu.sdr1 == new_table && jit.instruction_attempts() == 16)
+}
+@test func full_and_tail_entries_preserve_every_budget_and_enabled_decrementer_boundary() {
+    var ram = ram_fixture()
+    // Four native words, helper, branch: remaining budgets cut the native
+    // prefix at different places after repeated validated-cache hits.
+    let words: [u32; 6] = [0x38630001, 0x38840002, 0x38a50003, 0x38c60004,
+        multiply_identity, 0x4bffffec]
+    for index in 0..<6 { put(&ram, entry + u32(index * 4), words[index]) }
+    var jit = test.expect_ok(powerpc_jit.create(powerpc.interpreter(entry: entry)))
+    for budget in 1..<81 {
+        for interrupt in [false, true] {
+            var reference = powerpc.interpreter(entry: entry)
+            reference.cpu.msr = if interrupt { powerpc.msr_ee } else { 0 }
+            reference.cpu.decrementer = 37 // Interrupt after several reused blocks, including a partial prefix.
+            jit.machine.cpu = reference.cpu
+            let before = jit.instruction_attempts()
+            assert(jit.run(&ram, budget: budget).kind == reference.run(&ram, budget: budget).kind)
+            expect_cpu(jit.machine.cpu, reference.cpu)
+            assert(jit.instruction_attempts() - before == reference.instruction_attempts())
+        }
+    }
+    assert(jit.statistics.validation_hits > 0)
+}
+@test func colliding_virtual_slots_never_reuse_another_blocks_suffix() {
+    var ram = ram_fixture()
+    let other: u32 = entry + 4096 // Same word offset in the next page collides in the bounded cache.
+    for base in [entry, other] {
+        put(&ram, base, multiply_identity)
+        put(&ram, base + 4, 0x38630001) // Identical first native word.
+        put(&ram, base + 8, if base == entry { 0x38840002 } else { 0x38840007 })
+    }
+    put(&ram, entry + 12, 0x48000ff4) // b other.
+    put(&ram, other + 12, 0x4bffeff4) // b entry.
+    var jit = test.expect_ok(powerpc_jit.create(powerpc.interpreter(entry: entry)))
+    jit.machine.cpu.msr = 0
+    assert(jit.run(&ram, budget: 64).kind == .timeslice)
+    assert(jit.machine.cpu.gpr[3] == 16 && jit.machine.cpu.gpr[4] == 72)
+    assert(jit.statistics.invalidations == 0 && jit.instruction_attempts() == 64)
+}
+@test func source_suffix_edits_are_checked_at_every_native_block_length() {
+    var ram = ram_fixture()
+    // Independent addi fixture lengths include the maximum sixteen-word block.
+    // Every nonfirst source word is changed in turn while PC and backing stay
+    // fixed, so a truncated/offset bulk comparison cannot hide a suffix edit.
+    for length in 2..<17 {
+        for index in 0..<17 { put(&ram, entry + u32(index * 4), 0) }
+        for index in 0..<length { put(&ram, entry + u32(index * 4), 0x38630000 | u32(index + 1)) }
+        var jit = test.expect_ok(powerpc_jit.create(powerpc.interpreter(entry: entry)))
+        jit.machine.cpu.msr = 0
+        assert(jit.run(&ram, budget: length).kind == .timeslice)
+        let sum = u32(length * (length + 1) / 2)
+        assert(jit.machine.cpu.gpr[3] == sum)
+        for changed in 1..<length {
+            for index in 0..<length { put(&ram, entry + u32(index * 4), 0x38630000 | u32(index + 1)) }
+            put(&ram, entry + u32(changed * 4), 0x38630000 | u32(changed + 38))
+            jit.machine.cpu.pc = entry
+            jit.machine.cpu.gpr[3] = 0
+            assert(jit.run(&ram, budget: length).kind == .timeslice)
+            assert(jit.machine.cpu.gpr[3] == sum + 37)
+        }
+        assert(jit.statistics.invalidations == u64(length - 1))
+    }
+}
+@test func rom_suffix_revalidation_retains_canonical_lookahead_and_observes_remapping() {
+    var ram = ram_fixture()
+    const rom_base: u64 = 0xfff00000
+    const reset_offset: Int = 0x100
+    var rom = test.expect_ok(mapped_memory.allocate_region(rom_base, system.page_size()))
+    // addi r3,r3,1; addi r4,r4,2; b -8, independently encoded in guest byte order.
+    var bytes: [u8; 12] = [0x38, 0x63, 0, 1, 0x38, 0x84, 0, 2, 0x4b, 0xff, 0xff, 0xf8]
+    rom.write(reset_offset, bytes[0..<12])
+    var jit = test.expect_ok(powerpc_jit.create(powerpc.interpreter()))
+    test.expect_ok(jit.map_readonly(rom, executable: true))
+    for _ in 0..<4 { assert(jit.run(&ram, budget: 96).kind == .timeslice) }
+    assert(jit.machine.cpu.gpr[3] == 128 && jit.machine.cpu.gpr[4] == 256)
+    assert(jit.statistics.retained_runs == 3 && jit.statistics.invalidations == 0)
+    test.expect_ok(jit.unmap_readonly(rom_base, u64(system.page_size())))
+    bytes[7] = 7 // Change only the second instruction's immediate.
+    rom.write(reset_offset, bytes[0..<12])
+    test.expect_ok(jit.map_readonly(rom, executable: true))
+    assert(jit.run(&ram, budget: 96).kind == .timeslice)
+    assert(jit.machine.cpu.gpr[3] == 160 && jit.machine.cpu.gpr[4] == 480)
+    assert(jit.statistics.invalidations == 1)
+}

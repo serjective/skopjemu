@@ -1,0 +1,310 @@
+import core
+import system
+import devices.storage
+import host.bytes as host_bytes
+
+const copy_buffer_bytes: u64 = 2 * 1024 * 1024 // Maximum bytes read or written in one copying step.
+public const default_sparse_bytes: u64 = 4096 // Default minimum zero run eligible for sparse conversion (-S).
+const largest_sparse_bytes: u64 = 16 * 1024 * 1024 // Largest sparse-conversion threshold accepted by -S.
+const sparse_granularity: u64 = 512 // -S must be a multiple of BDRV_SECTOR_SIZE
+
+// For convert and dd, -p counts only bytes read and written. Zero runs
+// count only with sparse detection disabled. Compute 100.0 * done / total
+// in double precision and render the single-precision result. Print 0%
+// first and repeat 100% at completion.
+public struct Progress {
+    var percent: PercentProgress
+    let total: u64 // bytes that will count toward completion
+    var done: u64 = 0
+    public mutating func start() { self.percent.print(0) }
+    public mutating func add(_ bytes: u64) {
+        if self.total == 0 { return }
+        self.done += bytes
+        self.percent.print(f32(100.0 * f64(self.done) / f64(self.total)))
+    }
+    public mutating func finish() {
+        self.percent.print(progress_complete)
+        self.percent.end()
+    }
+}
+public func progress(_ enabled: Bool, _ total: u64) -> Progress { return Progress(percent: percent_progress(enabled), total: total) }
+
+// Progress for [start, end) counts every run
+// not known to read as zeros, and zero runs too when they will be written.
+// With `top_only` (convert -B), runs the source's deeper layers map are left
+// to the new image's backing file and do not count.
+public func counted_bytes(_ source: inout storage.OpenedImage, _ start: u64, _ end: u64, _ zeros_counted: Bool,
+                          top_only: Bool = false) -> Result<u64, Failure> {
+    var total: u64 = 0
+    var offset = start
+    while offset < end {
+        let status = block_status(&source, offset, end - offset)?
+        let left_to_backing = top_only && status.depth > 0
+        if !left_to_backing && (!status.zero || zeros_counted) { total += status.bytes }
+        offset += status.bytes
+    }
+    return .ok(total)
+}
+
+// -S: a multiple of 512 bytes up to 16 MiB, or 0 to disable sparse detection.
+public func sparse_size_argument(_ text: ReadSpan<u8>) -> Result<u64, Failure> {
+    let size = size_argument("buffer size for sparse output", text)?
+    if size % sparse_granularity != 0 || size > largest_sparse_bytes {
+        return .err(operation_message("Invalid buffer size for sparse output specified. Valid sizes are multiples of 512 up to 16777216. Select 0 to disable sparse detection (fully allocates output)."))
+    }
+    return .ok(size)
+}
+
+public struct CopyBuffers {
+    var data: core.Buffer<u8>
+    var target: core.Buffer<u8>
+    let zeros: core.Buffer<u8>
+}
+func zeroed_buffer() -> Result<core.Buffer<u8>, Failure> {
+    guard let buffer = core.try_buffer_repeating<u8>(0, count: Int(copy_buffer_bytes), allocator: core.allocator()) else {
+        return .err(operation_message("could not allocate the copy buffers"))
+    }
+    return .ok(consume buffer)
+}
+public func copy_buffers() -> Result<CopyBuffers, Failure> {
+    return .ok(CopyBuffers(data: zeroed_buffer()?, target: zeroed_buffer()?, zeros: zeroed_buffer()?))
+}
+
+func all_zero(_ bytes: ReadSpan<u8>, _ zeros: ReadSpan<u8>) -> Bool {
+    var start = 0
+    while start < bytes.count {
+        let end = core.min(start + zeros.count, bytes.count)
+        if !host_bytes.equal(bytes[start..<end], zeros[0..<end - start]) { return false }
+        start = end
+    }
+    return true
+}
+
+func store_piece(_ builder: inout Unique<any storage.ImageBuilder & Send>, _ file: inout system.File,
+                 _ bytes: ReadSpan<u8>, _ destination: u64) -> Result<(), Failure> {
+    switch builder.pointee.store(&file, bytes, guest_offset: destination) {
+    case .ok(_): return .ok(())
+    case .err(let reason): return .err(operation_message(reason))
+    }
+}
+
+// Zeros at [destination, destination + bytes) that must hide a backing file
+// (convert -B). Past the backing file's end it already reads as zeros, so
+// nothing is stored there.
+func store_zeros(_ builder: inout Unique<any storage.ImageBuilder & Send>, _ file: inout system.File,
+                 _ destination: u64, _ bytes: u64, _ backing_bytes: u64) -> Result<(), Failure> {
+    if destination >= backing_bytes { return .ok(()) }
+    let count = core.min(bytes, backing_bytes - destination)
+    switch builder.pointee.store_zero(&file, guest_offset: destination, bytes: count) {
+    case .ok(_): return .ok(())
+    case .err(let reason): return .err(operation_message(reason))
+    }
+}
+
+// Stores `bytes` at guest `destination`, leaving out each sparse-size piece
+// that is entirely zero when sparse_bytes > 0. Pieces are aligned to guest
+// offsets, so the same data always splits the same way. Over a backing file
+// the zero pieces are stored as zeros instead of left out.
+func store_sparse(_ builder: inout Unique<any storage.ImageBuilder & Send>, _ file: inout system.File,
+                  _ bytes: ReadSpan<u8>, _ destination: u64, _ sparse_bytes: u64, _ zeros: ReadSpan<u8>,
+                  _ backing_bytes: Optional<u64>) -> Result<(), Failure> {
+    if sparse_bytes == 0 { return store_piece(&builder, &file, bytes, destination) }
+    var start = 0
+    var pending_start = -1 // first byte of a run of nonzero pieces not yet stored
+    var zeros_start = -1 // first byte of a run of zero pieces not yet stored (with a backing file)
+    while start < bytes.count {
+        let guest = destination + u64(start)
+        let end = core.min(bytes.count, start + Int(sparse_bytes - guest % sparse_bytes))
+        let zero = all_zero(bytes[start..<end], zeros)
+        if !zero && pending_start < 0 { pending_start = start }
+        if zero && pending_start >= 0 {
+            store_piece(&builder, &file, bytes[pending_start..<start], destination + u64(pending_start))?
+            pending_start = -1
+        }
+        // Merge adjacent zero pieces so a whole cluster can be marked as zero.
+        if zero && zeros_start < 0 { zeros_start = start }
+        if !zero && zeros_start >= 0 {
+            if let backing = backing_bytes {
+                store_zeros(&builder, &file, destination + u64(zeros_start), u64(start - zeros_start), backing)?
+            }
+            zeros_start = -1
+        }
+        start = end
+    }
+    if zeros_start >= 0 {
+        if let backing = backing_bytes {
+            store_zeros(&builder, &file, destination + u64(zeros_start), u64(bytes.count - zeros_start), backing)?
+        }
+    }
+    if pending_start >= 0 { store_piece(&builder, &file, bytes[pending_start..<bytes.count], destination + u64(pending_start))? }
+    return .ok(())
+}
+
+// What to copy: source bytes [start, end) to destination offset
+// `destination`, with sparse detection (0 disables it).
+public struct CopyRange {
+    public let start: u64
+    public let end: u64
+    public let destination: u64
+    public let sparse_bytes: u64
+    // With convert -B, copy only what the source layer maps and leave the
+    // rest to the new backing file. Store zeros where needed to hide existing
+    // backing data. A .none size means the output has no backing file.
+    public let backing_bytes: Optional<u64> = .none
+}
+
+// Copies a source range into a new image's builder.
+public func copy_into_builder(_ source: inout storage.OpenedImage, _ builder: inout Unique<any storage.ImageBuilder & Send>,
+                              _ file: inout system.File, _ range: CopyRange, _ buffers: inout CopyBuffers,
+                              _ meter: inout Progress) -> Result<(), Failure> {
+    var offset = range.start
+    while offset < range.end {
+        let status = block_status(&source, offset, range.end - offset)?
+        let run_end = offset + status.bytes
+        if let backing = range.backing_bytes {
+            if status.depth > 0 {
+                offset = run_end // mapped below the source's own layer: left to the backing file
+                continue
+            }
+            // With sparse detection off (-S 0), fully allocate the
+            // output, so zero runs are then written as data below.
+            if status.zero && range.sparse_bytes != 0 {
+                store_zeros(&builder, &file, range.destination + (offset - range.start), status.bytes, backing)?
+                offset = run_end
+                continue
+            }
+        }
+        if status.zero && range.sparse_bytes != 0 {
+            offset = run_end // reads as zeros: nothing to store
+            continue
+        }
+        while offset < run_end {
+            let count = Int(core.min(run_end - offset, copy_buffer_bytes))
+            let destination = range.destination + (offset - range.start)
+            if status.zero {
+                // Sparse detection is off: zeros are stored without reading.
+                let zeros = buffers.zeros.span()
+                store_piece(&builder, &file, zeros[0..<count], destination)?
+            } else {
+                let window = buffers.data.mutable_span()
+                read_fully(&source, inout window[0..<count], offset)?
+                let bytes = buffers.data.span()
+                store_sparse(&builder, &file, bytes[0..<count], destination, range.sparse_bytes, buffers.zeros.span(),
+                             range.backing_bytes)?
+            }
+            offset += u64(count)
+            meter.add(u64(count))
+        }
+    }
+    return .ok(())
+}
+
+// Writes guest bytes into an opened, writable image (convert -n).
+func write_fully(_ image: inout storage.OpenedImage, _ source: ReadSpan<u8>, _ offset: u64) -> Result<(), Failure> {
+    var done = 0
+    while done < source.count {
+        switch image.image.pointee.write_at(source[done..<source.count], offset: Int(offset) + done) {
+        case .err(let error):
+            if error.kind == .interrupted { continue }
+            return .err(operation_message("could not write to the target image"))
+        case .ok(let count):
+            if count <= 0 { return .err(operation_message("could not write to the target image")) }
+            done += count
+        }
+    }
+    return .ok(())
+}
+
+// Copies the source into an existing target (convert -n). The runtime's
+// writers cannot create zero clusters, so instead of writing zeros the
+// target is read and only sparse-size pieces that differ are written: the
+// guest-visible result is the same, and unchanged clusters stay unallocated.
+// With target_is_zero the target is trusted to read as zeros where the
+// source does.
+public func copy_into_existing(_ source: inout storage.OpenedImage, _ target: inout storage.OpenedImage, _ capacity: u64,
+                               _ target_is_zero: Bool, _ buffers: inout CopyBuffers, _ meter: inout Progress) -> Result<(), Failure> {
+    var offset: u64 = 0
+    while offset < capacity {
+        let status = block_status(&source, offset, capacity - offset)?
+        let run_end = offset + status.bytes
+        if status.zero && target_is_zero {
+            offset = run_end
+            continue
+        }
+        while offset < run_end {
+            let count = Int(core.min(run_end - offset, copy_buffer_bytes))
+            let wanted = buffers.data.mutable_span()
+            if status.zero {
+                for index in 0..<count { wanted[index] = 0 }
+            } else {
+                read_fully(&source, inout wanted[0..<count], offset)?
+            }
+            let present = buffers.target.mutable_span()
+            read_fully(&target, inout present[0..<count], offset)?
+            let new_bytes = buffers.data.span()
+            let old_bytes = buffers.target.span()
+            var start = 0
+            while start < count {
+                let end = core.min(count, start + Int(default_sparse_bytes - (offset + u64(start)) % default_sparse_bytes))
+                if !host_bytes.equal(new_bytes[start..<end], old_bytes[start..<end]) {
+                    write_fully(&target, new_bytes[start..<end], offset + u64(start))?
+                }
+                start = end
+            }
+            offset += u64(count)
+            if !status.zero { meter.add(u64(count)) }
+        }
+    }
+    return .ok(())
+}
+
+// convert -c follows img_convert for compressed output: data is taken one
+// cluster at a time (a run shorter than a cluster counts as one cluster of
+// data, so clusters are always written whole), and zero runs of whole
+// clusters are skipped.
+struct CompressedStep {
+    let bytes: u64
+    let data: Bool
+}
+func compressed_step(_ source: inout storage.OpenedImage, _ offset: u64, _ end: u64, _ cluster: u64) -> Result<CompressedStep, Failure> {
+    let status = block_status(&source, offset, end - offset)?
+    if status.zero && status.bytes >= cluster { return .ok(CompressedStep(bytes: status.bytes / cluster * cluster, data: false)) }
+    return .ok(CompressedStep(bytes: core.min(cluster, end - offset), data: true))
+}
+
+// What -p counts for convert -c: the data clusters, and the zero runs too
+// when sparse detection is off.
+public func compressed_counted_bytes(_ source: inout storage.OpenedImage, _ capacity: u64, _ cluster: u64,
+                                     _ sparse_bytes: u64) -> Result<u64, Failure> {
+    var total: u64 = 0
+    var offset: u64 = 0
+    while offset < capacity {
+        let step = compressed_step(&source, offset, capacity, cluster)?
+        if step.data || sparse_bytes == 0 { total += step.bytes }
+        offset += step.bytes
+    }
+    return .ok(total)
+}
+
+// Copies the source into a compressing builder, one cluster at a time. With
+// sparse detection on, a cluster that reads as zeros is skipped; with -S 0
+// it is stored and compressed.
+public func copy_compressed(_ source: inout storage.OpenedImage, _ builder: inout Unique<any storage.ImageBuilder & Send>,
+                            _ file: inout system.File, _ capacity: u64, _ cluster: u64, _ sparse_bytes: u64,
+                            _ buffers: inout CopyBuffers, _ meter: inout Progress) -> Result<(), Failure> {
+    var offset: u64 = 0
+    while offset < capacity {
+        let step = compressed_step(&source, offset, capacity, cluster)?
+        if step.data {
+            let count = Int(step.bytes)
+            let window = buffers.data.mutable_span()
+            read_fully(&source, inout window[0..<count], offset)?
+            let bytes = buffers.data.span()
+            let skip = sparse_bytes != 0 && all_zero(bytes[0..<count], buffers.zeros.span())
+            if !skip { store_piece(&builder, &file, bytes[0..<count], offset)? }
+        }
+        if step.data || sparse_bytes == 0 { meter.add(step.bytes) }
+        offset += step.bytes
+    }
+    return .ok(())
+}

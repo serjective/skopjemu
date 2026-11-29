@@ -1,0 +1,131 @@
+import core
+import services.shared_fs
+import sync
+import system
+import test
+
+const deadline_ns: Int = 5 * 1000 * 1000 * 1000
+struct State {
+    var entered: Bool = false
+    var permit: Bool = false
+    var calls: Int = 0
+    var resets: Int = 0
+    var forgets: Int = 0
+    var destroyed: Bool = false
+}
+struct Gate { let state: Mutex<State>; let changed: sync.Condvar }
+struct Backend: shared_fs.Backend {
+    let gate: sync.Shared<Gate>
+    public mutating func perform(_ request: shared_fs.Request) -> Result<shared_fs.Reply, shared_fs.Error> {
+        let locked = core.lock_mutex(self.gate.pointee.state)
+        locked.pointee.entered = true
+        locked.pointee.calls += 1
+        var waiting = { [] (state: borrowing State) -> Bool in return !state.permit }
+        let _ = self.gate.pointee.changed.wait_while(consume locked, self.gate.pointee.state, &waiting)
+        return .ok(shared_fs.reply())
+    }
+    public mutating func forget(_ request: shared_fs.Forget) { core.lock_mutex(self.gate.pointee.state).pointee.forgets += 1 }
+    public mutating func reset() { core.lock_mutex(self.gate.pointee.state).pointee.resets += 1 }
+    deinit { core.lock_mutex(self.gate.pointee.state).pointee.destroyed = true }
+}
+func now() -> Int { unsafe { return sync.monotonic_nanoseconds() } }
+func pause() { unsafe { let _ = system.os_clock().sleep(seconds: 0, nanoseconds: 100000) } }
+func message(_ opcode: u32, initializing: Bool = false) -> core.Array<u8> {
+    var wire = core.buffer<u8>(capacity: 56)
+    shared_fs.append_little(&wire, if initializing { 56 } else { 40 }, 4)
+    shared_fs.append_little(&wire, u64(opcode), 4)
+    shared_fs.append_little(&wire, 123, 8)
+    shared_fs.append_little(&wire, 1, 8)
+    for _ in 0..<16 { wire.append(0) }
+    if initializing {
+        shared_fs.append_little(&wire, 7, 4)
+        shared_fs.append_little(&wire, 31, 4)
+        for _ in 0..<8 { wire.append(0) }
+    }
+    return core.freeze(consume wire)
+}
+func complete(_ port: shared_fs.Port) -> core.Array<u8> {
+    let deadline = now() + deadline_ns
+    while true {
+        if let reply = port.take() { return sync.local_array(test.expect_ok(reply)) }
+        assert(now() < deadline)
+        pause()
+    }
+}
+@test func blocked_host_operation_reset_and_independent_forget() {
+    let gate = sync.shared(Gate(state: core.mutex(State()), changed: sync.condvar()))
+    let profile = shared_fs.profile()
+    var surviving: Optional<shared_fs.Port> = .none
+    {
+        let settings = shared_fs.Options(profile: .some(profile), tag: sync.share_array(shared_fs.bytes(core.string_bytes("test"))), path: sync.share_array(shared_fs.empty()))
+        let owner = test.expect_ok(shared_fs.start(Unique<any shared_fs.Backend & Send>(core.unique(Backend(gate: gate))), settings))
+        let port = owner.port()
+        assert(port.submit(sync.share_array(message(26, initializing: true)), capacity: 80))
+        assert(complete(port).count() == 80)
+        assert(port.submit(sync.share_array(message(5)), capacity: 4111)) // READLINK enters the gated backend.
+        let deadline = now() + deadline_ns
+        while !core.lock_mutex(gate.pointee.state).pointee.entered { assert(now() < deadline); pause() }
+        // Reading telemetry must not acquire the backend's blocked host lock.
+        for row in profile.snapshot().rows.span() {
+            if row.opcode == 5 { assert(row.submitted == 1 && row.completed == 0) }
+        }
+        // Priority acceptance cannot wait on the host operation's gate.
+        test.expect_ok(port.forget(shared_fs.Forget(node: 3, count: 1)))
+        port.reset()
+        port.reset() // Last generation wins; accepted host operation executes once.
+        assert(!port.submit(sync.share_array(message(26, initializing: true)), capacity: 80))
+        assert(port.take() == .none)
+        {
+            let state = core.lock_mutex(gate.pointee.state)
+            state.pointee.permit = true
+            gate.pointee.changed.notify_all()
+        }
+        while !port.idle() { assert(now() < deadline); pause() }
+        assert(port.take() == .none) // Old completion is never delivered.
+        assert(core.lock_mutex(gate.pointee.state).pointee.calls == 1)
+        assert(core.lock_mutex(gate.pointee.state).pointee.resets >= 1)
+        for row in profile.snapshot().rows.span() {
+            if row.opcode == 5 {
+                assert(row.completed == 1 && row.abandoned == 1 && row.delivered == 0)
+                assert(row.backend.samples == 1 && row.service.samples == 1 && row.queue.samples == 1)
+                assert(row.service.total_ns >= row.backend.total_ns && row.backend.total_ns > 0)
+            }
+            if row.opcode == 26 {
+                assert(row.completed == 1 && row.delivered == 1 && row.delivery.samples == 1)
+                assert(row.backend.samples == 0) // INIT never enters the host filesystem.
+            }
+        }
+        for _ in 0..<32 {
+            assert(port.submit(sync.share_array(message(26, initializing: true)), capacity: 80))
+            assert(complete(port).count() == 80)
+            port.reset()
+            while !port.idle() { assert(now() < deadline); pause() }
+        }
+        surviving = .some(port)
+    }
+    assert(core.lock_mutex(gate.pointee.state).pointee.destroyed)
+    assert(!test.expect_some(surviving).submit(sync.share_array(message(26, initializing: true)), capacity: 80))
+}
+
+@test func completed_but_unconsumed_profile_reply_is_abandoned_on_reset() {
+    let gate = sync.shared(Gate(state: core.mutex(State(permit: true)), changed: sync.condvar()))
+    let profile = shared_fs.profile()
+    let settings = shared_fs.Options(profile: .some(profile), tag: sync.share_array(shared_fs.bytes(core.string_bytes("test"))), path: sync.share_array(shared_fs.empty()))
+    let owner = test.expect_ok(shared_fs.start(Unique<any shared_fs.Backend & Send>(core.unique(Backend(gate: gate))), settings))
+    let port = owner.port()
+    assert(port.submit(sync.share_array(message(26, initializing: true)), capacity: 80))
+    let deadline = now() + deadline_ns
+    while !port.idle() { assert(now() < deadline); pause() }
+    port.reset()
+    while !port.idle() { assert(now() < deadline); pause() }
+    assert(port.take() == .none)
+    assert(profile.snapshot().resets == 1)
+    assert(port.submit(sync.share_array(message(26, initializing: true)), capacity: 80))
+    let _ = complete(port)
+    assert(port.submit(sync.share_array(message(999)), capacity: 80)) // Unknown FUSE opcode: ENOSYS.
+    assert(shared_fs.little(complete(port).span(), 4, 4) == 0xffffffda)
+    for row in profile.snapshot().rows.span() {
+        if row.opcode == 26 { assert(row.completed == 2 && row.abandoned == 1 && row.delivered == 1) }
+        if row.opcode == 0 { assert(row.errors == 1 && row.completed == 1 && row.backend.samples == 0) }
+    }
+}

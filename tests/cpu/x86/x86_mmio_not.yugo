@@ -1,0 +1,162 @@
+import core
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import x86_exception_fixture as fixture
+import test
+
+const vga_base: u64 = 0xa0000 // Device aperture outside fixture RAM.
+const pixel_offset: u64 = 0x3c37 // Deliberately unaligned, like the Windows SVGA driver.
+const old_pixels: u64 = 0xfedcba9876543210
+const page_present: u64 = 1 << 0
+const page_writable: u64 = 1 << 1
+const page_user: u64 = 1 << 2
+
+@test func not_device_pixels_preserves_all_flags_and_commits_only_after_the_write() {
+    // Real16, protected16, VM86, protected32 and long64 all use the same
+    // checked bus completion, including strict-JIT memory recovery.
+    for variant in 0..<5 {
+        for native in [false, true] {
+            for width in [1, 2, 4, 8] {
+                if width == 8 && variant != 4 { continue }
+                let segmented = variant < 3
+                var code = core.buffer<u8>(capacity: 5)
+                if segmented { code.append(0x26) } // ES override.
+                if (segmented && width == 4) || (!segmented && width == 2) { code.append(0x66) }
+                if width == 8 { code.append(0x48) } // REX.W.
+                code.append(if width == 1 { 0xf6 } else { 0xf7 })
+                code.append(if segmented { 0x15 } else { 0x13 }) // NOT /2: [DI] or [EBX/RBX].
+                var ram = fixture.ram()
+                test.expect_ok(ram.copy(code.span(), at: fixture.entry))
+                var cpu = x86.interpreter(entry: fixture.entry,
+                    mode: if segmented { .real16 } else if variant == 3 { .protected32 } else { .long64 })
+                cpu.device_memory = true
+                if variant == 1 || variant == 2 {
+                    cpu.cpu.mode = .protected32
+                    cpu.cpu.controls = .some(x86.protected_controls)
+                }
+                if segmented {
+                    cpu.cpu.es.base = vga_base
+                    cpu.cpu.gpr[7] = 0x30000 | pixel_offset // Only DI participates, high EDI survives.
+                } else { cpu.cpu.gpr[3] = vga_base + pixel_offset }
+                let mode_flags = if variant == 2 { x86.virtual_mode_flag | x86.iopl_flags } else { u64(0) }
+                if variant == 2 {
+                    cpu.cpu.privilege = 3
+                    cpu.cpu.cs.privilege = 3
+                    cpu.cpu.es.privilege = 3
+                }
+                cpu.cpu.flags.set(x86.reserved_flag | x86.interrupt_flag | x86.direction_flag | mode_flags)
+                cpu.cpu.flags.defer_arithmetic(x86.flags_subtract, width: 1, left: 0, right: 1, result: ~u64(0))
+                let flags = cpu.cpu.flags.read()
+                let registers = cpu.cpu.gpr
+                var engine = test.expect_ok(x86_jit.create(consume cpu, fallback: .error,
+                    engine: if native { .jit } else { .interp }))
+                let read = engine.run(&ram, budget: 1)
+                assert(read.kind == .read && read.address == vga_base + pixel_offset && read.width == width)
+                assert(read.virtual_address == .some(read.address))
+                assert(engine.machine.cpu.rip == fixture.entry && engine.machine.cpu.retired == 0)
+                assert(engine.machine.cpu.flags.read() == flags)
+                test.expect_ok(engine.complete(old_pixels))
+                test.expect_err(engine.complete(0)) // No completion before the queued write is issued.
+                assert(engine.machine.cpu.flags.read() == flags && engine.machine.cpu.retired == 0)
+                let write = engine.run(&ram, budget: 1)
+                let mask = if width == 8 { ~u64(0) } else { (u64(1) << u64(width * 8)) - 1 }
+                assert(write.kind == .write && write.address == read.address && write.width == width)
+                assert(write.value == (~old_pixels & mask))
+                assert(engine.counter() == 1 && engine.machine.cpu.rip == fixture.entry)
+                test.expect_ok(engine.complete(0))
+                assert(engine.machine.cpu.rip == fixture.entry + u64(code.count()) && engine.machine.cpu.retired == 1)
+                assert(engine.machine.cpu.flags.read() == flags)
+                for index in 0..<16 { assert(engine.machine.cpu.gpr[index] == registers[index]) }
+                assert(engine.statistics.fallback_instructions == 0)
+                test.expect_err(engine.complete(0))
+            }
+        }
+    }
+}
+
+@test func not_preflights_write_permissions_second_pages_and_alignment_before_device_reads() {
+    for native in [false, true] {
+        for scenario in 0..<4 {
+            var ram = fixture.ram()
+            let code: [u8; 2] = [0xf7, 0x13] // NOT dword [RBX].
+            test.expect_ok(ram.copy(code[0..<2], at: fixture.entry))
+            var cpu = x86.interpreter(entry: fixture.entry)
+            cpu.cpu = fixture.cpu(&ram, mode: .long64, privilege: 3)
+            cpu.device_memory = true
+            fixture.enable_paging(&cpu.cpu, &ram)
+            cpu.cpu.ds.privilege = 3
+            let permissions = page_present | page_user | (if scenario == 0 { u64(0) } else { page_writable })
+            test.expect_ok(ram.write(fixture.leaf(.long64, linear: 0x4000), 8, vga_base | permissions))
+            fixture.page(&ram, mode: .long64, linear: 0x5000, flags: 0)
+            cpu.cpu.gpr[3] = if scenario == 1 { 0x4ffe } else if scenario == 2 { 0x4001 } else { 0x4000 }
+            cpu.cpu.controls = .some(x86.ControlRegisters(cr0: x86.cr0_pe | x86.cr0_et | x86.cr0_am,
+                efer: x86.efer_lme | x86.efer_lma)) // Synthetic long-mode fixture; paging is configured separately.
+            let flags = x86.reserved_flag | x86.alignment_flag | x86.carry_flag
+            cpu.cpu.flags.set(flags)
+            var engine = test.expect_ok(x86_jit.create(consume cpu, fallback: .error,
+                engine: if native { .jit } else { .interp }))
+            let event = engine.run(&ram, budget: 1)
+            if scenario == 3 {
+                assert(event.kind == .read && event.address == vga_base)
+                test.expect_ok(engine.complete(old_pixels))
+                let write = engine.run(&ram, budget: 1)
+                assert(write.kind == .write && write.value == 0x89abcdef)
+                // Simulate a failed device write by closing the backend without completion.
+                test.expect_ok(engine.close())
+            } else {
+                assert(event.kind == .guest_trap && event.value == (if scenario == 2 { 17 } else { 14 }))
+                if scenario == 0 { assert(event.argument2 == 7 && engine.machine.cpu.paging.cr2 == 0x4000) } // P/W/U.
+                if scenario == 1 { assert(event.argument2 == 6 && engine.machine.cpu.paging.cr2 == 0x5000) } // W/U, not present.
+            }
+            assert(engine.machine.cpu.rip == fixture.entry && engine.machine.cpu.retired == 0)
+            assert(engine.machine.cpu.flags.read() == flags)
+            test.expect_err(engine.complete(0))
+        }
+    }
+}
+
+@test func not_retains_its_device_address_across_pause_and_finishes_before_irq_admission() {
+    for native in [false, true] {
+        var ram = fixture.ram()
+        // Exact failing SVGA256.DRV encoding at IP0713: NOT dword [ES:DI].
+        let code: [u8; 4] = [0x66, 0x26, 0xf7, 0x15]
+        test.expect_ok(ram.copy(code[0..<4], at: fixture.entry))
+        var cpu = x86.interpreter(entry: fixture.entry, mode: .protected32)
+        cpu.device_memory = true
+        cpu.cpu.cs.default32 = false
+        cpu.cpu.es.base = vga_base
+        cpu.cpu.es.limit = 65535
+        cpu.cpu.gpr[7] = pixel_offset
+        let flags = x86.reserved_flag | x86.interrupt_flag | x86.overflow_flag
+        cpu.cpu.flags.set(flags)
+        var engine = test.expect_ok(x86_jit.create(consume cpu, fallback: .error,
+            engine: if native { .jit } else { .interp }))
+        assert(engine.run(&ram, budget: 1).kind == .read)
+        test.expect_ok(engine.complete(old_pixels))
+        engine.machine.cpu.gpr[7] = 0
+        engine.machine.cpu.es.base = 0 // Completion must not retranslate or reread the address registers.
+        engine.set_irq(true)
+        test.expect_ok(engine.pause(true))
+        assert(engine.run(&ram, budget: 1).kind == .timeslice)
+        test.expect_ok(engine.pause(false))
+        let write = engine.run(&ram, budget: 1)
+        assert(write.kind == .write && write.address == vga_base + pixel_offset && write.value == 0x89abcdef)
+        assert(engine.counter() == 1 && engine.machine.cpu.retired == 0 && engine.machine.cpu.flags.read() == flags)
+        test.expect_ok(engine.complete(0))
+        assert(engine.machine.cpu.retired == 1 && engine.machine.cpu.flags.read() == flags)
+        assert(engine.run(&ram, budget: 1).kind == .interrupt_acknowledge)
+    }
+}
+
+@test func locked_not_on_a_device_remains_explicitly_unsupported_before_bus_access() {
+    var ram = fixture.ram()
+    let code: [u8; 3] = [0xf0, 0xf7, 0x13] // LOCK NOT dword [RBX] is legal x86, but needs an atomic RMW bus adapter.
+    test.expect_ok(ram.copy(code[0..<3], at: fixture.entry))
+    var cpu = x86.interpreter(entry: fixture.entry)
+    cpu.device_memory = true
+    cpu.cpu.gpr[3] = vga_base
+    let event = cpu.run(&ram, budget: 1)
+    assert(event.kind == .fault && event.detail == "x86 locked logical MMIO is not implemented")
+    assert(cpu.cpu.rip == fixture.entry && cpu.cpu.retired == 0)
+    test.expect_err(cpu.complete(0))
+}

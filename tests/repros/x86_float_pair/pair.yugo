@@ -1,0 +1,155 @@
+import core
+import raw
+import host_jit
+import jit_aarch64
+import jit_dispatch
+import jit_float
+import jit_ir
+import jit_ir_optimize
+import softfp
+import test
+
+const state_words: Int = 64 // PC, rounding and independent output slots.
+struct HostEnvironment { let control: u64; let status: u64 }
+unsafe func environment() -> HostEnvironment {
+    let value = asm("mrs {control}, fpcr\nmrs {status}, fpsr",control: out u64,status: out u64)
+    return HostEnvironment(control: value.0,status: value.1)
+}
+unsafe func install(_ value: HostEnvironment) {
+    asm("msr fpcr, {control}\nmsr fpsr, {status}",control: in value.control,status: in value.status)
+}
+func run(_ program: borrowing jit_ir.Program, _ state: inout [u64;state_words], lanes: u64, promote: Bool) {
+    let optimized = test.expect_ok(jit_ir_optimize.optimize(program,state_bytes: state_words*8,cache_state: promote))
+    let words = test.expect_ok(jit_aarch64.emit(optimized,state_bytes: state_words*8,
+        link: .some(jit_dispatch.Block(instructions: 1,key_offset: 0))))
+    var code = test.expect_ok(host_jit.allocate())
+    let entry = test.expect_ok(code.publish(words.span()))
+    let links = core.buffer_repeating<jit_dispatch.Entry>(jit_dispatch.Entry(host_entry: nil),count: jit_dispatch.slots)
+    let entries = links.span()
+    unsafe {
+        var frame = jit_dispatch.Frame(entries: &entries[0],ram: nil,store_guards: nil,epoch: 1,remaining: 1,
+            fp_allowed: 1,fp_status_offset: jit_dispatch.detached_fp_status)
+        let previous = environment()
+        // Host FZ and round-up, plus cumulative invalid: the per-operation
+        // environment must override these and restore them after native exit.
+        let host = HostEnvironment(control: (1<<24)|(1<<22),status: 1)
+        install(host)
+        code.execute_linked(entry,state: raw.erase(&state),frame: &frame)
+        let restored = environment()
+        install(previous)
+        assert(restored.control == host.control && restored.status == host.status)
+        assert(frame.executed == 1 && frame.native_float == lanes && frame.fp_active == 0 && frame.fp_exit == 0)
+    }
+    assert(state[0] == 4)
+}
+func begin() -> jit_ir.Program {
+    var program = jit_ir.program()
+    let _ = program.emit(.fp_guard)
+    let rounding = program.load(8)
+    let _ = program.emit(.fp_begin_operation,rounding)
+    return consume program
+}
+func finish(_ program: inout jit_ir.Program) {
+    let next = program.constant(4)
+    program.store(0,next)
+}
+func pair(_ program: inout jit_ir.Program, _ bits: u64) -> Int {
+    let value = program.constant(bits)
+    return program.emit(.fp_from_bits,value)
+}
+
+@test func pair_arithmetic_preserves_both_lanes_and_host_state_with_and_without_promotion() {
+    let operations: [softfp.Binary;4] = [.add,.subtract,.multiply,.divide]
+    // Independent IEEE results for [1,-2] op [2,4]: [3,2],[-1,-6],
+    // [2,-8],[0.5,-0.5]. Low and high lanes deliberately differ in sign/value.
+    let expected: [u64;4] = [0x4000000040400000,0xc0c00000bf800000,0xc100000040000000,0xbf0000003f000000]
+    for promote in [false,true] {
+        for index in 0..<4 {
+            var program = begin()
+            let left = pair(&program,0xc00000003f800000)
+            let right = pair(&program,0x4080000040000000)
+            let result = program.emit(.fp_pair_binary,left,right,value: test.expect_some(jit_float.descriptor(operations[index],precision: .single)))
+            let bits = program.emit(.fp_to_bits,result)
+            program.store(16,bits)
+            let status = program.emit(.fp_status)
+            program.store(24,status)
+            finish(&program)
+            var state: [u64;state_words] = [0;state_words]
+            run(program,&state,lanes: 2,promote: promote)
+            assert(state[2] == expected[index] && state[3] == 0)
+        }
+    }
+}
+
+@test func pair_rounding_status_aggregation_and_dead_results_remain_observable() {
+    let division = test.expect_some(jit_float.descriptor(.divide,precision: .single))
+    for promote in [false,true] {
+        for rounding in 0..<4 {
+            var program = begin()
+            let left = pair(&program,0xbf8000003f800000) // [1,-1].
+            let right = pair(&program,0x4040000040400000) // [3,3].
+            let quotient = program.emit(.fp_pair_binary,left,right,value: division)
+            let bits = program.emit(.fp_to_bits,quotient)
+            program.store(16,bits)
+            let rounded_status = program.emit(.fp_status)
+            program.store(24,rounded_status)
+            let nearest = program.constant(0)
+            let _ = program.emit(.fp_begin_operation,nearest)
+            let inputs = pair(&program,0x000000003f800000) // [1,0] / [0,0]: DZC|IOC.
+            let zero = pair(&program,0)
+            let _ = program.emit(.fp_pair_binary,inputs,zero,value: division) // Dead value, live numerical effects.
+            let status = program.emit(.fp_status)
+            program.store(32,status)
+            finish(&program)
+            var state: [u64;state_words] = [0;state_words]
+            state[1] = u64(rounding)
+            run(program,&state,lanes: 4,promote: promote)
+            let low: u64 = if rounding == 0 || rounding == 2 { 0x3eaaaaab } else { 0x3eaaaaaa }
+            let high: u64 = if rounding == 0 || rounding == 1 { 0xbeaaaaab } else { 0xbeaaaaaa }
+            assert(state[2] == low | (high<<32) && state[3] == jit_float.inexact)
+            assert(state[4] == jit_float.invalid | jit_float.divide_zero)
+        }
+    }
+}
+
+@test func pair_pressure_spills_preserve_the_high_lane_in_eight_byte_slots() {
+    const pairs: Int = 24 // More than the 21 available caller-saved FP registers.
+    let addition = test.expect_some(jit_float.descriptor(.add,precision: .single))
+    for promote in [false,true] {
+        var program = begin()
+        var inputs: [Int;pairs] = [0;pairs]
+        var results: [Int;pairs] = [0;pairs]
+        for index in 0..<pairs {
+            // [2^index,-2^index], with exponent increment at binary32 bit 23.
+            let low = u64(0x3f800000)+(u64(index)<<23)
+            inputs[index] = pair(&program,low | ((low | 0x80000000)<<32))
+        }
+        let zero = pair(&program,0)
+        for index in 0..<pairs { results[index] = program.emit(.fp_pair_binary,inputs[index],zero,value: addition) }
+        for index in 0..<pairs {
+            let bits = program.emit(.fp_to_bits,results[index])
+            program.store((index+2)*8,bits)
+        }
+        finish(&program)
+        var state: [u64;state_words] = [0;state_words]
+        run(program,&state,lanes: u64(pairs*2),promote: promote)
+        for index in 0..<pairs {
+            let low = u64(0x3f800000)+(u64(index)<<23)
+            assert(state[index+2] == low | ((low | 0x80000000)<<32))
+        }
+    }
+}
+
+@test func pair_validation_rejects_missing_guard_wrong_class_and_non_pair_descriptors() {
+    for scenario in 0..<4 {
+        var program = jit_ir.program()
+        if scenario != 0 { let _ = program.emit(.fp_guard) }
+        let bits = program.constant(0)
+        let floating = program.emit(.fp_from_bits,bits)
+        // 4 is min/max territory; 8 asks for binary64. Neither is a pair.
+        let descriptor: u64 = if scenario == 2 { 4 } else { if scenario == 3 { 8 } else { 0 } }
+        let _ = program.emit(.fp_pair_binary,if scenario == 1 { bits } else { floating },floating,value: descriptor)
+        finish(&program)
+        test.expect_err(jit_ir.validate(program,state_bytes: state_words*8))
+    }
+}

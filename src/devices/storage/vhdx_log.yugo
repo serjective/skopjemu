@@ -1,0 +1,150 @@
+import core
+import system
+
+// Select the newest complete log sequence, not an isolated sector with a high number or valid checksum.
+struct VhdxLogRecord {
+    let sequence: u64 = 0 // zero denotes an invalid/torn sector, never a valid sequence
+    let length: Int = 0
+    let tail: Int = 0
+}
+func vhdx_log_bytes(_ ring: ReadSpan<u8>, _ start: Int, _ length: Int) -> Result<core.Buffer<u8>, system.Error> {
+    var bytes = image_buffer(length)?
+    for index in 0..<length { bytes[index] = ring[(start + index) % ring.count] }
+    return .ok(consume bytes)
+}
+func vhdx_valid_log_descriptors(_ bytes: ReadSpan<u8>, _ log_offset: u64, _ log_length: u64) -> Bool {
+    let descriptors = image_le(bytes, 24, 4)
+    if descriptors > u64((bytes.count - 64) / 32) { return false }
+    let descriptor_end = 64 + Int(descriptors) * 32
+    var data = (descriptor_end + vhdx_sector - 1) / vhdx_sector * vhdx_sector
+    let sequence = image_le(bytes, 16, 8)
+    let flushed = image_le(bytes, 48, 8)
+    let last = image_le(bytes, 56, 8)
+    if flushed % vhdx_alignment != 0 || last % vhdx_alignment != 0 || last > image_max_offset || flushed > image_max_offset { return false }
+    for index in 0..<Int(descriptors) {
+        let position = 64 + index * 32
+        let signature = image_le(bytes, position, 4)
+        let offset = image_le(bytes, position + 16, 8)
+        if image_le(bytes, position + 24, 8) != sequence || offset % u64(vhdx_sector) != 0 { return false }
+        var count = u64(vhdx_sector)
+        if signature == 0x6f72657a { // "zero" descriptor; no associated data sector
+            if image_le(bytes, position + 4, 4) != 0 { return false }
+            count = image_le(bytes, position + 8, 8)
+            if count % u64(vhdx_sector) != 0 || count > u64(image_metadata_budget) { return false }
+        } else if signature == 0x63736564 { // "desc"
+            if data > bytes.count - vhdx_sector || image_le(bytes, data, 4) != 0x61746164 { return false } // "data"
+            let recorded = (image_le(bytes, data + 4, 4) << 32) | image_le(bytes, data + vhdx_sector - 4, 4)
+            if recorded != sequence { return false }
+            data += vhdx_sector
+        } else { return false }
+        // Log updates cannot rewrite file identity, headers, or the ring itself.
+        // Region tables at 192/256 KiB are metadata and may legitimately appear.
+        if offset < 3 * vhdx_header_stride || !image_range(offset, count, last) || image_overlap(offset, count, log_offset, log_length) { return false }
+    }
+    return data == bytes.count
+}
+func vhdx_log_record(_ ring: ReadSpan<u8>, _ start: Int, _ header: borrowing VhdxHeader) -> Result<VhdxLogRecord, system.Error> {
+    let prefix = ring[start..<start + 64]
+    if !vhdx_signature(prefix, "loge") { return .ok(VhdxLogRecord()) }
+    let length = image_le(prefix, 8, 4)
+    let tail = image_le(prefix, 12, 4)
+    let sequence = image_le(prefix, 16, 8)
+    if length < u64(vhdx_sector) || length > u64(ring.count) || length % u64(vhdx_sector) != 0 ||
+       tail >= u64(ring.count) || tail % u64(vhdx_sector) != 0 || sequence == 0 || image_le(prefix, 28, 4) != 0 {
+        return .ok(VhdxLogRecord())
+    }
+    let header_span = header.bytes.span()
+    if !image_equal(prefix[32..<48], header_span[48..<64]) { return .ok(VhdxLogRecord()) }
+    let bytes = vhdx_log_bytes(ring, start, Int(length))?
+    if image_le(bytes.span(), 4, 4) != u64(vhdx_checksum(bytes.span())) ||
+       !vhdx_valid_log_descriptors(bytes.span(), image_le(header.bytes.span(), 72, 8), u64(ring.count)) {
+        return .ok(VhdxLogRecord())
+    }
+    return .ok(VhdxLogRecord(sequence: sequence, length: Int(length), tail: Int(tail)))
+}
+func vhdx_complete_sequence(_ records: ReadSpan<VhdxLogRecord>, _ head: Int, _ ring_bytes: Int) -> Bool {
+    var position = records[head].tail / vhdx_sector
+    var total = 0
+    var previous: u64 = 0
+    while total < ring_bytes {
+        let record = records[position]
+        if record.sequence == 0 || (previous != 0 && (previous == 0xffffffffffffffff || record.sequence != previous + 1)) { return false }
+        total += record.length
+        if total > ring_bytes { return false }
+        if position == head { return true }
+        position = (position * vhdx_sector + record.length) % ring_bytes / vhdx_sector
+        previous = record.sequence
+    }
+    return false
+}
+func vhdx_apply_log_entry(_ file: inout system.File, _ bytes: ReadSpan<u8>) -> Result<(), system.Error> {
+    let descriptors = Int(image_le(bytes, 24, 4))
+    var data = (64 + descriptors * 32 + vhdx_sector - 1) / vhdx_sector * vhdx_sector
+    var sector = image_buffer(vhdx_sector)?
+    for index in 0..<descriptors {
+        let position = 64 + index * 32
+        let offset = image_le(bytes, position + 16, 8)
+        if image_le(bytes, position, 4) == 0x6f72657a {
+            image_zero(&file, offset, image_le(bytes, position + 8, 8))?
+        } else {
+            image_put_le(&sector, 0, 8, image_le(bytes, position + 8, 8))
+            for byte in 8..<4092 { sector[byte] = bytes[data + byte] }
+            image_put_le(&sector, 4092, 4, image_le(bytes, position + 4, 4))
+            image_write(&file, sector.span(), offset)?
+            data += vhdx_sector
+        }
+    }
+    return .ok(())
+}
+func vhdx_replay(_ file: inout system.File, _ header: inout VhdxHeader, _ file_bytes: u64) -> Result<(), StaticString> {
+    let length = Int(image_le(header.bytes.span(), 68, 4))
+    let offset = image_le(header.bytes.span(), 72, 8)
+    guard case .ok(let ring) = image_read(&file, offset, length) else { return .err("could not read VHDX log") }
+    var records = core.buffer<VhdxLogRecord>(capacity: length / vhdx_sector)
+    for position in 0..<length / vhdx_sector {
+        guard case .ok(let record) = vhdx_log_record(ring.span(), position * vhdx_sector, header) else { return .err("VHDX log validation allocation failed") }
+        records.append(record)
+    }
+    var head = -1
+    var latest: u64 = 0
+    for position in 0..<records.count() {
+        if records[position].sequence > latest && vhdx_complete_sequence(records.span(), position, length) {
+            latest = records[position].sequence
+            head = position
+        }
+    }
+    if head < 0 { return .err("VHDX log has no valid complete sequence") }
+    let head_offset = head * vhdx_sector
+    let ring_span = ring.span()
+    let head_prefix = ring_span[head_offset..<head_offset + 64]
+    if image_le(head_prefix, 48, 8) > file_bytes { return .err("VHDX was truncated after its log was flushed") }
+    let final_size = core.max(file_bytes, image_le(head_prefix, 56, 8))
+    // Bound total replay work before the first mutation, including zero runs.
+    var position = records[head].tail / vhdx_sector
+    var replay_bytes: u64 = 0
+    while true {
+        guard case .ok(let entry) = vhdx_log_bytes(ring.span(), position * vhdx_sector, records[position].length) else { return .err("VHDX replay allocation failed") }
+        for index in 0..<Int(image_le(entry.span(), 24, 4)) {
+            let descriptor = 64 + index * 32
+            let count = if image_le(entry.span(), descriptor, 4) == 0x6f72657a { image_le(entry.span(), descriptor + 8, 8) } else { u64(vhdx_sector) }
+            let destination = image_le(entry.span(), descriptor + 16, 8)
+            if !image_range(destination, count, final_size) { return .err("VHDX log target exceeds final file size") }
+            replay_bytes += count
+            if replay_bytes > u64(image_metadata_budget) { return .err("VHDX log replay exceeds 64 MiB write budget") }
+        }
+        if position == head { break }
+        position = (position * vhdx_sector + records[position].length) % length / vhdx_sector
+    }
+    guard case .ok(_) = header.begin_write(&file) else { return .err("could not publish VHDX recovery identity") }
+    position = records[head].tail / vhdx_sector
+    while true {
+        guard case .ok(let entry) = vhdx_log_bytes(ring.span(), position * vhdx_sector, records[position].length) else { return .err("VHDX replay allocation failed") }
+        guard case .ok(_) = vhdx_apply_log_entry(&file, entry.span()) else { return .err("VHDX log replay write failed; log retained") }
+        if position == head { break }
+        position = (position * vhdx_sector + records[position].length) % length / vhdx_sector
+    }
+    guard case .ok(_) = image_resize(&file, final_size) else { return .err("could not extend recovered VHDX") }
+    guard case .ok(_) = image_sync(file) else { return .err("VHDX recovery sync failed; log retained") }
+    guard case .ok(_) = header.clear_log(&file) else { return .err("could not retire recovered VHDX log") }
+    return .ok(())
+}

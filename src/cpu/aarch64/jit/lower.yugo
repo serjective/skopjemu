@@ -1,0 +1,277 @@
+import core
+import raw
+import cpu.aarch64
+import jit.ir as jit_ir
+
+// CPU layout is obtained from the pinned compiler, never duplicated as a C
+// struct or guessed byte offsets. Only u64 architectural fields are accessed.
+func gp_offset(_ index: Int) -> Int { return raw.offset_of<aarch64.Cpu>("x") + index * 8 }
+func state_offset() -> Int { return raw.offset_of<aarch64.Cpu>("pstate") }
+func pc_offset() -> Int { return raw.offset_of<aarch64.Cpu>("pc") }
+func immediate(_ p: inout jit_ir.Program, _ operation: jit_ir.Operation, _ value: Int, _ constant: u64) -> Int {
+    let right = p.constant(constant)
+    return p.emit(operation, value, right)
+}
+func narrow(_ p: inout jit_ir.Program, _ value: Int, _ bits: Int) -> Int {
+    if bits == 64 { return value }
+    return immediate(&p, .bit_and, value, aarch64.mask(bits))
+}
+func sign_extend(_ p: inout jit_ir.Program, _ value: Int, _ bits: Int) -> Int {
+    if bits == 64 { return value }
+    let shifted = immediate(&p, .shift_left, value, u64(64 - bits))
+    return immediate(&p, .shift_signed, shifted, u64(64 - bits))
+}
+func read_reg(_ p: inout jit_ir.Program, _ register: Int, _ bits: Int, _ stack: Int = -1) -> Int {
+    if register == 31 && stack < 0 { return p.constant(0) }
+    let value = p.load(if register == 31 { stack } else { gp_offset(register) })
+    return narrow(&p, value, bits)
+}
+func write_reg(_ p: inout jit_ir.Program, _ register: Int, _ bits: Int, _ value: Int, _ stack: Int = -1) {
+    if register == 31 && stack < 0 { return }
+    let result = narrow(&p, value, bits)
+    p.store(if register == 31 { stack } else { gp_offset(register) }, result)
+}
+func shift(_ p: inout jit_ir.Program, _ source: Int, _ kind: Int, _ amount: Int, _ bits: Int) -> Int {
+    var value = source
+    if kind == 2 { value = sign_extend(&p, value, bits) }
+    // Replication makes a 64-bit rotate implement a 32-bit rotate, including 0.
+    if kind == 3 && bits == 32 {
+        let upper = immediate(&p, .shift_left, value, 32)
+        value = p.emit(.bit_or, value, upper)
+    }
+    let operation: jit_ir.Operation = if kind == 0 { .shift_left } else { if kind == 1 { .shift_right } else { if kind == 2 { .shift_signed } else { .rotate_right } } }
+    let result = p.emit(operation, value, amount)
+    return narrow(&p, result, bits)
+}
+func flag_bit(_ p: inout jit_ir.Program, _ flags: Int, _ bit: Int) -> Int {
+    let shifted = immediate(&p, .shift_right, flags, u64(bit))
+    return immediate(&p, .bit_and, shifted, 1)
+}
+func condition(_ p: inout jit_ir.Program, _ code: Int) -> Int {
+    let flags = p.load(state_offset())
+    let negative = flag_bit(&p, flags, 31)
+    let zero = flag_bit(&p, flags, 30)
+    let carry = flag_bit(&p, flags, 29)
+    let overflow = flag_bit(&p, flags, 28)
+    var value: Int = 0
+    switch code >> 1 {
+    case 0: value = zero
+    case 1: value = carry
+    case 2: value = negative
+    case 3: value = overflow
+    case 4:
+        let nonzero = immediate(&p, .bit_xor, zero, 1)
+        value = p.emit(.bit_and, carry, nonzero)
+    case 5: value = p.emit(.equal, negative, overflow)
+    case 6:
+        let same_sign = p.emit(.equal, negative, overflow)
+        let nonzero = immediate(&p, .bit_xor, zero, 1)
+        value = p.emit(.bit_and, same_sign, nonzero)
+    default: return p.constant(1) // AL and NV both hold in A64
+    }
+    if code & 1 != 0 { value = immediate(&p, .bit_xor, value, 1) }
+    return value
+}
+func assemble_flags(_ p: inout jit_ir.Program, _ result: Int, _ carry: Int, _ overflow: Int, _ bits: Int) -> Int {
+    let negative = flag_bit(&p, result, bits - 1)
+    let zero = immediate(&p, .equal, result, 0)
+    let old = p.load(state_offset())
+    var flags = immediate(&p, .bit_and, old, aarch64.pstate_low_controls)
+    let values: [Int; 4] = [negative, zero, carry, overflow]
+    for index in 0..<4 {
+        let field = immediate(&p, .shift_left, values[index], u64(31 - index))
+        flags = p.emit(.bit_or, flags, field)
+    }
+    return flags
+}
+func arithmetic_flags(_ p: inout jit_ir.Program, _ left: Int, _ right: Int, _ result: Int, _ bits: Int, _ subtract: Bool) -> Int {
+    var carry = p.emit(.less_unsigned, if subtract { left } else { result }, if subtract { right } else { left })
+    if subtract { carry = immediate(&p, .bit_xor, carry, 1) }
+    var signs = p.emit(.bit_xor, left, right)
+    if !subtract { signs = immediate(&p, .bit_xor, signs, 0xffffffffffffffff) }
+    let changed = p.emit(.bit_xor, left, result)
+    let overflow_bits = p.emit(.bit_and, signs, changed)
+    let overflow = flag_bit(&p, overflow_bits, bits - 1)
+    return assemble_flags(&p, result, carry, overflow, bits)
+}
+func finish(_ p: inout jit_ir.Program) {
+    let pc = p.load(pc_offset())
+    let next = immediate(&p, .add, pc, 4) // A64 instruction width in bytes
+    p.store(pc_offset(), next)
+}
+func integer(_ p: inout jit_ir.Program, _ op: u32, _ stack: Int) -> Bool {
+    let bits = if op >> 31 != 0 { 64 } else { 32 }
+    let rd = Int(op & 31)
+    let rn = Int((op >> 5) & 31)
+    let rm = Int((op >> 16) & 31)
+    // MOVN/MOVZ/MOVK: opc[30:29], hw[22:21], imm16[20:5].
+    if op & 0x1f800000 == 0x12800000 {
+        let kind = (op >> 29) & 3
+        let amount = Int((op >> 21) & 3) * 16
+        if kind == 1 || amount >= bits { return false }
+        let literal = u64((op >> 5) & 65535) << u64(amount)
+        var value = p.constant(if kind == 0 { ~literal } else { literal })
+        if kind == 3 {
+            let previous = read_reg(&p, rd, bits)
+            let kept = immediate(&p, .bit_and, previous, ~(u64(65535) << u64(amount)))
+            value = p.emit(.bit_or, kept, value)
+        }
+        write_reg(&p, rd, bits, value)
+        return true
+    }
+    // ADD/SUB immediate, shifted register and extended register.
+    let add_immediate = op & 0x1f000000 == 0x11000000
+    let add_shifted = op & 0x1f200000 == 0x0b000000
+    let add_extended = op & 0x1fe00000 == 0x0b200000
+    if add_immediate || add_shifted || add_extended {
+        let subtract = op & 0x40000000 != 0
+        let set_flags = op & 0x20000000 != 0
+        let left = read_reg(&p, rn, bits, if add_shifted { -1 } else { stack })
+        var right: Int = 0
+        if add_immediate {
+            if op & 0x00800000 != 0 { return false }
+            right = p.constant(u64((op >> 10) & 4095) << (if op & 0x00400000 != 0 { 12 } else { 0 }))
+        } else if add_shifted {
+            let amount = Int((op >> 10) & 63)
+            let kind = Int((op >> 22) & 3)
+            if kind == 3 || amount >= bits { return false }
+            let source = read_reg(&p, rm, bits)
+            let count = p.constant(u64(amount))
+            right = shift(&p, source, kind, count, bits)
+        } else {
+            let amount = Int((op >> 10) & 7)
+            if amount > 4 { return false }
+            let option = Int((op >> 13) & 7)
+            let size = 8 << (option & 3)
+            let width = if size < bits { size } else { bits }
+            right = read_reg(&p, rm, width)
+            if option & 4 != 0 { right = sign_extend(&p, right, width) }
+            right = immediate(&p, .shift_left, right, u64(amount))
+            right = narrow(&p, right, bits)
+        }
+        let sum = p.emit(if subtract { .subtract } else { .add }, left, right)
+        let result = narrow(&p, sum, bits)
+        if set_flags {
+            let flags = arithmetic_flags(&p, left, right, result, bits, subtract)
+            p.store(state_offset(), flags)
+        }
+        write_reg(&p, rd, bits, result, if !add_shifted && !set_flags { stack } else { -1 })
+        return true
+    }
+    // AND/ORR/EOR/ANDS with shifted or bitmask-immediate operand.
+    if op & 0x1f000000 == 0x0a000000 || op & 0x1f800000 == 0x12000000 {
+        let is_immediate = op & 0x10000000 != 0
+        let kind = Int((op >> 29) & 3)
+        let left = read_reg(&p, rn, bits)
+        var right: Int = 0
+        if is_immediate {
+            guard let masks = aarch64.decode_bit_masks(Int((op >> 22) & 1), Int((op >> 10) & 63), Int((op >> 16) & 63), bits, true) else { return false }
+            right = p.constant(masks.0)
+        } else {
+            let amount = Int((op >> 10) & 63)
+            if amount >= bits { return false }
+            let source = read_reg(&p, rm, bits)
+            let count = p.constant(u64(amount))
+            right = shift(&p, source, Int((op >> 22) & 3), count, bits)
+            if op & 0x00200000 != 0 { right = immediate(&p, .bit_xor, right, aarch64.mask(bits)) }
+        }
+        let result = p.emit(if kind == 1 { .bit_or } else { if kind == 2 { .bit_xor } else { .bit_and } }, left, right)
+        if kind == 3 {
+            let zero = p.constant(0)
+            let flags = assemble_flags(&p, result, zero, zero, bits)
+            p.store(state_offset(), flags)
+        }
+        write_reg(&p, rd, bits, result, if is_immediate && kind != 3 { stack } else { -1 })
+        return true
+    }
+    // BFM/SBFM/UBFM use architectural DecodeBitMasks, with independent
+    // interpreter execution and independently assembled acceptance inputs.
+    if op & 0x1f800000 == 0x13000000 {
+        let kind = (op >> 29) & 3
+        let n = Int((op >> 22) & 1)
+        let rotation = Int((op >> 16) & 63)
+        let last = Int((op >> 10) & 63)
+        if kind == 3 || n != (if bits == 64 { 1 } else { 0 }) || rotation >= bits || last >= bits { return false }
+        guard let masks = aarch64.decode_bit_masks(n, last, rotation, bits, false) else { return false }
+        let source = read_reg(&p, rn, bits)
+        let count = p.constant(u64(rotation))
+        let rotated = shift(&p, source, 3, count, bits)
+        var bottom = immediate(&p, .bit_and, rotated, masks.0)
+        var top = p.constant(0)
+        if kind == 1 {
+            top = read_reg(&p, rd, bits)
+            let keep = immediate(&p, .bit_and, top, ~masks.0)
+            bottom = p.emit(.bit_or, bottom, keep)
+        } else if kind == 0 {
+            let bit = flag_bit(&p, source, last)
+            let zero = p.constant(0)
+            top = p.emit(.subtract, zero, bit)
+        }
+        let high = immediate(&p, .bit_and, top, ~masks.1)
+        let low = immediate(&p, .bit_and, bottom, masks.1)
+        let result = p.emit(.bit_or, high, low)
+        write_reg(&p, rd, bits, result)
+        return true
+    }
+    return arithmetic(&p, op, bits, rd, rn, rm)
+}
+func branch(_ p: inout jit_ir.Program, _ op: u32) -> Bool {
+    let pc = p.load(pc_offset())
+    let sequential = immediate(&p, .add, pc, 4)
+    // ADR/ADRP: signed immhi[23:5]:immlo[30:29].
+    if op & 0x1f000000 == 0x10000000 {
+        let displacement = aarch64.sext(u64(((op >> 5) & 0x7ffff) << 2 | ((op >> 29) & 3)), 21)
+        var base = pc
+        if op >> 31 != 0 { base = immediate(&p, .bit_and, pc, ~u64(4095)) }
+        let result = immediate(&p, .add, base, if op >> 31 != 0 { displacement << 12 } else { displacement })
+        write_reg(&p, Int(op & 31), 64, result)
+        p.store(pc_offset(), sequential)
+        return true
+    }
+    // B/BL, BR/BLR/RET.
+    if op & 0x7c000000 == 0x14000000 {
+        let target = immediate(&p, .add, pc, aarch64.sext(u64(op & 0x03ffffff), 26) << 2)
+        if op >> 31 != 0 { write_reg(&p, 30, 64, sequential) }
+        p.store(pc_offset(), target)
+        return true
+    }
+    let indirect = op & 0xfffffc1f
+    if indirect == 0xd61f0000 || indirect == 0xd63f0000 || indirect == 0xd65f0000 {
+        let target = read_reg(&p, Int((op >> 5) & 31), 64)
+        if indirect == 0xd63f0000 { write_reg(&p, 30, 64, sequential) }
+        p.store(pc_offset(), target)
+        return true
+    }
+    var test: Int = 0
+    var displacement: u64 = 0
+    if op & 0xff000010 == 0x54000000 {
+        test = condition(&p, Int(op & 15))
+        displacement = aarch64.sext(u64((op >> 5) & 0x7ffff), 19) << 2
+    } else if op & 0x7e000000 == 0x34000000 {
+        let source = read_reg(&p, Int(op & 31), if op >> 31 != 0 { 64 } else { 32 })
+        test = immediate(&p, .equal, source, 0)
+        if op & 0x01000000 != 0 { test = immediate(&p, .bit_xor, test, 1) }
+        displacement = aarch64.sext(u64((op >> 5) & 0x7ffff), 19) << 2
+    } else if op & 0x7e000000 == 0x36000000 {
+        let bit = Int((op >> 19) & 31) + (if op >> 31 != 0 { 32 } else { 0 })
+        let source = read_reg(&p, Int(op & 31), 64)
+        test = flag_bit(&p, source, bit)
+        if op & 0x01000000 == 0 { test = immediate(&p, .bit_xor, test, 1) }
+        displacement = aarch64.sext(u64((op >> 5) & 0x3fff), 14) << 2
+    } else { return false }
+    let target = immediate(&p, .add, pc, displacement)
+    let next = p.emit(.select, test, target, third: sequential)
+    p.store(pc_offset(), next)
+    return true
+}
+public func lower(_ instruction: u32, stack_el1: Bool) -> Optional<jit_ir.Program> {
+    var program = jit_ir.program()
+    let stack = if stack_el1 { raw.offset_of<aarch64.Cpu>("sp") } else { raw.offset_of<aarch64.Cpu>("sp0") }
+    if integer(&program, instruction, stack) {
+        finish(&program)
+        return .some(consume program)
+    }
+    program.nodes.clear()
+    if branch(&program, instruction) { return .some(consume program) }
+    return .none
+}

@@ -1,0 +1,369 @@
+import base.execution
+import base.memory
+import test
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import x86_page_fixture as paged
+import x86_exception_fixture as exceptions
+import x86_task_fixture as task
+
+// Independent encodings: CR0.AM and RFLAGS.AC both occupy bit 18.
+const am: u64 = 1 << 18
+const ac: u64 = 1 << 18
+const protected_cr0: u64 = (1 << 0) | (1 << 4) // PE and fixed-one ET.
+const data: u64 = 0x3000
+const stack: u64 = 0x6000
+const old_cr2: u64 = 0x76543210 // A previous #PF diagnostic must survive #AC.
+func ram() -> memory.Ram {
+    let ranges = [memory.Range(base: 0,bytes: 32768)]
+    return test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+}
+func enable(_ cpu: inout x86.Cpu, privilege: u8 = 3, mask: Bool = true, flag: Bool = true) {
+    let cr0 = protected_cr0 | (if mask { am } else { 0 })
+    let osfxsr: u64 = 1 << 9 // CR4.OSFXSR admits the legacy SSE fixture.
+    // These component fixtures install paging separately from raw controls.
+    let efer: u64 = if cpu.mode == .long64 { (1 << 8) | (1 << 10) } else { 0 } // LME/LMA for synthetic long-mode entry.
+    cpu.controls = .some(x86.ControlRegisters(cr0: cr0,cr4: osfxsr,efer: efer))
+    cpu.privilege = privilege
+    cpu.cs.privilege = privilege
+    cpu.ss.privilege = privilege
+    cpu.ds.privilege = privilege
+    cpu.es.privilege = privilege
+    cpu.flags.set(2 | (if flag { ac } else { 0 }))
+    cpu.paging.cr2 = old_cr2
+}
+func alignment_fault(_ event: execution.Exit, _ cpu: x86.Cpu, pc: u64 = 0) {
+    assert(event.kind == .guest_trap && event.value == 17 && event.argument2 == 0)
+    assert(cpu.rip == pc && cpu.paging.cr2 == old_cr2)
+}
+@test func cr0_am_can_be_enabled_and_disabled_by_mov_cr0() {
+    for engine in [execution.Engine.interp,.jit] {
+        var memory = ram()
+        let code: [u8; 3] = [0x0f,0x22,0xc0] // MOV CR0,EAX.
+        test.expect_ok(memory.copy(code[0..<3],at: 0))
+        var machine = x86.interpreter(mode: .protected32)
+        machine.cpu.gpr[0] = protected_cr0 | am
+        // MOV CR0 is an existing architectural helper in the JIT.
+        var runner = test.expect_ok(x86_jit.create(consume machine,engine: engine))
+        assert(runner.run(&memory,budget: 1).kind == .timeslice)
+        assert(test.expect_ok(x86.read_control(runner.machine.cpu,selector: 0)) == protected_cr0 | am)
+        runner.machine.cpu.rip = 0
+        runner.machine.cpu.gpr[0] = protected_cr0
+        assert(runner.run(&memory,budget: 1).kind == .timeslice)
+        assert(test.expect_ok(x86.read_control(runner.machine.cpu,selector: 0)) == protected_cr0)
+        assert(runner.statistics.fallback_instructions == (if engine == .jit { 2 } else { 0 }))
+    }
+}
+@test func operand_format_alignment_and_mandatory_vector_gp_are_distinct() {
+    for engine in [execution.Engine.interp,.jit] {
+        // FLD m80, FBLD m80BCD, SGDT m10, FNSTENV m28, BOUND r16,m16&16,
+        // MOVUPS xmm,m128, MOVAPS xmm,m128, FNSAVE m108. Complete transfer size
+        // does not always equal its architectural alignment requirement.
+        let encodings: [[u8; 3]; 8] = [[0xdb,0x2b,0x90],[0xdf,0x23,0x90],[0x0f,0x01,3],
+            [0xd9,0x33,0x90],[0x66,0x62,3],[0x0f,0x10,3],[0x0f,0x28,3],[0xdd,0x33,0x90]]
+        let boundaries = [8,8,2,4,2,8,16,4]
+        for index in 0..<8 {
+            for offset in [0,1,2,4,8,16] {
+                var memory = ram()
+                test.expect_ok(memory.copy(encodings[index][0..<3],at: 0))
+                var machine = x86.interpreter(mode: if index == 4 { .protected32 } else { .long64 })
+                enable(&machine.cpu)
+                machine.cpu.gpr[3] = data+u64(offset)
+                let before_fpu = machine.cpu.fpu
+                var runner = test.expect_ok(x86_jit.create(consume machine,fallback: .error,engine: engine))
+                let event = runner.run(&memory,budget: 1)
+                if offset % boundaries[index] != 0 {
+                    if index == 6 { assert(event.kind == .guest_trap && event.value == 13 && event.argument2 == 0) }
+                    else { alignment_fault(event,runner.machine.cpu) }
+                    assert(runner.machine.cpu.retired == 0 && runner.machine.cpu.fpu.status == before_fpu.status)
+                    assert(runner.machine.cpu.fpu.tags == before_fpu.tags && test.expect_ok(memory.read(data,8)) == 0)
+                } else { assert(event.kind == .timeslice && runner.machine.cpu.retired == 1) }
+                assert(runner.statistics.fallback_instructions == 0)
+            }
+        }
+    }
+}
+@test func implicit_descriptor_reads_and_instruction_fetch_are_exempt_from_ac() {
+    for engine in [execution.Engine.interp,.jit] {
+        var memory = ram()
+        // LAR EAX,ECX. An odd GDT base is legal: the implied descriptor read
+        // occurs with supervisor semantics, despite the user instruction.
+        let code: [u8; 3] = [0x0f,0x02,0xc1]
+        test.expect_ok(memory.copy(code[0..<3],at: 1))
+        let descriptor: u64 = 0x00cff3000000ffff // Flat DPL3 present accessed read/write data.
+        test.expect_ok(memory.write(data+9,8,descriptor))
+        var machine = x86.interpreter(entry: 1)
+        enable(&machine.cpu)
+        machine.cpu.gdtr = x86.DescriptorTable(base: data+1,limit: 15)
+        machine.cpu.gpr[1] = 11 // GDT slot 1, RPL3.
+        var runner = test.expect_ok(x86_jit.create(consume machine,fallback: .error,engine: engine))
+        for _ in 0..<2 {
+            runner.machine.cpu.rip = 1
+            let event = runner.run(&memory,budget: 1)
+            assert(event.kind == .timeslice)
+            assert(runner.machine.cpu.flags.read() & x86.zero_flag != 0)
+            assert(runner.machine.cpu.gpr[0] == (descriptor >> 32) & 0x00f0ff00) // LAR access-rights image, shifted descriptor bits.
+        }
+        assert(runner.statistics.fallback_instructions == 0)
+    }
+}
+@test func ac_delivery_saves_fault_pc_zero_error_and_flags_on_the_kernel_stack() {
+    for engine in [execution.Engine.interp,.jit] {
+        for mode in [x86.Mode.protected32,.long64] {
+            var memory = exceptions.ram()
+            var machine = x86.interpreter(exceptions: .deliver)
+            machine.cpu = task.user(&memory,mode: mode)
+            enable(&machine.cpu)
+            machine.cpu.gpr[3] = 0xa001 // Mapped user data, deliberately not dword aligned.
+            let code: [u8; 2] = [0x8b,3] // MOV EAX,[BX].
+            test.expect_ok(memory.copy(code[0..<2],at: exceptions.entry))
+            exceptions.gate(&memory,mode: mode,vector: 17)
+            // The handler switches to CPL0 before writing its frame, where
+            // AM+AC must not obstruct a deliberately unaligned legacy stack.
+            let kernel_top = task.kernel_stack-1
+            task.kernel_stack_pointer(&memory,mode: mode,pointer: kernel_top)
+            var runner = test.expect_ok(x86_jit.create(consume machine,fallback: .error,engine: engine))
+            assert(runner.run(&memory,budget: 1).kind == .timeslice)
+            let cpu = runner.machine.cpu
+            assert(cpu.rip == exceptions.handler && cpu.privilege == 0 && runner.machine.exception_entries == 1)
+            let width = if mode == .long64 { 8 } else { 4 }
+            let aligned_top = if mode == .long64 { kernel_top & ~u64(15) } else { kernel_top }
+            assert(cpu.gpr[4] == aligned_top-u64(6*width))
+            assert(test.expect_ok(memory.read(cpu.gpr[4],width)) == 0)
+            assert(test.expect_ok(memory.read(cpu.gpr[4]+u64(width),width)) == exceptions.entry)
+            let saved_flags = test.expect_ok(memory.read(cpu.gpr[4]+u64(3*width),width))
+            assert(saved_flags == 2 | ac | (1 << 16)) // Fault frame sets RF; AC is preserved.
+            assert(cpu.paging.cr2 == old_cr2 && runner.statistics.fallback_instructions == 0)
+        }
+    }
+}
+@test func scalar_alignment_requires_am_ac_and_cpl3_and_preserves_failed_accesses() {
+    for engine in [execution.Engine.interp,.jit] {
+        for mode in [x86.Mode.protected32,.long64] {
+            for width in [1,2,4,8] {
+                if width == 8 && mode != .long64 { continue }
+                for store in [false,true] {
+                    for privilege in 0..<4 {
+                        for mask in [false,true] {
+                            for flag in [false,true] {
+                                for offset in [0,1] {
+                                    var memory = ram()
+                                    // MOV AL/AX/EAX/RAX,[EBX/RBX], or its store counterpart.
+                                    var code: [u8; 3] = [0; 3]
+                                    var length = 0
+                                    if width == 2 || width == 8 {
+                                        code[0] = if width == 2 { 0x66 } else { 0x48 }
+                                        length = 1
+                                    }
+                                    code[length] = if store { if width == 1 { 0x88 } else { 0x89 } } else { if width == 1 { 0x8a } else { 0x8b } }
+                                    code[length+1] = 3
+                                    length += 2
+                                    test.expect_ok(memory.copy(code[0..<length],at: 0))
+                                    test.expect_ok(memory.write(data,8,0x2233445566778899))
+                                    var machine = x86.interpreter(mode: mode)
+                                    enable(&machine.cpu,privilege: u8(privilege),mask: mask,flag: flag)
+                                    machine.cpu.gpr[0] = 0x12345678
+                                    machine.cpu.gpr[3] = data + u64(offset)
+                                    let previous = machine.cpu
+                                    let before = test.expect_ok(memory.read(data,8))
+                                    var runner = test.expect_ok(x86_jit.create(consume machine,fallback: .error,engine: engine))
+                                    let event = runner.run(&memory,budget: 1)
+                                    if width > 1 && offset != 0 && privilege == 3 && mask && flag {
+                                        alignment_fault(event,runner.machine.cpu)
+                                        assert(runner.machine.cpu.retired == 0 && runner.machine.cpu.gpr[0] == previous.gpr[0])
+                                        assert(runner.machine.cpu.flags.read() == previous.flags.read())
+                                        assert(test.expect_ok(memory.read(data,8)) == before)
+                                    } else { assert(event.kind == .timeslice && runner.machine.cpu.retired == 1) }
+                                    assert(runner.statistics.fallback_instructions == 0)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+@test func complete_operand_page_permissions_precede_ac_in_every_paging_regime() {
+    for engine in [execution.Engine.interp,.jit] {
+        for mode in [x86.PagingMode.legacy32,.pae32,.long64] {
+            for store in [false,true] {
+                for present_readonly in [false,true] {
+                    if !store && present_readonly { continue }
+                    var memory = paged.ram()
+                    // MOV EAX,[BX], or ADD [BX],EAX: the latter must check writes before #AC.
+                    let code: [u8; 2] = [if store { 0x01 } else { 0x8b },3]
+                    test.expect_ok(memory.copy(code[0..<2],at: paged.code_physical))
+                    var machine = paged.engine(&memory,mode)
+                    enable(&machine.cpu)
+                    let address = paged.data_linear + paged.page_bytes - 1
+                    machine.cpu.gpr[3] = address
+                    machine.cpu.gpr[0] = 1
+                    test.expect_ok(memory.write(paged.data_physical+paged.page_bytes-1,1,0xaa))
+                    if present_readonly {
+                        paged.map(&memory,mode,linear: paged.data_linear+paged.page_bytes,physical: paged.other_data,flags: 5) // P,U/S; no R/W.
+                    }
+                    var runner = test.expect_ok(x86_jit.create(consume machine,fallback: .error,engine: engine))
+                    let page_fault = runner.run(&memory,budget: 1)
+                    assert(page_fault.kind == .guest_trap && page_fault.value == 14)
+                    assert(page_fault.argument2 == 4 | (if store { 2 } else { 0 }) | (if present_readonly { 1 } else { 0 }))
+                    assert(runner.machine.cpu.paging.cr2 == paged.data_linear+paged.page_bytes)
+                    paged.map(&memory,mode,linear: paged.data_linear+paged.page_bytes,physical: paged.other_data)
+                    runner.machine.cpu.paging.cr2 = old_cr2
+                    alignment_fault(runner.run(&memory,budget: 1),runner.machine.cpu,pc: paged.code_linear)
+                    assert(runner.machine.cpu.retired == 0 && runner.machine.cpu.gpr[0] == 1)
+                    assert(test.expect_ok(memory.read(paged.data_physical+paged.page_bytes-1,1)) == 0xaa)
+                    assert(test.expect_ok(memory.read(paged.other_data,4)) == 0)
+                    assert(runner.statistics.fallback_instructions == 0)
+                }
+            }
+        }
+    }
+}
+@test func popf_ac_transition_revokes_native_successors_and_cached_ram_windows() {
+    for engine in [execution.Engine.interp,.jit] {
+        for mode in [x86.Mode.protected32,.long64] {
+            var memory = ram()
+            // POPF[D/Q]; MOV EAX,[BX]; UD2 (bounds lookahead).
+            let code: [u8; 5] = [0x9d,0x8b,3,0x0f,0x0b]
+            test.expect_ok(memory.copy(code[0..<5],at: 0))
+            var machine = x86.interpreter(mode: mode)
+            enable(&machine.cpu,flag: false)
+            machine.cpu.gpr[3] = data+1
+            machine.cpu.gpr[4] = stack
+            test.expect_ok(memory.write(data+1,4,73))
+            let stack_bytes = if mode == .long64 { 8 } else { 4 }
+            var runner = test.expect_ok(x86_jit.create(consume machine,fallback: .error,engine: engine))
+            for active in [false,true,false,true] {
+                runner.machine.cpu.rip = 0
+                runner.machine.cpu.gpr[0] = 19
+                runner.machine.cpu.gpr[4] = stack
+                test.expect_ok(memory.write(stack,stack_bytes,2 | (if active { ac } else { 0 })))
+                let retired = runner.machine.cpu.retired
+                let event = runner.run(&memory,budget: 2)
+                if active {
+                    alignment_fault(event,runner.machine.cpu,pc: 1)
+                    assert(runner.machine.cpu.gpr[0] == 19 && runner.machine.cpu.retired == retired+1)
+                } else { assert(event.kind == .timeslice && runner.machine.cpu.gpr[0] == 73 && runner.machine.cpu.retired == retired+2) }
+                assert(runner.machine.cpu.gpr[4] == stack+u64(stack_bytes))
+            }
+            // Changing stopped-owner AC must also invalidate an existing RAM window.
+            runner.machine.cpu.flags.set(2)
+            runner.machine.cpu.rip = 1
+            assert(runner.run(&memory,budget: 1).kind == .timeslice)
+            runner.machine.cpu.flags.set(2 | ac)
+            runner.machine.cpu.rip = 1
+            alignment_fault(runner.run(&memory,budget: 1),runner.machine.cpu,pc: 1)
+            assert(runner.statistics.fallback_instructions == 0)
+        }
+    }
+}
+@test func stack_alignment_faults_preserve_pointer_flags_and_memory() {
+    for engine in [execution.Engine.interp,.jit] {
+        for opcode in [u8(0x50),0x58,0x9d] { // PUSH RAX; POP RAX; POPFQ.
+            var memory = ram()
+            test.expect_ok(memory.write(0,1,u64(opcode)))
+            test.expect_ok(memory.write(stack+1,8,2))
+            var machine = x86.interpreter()
+            enable(&machine.cpu)
+            machine.cpu.gpr[4] = stack+1
+            machine.cpu.gpr[0] = 77
+            var runner = test.expect_ok(x86_jit.create(consume machine,fallback: .error,engine: engine))
+            alignment_fault(runner.run(&memory,budget: 1),runner.machine.cpu)
+            assert(runner.machine.cpu.gpr[4] == stack+1 && runner.machine.cpu.gpr[0] == 77)
+            assert(runner.machine.cpu.flags.read() == 2 | ac && runner.machine.cpu.retired == 0)
+            assert(test.expect_ok(memory.read(stack-7,8)) == 0 && test.expect_ok(memory.read(stack+1,8)) == 2)
+        }
+    }
+}
+@test func string_and_port_input_fault_before_progress_or_device_side_effects() {
+    for engine in [execution.Engine.interp,.jit] {
+        for input in [false,true] {
+            for empty in [false,true] {
+                var memory = ram()
+                let code: [u8; 2] = [0xf3,if input { 0x6d } else { 0xa5 }] // REP INSD/MOVSD.
+                test.expect_ok(memory.copy(code[0..<2],at: 0))
+                var machine = x86.interpreter()
+                enable(&machine.cpu)
+                machine.cpu.flags.set(2 | ac | (3 << 12)) // IOPL3 permits the input; memory must fault first.
+                machine.cpu.gpr[1] = if empty { 0 } else { 2 }
+                machine.cpu.gpr[6] = data
+                machine.cpu.gpr[7] = stack+1
+                var runner = test.expect_ok(x86_jit.create(consume machine,fallback: .error,engine: engine))
+                let event = runner.run(&memory,budget: 1)
+                if empty { assert(event.kind == .timeslice && runner.machine.cpu.retired == 1) }
+                else {
+                    alignment_fault(event,runner.machine.cpu)
+                    assert(runner.machine.cpu.gpr[1] == 2 && runner.machine.cpu.retired == 0)
+                }
+                assert(runner.machine.cpu.gpr[6] == data && runner.machine.cpu.gpr[7] == stack+1)
+                assert(test.expect_ok(memory.read(stack,8)) == 0 && runner.statistics.fallback_instructions == 0)
+            }
+        }
+    }
+}
+
+@test func segment_canonical_and_fp_availability_faults_precede_alignment() {
+    for engine in [execution.Engine.interp,.jit] {
+        for scenario in 0..<3 {
+            var memory = ram()
+            let code: [u8; 3] = if scenario == 2 { [0x0f,0x10,3] } else { [0x8b,3,0x90] } // MOVUPS/MOV load.
+            test.expect_ok(memory.copy(code[0..<3],at: 0))
+            var machine = x86.interpreter(mode: if scenario == 0 { .protected32 } else { .long64 })
+            enable(&machine.cpu)
+            machine.cpu.gpr[3] = data+1
+            if scenario == 0 { machine.cpu.ds.limit = data }
+            else { machine.cpu.gpr[3] = (1 << 47) | 1 } // Noncanonical and misaligned.
+            if scenario == 2 {
+                var controls = test.expect_some(machine.cpu.controls)
+                controls.cr0 |= 1 << 3 // CR0.TS: #NM precedes address checks.
+                machine.cpu.controls = .some(controls)
+            }
+            // Nonflat legacy DS uses the existing canonical segment helper.
+            var runner = test.expect_ok(x86_jit.create(consume machine,
+                fallback: if scenario == 0 { .allow } else { .error },engine: engine))
+            let event = runner.run(&memory,budget: 1)
+            assert(event.kind == .guest_trap && event.value == (if scenario == 2 { 7 } else { 13 }))
+            assert(runner.machine.cpu.retired == 0 && runner.machine.cpu.paging.cr2 == old_cr2)
+        }
+    }
+}
+
+@test func mmio_alignment_fault_precedes_publishing_a_device_transaction() {
+    for engine in [execution.Engine.interp,.jit] {
+        for store in [false,true] {
+            var memory = ram()
+            let code: [u8; 2] = [if store { 0x89 } else { 0x8b },3] // Scalar MOV read/write.
+            test.expect_ok(memory.copy(code[0..<2],at: 0))
+            var machine = x86.interpreter()
+            enable(&machine.cpu)
+            machine.device_memory = true
+            machine.cpu.gpr[3] = 0x100001 // Unbacked device window, deliberately not dword aligned.
+            var runner = test.expect_ok(x86_jit.create(consume machine,fallback: .error,engine: engine))
+            alignment_fault(runner.run(&memory,budget: 1),runner.machine.cpu)
+            test.expect_err(runner.complete(0)) // No pending bus transaction was created.
+            assert(runner.machine.cpu.retired == 0 && runner.statistics.fallback_instructions == 0)
+        }
+    }
+}
+
+@test func enter_allocates_bytes_without_an_alignment_fault_until_data_is_accessed() {
+    for engine in [execution.Engine.interp,.jit] {
+        for mode in [x86.Mode.protected32,.long64] {
+            var memory = ram()
+            let code: [u8; 5] = [0xc8,1,0,0,0x50] // ENTER 1,0; PUSH EAX/RAX.
+            test.expect_ok(memory.copy(code[0..<5],at: 0))
+            var machine = x86.interpreter(mode: mode)
+            enable(&machine.cpu)
+            machine.cpu.gpr[4] = stack
+            machine.cpu.gpr[5] = data
+            var runner = test.expect_ok(x86_jit.create(consume machine,fallback: .error,engine: engine))
+            assert(runner.run(&memory,budget: 1).kind == .timeslice)
+            let width = if mode == .long64 { 8 } else { 4 }
+            assert(runner.machine.cpu.gpr[4] == stack-u64(width)-1 && runner.machine.cpu.gpr[5] == stack-u64(width))
+            assert(test.expect_ok(memory.read(stack-u64(width),width)) == data)
+            alignment_fault(runner.run(&memory,budget: 1),runner.machine.cpu,pc: 4)
+            assert(runner.machine.cpu.retired == 1 && runner.statistics.fallback_instructions == 0)
+        }
+    }
+}

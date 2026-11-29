@@ -1,0 +1,218 @@
+import core
+import system
+import devices.storage
+import test
+import sync
+
+// Nine 64-KiB chunks plus a sector tail cross a bitmap-byte boundary.
+const chunk_bytes: Int = 65536
+const fixture_bytes: Int = 9 * chunk_bytes + 512
+const unwritten_overlay_byte: u8 = 0xed // poison: clean reads must use base, not scratch
+struct State {
+    var bytes: core.Buffer<u8>
+    var reads: Int = 0
+    var writes: Int = 0
+    var syncs: Int = 0
+    var read_limit: Int = fixture_bytes
+    var write_limit: Int = fixture_bytes
+    // -1 means unlimited; zero fails the next call, positive allows that prefix.
+    var read_remaining: Int = -1
+    var write_remaining: Int = -1
+    var read_interruptions: Int = 0
+    var write_interruptions: Int = 0
+    var fail_sync: Bool = false
+}
+func failure(_ kind: system.ErrorKind) -> system.Error { return system.Error(kind: kind, native_code: 0) }
+struct MemoryImage: storage.Image {
+    let state: sync.Shared<Mutex<State>>
+    mutating func read_at(_ destination: WriteSpan<u8>, offset: Int) -> Result<Int, system.Error> {
+        let state = core.lock_mutex(self.state.pointee)
+        state.pointee.reads += 1
+        if state.pointee.read_interruptions > 0 {
+            state.pointee.read_interruptions -= 1
+            return .err(failure(.interrupted))
+        }
+        if state.pointee.read_remaining == 0 { return .err(failure(.other)) }
+        var count = destination.count
+        if count > state.pointee.read_limit { count = state.pointee.read_limit }
+        if count > state.pointee.bytes.count() - offset { count = state.pointee.bytes.count() - offset }
+        if state.pointee.read_remaining > 0 && count > state.pointee.read_remaining { count = state.pointee.read_remaining }
+        for i in 0..<count { destination[i] = state.pointee.bytes[offset + i] }
+        if state.pointee.read_remaining > 0 { state.pointee.read_remaining -= count }
+        return .ok(count)
+    }
+    mutating func write_at(_ source: ReadSpan<u8>, offset: Int) -> Result<Int, system.Error> {
+        let state = core.lock_mutex(self.state.pointee)
+        state.pointee.writes += 1
+        if state.pointee.write_interruptions > 0 {
+            state.pointee.write_interruptions -= 1
+            return .err(failure(.interrupted))
+        }
+        if state.pointee.write_remaining == 0 { return .err(failure(.resource_exhausted)) }
+        var count = source.count
+        if count > state.pointee.write_limit { count = state.pointee.write_limit }
+        if state.pointee.write_remaining > 0 && count > state.pointee.write_remaining { count = state.pointee.write_remaining }
+        assert(offset >= 0 && offset + count <= state.pointee.bytes.count())
+        for i in 0..<count { state.pointee.bytes[offset + i] = source[i] }
+        if state.pointee.write_remaining > 0 { state.pointee.write_remaining -= count }
+        return .ok(count)
+    }
+    mutating func sync() -> Result<(), system.Error> {
+        let state = core.lock_mutex(self.state.pointee)
+        state.pointee.syncs += 1
+        if state.pointee.fail_sync { return .err(failure(.other)) }
+        return .ok(())
+    }
+}
+func state(_ patterned: Bool) -> sync.Shared<Mutex<State>> {
+    var bytes = core.buffer<u8>(capacity: fixture_bytes)
+    for i in 0..<fixture_bytes { bytes.append(if patterned { u8(i % 251) } else { unwritten_overlay_byte }) }
+    return sync.shared(core.mutex(State(bytes: consume bytes)))
+}
+func image(_ state: sync.Shared<Mutex<State>>) -> Unique<any storage.Image & Send> {
+    return Unique<any storage.Image & Send>(core.unique(MemoryImage(state: state)))
+}
+func fixture(_ base: sync.Shared<Mutex<State>>, _ changes: sync.Shared<Mutex<State>>) -> Unique<any storage.Image & Send> {
+    let overlay = test.expect_ok(storage.overlay(image(base), image(changes), capacity: fixture_bytes))
+    return Unique<any storage.Image & Send>(core.unique(consume overlay))
+}
+func request(_ operation: storage.Operation, _ offset: Int, _ count: Int,
+             _ value: u8 = 0, _ stable: Bool = false) -> storage.Request {
+    var bytes = core.buffer<u8>(capacity: count)
+    if operation == .write { for _ in 0..<count { bytes.append(value) } }
+    return storage.Request(operation: operation, offset: u64(offset), count: count,
+        bytes: sync.freeze(consume bytes), stable: stable)
+}
+func read_all(_ overlay: inout Unique<any storage.Image & Send>) -> core.Array<u8> {
+    return sync.local_array(test.expect_ok(storage.transfer(&overlay.pointee, request(.read, 0, fixture_bytes), u64(fixture_bytes), true)))
+}
+func verify_base(_ base: sync.Shared<Mutex<State>>) {
+    let state = core.lock_mutex(base.pointee)
+    assert(state.pointee.writes == 0 && state.pointee.syncs == 0)
+    for i in 0..<fixture_bytes { assert(state.pointee.bytes[i] == u8(i % 251)) }
+}
+
+@test func overlay_preserves_partial_chunks_zero_writes_and_tail() {
+    let base = state(true)
+    let changes = state(false)
+    var overlay = fixture(base, changes)
+    let initial = read_all(&overlay)
+    for i in 0..<fixture_bytes { assert(initial[i] == u8(i % 251)) }
+    let _ = test.expect_ok(storage.transfer(&overlay.pointee, request(.write, 0, 512, 0), u64(fixture_bytes), true))
+    let crossing = 8 * chunk_bytes - 3
+    let _ = test.expect_ok(storage.transfer(&overlay.pointee, request(.write, crossing, 9, 91), u64(fixture_bytes), true))
+    let _ = test.expect_ok(storage.transfer(&overlay.pointee, request(.write, fixture_bytes - 17, 17, 42), u64(fixture_bytes), true))
+    let before = core.lock_mutex(base.pointee).pointee.reads
+    // Rewriting an existing chunk needs no base read or new chunk allocation.
+    let _ = test.expect_ok(storage.transfer(&overlay.pointee, request(.write, 1, 1, 77), u64(fixture_bytes), true))
+    assert(core.lock_mutex(base.pointee).pointee.reads == before)
+    let actual = read_all(&overlay)
+    for i in 0..<fixture_bytes {
+        var expected = u8(i % 251)
+        if i < 512 { expected = 0 }
+        if i == 1 { expected = 77 }
+        if i >= crossing && i < crossing + 9 { expected = 91 }
+        if i >= fixture_bytes - 17 { expected = 42 }
+        assert(actual[i] == expected)
+    }
+    verify_base(base)
+}
+
+@test func overlay_retries_short_and_interrupted_transfers() {
+    let base = state(true)
+    let changes = state(false)
+    {
+        let state = core.lock_mutex(base.pointee)
+        state.pointee.read_limit = 257 // intentionally not a sector/chunk divisor
+        state.pointee.read_interruptions = 1
+    }
+    {
+        let state = core.lock_mutex(changes.pointee)
+        state.pointee.write_limit = 131
+        state.pointee.write_interruptions = 1
+        state.pointee.read_limit = 263
+        state.pointee.read_interruptions = 1
+    }
+    var overlay = fixture(base, changes)
+    let _ = test.expect_ok(storage.transfer(&overlay.pointee, request(.write, chunk_bytes - 2, 7, 88), u64(fixture_bytes), true))
+    let actual = test.expect_ok(storage.transfer(&overlay.pointee, request(.read, chunk_bytes - 5, 13), u64(fixture_bytes), true))
+    for i in 0..<13 {
+        let expected = if i >= 3 && i < 10 { u8(88) } else { u8((chunk_bytes - 5 + i) % 251) }
+        assert(actual[i] == expected)
+    }
+    verify_base(base)
+}
+
+@test func overlay_full_chunk_and_tail_overwrites_do_not_read_base() {
+    let base = state(true)
+    let changes = state(false)
+    core.lock_mutex(base.pointee).pointee.read_remaining = 0
+    var overlay = fixture(base, changes)
+    let _ = test.expect_ok(storage.transfer(&overlay.pointee, request(.write, 0, chunk_bytes, 77), u64(fixture_bytes), true))
+    let _ = test.expect_ok(storage.transfer(&overlay.pointee, request(.write, 9 * chunk_bytes, 512, 88), u64(fixture_bytes), true))
+    assert(core.lock_mutex(base.pointee).pointee.reads == 0)
+    let tail = test.expect_ok(storage.transfer(&overlay.pointee, request(.read, fixture_bytes - 1, 1), u64(fixture_bytes), true))
+    assert(tail[0] == 88)
+    verify_base(base)
+}
+
+@test func overlay_does_not_publish_incomplete_first_writes() {
+    let base = state(true)
+    let changes = state(false)
+    var overlay = fixture(base, changes)
+    core.lock_mutex(base.pointee).pointee.read_remaining = 11
+    let _ = test.expect_err(storage.transfer(&overlay.pointee, request(.write, 3, 2, 99), u64(fixture_bytes), true))
+    assert(core.lock_mutex(changes.pointee).pointee.writes == 0)
+    core.lock_mutex(base.pointee).pointee.read_remaining = -1
+    core.lock_mutex(changes.pointee).pointee.write_remaining = 19
+    let _ = test.expect_err(storage.transfer(&overlay.pointee, request(.write, 3, 2, 99), u64(fixture_bytes), true))
+    let untouched = read_all(&overlay)
+    for i in 0..<fixture_bytes { assert(untouched[i] == u8(i % 251)) }
+    core.lock_mutex(changes.pointee).pointee.write_remaining = -1
+    // A retry at another byte must recopy base, not reuse the failed modification.
+    let _ = test.expect_ok(storage.transfer(&overlay.pointee, request(.write, 31, 1, 77), u64(fixture_bytes), true))
+    let actual = read_all(&overlay)
+    for i in 0..<fixture_bytes { assert(actual[i] == if i == 31 { u8(77) } else { u8(i % 251) }) }
+    verify_base(base)
+}
+
+@test func overlay_reports_existing_chunk_and_sync_failures_without_touching_base() {
+    let base = state(true)
+    let changes = state(false)
+    var overlay = fixture(base, changes)
+    let _ = test.expect_ok(storage.transfer(&overlay.pointee, request(.write, 0, 3, 66), u64(fixture_bytes), true))
+    core.lock_mutex(changes.pointee).pointee.write_remaining = 1
+    let _ = test.expect_err(storage.transfer(&overlay.pointee, request(.write, 0, 3, 99), u64(fixture_bytes), true))
+    let actual = test.expect_ok(storage.transfer(&overlay.pointee, request(.read, 0, 3), u64(fixture_bytes), true))
+    assert(actual[0] == 99 && actual[1] == 66 && actual[2] == 66)
+    core.lock_mutex(changes.pointee).pointee.write_remaining = -1
+    assert(core.lock_mutex(changes.pointee).pointee.syncs == 0)
+    let _ = test.expect_ok(storage.transfer(&overlay.pointee, request(.write, 4, 1, 77, true), u64(fixture_bytes), true))
+    assert(core.lock_mutex(changes.pointee).pointee.syncs == 1)
+    core.lock_mutex(changes.pointee).pointee.fail_sync = true
+    let _ = test.expect_err(storage.transfer(&overlay.pointee, request(.write, 5, 1, 88, true), u64(fixture_bytes), true))
+    let _ = test.expect_err(storage.transfer(&overlay.pointee, request(.flush, 0, 0), u64(fixture_bytes), true))
+    assert(core.lock_mutex(changes.pointee).pointee.syncs == 3)
+    verify_base(base)
+}
+
+@test func overlay_rejects_bounds_and_zero_progress_without_publishing() {
+    let base = state(true)
+    let changes = state(false)
+    let _ = test.expect_err(storage.overlay(image(base), image(changes), capacity: 0))
+    let _ = test.expect_err(storage.overlay(image(base), image(changes), capacity: 1099511627777))
+    var overlay = fixture(base, changes)
+    let _ = test.expect_err(overlay.pointee.write_at(core.string_bytes("x"), offset: -1))
+    let _ = test.expect_err(overlay.pointee.write_at(core.string_bytes("x"), offset: fixture_bytes))
+    let _ = test.expect_err(storage.transfer(&overlay.pointee, request(.write, 0, 1, 1), u64(fixture_bytes), false))
+    assert(test.expect_ok(overlay.pointee.write_at(core.string_bytes(""), offset: fixture_bytes)) == 0)
+    assert(core.lock_mutex(changes.pointee).pointee.writes == 0)
+    core.lock_mutex(base.pointee).pointee.read_limit = 0
+    let _ = test.expect_err(storage.transfer(&overlay.pointee, request(.write, 0, 1, 99), u64(fixture_bytes), true))
+    core.lock_mutex(base.pointee).pointee.read_limit = fixture_bytes
+    core.lock_mutex(changes.pointee).pointee.write_limit = 0
+    let _ = test.expect_err(storage.transfer(&overlay.pointee, request(.write, 0, 1, 99), u64(fixture_bytes), true))
+    let actual = read_all(&overlay)
+    for i in 0..<fixture_bytes { assert(actual[i] == u8(i % 251)) }
+    verify_base(base)
+}

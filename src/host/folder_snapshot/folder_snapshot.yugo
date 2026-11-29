@@ -1,0 +1,301 @@
+import core
+import raw
+import system
+import nativefilelock
+import base.json_wire
+import devices.media
+
+const copy_bytes: Int = 64 * 1024 // Bounds cancellation latency and copy scratch space.
+const host_name_bytes: Int = 1023 // Darwin dirent64 supports multibyte APFS names.
+const maximum_host_file_bytes: u64 = 0x7fffffffffffffff // Signed 64-bit host file offsets.
+struct Descriptor {
+    let value: i32
+    deinit { unsafe { let _ = nativefilelock.close(self.value) } }
+}
+struct DirectoryStream {
+    let pointer: *mut nativefilelock.DIR
+    deinit { unsafe { let _ = nativefilelock.closedir(self.pointer) } }
+}
+struct Stamp: core.Equatable {
+    let device: i32
+    let inode: u64
+    let mode: u16
+    let size: Int
+    let modified: Int
+    let modified_ns: Int
+    let changed: Int
+    let changed_ns: Int
+}
+struct Source {
+    let name: core.Array<u8>
+    let path: core.Array<u8>
+    let parent: Int
+    let depth: Int
+    let stamp: Stamp
+    let directory: Bool
+}
+struct Inventory {
+    var sources: core.Buffer<Source>
+    var entries: core.Buffer<media.Entry>
+}
+// Enumeration pins the root and records source identities. A builder first
+// validates its layout, then copies directly to the final private image. No
+// source bytes are published until the final identity check succeeds.
+public struct Tree {
+    private let root: Descriptor
+    private let sources: core.Array<Source>
+    public let entries: core.Array<media.Entry>
+    public func path(_ index: Int) -> core.Array<u8> { return self.sources[index].path }
+    public func copy_contents(_ file: inout system.File, offsets: ReadSpan<Int>, progress: media.Progress) -> Result<(), StaticString> {
+        if offsets.count != self.entries.count() { return .err("invalid media content allocation") }
+        var total: u64 = 0
+        for entry in self.entries.span() {
+            if u64(entry.size) > maximum_host_file_bytes - total { return .err("folder contents exceed host file size") }
+            total += u64(entry.size)
+        }
+        progress.begin("Copying folder contents", total: total)
+        for i in 0..<self.sources.count() {
+            progress.check()?
+            let source = self.sources[i]
+            let opened = reopen(self.root.value, self.sources.span(), i)?
+            if !source.directory { copy_file(opened.value, &file, source.stamp.size, offsets[i], progress)? }
+            if info(opened.value)? != source.stamp { return .err(failure("source changed while copying", source.path.span())) }
+        }
+        for i in 0..<self.sources.count() {
+            progress.check()?
+            let _ = reopen(self.root.value, self.sources.span(), i)?
+        }
+        return .ok(())
+    }
+}
+public func scan(_ path: ReadSpan<u8>, progress: media.Progress) -> Result<Tree, StaticString> {
+    progress.begin("Scanning folder")
+    progress.check()?
+    let directory = root(path)?
+    let Inventory(sources: sources, entries: entries) = inventory(directory.value, path, progress)?
+    return .ok(Tree(root: consume directory, sources: core.freeze(consume sources), entries: core.freeze(consume entries)))
+}
+func copy(_ input: ReadSpan<u8>) -> core.Array<u8> {
+    var bytes = core.buffer<u8>(capacity: input.count)
+    for byte in input { bytes.append(byte) }
+    return core.freeze(consume bytes)
+}
+func joined(_ parent: ReadSpan<u8>, _ child: ReadSpan<u8>) -> core.Array<u8> {
+    var bytes = core.buffer<u8>(capacity: parent.count + child.count + 1)
+    for byte in parent { bytes.append(byte) }
+    if parent.count > 0 { bytes.append(b'/') }
+    for byte in child { bytes.append(byte) }
+    return core.freeze(consume bytes)
+}
+func diagnostic(_ message: StaticString, _ path: ReadSpan<u8>) {
+    var bytes = core.buffer<u8>(capacity: path.count + 128)
+    json_wire.text(&bytes, "folder-drive: ")
+    json_wire.text(&bytes, message)
+    json_wire.text(&bytes, ": ")
+    json_wire.quote(&bytes, path)
+    bytes.append(10)
+    let data = bytes.span()
+    unsafe { let _ = system.write(2, data) }
+}
+public func failure(_ message: StaticString, _ path: ReadSpan<u8>) -> StaticString {
+    diagnostic(message, path)
+    return message
+}
+func terminated(_ bytes: ReadSpan<u8>) -> Result<core.Array<u8>, StaticString> {
+    if bytes.count == 0 { return .err("folder-drive path is empty") }
+    var result = core.buffer<u8>(capacity: bytes.count + 1)
+    for byte in bytes {
+        if byte == 0 { return .err("folder-drive path contains NUL") }
+        result.append(byte)
+    }
+    result.append(0)
+    return .ok(core.freeze(consume result))
+}
+func info(_ descriptor: i32) -> Result<Stamp, StaticString> {
+    unsafe {
+        var status = raw.assume_init<nativefilelock.stat>(raw.zeroed<nativefilelock.stat>())
+        if nativefilelock.fstat(descriptor, &status) != 0 { return .err("could not inspect folder-drive source") }
+        return .ok(Stamp(device: status.st_dev, inode: status.st_ino, mode: status.st_mode,
+            size: status.st_size, modified: status.st_mtimespec.tv_sec, modified_ns: status.st_mtimespec.tv_nsec,
+            changed: status.st_ctimespec.tv_sec, changed_ns: status.st_ctimespec.tv_nsec))
+    }
+}
+func is_directory(_ stamp: Stamp) -> Bool {
+    unsafe { return u32(stamp.mode) & u32(nativefilelock.S_IFMT) == u32(nativefilelock.S_IFDIR) }
+}
+func supported(_ stamp: Stamp) -> Bool {
+    unsafe {
+        let kind = u32(stamp.mode) & u32(nativefilelock.S_IFMT)
+        return kind == u32(nativefilelock.S_IFREG) || kind == u32(nativefilelock.S_IFDIR)
+    }
+}
+func child(_ parent: i32, _ name: ReadSpan<u8>) -> Result<Descriptor, StaticString> {
+    let path = terminated(name)?
+    let bytes = path.span()
+    unsafe {
+        // system.Directory permits traversal. Pin each component with
+        // openat/NOFOLLOW; NONBLOCK also prevents a raced FIFO from blocking open.
+        let fd = nativefilelock.openat(parent, raw.cast_const<u8, i8>(&bytes[0]),
+            nativefilelock.O_RDONLY | nativefilelock.O_NOFOLLOW | nativefilelock.O_NONBLOCK | nativefilelock.O_CLOEXEC)
+        if fd < 0 { return .err("could not open source (symlinks are unsupported)") }
+        return .ok(Descriptor(value: fd))
+    }
+}
+func root(_ path: ReadSpan<u8>) -> Result<Descriptor, StaticString> {
+    let terminated_path = terminated(path)?
+    let bytes = terminated_path.span()
+    unsafe {
+        // The selected root is explicit user authority and may itself be a link.
+        let fd = nativefilelock.open(raw.cast_const<u8, i8>(&bytes[0]),
+            nativefilelock.O_RDONLY | nativefilelock.O_DIRECTORY | nativefilelock.O_CLOEXEC)
+        if fd < 0 { return .err(failure("could not open folder", path)) }
+        return .ok(Descriptor(value: fd))
+    }
+}
+func reopen(_ root: i32, _ sources: ReadSpan<Source>, _ index: Int) -> Result<Descriptor, StaticString> {
+    var chain: [Int; media.maximum_depth + 1] = [0; media.maximum_depth + 1]
+    var count = 0
+    var current = index
+    while current != 0 {
+        if count == media.maximum_depth + 1 { return .err("folder-drive traversal exceeds depth limit") }
+        chain[count] = current
+        count += 1
+        current = sources[current].parent
+    }
+    var descriptor = child(root, core.string_bytes("."))?
+    if info(descriptor.value)? != sources[0].stamp { return .err(failure("folder changed during preparation", sources[0].path.span())) }
+    for reverse in 0..<count {
+        let source = sources[chain[count - 1 - reverse]]
+        let next: Descriptor
+        switch child(descriptor.value, source.name.span()) {
+        case .err(let message): return .err(failure(message, source.path.span()))
+        case .ok(let opened): next = consume opened
+        }
+        if info(next.value)? != source.stamp { return .err(failure("source changed during preparation", source.path.span())) }
+        descriptor = consume next
+    }
+    return .ok(consume descriptor)
+}
+func names(_ descriptor: i32, _ progress: media.Progress) -> Result<core.Buffer<core.Array<u8>>, StaticString> {
+    let directory = child(descriptor, core.string_bytes("."))?
+    // fdopendir takes ownership; duplicate the small descriptor wrapper's fd.
+    let stream: DirectoryStream
+    unsafe {
+        let fd = nativefilelock.fcntl(directory.value, nativefilelock.F_DUPFD_CLOEXEC, i32(0))
+        if fd < 0 { return .err("could not duplicate folder descriptor") }
+        let pointer = nativefilelock.fdopendir(fd)
+        if pointer == nil {
+            let _ = nativefilelock.close(fd)
+            return .err("could not enumerate folder")
+        }
+        stream = DirectoryStream(pointer: pointer)
+    }
+    var result = core.buffer<core.Array<u8>>(capacity: 32)
+    unsafe {
+        while true {
+            progress.check()?
+            nativefilelock.__error().pointee = 0
+            let entry = nativefilelock.readdir(stream.pointer)
+            if entry == nil {
+                if nativefilelock.__error().pointee != 0 { return .err("folder enumeration failed") }
+                break
+            }
+            let count = Int(entry.pointee.d_namlen)
+            if count <= 0 || count > host_name_bytes { return .err("invalid host filename length") }
+            var name = core.buffer<u8>(capacity: count)
+            for i in 0..<count { name.append(u8(truncating: entry.pointee.d_name[i])) }
+            if count == 1 && name[0] == b'.' { continue }
+            if count == 2 && name[0] == b'.' && name[1] == b'.' { continue }
+            if result.count() == media.maximum_entries { return .err("folder-drive entry limit exceeded") }
+            result.append(core.freeze(consume name))
+        }
+    }
+    var before = { [] (left: borrowing core.Array<u8>, right: borrowing core.Array<u8>) -> Bool in
+        let a = left.span()
+        let b = right.span()
+        for i in 0..<core.min(a.count, b.count) { if a[i] != b[i] { return a[i] < b[i] } }
+        return a.count < b.count
+    }
+    core.sort(result.mutable_span(), &before)
+    return .ok(consume result)
+}
+func inventory(_ descriptor: i32, _ path: ReadSpan<u8>, _ progress: media.Progress) -> Result<Inventory, StaticString> {
+    let stamp = info(descriptor)?
+    var result = Inventory(sources: core.buffer<Source>(capacity: 64), entries: core.buffer<media.Entry>(capacity: 64))
+    result.sources.append(Source(name: copy(core.string_bytes(".")), path: copy(path), parent: 0, depth: 0, stamp: stamp, directory: true))
+    result.entries.append(media.Entry(parent: 0, name: copy(core.string_bytes("ROOT")), directory: true,
+        size: 0, modified_seconds: stamp.modified))
+    var index = 0
+    while index < result.sources.count() {
+        progress.check()?
+        let source = result.sources[index]
+        if !source.directory {
+            index += 1
+            continue
+        }
+        let directory = reopen(descriptor, result.sources.span(), index)?
+        let children: core.Buffer<core.Array<u8>>
+        switch names(directory.value, progress) {
+        case .err(let message): return .err(failure(message, source.path.span()))
+        case .ok(let values): children = consume values
+        }
+        if children.count() > media.maximum_entries - result.sources.count() { return .err("folder-drive entry limit exceeded") }
+        result.entries[index].first_child = result.sources.count()
+        result.entries[index].child_count = children.count()
+        for i in 0..<children.count() {
+            let name = children[i]
+            let child_path = joined(source.path.span(), name.span())
+            if source.depth == media.maximum_depth { return .err(failure("folder-drive depth exceeds 64", child_path.span())) }
+            let opened: Descriptor
+            switch child(directory.value, name.span()) {
+            case .err(let message): return .err(failure(message, child_path.span()))
+            case .ok(let value): opened = consume value
+            }
+            let status = info(opened.value)?
+            if !supported(status) { return .err(failure("only regular files and directories are supported", child_path.span())) }
+            let directory_child = is_directory(status)
+            if status.size < 0 { return .err(failure("invalid source file size", child_path.span())) }
+            result.sources.append(Source(name: name, path: child_path, parent: index, depth: source.depth + 1,
+                stamp: status, directory: directory_child))
+            result.entries.append(media.Entry(parent: index, name: name, directory: directory_child,
+                size: if directory_child { 0 } else { status.size }, modified_seconds: status.modified))
+        }
+        if info(directory.value)? != source.stamp { return .err(failure("folder changed during enumeration", source.path.span())) }
+        index += 1
+    }
+    return .ok(consume result)
+}
+public func write_all(_ file: inout system.File, _ bytes: ReadSpan<u8>, offset: Int) -> Result<(), StaticString> {
+    var done = 0
+    while done < bytes.count {
+        switch file.write_at(bytes[done..<bytes.count], offset: offset + done) {
+        case .err(let error):
+            if error.kind == .interrupted { continue }
+            return .err("folder-drive temporary storage write failed")
+        case .ok(let count):
+            if count <= 0 || count > bytes.count - done { return .err("short folder-drive temporary storage write") }
+            done += count
+        }
+    }
+    return .ok(())
+}
+func copy_file(_ source: i32, _ file: inout system.File, _ size: Int, _ offset: Int, _ progress: media.Progress) -> Result<(), StaticString> {
+    var scratch = core.buffer_repeating<u8>(0, count: copy_bytes)
+    var done = 0
+    while done < size {
+        progress.check()?
+        let requested = core.min(size - done, copy_bytes)
+        var count = 0
+        unsafe {
+            let output = scratch.mutable_span()
+            count = nativefilelock.pread(source, raw.erase(&output[0]), UInt(requested), done)
+            if count < 0 && nativefilelock.__error().pointee == nativefilelock.EINTR { continue }
+        }
+        if count <= 0 || count > requested { return .err("source changed or failed while copying") }
+        let data = scratch.span()
+        write_all(&file, data[0..<count], offset: offset + done)?
+        done += count
+        progress.advance(u64(count))
+    }
+    return .ok(())
+}

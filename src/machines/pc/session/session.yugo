@@ -1,0 +1,571 @@
+import core
+import services.balloon_control
+import host.entropy as host_entropy
+import services.guest_agent
+import services.clipboard
+import services.guest_transfer
+import host.guest_agent as host_guest_agent
+import services.shared_fs
+import host.shared_fs as host_shared_fs
+import devices.isa
+import frontend.display
+import base.diagnostics
+import base.execution
+import devices.ide_media
+import devices.optical_media
+import devices.media
+import devices.network
+import frontend.input
+import machines.pc.machine as pc_machine
+import machines.pc.rtc as pc_rtc
+import host.pc_rtc as host_pc_rtc
+import sync
+import devices.storage
+import base.wake_signal
+import services.agent_monitor
+
+// Portable worker lifecycle. No terminal, files, Cocoa or host device APIs
+// appear here; the worker exclusively owns the machine and retained media.
+public enum State: core.Equatable {
+    case starting
+    case running
+    case paused
+    case retiring
+    case stopped
+    case failed
+}
+public struct Snapshot {
+    public var state: State = .starting
+    public var generation: u64 = 0
+    public var input_generation: u64 = 0 // Window events; overflow must not discard accepted serial bytes.
+    public var epoch: u64 = 0
+    public var pc: u64 = 0
+    public var instructions: u64 = 0
+    public var nanoseconds: u64 = 0
+    public var waiting: Bool = false
+    public var finished: Bool = false
+    public var message: StaticString = ""
+    public var event: execution.Exit = execution.Exit(kind: .timeslice)
+}
+public const maximum_input_bytes: Int = 4096 // Maximum atomic serial submission to this worker.
+const queue_bytes: Int = maximum_input_bytes
+const host_wait_ns: Int = 10000000 // 10 ms fallback; controls/input/storage wake immediately.
+const retirement_wait_ns: Int = 1000000 // Recheck retained device work within 1 ms.
+struct Control {
+    let events: input.Port
+    var observed_events: u64 = 0 // Worker-only cursor into the portable event mailbox.
+    var stop: Bool = false
+    var reset: Bool = false
+    var paused: Bool = false
+    var accepting: Bool = false
+    var snapshot: Snapshot = Snapshot()
+    // Small heap buffers prevent Mutex construction from materializing large inline arrays.
+    var input: core.Buffer<u8>
+    var input_head: Int = 0
+    var input_count: Int = 0
+    var output: core.Buffer<u8>
+    var output_count: Int = 0
+    var firmware_output: core.Buffer<u8>
+    var firmware_output_count: Int = 0
+}
+struct SharedState {
+    let shares: shared_fs.Configuration
+    let balloon: balloon_control.Channel
+    let agent: guest_agent.Channel
+    let clipboard: clipboard.Channel
+    let control: Mutex<Control>
+    let output: display.Port
+    let retired_output: Mutex<Optional<display.Update>>
+    let failure_values: Mutex<sync.Array<diagnostics.Value>>
+    // --jit-stats: one capture per retired epoch, appended by the worker.
+    // Only immutable named counters cross; no CPU or RAM ownership.
+    let jit_statistics: Mutex<core.Buffer<diagnostics.Value>>
+    let wakeup: wake_signal.Signal
+    let optical: Optional<optical_media.Channel>
+}
+struct Job {
+    let rng: Bool
+    let shares: shared_fs.Configuration
+    let images: pc_machine.Images
+    let options: pc_machine.Options
+    let rtc_source: pc_rtc.Source
+    let media: ide_media.Media
+    let block: Optional<storage.Disk>
+    let network: Optional<Unique<any network.Factory>>
+    let isa_factory: Optional<Unique<any isa.Factory>>
+    let shared: sync.Shared<SharedState>
+}
+func now() -> u64 { unsafe { return u64(sync.monotonic_nanoseconds()) } }
+func input_barrier(_ control: inout Control) {
+    control.snapshot.input_generation &+= 1
+    control.events.clear()
+}
+func barrier(_ control: inout Control) {
+    control.accepting = false
+    control.input_count = 0
+    control.input_head = 0
+    control.snapshot.generation &+= 1
+    input_barrier(&control)
+}
+public struct Session: clipboard.Client, shared_fs.ProfileClient, agent_monitor.Target, guest_agent.FileClient {
+    // The PC board always has a PS/2 keyboard and relative PS/2 mouse; VGA
+    // publishes frames whether or not a window is open.
+    public func agent_display() -> display.Update { return self.display_output() }
+    public func agent_input_profile() -> agent_monitor.InputProfile {
+        let control = core.lock_mutex(self.shared.pointee.control)
+        let enabled = control.pointee.accepting && !control.pointee.paused && !control.pointee.reset && !control.pointee.stop
+        return agent_monitor.InputProfile(keyboard: true, pointer: .relative, enabled: enabled,
+            generation: control.pointee.snapshot.input_generation)
+    }
+    public func agent_input(_ event: input.Event, generation: u64) -> input.Acceptance { return self.input_event(event, generation: generation) }
+    public func agent_input_room(_ kind: input.Kind) -> Int {
+        // Keyboard and mouse share one portable mailbox on the PC board.
+        return core.lock_mutex(self.shared.pointee.control).pointee.events.room()
+    }
+    public func agent_serial_input(_ bytes: ReadSpan<u8>) -> Bool {
+        return self.submit(bytes, generation: self.snapshot().generation)
+    }
+    // The worker copies UART output only while the frontend queue has room; the
+    // rest stays in the device, so this session never discards serial output.
+    public func agent_serial_dropped() -> u64 { return 0 }
+    public func agent_finished() -> Bool { return self.snapshot().finished }
+    public func cdrom_status() -> optical_media.Status {
+        if let channel = self.shared.pointee.optical { return channel.status() }
+        return optical_media.Status()
+    }
+    public func change_cdrom(_ path: Optional<core.Array<u8>>, generation: u64) -> Bool {
+        guard let channel = self.shared.pointee.optical else { return false }
+        let control = core.lock_mutex(self.shared.pointee.control)
+        if !control.pointee.accepting || control.pointee.snapshot.generation != generation { return false }
+        let accepted = if let image = path { channel.insert(image) } else { channel.eject() }
+        if accepted { self.shared.pointee.wakeup.wake() }
+        return accepted
+    }
+    public func load_cdrom(_ source: media.Source, replace: Bool, generation: u64) -> Bool {
+        guard let channel = self.shared.pointee.optical else { return false }
+        let control = core.lock_mutex(self.shared.pointee.control)
+        if !control.pointee.accepting || control.pointee.snapshot.generation != generation { return false }
+        let accepted = channel.load(source, replace: replace)
+        if accepted { self.shared.pointee.wakeup.wake() }
+        return accepted
+    }
+    public func cancel_cdrom() -> Bool {
+        guard let channel = self.shared.pointee.optical else { return false }
+        return channel.cancel()
+    }
+    public func shared_folder_profiles() -> core.Array<shared_fs.ExportProfile> { return self.shared.pointee.shares.profiles() }
+    public func shared_folder_execution() -> Optional<shared_fs.Timing> { return self.shared.pointee.shares.execution_snapshot() }
+    public func clipboard_status() -> clipboard.Status {
+        let control = core.lock_mutex(self.shared.pointee.control)
+        var status = self.shared.pointee.clipboard.status()
+        if !control.pointee.accepting || control.pointee.paused || control.pointee.reset || control.pointee.stop { status.ready = false }
+        return status
+    }
+    public func clipboard_copy() -> Bool {
+        let control = core.lock_mutex(self.shared.pointee.control)
+        if !control.pointee.accepting || control.pointee.paused || control.pointee.reset || control.pointee.stop { return false }
+        let accepted = self.shared.pointee.clipboard.copy()
+        if accepted { self.shared.pointee.wakeup.wake() }
+        return accepted
+    }
+    public func clipboard_paste(_ bytes: core.Array<u8>) -> Bool {
+        let control = core.lock_mutex(self.shared.pointee.control)
+        if !control.pointee.accepting || control.pointee.paused || control.pointee.reset || control.pointee.stop { return false }
+        let accepted = self.shared.pointee.clipboard.paste(consume bytes)
+        if accepted { self.shared.pointee.wakeup.wake() }
+        return accepted
+    }
+    public func clipboard_take() -> Optional<core.Array<u8>> {
+        let control = core.lock_mutex(self.shared.pointee.control)
+        if !control.pointee.accepting || control.pointee.paused || control.pointee.reset || control.pointee.stop { return .none }
+        return self.shared.pointee.clipboard.take_text()
+    }
+    private let shared: sync.Shared<SharedState>
+    private var threads: core.Buffer<Thread<Int>>
+    public func snapshot() -> Snapshot { return core.lock_mutex(self.shared.pointee.control).pointee.snapshot }
+    public func pause_requested() -> Bool { return core.lock_mutex(self.shared.pointee.control).pointee.paused }
+    public func balloon_status() -> balloon_control.Status { return self.shared.pointee.balloon.status() }
+    public func balloon_target(_ bytes: u64) -> Bool {
+        let control = core.lock_mutex(self.shared.pointee.control)
+        if !control.pointee.accepting || control.pointee.paused || control.pointee.reset || control.pointee.stop { return false }
+        let accepted = self.shared.pointee.balloon.target(bytes)
+        if accepted { self.shared.pointee.wakeup.wake() }
+        return accepted
+    }
+    public func guest_status() -> guest_agent.Status {
+        self.shared.pointee.agent.expire(Int(now()))
+        return self.shared.pointee.agent.status()
+    }
+    public func guest_transfer_status() -> guest_transfer.Status {
+        self.shared.pointee.agent.expire(Int(now()))
+        return self.shared.pointee.agent.transfer.status()
+    }
+    public func guest_request(_ operation: guest_agent.Operation) -> Bool {
+        let control = core.lock_mutex(self.shared.pointee.control)
+        if !control.pointee.accepting || control.pointee.paused || control.pointee.reset || control.pointee.stop { return false }
+        let accepted = self.shared.pointee.agent.request(operation, now: Int(now()))
+        if accepted { self.shared.pointee.wakeup.wake() }
+        return accepted
+    }
+    public func guest_exec(_ request: guest_agent.ExecRequest) -> Bool {
+        let control = core.lock_mutex(self.shared.pointee.control)
+        if !control.pointee.accepting || control.pointee.paused || control.pointee.reset || control.pointee.stop { return false }
+        let accepted = self.shared.pointee.agent.request_exec(request, now: Int(now()))
+        if accepted { self.shared.pointee.wakeup.wake() }
+        return accepted
+    }
+    public func guest_exec_result() -> Optional<guest_agent.ExecResult> { return self.shared.pointee.agent.exec_result() }
+    public func guest_transfer_start(_ options: guest_transfer.Options, generation: Optional<u64> = .none) -> Bool {
+        let control = core.lock_mutex(self.shared.pointee.control)
+        if let expected = generation { if expected != control.pointee.snapshot.generation { return false } }
+        if !control.pointee.accepting || control.pointee.paused || control.pointee.reset || control.pointee.stop { return false }
+        let accepted = self.shared.pointee.agent.request_transfer(options, now: Int(now()))
+        if accepted { self.shared.pointee.wakeup.wake() }
+        return accepted
+    }
+    public func guest_transfer_cancel() -> Bool {
+        let accepted = self.shared.pointee.agent.transfer.cancel(Int(now()))
+        if accepted { self.shared.pointee.wakeup.wake() }
+        return accepted
+    }
+    public func display_output() -> display.Update {
+        let retained = core.lock_mutex(self.shared.pointee.retired_output)
+        if let update = retained.pointee { return update }
+        return self.shared.pointee.output.snapshot()
+    }
+    public func failure_diagnostics() -> core.Array<diagnostics.Value> {
+        // Copies the failure report (a few dozen values) for the calling thread.
+        return sync.local_array(core.lock_mutex(self.shared.pointee.failure_values).pointee)
+    }
+    // Every retired epoch's --jit-stats capture, in epoch order. Empty unless
+    // pc_machine.Options.jit_statistics was set.
+    public func jit_statistics() -> core.Array<diagnostics.Value> {
+        let captured = core.lock_mutex(self.shared.pointee.jit_statistics)
+        var copy = core.buffer<diagnostics.Value>(capacity: captured.pointee.count())
+        for value in captured.pointee.span() { copy.append(value) }
+        return core.freeze(consume copy)
+    }
+    public func input_event(_ event: input.Event, generation: u64) -> input.Acceptance {
+        let control = core.lock_mutex(self.shared.pointee.control)
+        if !control.pointee.accepting || control.pointee.paused || control.pointee.reset || control.pointee.stop ||
+            generation != control.pointee.snapshot.input_generation { return .inactive }
+        if !control.pointee.events.submit(event) {
+            input_barrier(&control.pointee)
+            return .overflow
+        }
+        return .accepted
+    }
+    public func submit(_ bytes: ReadSpan<u8>, generation: u64) -> Bool {
+        {
+            let control = core.lock_mutex(self.shared.pointee.control)
+            if !control.pointee.accepting || control.pointee.paused || control.pointee.reset || control.pointee.stop ||
+               generation != control.pointee.snapshot.generation || bytes.count > queue_bytes - control.pointee.input_count { return false }
+            for byte in bytes {
+                control.pointee.input[(control.pointee.input_head + control.pointee.input_count) % queue_bytes] = byte
+                control.pointee.input_count += 1
+            }
+        }
+        self.shared.pointee.wakeup.wake()
+        return true
+    }
+    public func output() -> core.Array<u8> {
+        var bytes = core.buffer<u8>(capacity: queue_bytes)
+        {
+            let control = core.lock_mutex(self.shared.pointee.control)
+            for index in 0..<control.pointee.output_count { bytes.append(control.pointee.output[index]) }
+            control.pointee.output_count = 0
+        }
+        self.shared.pointee.wakeup.wake()
+        return core.freeze(consume bytes)
+    }
+    public func firmware_output() -> core.Array<u8> {
+        var bytes = core.buffer<u8>(capacity: queue_bytes)
+        {
+            let control = core.lock_mutex(self.shared.pointee.control)
+            for index in 0..<control.pointee.firmware_output_count { bytes.append(control.pointee.firmware_output[index]) }
+            control.pointee.firmware_output_count = 0
+        }
+        self.shared.pointee.wakeup.wake()
+        return core.freeze(consume bytes)
+    }
+    public func pause(_ paused: Bool) {
+        {
+            let control = core.lock_mutex(self.shared.pointee.control)
+            if control.pointee.snapshot.finished || control.pointee.stop { return }
+            if control.pointee.paused != paused {
+                self.shared.pointee.clipboard.cancel()
+                barrier(&control.pointee)
+            }
+            control.pointee.paused = paused
+        }
+        self.shared.pointee.wakeup.wake()
+    }
+    public func reset() {
+        {
+            let control = core.lock_mutex(self.shared.pointee.control)
+            if control.pointee.snapshot.finished || control.pointee.stop { return }
+            self.shared.pointee.clipboard.cancel()
+            if let channel = self.shared.pointee.optical { let _ = channel.cancel() }
+            barrier(&control.pointee)
+            control.pointee.reset = true
+        }
+        self.shared.pointee.wakeup.wake()
+    }
+    public func request_stop() {
+        {
+            let control = core.lock_mutex(self.shared.pointee.control)
+            self.shared.pointee.clipboard.cancel()
+            if let channel = self.shared.pointee.optical { let _ = channel.cancel() }
+            barrier(&control.pointee)
+            control.pointee.stop = true
+        }
+        self.shared.pointee.wakeup.wake()
+    }
+    public mutating func stop() {
+        self.request_stop()
+        while let thread = self.threads.pop() { let _ = core.join(consume thread) }
+    }
+    deinit { self.stop() }
+}
+func exchange(_ shared: sync.Shared<SharedState>, _ epoch: inout pc_machine.Epoch, state: State, waiting: Bool = false) {
+    let control = core.lock_mutex(shared.pointee.control)
+    control.pointee.snapshot.state = state
+    control.pointee.snapshot.pc = epoch.pc()
+    control.pointee.snapshot.instructions = epoch.instructions()
+    control.pointee.snapshot.nanoseconds = epoch.nanoseconds()
+    control.pointee.snapshot.event = epoch.last_exit
+    control.pointee.snapshot.waiting = waiting
+    control.pointee.accepting = state == .running && !control.pointee.paused && !control.pointee.reset && !control.pointee.stop
+    // Consume release barriers even while paused. Devices remain exclusively
+    // worker-owned; frontend submission never touches a scan-code queue.
+    for _ in 0..<(input.queue_limit + 1) {
+        switch control.pointee.events.take(control.pointee.observed_events) {
+        case .empty: break
+        case .barrier(let generation):
+            control.pointee.observed_events = generation
+            let _ = epoch.input_event(.release_all)
+        case .event(let event):
+            if control.pointee.accepting && !epoch.input_event(event) {
+                input_barrier(&control.pointee)
+            }
+        }
+        if !control.pointee.events.pending(control.pointee.observed_events) { break }
+    }
+    while control.pointee.output_count < queue_bytes {
+        guard let byte = epoch.take_output() else { break }
+        control.pointee.output[control.pointee.output_count] = byte
+        control.pointee.output_count += 1
+    }
+    while control.pointee.firmware_output_count < queue_bytes {
+        guard let byte = epoch.take_firmware_output() else { break }
+        control.pointee.firmware_output[control.pointee.firmware_output_count] = byte
+        control.pointee.firmware_output_count += 1
+    }
+    if control.pointee.accepting {
+        // Capacity is checked before removing a host byte. Host backpressure
+        // never invents a guest UART wire overrun or drops a pipe byte.
+        while control.pointee.input_count > 0 && epoch.can_receive() {
+            epoch.receive(control.pointee.input[control.pointee.input_head])
+            control.pointee.input_head = (control.pointee.input_head + 1) % queue_bytes
+            control.pointee.input_count -= 1
+        }
+    }
+}
+func retire(_ epoch: inout pc_machine.Epoch, _ shared: sync.Shared<SharedState>) -> Result<(), StaticString> {
+    {
+        let control = core.lock_mutex(shared.pointee.control)
+        shared.pointee.clipboard.cancel()
+        barrier(&control.pointee)
+    }
+    // VGA retirement clears its live mailbox. Retain only immutable completed
+    // tiles so final screenshots survive without extending CPU/RAM ownership.
+    core.lock_mutex(shared.pointee.retired_output).pointee = .some(shared.pointee.output.snapshot())
+    epoch.begin_retirement()
+    while true {
+        let observed = shared.pointee.wakeup.observe()
+        exchange(shared, &epoch, state: .retiring)
+        if epoch.poll_retirement()? == .retired { return .ok(()) }
+        let _ = shared.pointee.wakeup.wait(observed, nanoseconds: retirement_wait_ns)
+    }
+}
+func run_owned(_ images: pc_machine.Images, options: pc_machine.Options, rng: Bool, shares: shared_fs.Configuration, media owned_media: ide_media.Media,
+               block: Optional<storage.Disk>, network: Optional<Unique<any network.Factory>>,
+               isa_factory: Optional<Unique<any isa.Factory>>,
+               shared: sync.Shared<SharedState>, rtc_source: pc_rtc.Source) -> Result<(), StaticString> {
+    let exports = host_shared_fs.start(shares)?
+    // Retain the host file owner for all epochs; joining is final-stop only.
+    let _transfers = guest_transfer.start(shared.pointee.agent.transfer, enabled: shared.pointee.agent.status().enabled)?
+    var media = consume owned_media
+    media.set_wakeup(.some(shared.pointee.wakeup))
+    let block_port = if let image = borrow block { image.pointee.port() } else { Optional<storage.Port>.none }
+    if let port = block_port { port.set_wakeup(.some(shared.pointee.wakeup)) }
+    for index in 0..<shared_fs.export_limit {
+        if let item = exports.attachments.at(index) { item.port.set_wakeup(.some(shared.pointee.wakeup)) }
+    }
+    while true {
+        {
+            let control = core.lock_mutex(shared.pointee.control)
+            if control.pointee.stop { return .ok(()) }
+            control.pointee.reset = false
+            control.pointee.snapshot.epoch &+= 1
+            control.pointee.snapshot.state = .starting
+        }
+        shared.pointee.agent.reset()
+        shared.pointee.balloon.reset()
+        shared.pointee.clipboard.reset()
+        var transition: guest_agent.Transition = .stopped
+        var restart = false
+        var failure: Optional<StaticString> = .none
+        shared.pointee.output.clear() // Reset cannot display pixels from the retired device epoch.
+        core.lock_mutex(shared.pointee.retired_output).pointee = .none
+        {
+            let backend: Optional<Unique<any network.Backend>> = if let factory = borrow network {
+                .some(factory.pointee.pointee.create()?)
+            } else { .none }
+            let cards: Optional<isa.Bus> = if let factory = borrow isa_factory {
+                .some(factory.pointee.pointee.create(wakeup: shared.pointee.wakeup)?)
+            } else { .none }
+            // Reset creates a new device epoch: resample host modes, or reuse
+            // the exact fixed calendar. No wall-clock authority reaches devices.
+            let rtc_seconds = host_pc_rtc.seed(rtc_source)?
+            var epoch = pc_machine.create(images, options: options, media: &media,
+                output: .some(shared.pointee.output), host_nanoseconds: now(), block: block_port,
+                net: consume backend, isa_cards: consume cards,
+                agent: if shared.pointee.agent.status().enabled { .some(shared.pointee.agent) } else { .none },
+                entropy: if rng { .some(host_entropy.source()) } else { .none },
+                balloon: if shared.pointee.balloon.status().enabled { .some(shared.pointee.balloon) } else { .none },
+                clipboard: if shared.pointee.clipboard.status().enabled { .some(shared.pointee.clipboard) } else { .none },
+                shares: .some(exports.attachments), execution_profile: shares.execution_profile(),
+                rtc_seconds: rtc_seconds)?
+            var paused = false
+            while true {
+                let observed = shared.pointee.wakeup.observe()
+                var desired_pause = false
+                var stop = false
+                {
+                    let control = core.lock_mutex(shared.pointee.control)
+                    desired_pause = control.pointee.paused
+                    stop = control.pointee.stop
+                    restart = control.pointee.reset
+                }
+                if stop || restart { break }
+                if paused != desired_pause {
+                    // Even a failed host-clock sample must retire the board
+                    // before CPU/RAM and retained storage owners are released.
+                    switch epoch.pause(desired_pause, host_nanoseconds: now()) {
+                    case .err(let message):
+                        failure = .some(message)
+                        break
+                    case .ok(_): {}
+                    }
+                    if let _ = failure { break }
+                    paused = desired_pause
+                }
+                if paused {
+                    exchange(shared, &epoch, state: .paused)
+                    let _ = shared.pointee.wakeup.wait(observed, nanoseconds: host_wait_ns)
+                    continue
+                }
+                exchange(shared, &epoch, state: .running)
+                switch epoch.step(host_nanoseconds: now()) {
+                case .err(let message): failure = .some(message)
+                case .ok(let step):
+                    switch step {
+                    case .progress: continue
+                    case .transition(let request):
+                        restart = request == .reset
+                        if let channel = shared.pointee.optical { let _ = channel.cancel() }
+                        transition = if restart { .reboot } else { .shutdown }
+                    case .idle(let deadline):
+                        exchange(shared, &epoch, state: .running, waiting: true)
+                        let elapsed = epoch.nanoseconds()
+                        var wait_nanoseconds = u64(host_wait_ns)
+                        if let next = deadline {
+                            let until_deadline = if next > elapsed { next - elapsed } else { u64(0) }
+                            wait_nanoseconds = core.min(wait_nanoseconds, until_deadline)
+                        }
+                        let _ = shared.pointee.wakeup.wait(observed, nanoseconds: Int(wait_nanoseconds))
+                        continue
+                    }
+                }
+                break
+            }
+            if let _ = failure {
+                // Capture on the owner before retirement destroys CPU/device
+                // state. Only immutable named values cross to the frontend.
+                var report = diagnostics.report()
+                switch epoch.capture_state(&report) {
+                case .ok(_): {}
+                case .err(_):
+                    report.group("capture")
+                    report.flag("incomplete", true)
+                }
+                core.lock_mutex(shared.pointee.failure_values).pointee = sync.share_array(report.finish())
+            }
+            if options.jit_statistics {
+                // Capture before retirement releases the CPU owner. The epoch
+                // counter distinguishes records across guest reboots.
+                var report = diagnostics.report()
+                epoch.capture_jit_statistics(&report, instance: core.lock_mutex(shared.pointee.control).pointee.snapshot.epoch)
+                let captured = core.lock_mutex(shared.pointee.jit_statistics)
+                for value in report.span() { captured.pointee.append(value) }
+            }
+            retire(&epoch, shared)?
+            // Only the guest-originated ACPI/firmware transition confirms a
+            // delivered agent power request. A host reset/quit remains stopped.
+            shared.pointee.agent.retire(transition, now: Int(now()))
+        } // Drop backend, devices and RAM before reconstructing the next epoch.
+        if let message = failure { return .err(message) }
+        if !restart { return .ok(()) }
+    }
+}
+func worker(_ job: Job) -> Int {
+    let Job(rng: rng, shares: shares, images: images, options: options, rtc_source: rtc_source, media: media, block: block, network: network,
+        isa_factory: isa_factory, shared: shared) = consume job
+    let result = run_owned(images, options: options, rng: rng, shares: shares, media: consume media, block: consume block,
+        network: consume network, isa_factory: consume isa_factory, shared: shared, rtc_source: rtc_source)
+    // Also cover startup/retirement failures and a host stop between epochs.
+    shared.pointee.agent.retire(.stopped, now: Int(now()))
+    shared.pointee.agent.reset()
+    shared.pointee.balloon.reset()
+    shared.pointee.clipboard.reset()
+    // Retained storage owners have joined their accepted writes before finished.
+    let control = core.lock_mutex(shared.pointee.control)
+    barrier(&control.pointee)
+    control.pointee.snapshot.finished = true
+    switch result {
+    case .ok(_):
+        control.pointee.snapshot.state = .stopped
+        return 0
+    case .err(let message):
+        control.pointee.snapshot.state = .failed
+        control.pointee.snapshot.message = message
+        return 1
+    }
+}
+public func start(_ images: pc_machine.Images, options: pc_machine.Options, shares configuration: Optional<shared_fs.Configuration> = .none, media: ide_media.Media,
+                  paused: Bool = false, agent: Bool = false, guest_exec: Bool = false, clipboard clipboard_enabled: Bool = false, rng: Bool = false, balloon: Bool = false, block: Optional<storage.Disk> = .none,
+                  network: Optional<Unique<any network.Factory>> = .none,
+                  isa_factory: Optional<Unique<any isa.Factory>> = .none,
+                  rtc_source: pc_rtc.Source = .utc) -> Result<Session, StaticString> {
+    let shares = if let value = configuration { value } else { shared_fs.configuration() }
+    pc_machine.validate_images(images, options: options)?
+    pc_rtc.validate(rtc_source)?
+    let wakeup = wake_signal.signal()
+    let shared = sync.shared(SharedState(shares: shares, balloon: balloon_control.channel(enabled: balloon, bytes: u64(options.ram_mib) * 1024 * 1024),
+        agent: host_guest_agent.channel(agent, exec: guest_exec)?, clipboard: clipboard.channel(enabled: clipboard_enabled), control: core.mutex(Control(events: input.port(wakeup: .some(wakeup)), paused: paused,
+        input: core.buffer_repeating<u8>(0, count: queue_bytes), output: core.buffer_repeating<u8>(0, count: queue_bytes),
+        firmware_output: core.buffer_repeating<u8>(0, count: queue_bytes))),
+        output: display.port(), retired_output: core.mutex(Optional<display.Update>.none),
+        failure_values: core.mutex(sync.freeze(core.buffer<diagnostics.Value>(capacity: 0))),
+        jit_statistics: core.mutex(core.buffer<diagnostics.Value>(capacity: 0)), wakeup: wakeup,
+        optical: media.optical_control()))
+    var threads = core.buffer<Thread<Int>>(capacity: 1)
+    let job = Job(rng: rng, shares: shares, images: images, options: options, rtc_source: rtc_source, media: consume media, block: consume block,
+        network: consume network, isa_factory: consume isa_factory, shared: shared)
+    switch core.try_spawn(worker, consume job) {
+    case .err(_): return .err("could not start PC worker")
+    case .ok(let thread): threads.append(consume thread)
+    }
+    return .ok(Session(shared: shared, threads: consume threads))
+}

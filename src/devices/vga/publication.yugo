@@ -1,0 +1,444 @@
+import core
+import frontend.display
+import host.bytes as host_bytes
+import sync
+
+const frame_interval_us: u64 = 16667 // Functional sampling near 60 Hz, not a guest raster/vblank clock.
+const tiles_per_poll: Int = 4 // Four 128x128 BGRA tiles: at most 256 KiB of rendered pixels per poll.
+const last_microsecond: u64 = 0xffffffffffffffff
+
+// Mode-specific addressing stays in the VGA core. Publication only chooses a
+// renderer and owns immutable tiles; it has no PowerMac, x64 or host UI policy.
+enum RasterMode: core.Equatable {
+    case vbe(Mode)
+    case graphics(GraphicsMode)
+    case text(TextMode)
+    func size() -> display.Size {
+        switch self {
+        case .vbe(let mode): return display.Size(width: mode.width, height: mode.height)
+        case .graphics(let mode): return display.Size(width: mode.width, height: mode.height)
+        case .text(let mode): return display.Size(width: mode.width, height: mode.height)
+        }
+    }
+    func cursor_mode(blank: Bool) -> CursorMode {
+        if blank { return .blank }
+        if case .text(_) = self { return .text }
+        return .graphics
+    }
+    func same_selection(_ other: RasterMode) -> Bool {
+        switch self {
+        case .vbe(let mode):
+            guard case .vbe(let previous) = other else { return false }
+            return mode == previous
+        case .graphics(let mode):
+            guard case .graphics(let previous) = other else { return false }
+            return mode == previous
+        case .text(let mode):
+            guard case .text(let previous) = other else { return false }
+            // Font maps, cursor position and row addressing change the image,
+            // while keeping this text grid's surface identity stable.
+            return mode.width == previous.width && mode.height == previous.height &&
+                mode.cell_width == previous.cell_width && mode.cell_height == previous.cell_height
+        }
+    }
+    func same_text_content(_ other: RasterMode) -> Bool {
+        guard case .text(let current) = self else { return false }
+        guard case .text(let previous) = other else { return false }
+        // Only cursor address, shape and enable may be latched for a frame.
+        // Font selection and every character-addressing field still invalidate
+        // partial samples immediately, even when dimensions remain unchanged.
+        return current.width == previous.width && current.height == previous.height &&
+            current.columns == previous.columns && current.rows == previous.rows &&
+            current.cell_width == previous.cell_width && current.cell_height == previous.cell_height &&
+            current.stride_bytes == previous.stride_bytes && current.start_byte == previous.start_byte &&
+            current.line_compare == previous.line_compare && current.font_bases == previous.font_bases
+    }
+}
+// Holding the register interpretation lets a multi-poll scan discard partial
+// work on mode/palette changes. VRAM writes themselves remain asynchronous.
+struct RenderState {
+    let mode: RasterMode
+    let order: ByteOrder
+    let blank: Bool
+    let eight_bit_dac: Bool
+    let palette: [u8; palette_bytes]
+    let attribute: [u8; attribute_registers]
+    var cursor_visible: Bool
+
+    func matches(_ device: borrowing Device, mode: RasterMode, ignoring_text_cursor: Bool = false) -> Bool {
+        // Compare the live interpretation without constructing another large
+        // palette-bearing value. These are initialized, host-owned register
+        // bytes, so the shared bulk comparison never borrows guest RAM.
+        // Reading the bytes also observes direct register replacement; no
+        // generation counter or write-side invalidation contract is needed.
+        let order: ByteOrder = if case .vbe(_) = mode { device.framebuffer_order } else { .little }
+        let blank = device.registers.attribute_index & attribute_palette_enable == 0
+        let same_mode = if ignoring_text_cursor { self.mode.same_text_content(mode) } else { self.mode == mode }
+        return same_mode && self.order == order && self.blank == blank &&
+            self.eight_bit_dac == device.bochs.eight_bit_dac() &&
+            host_bytes.equal(self.palette[0..<palette_bytes], device.registers.palette[0..<palette_bytes]) &&
+            host_bytes.equal(self.attribute[0..<attribute_registers], device.registers.attribute[0..<attribute_registers])
+    }
+}
+// Every register byte raster_mode() reads: the sequencer and graphics
+// controller, CR0..CR18 and the DISPI state behind vbe_mode() (graphics.yugo,
+// text.yugo, vbe.yugo). Publication reuses a decode while these compare equal.
+// Comparing values, not a write generation, also observes direct replacement
+// of the whole register bank, as RenderState.matches does.
+const decoded_crtc_registers: Int = 0x19
+struct ModeInputs: core.Equatable {
+    let sequencer: [u8; sequencer_registers]
+    let graphics: [u8; graphics_registers]
+    let crtc: [u8; decoded_crtc_registers]
+    let vbe: [u16; vbe_register_count]
+    let vbe_line_bytes: u64
+    let vbe_start_byte: u64
+}
+func mode_inputs(_ device: borrowing Device) -> ModeInputs {
+    var crtc: [u8; decoded_crtc_registers] = [0; decoded_crtc_registers]
+    for index in 0..<decoded_crtc_registers { crtc[index] = device.registers.crtc[index] }
+    return ModeInputs(sequencer: device.registers.sequencer, graphics: device.registers.graphics, crtc: crtc,
+        vbe: device.bochs.values, vbe_line_bytes: device.bochs.line_bytes, vbe_start_byte: device.bochs.start_byte)
+}
+// Whether any VRAM byte that `region` renders from was written after
+// `revision`. Text always re-renders: its glyph bytes depend on the character
+// values, and characters and fonts share four-byte plane groups and chunks.
+func region_sources_written(_ device: borrowing Device, _ mode: RasterMode, _ region: display.Region,
+                            after revision: u64) -> Bool {
+    switch mode {
+    case .text(_): return true
+    case .vbe(let vbe):
+        let span = vbe_row_span(vbe, region)
+        for y in region.y..<region.y + region.height {
+            let row = vbe.start_byte + u64(y * vbe.stride_bytes)
+            if device.written_after(revision, start: row + span.offset, bytes: span.bytes) { return true }
+        }
+        return false
+    case .graphics(let graphics):
+        let span = graphics_row_span(graphics, region)
+        var previous: Optional<u64> = .none
+        for y in region.y..<region.y + region.height {
+            let row = graphics_row(graphics, y)
+            if previous == .some(row) { continue } // A repeated scanline reads the same bytes.
+            previous = .some(row)
+            if device.written_after(revision, start: row + span.offset, bytes: span.bytes) { return true }
+        }
+        return false
+    }
+}
+func raster_mode(_ device: borrowing Device) -> Result<Optional<RasterMode>, StaticString> {
+    if let mode = device.vbe_mode() { return .ok(.some(.vbe(mode))) }
+    if let mode = device.legacy_graphics_mode()? { return .ok(.some(.graphics(mode))) }
+    if let mode = device.text_mode()? { return .ok(.some(.text(mode))) }
+    return .ok(.none)
+}
+func render_state(_ device: borrowing Device, mode: RasterMode, cursor_visible: Bool) -> RenderState {
+    // Packed framebuffer byte order is irrelevant to legacy planar/text bytes.
+    let order: ByteOrder = if case .vbe(_) = mode { device.framebuffer_order } else { .little }
+    let blank = device.registers.attribute_index & attribute_palette_enable == 0
+    return RenderState(mode: mode, order: order, blank: blank,
+        eight_bit_dac: device.bochs.eight_bit_dac(), palette: device.registers.palette,
+        attribute: device.registers.attribute, cursor_visible: cursor_visible)
+}
+
+// Tiles sampled for completed or partial scans: rendered and compared, or
+// reused unrendered because none of their VRAM bytes changed.
+public struct TileStatistics {
+    public let rendered: u64
+    public let reused: u64
+}
+public struct Scanout {
+    private let output: display.Port
+    private var state: Optional<RenderState> = .none
+    private var surface: Optional<display.Surface>
+    private var scratch: core.Buffer<u8>
+    private var pending: core.Buffer<display.Tile>
+    private var scanning: Bool = false
+    private var changed: Bool = false
+    private var identity: u64 = 0
+    private var revision: u64 = 0
+    private var next_frame_us: u64 = 0
+    private var previous_poll_us: u64 = 0
+    private var cursor: CursorClock = CursorClock()
+    private var completed_memory_revision: Optional<u64> = .none
+    private var scan_memory_revision: Optional<u64> = .none
+    private var observed_reset_revision: u64 = 0
+    private var completed_mode: Optional<RasterMode> = .none
+    // raster_mode()'s last result and the register bytes it read (ModeInputs).
+    private var decoded_inputs: Optional<ModeInputs> = .none
+    private var decoded_mode: Optional<RasterMode> = .none
+    private var decode_error: Optional<StaticString> = .none
+    private var rendered_tiles: u64 = 0
+    private var reused_tiles: u64 = 0
+
+    public func tile_statistics() -> TileStatistics {
+        return TileStatistics(rendered: self.rendered_tiles, reused: self.reused_tiles)
+    }
+
+    func reset_pending(_ device: borrowing Device) -> Bool {
+        return self.observed_reset_revision != device.reset_revision || device.reset_revision == maximum_memory_revision
+    }
+    func holds_text_transition(_ device: borrowing Device) -> Bool {
+        // Skip text grids above the supported cell count before resizing.
+        // resizing. SeaVGABIOS get_font_access clears GR6.graphics before
+        // replacing the old graphics CRTC values, even with PAS still set.
+        // Preserve the last complete surface, without claiming to render this
+        // oversized layout. PAS blanking must still produce a black frame.
+        return device.registers.attribute_index & attribute_palette_enable != 0 && oversized_text_grid(device)
+    }
+    func publication_mode(_ device: borrowing Device) -> Result<Optional<RasterMode>, StaticString> {
+        // Honor PAS blanking before interpreting CRTC geometry. A blank frame
+        // keeps the previous dimensions.
+        // SeaVGABIOS clears PAS while programming registers individually;
+        // intermediate text grids can exceed the supported active-mode bounds.
+        if device.registers.attribute_index & attribute_palette_enable == 0 {
+            // A newer active mode may have only partial tiles. Use the last
+            // completed raster, not that unpublished scan's dimensions.
+            return .ok(self.completed_mode)
+        }
+        if let inputs = self.decoded_inputs {
+            if inputs == mode_inputs(device) { return self.decoded_result() }
+        }
+        return raster_mode(device)
+    }
+    func decoded_result() -> Result<Optional<RasterMode>, StaticString> {
+        if let reason = self.decode_error { return .err(reason) }
+        return .ok(self.decoded_mode)
+    }
+    mutating func refresh_decoded_mode(_ device: borrowing Device) {
+        let inputs = mode_inputs(device)
+        if let cached = self.decoded_inputs {
+            if cached == inputs { return }
+        }
+        switch raster_mode(device) {
+        case .ok(let mode):
+            self.decoded_mode = mode
+            self.decode_error = .none
+        case .err(let reason):
+            self.decoded_mode = .none
+            self.decode_error = .some(reason)
+        }
+        self.decoded_inputs = .some(inputs)
+    }
+
+    mutating func cancel_scan() {
+        self.pending.clear()
+        self.scratch.clear()
+        self.scanning = false
+        self.scan_memory_revision = .none
+    }
+    public mutating func reset() {
+        self.cancel_scan()
+        self.state = .none
+        self.surface = .none
+        self.next_frame_us = 0
+        self.previous_poll_us = 0
+        self.cursor = CursorClock()
+        self.completed_memory_revision = .none
+        self.completed_mode = .none
+        self.decoded_inputs = .none
+        self.output.clear()
+    }
+    // An explicit pause barrier drops unpublished samples. The previously
+    // published immutable surface remains valid while execution is paused.
+    public mutating func pause() {
+        self.cancel_scan()
+        self.next_frame_us = 0
+        self.completed_memory_revision = .none
+    }
+    public func next_poll_microseconds(_ device: borrowing Device) -> Optional<u64> {
+        if !self.output.selected() { return .none }
+        if self.reset_pending(device) { return .some(0) }
+        if self.holds_text_transition(device) {
+            // Service once to discard partial work. Later register writes are
+            // observed by the next service/deadline query; no busy polling.
+            return if self.scanning { .some(0) } else { .none }
+        }
+        let current: Optional<RasterMode>
+        switch self.publication_mode(device) {
+        case .err(_): return .some(0) // Service reports an unsupported layout; never silently hide its failure.
+        case .ok(let value): current = value
+        }
+        guard let mode = current else {
+            if case .none = borrow self.state { return .none }
+            return .some(0) // One service call clears an unprogrammed grid.
+        }
+        guard let previous = borrow self.state else { return .some(0) }
+        if self.scanning { return .some(0) }
+        if !previous.pointee.matches(device, mode: mode) &&
+            !previous.pointee.matches(device, mode: mode, ignoring_text_cursor: true) { return .some(0) }
+        if mode.cursor_mode(blank: previous.pointee.blank) == .text {
+            return .some(core.min(self.next_frame_us, self.cursor.next_us))
+        }
+        return .some(self.next_frame_us)
+    }
+    public mutating func poll(_ device: borrowing Device, microseconds: u64) -> Result<(), StaticString> {
+        if self.reset_pending(device) {
+            self.reset()
+            self.observed_reset_revision = device.reset_revision
+        }
+        if self.holds_text_transition(device) {
+            self.pause()
+            return .ok(())
+        }
+        // Active layouts are checked even before a frame deadline or while
+        // hidden. PAS-blanked geometry is intentionally not interpreted.
+        if device.registers.attribute_index & attribute_palette_enable != 0 { self.refresh_decoded_mode(device) }
+        let candidate: Optional<RasterMode>
+        switch self.publication_mode(device) {
+        case .err(let reason):
+            self.cancel_scan()
+            self.next_frame_us = 0
+            return .err(reason)
+        case .ok(let value): candidate = value
+        }
+        guard let decoded_mode = candidate else {
+            if let _ = borrow self.state { self.reset() }
+            return .ok(())
+        }
+        if !self.output.selected() {
+            self.pause()
+            return .ok(())
+        }
+        if microseconds < self.previous_poll_us {
+            // A caller rebasing its machine clock must not wait for an old
+            // epoch's deadline. Reset already clears the published generation.
+            self.pause()
+            self.cursor.rebase(microseconds)
+        }
+        self.previous_poll_us = microseconds
+        var mode = decoded_mode
+        if self.scanning || microseconds < self.next_frame_us {
+            if let previous = borrow self.state {
+                if previous.pointee.mode != mode &&
+                    previous.pointee.matches(device, mode: mode, ignoring_text_cursor: true) {
+                    // BIOS text output moves the hardware cursor after each
+                    // character. Keep those writes within the existing frame
+                    // cadence and retain one cursor address/shape across all
+                    // tiles. The next scan reads the latest live cursor; VRAM
+                    // revisions still account for concurrent character writes.
+                    mode = previous.pointee.mode
+                }
+            }
+        }
+        var configuration_changed = true
+        if let previous = borrow self.state { configuration_changed = !previous.pointee.matches(device, mode: mode) }
+        // A register change abandons partial tiles before the cursor advances.
+        // Ordinary multi-poll frames keep their captured phase until complete.
+        if configuration_changed { self.cancel_scan() }
+        let blank = device.registers.attribute_index & attribute_palette_enable == 0
+        let cursor_mode = mode.cursor_mode(blank: blank)
+        self.cursor.update(cursor_mode, microseconds: microseconds, advance: !self.scanning)
+        let cursor_visible = cursor_mode == .text && self.cursor.visible
+        var cursor_changed = false
+        if let previous = borrow self.state { cursor_changed = previous.pointee.cursor_visible != cursor_visible }
+        if configuration_changed || cursor_changed {
+            self.cancel_scan()
+            var same_selection = false
+            let order: ByteOrder = if case .vbe(_) = mode { device.framebuffer_order } else { .little }
+            if let previous = borrow self.state {
+                same_selection = mode.same_selection(previous.pointee.mode) && previous.pointee.order == order
+            }
+            if !same_selection { self.surface = .none }
+            self.state = .some(render_state(device, mode: mode, cursor_visible: cursor_visible))
+            self.completed_memory_revision = .none
+            self.next_frame_us = 0
+        }
+        let size = mode.size()
+        let columns = (size.width + display.tile_edge - 1) / display.tile_edge
+        let rows = (size.height + display.tile_edge - 1) / display.tile_edge
+        let tile_count = columns * rows
+        if !self.scanning {
+            if microseconds < self.next_frame_us { return .ok(()) }
+            self.next_frame_us = if microseconds > last_microsecond - frame_interval_us { last_microsecond } else { microseconds + frame_interval_us }
+            if let revision = self.completed_memory_revision {
+                if device.tracked_memory_revision() == .some(revision) { return .ok(()) }
+            }
+            // Record the generation BEFORE sampling. Writes between batches
+            // must force a later rescan, including writes to an already sampled
+            // tile; the last batch's generation would lose those updates.
+            self.scan_memory_revision = device.tracked_memory_revision()
+            self.pending.clear()
+            if !self.pending.try_reserve(capacity: tile_count) { return .err("VGA tile list allocation failed") }
+            self.changed = false
+            if let previous = self.surface {
+                self.identity = previous.identity
+                self.revision = previous.revision &+ 1
+            } else {
+                self.identity = self.output.new_identity()
+                self.revision = 1
+                self.changed = true
+            }
+            self.scanning = true
+        }
+        switch self.sample(device, mode, cursor_visible: cursor_visible, columns: columns, tile_count: tile_count) {
+        case .err(let reason):
+            self.cancel_scan()
+            return .err(reason)
+        case .ok(_): {}
+        }
+        if self.pending.count() != tile_count { return .ok(()) }
+        self.completed_memory_revision = self.scan_memory_revision
+        self.completed_mode = .some(mode)
+        if self.changed {
+            let tiles = core.replace(&self.pending, core.buffer<display.Tile>(capacity: 0))
+            let surface = display.Surface(identity: self.identity, revision: self.revision, width: size.width,
+                height: size.height, tiles: sync.freeze(consume tiles))
+            self.surface = .some(surface)
+            self.output.publish_surface(surface)
+        }
+        self.cancel_scan()
+        return .ok(())
+    }
+    mutating func sample(_ device: borrowing Device, _ mode: RasterMode, cursor_visible: Bool,
+                         columns: Int, tile_count: Int) -> Result<(), StaticString> {
+        let size = mode.size()
+        let end = core.min(tile_count, self.pending.count() + tiles_per_poll)
+        for index in self.pending.count()..<end {
+            let x = index % columns * display.tile_edge
+            let y = index / columns * display.tile_edge
+            let region = display.Region(x: x, y: y, width: core.min(display.tile_edge, size.width - x),
+                height: core.min(display.tile_edge, size.height - y))
+            // completed_memory_revision is the start of the last scan completed
+            // under this unchanged interpretation; its tiles are the surface's.
+            // A tile none of whose source bytes were written since then is
+            // unchanged, without rendering or comparing it.
+            if let since = self.completed_memory_revision {
+                if !region_sources_written(device, mode, region, after: since) {
+                    if let previous = self.surface {
+                        if index < previous.tiles.count() {
+                            self.pending.append(previous.tiles[index])
+                            self.reused_tiles &+= 1
+                            continue
+                        }
+                    }
+                }
+            }
+            self.rendered_tiles &+= 1
+            self.scratch.clear()
+            if !self.scratch.try_reserve(capacity: region.width * region.height * display.bytes_per_pixel) {
+                return .err("VGA tile pixel allocation failed")
+            }
+            switch mode {
+            case .vbe(let mode): render_region(device, mode, region, &self.scratch)
+            case .graphics(let mode): render_graphics_region(device, mode, region, &self.scratch)
+            case .text(let mode): render_text_region(device, mode, region, cursor_visible: cursor_visible, &self.scratch)
+            }
+            var same = false
+            if let previous = self.surface {
+                same = host_bytes.equal(self.scratch.span(), previous.tiles[index].pixels.span())
+                if same { self.pending.append(previous.tiles[index]) }
+            }
+            if !same {
+                self.changed = true
+                let pixels = core.replace(&self.scratch, core.buffer<u8>(capacity: 0))
+                self.pending.append(display.Tile(revision: self.revision, pixels: sync.freeze(consume pixels)))
+            }
+        }
+        return .ok(())
+    }
+}
+public func scanout(_ output: display.Port) -> Scanout {
+    return Scanout(output: output, surface: .none, scratch: core.buffer<u8>(capacity: 0),
+        pending: core.buffer<display.Tile>(capacity: 0))
+}

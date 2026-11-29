@@ -1,0 +1,416 @@
+import core
+import raw
+import system
+import nativefilelock
+import host.entropy as host_entropy
+
+const private_image_permissions: Int = 384 // POSIX 0600: owner read/write only, subject to umask.
+const maximum_image_path_bytes: Int = 4095 // project allocation bound, excluding the C NUL terminator
+// <sys/stat.h> S_BLKSIZE: st_blocks counts 512-byte units on Darwin regardless
+// of the filesystem's allocation block size (st_blksize).
+const stat_block_bytes: u64 = 512
+
+// Device/inode identity comes from the same descriptor used for locking and
+// I/O. Paths alone cannot detect backing-chain cycles through hard/symbolic links.
+public struct Identity: core.Equatable {
+    public let device: u64
+    public let inode: u64
+}
+public struct Opened {
+    public var file: system.File
+    public let identity: Identity
+}
+
+// The duplicate shares the open file description and lock; closing either descriptor alone cannot release it.
+public struct AllocationProbe {
+    let descriptor: i32
+    deinit { unsafe { let _ = nativefilelock.close(self.descriptor) } }
+
+    // The disk size reported by the image tool counts bytes allocated by the host
+    // filesystem. Sparse holes are excluded.
+    public func allocated_bytes() -> Result<u64, StaticString> {
+        unsafe {
+            var info = raw.assume_init<nativefilelock.stat>(raw.zeroed<nativefilelock.stat>())
+            while nativefilelock.fstat(self.descriptor, &info) != 0 {
+                if nativefilelock.__error().pointee != nativefilelock.EINTR { return .err("could not inspect disk image allocation") }
+            }
+            if info.st_blocks < 0 { return .err("host reported a negative disk image allocation") }
+            return .ok(u64(info.st_blocks) * stat_block_bytes)
+        }
+    }
+    // lseek(2) SEEK_DATA: the first stored byte at or after `offset`, or
+    // .none when only a hole remains before end of file (ENXIO). The shared
+    // file offset this moves is unused: all image I/O is positional.
+    public func next_data(_ offset: u64) -> Result<Optional<u64>, StaticString> {
+        unsafe {
+            let found = nativefilelock.lseek(self.descriptor, Int(offset), nativefilelock.SEEK_DATA)
+            if found >= 0 { return .ok(.some(u64(found))) }
+            if nativefilelock.__error().pointee == nativefilelock.ENXIO { return .ok(.none) }
+            return .err("could not query disk image allocation")
+        }
+    }
+    // lseek(2) SEEK_HOLE: the next hole at or after `offset`; end of file
+    // counts as a hole.
+    public func next_hole(_ offset: u64) -> Result<u64, StaticString> {
+        unsafe {
+            let found = nativefilelock.lseek(self.descriptor, Int(offset), nativefilelock.SEEK_HOLE)
+            if found < 0 { return .err("could not query disk image allocation") }
+            return .ok(u64(found))
+        }
+    }
+}
+public struct Inspected {
+    public var file: system.File
+    public let identity: Identity
+    public var probe: AllocationProbe
+}
+struct LockedOpen {
+    var file: system.File
+    let identity: Identity
+    var probe: Optional<AllocationProbe> = .none
+}
+
+// macOS flock(2) is attached to the open file description. Closing another
+// independently opened handle cannot drop this lock (unlike process-associated
+// POSIX record locks). The sole File owner closes it after the worker drains.
+// SDK bindings supply the flags and errno values; no Darwin encodings escape
+// this module. A future host must preserve this ownership and exclusion contract.
+unsafe func acquire(_ descriptor: Int, _ writable: Bool) -> Result<(), StaticString> {
+    let access = if writable { nativefilelock.LOCK_EX } else { nativefilelock.LOCK_SH }
+    // Never wait for another VM: a conflict must fail startup, not hang stop/join.
+    let operation = access | nativefilelock.LOCK_NB
+    while true {
+        if nativefilelock.flock(i32(descriptor), operation) == 0 { return .ok(()) }
+        // Read thread-local errno immediately, before any other host call.
+        let error = nativefilelock.__error().pointee
+        if error == nativefilelock.EINTR { continue }
+        if error == nativefilelock.EWOULDBLOCK {
+            return .err("disk image is in use (conflicting file lock)")
+        }
+        if error == nativefilelock.ENOTSUP {
+            return .err("disk image filesystem does not support advisory locking")
+        }
+        return .err("could not lock disk image")
+    }
+}
+
+func open_locked(_ path: ReadSpan<u8>, writable: Bool, create_new: Bool, inspect: Bool = false) -> Result<LockedOpen, StaticString> {
+    // O_NONBLOCK lets fstat reject a FIFO backing locator without waiting for a peer.
+    if path.count == 0 || path.count > maximum_image_path_bytes { return .err("invalid disk image path length") }
+    var terminated = core.buffer<u8>(capacity: path.count + 1)
+    for byte in path {
+        if byte == 0 { return .err("disk image path contains NUL") }
+        terminated.append(byte)
+    }
+    terminated.append(0)
+    let pathname = terminated.span()
+    unsafe {
+        var flags = (if writable { nativefilelock.O_RDWR } else { nativefilelock.O_RDONLY }) |
+            nativefilelock.O_CLOEXEC | nativefilelock.O_NONBLOCK
+        if create_new { flags |= nativefilelock.O_CREAT | nativefilelock.O_EXCL }
+        var descriptor: i32 = -1
+        while descriptor < 0 {
+            descriptor = nativefilelock.open(raw.cast_const<u8, i8>(&pathname[0]), flags, i32(private_image_permissions))
+            if descriptor < 0 && nativefilelock.__error().pointee != nativefilelock.EINTR {
+                return .err(if create_new { "could not create a new private image (path must not exist)" }
+                    else { "could not open existing disk image" })
+            }
+        }
+        // Adopt exactly once before any fallible operation. Dropping the File
+        // closes the identified/locked descriptor; there is no second path open.
+        let file = system.adopt_descriptor(Int(descriptor))
+        var info = raw.assume_init<nativefilelock.stat>(raw.zeroed<nativefilelock.stat>())
+        while nativefilelock.fstat(descriptor, &info) != 0 {
+            if nativefilelock.__error().pointee != nativefilelock.EINTR { return .err("could not identify locked disk image") }
+        }
+        if u32(info.st_mode) & u32(nativefilelock.S_IFMT) != u32(nativefilelock.S_IFREG) { return .err("disk image must be a regular file") }
+        acquire(Int(descriptor), writable)?
+        let identity = Identity(device: u64(truncating: info.st_dev), inode: u64(info.st_ino))
+        if !inspect { return .ok(LockedOpen(file: consume file, identity: identity)) }
+        // Duplicate only after the regular-file check and lock succeed, so the
+        // probe always describes the same locked inode as the File.
+        let duplicate = nativefilelock.fcntl(descriptor, nativefilelock.F_DUPFD_CLOEXEC, i32(0))
+        if duplicate < 0 { return .err("could not retain disk image inspection descriptor") }
+        return .ok(LockedOpen(file: consume file, identity: identity, probe: .some(AllocationProbe(descriptor: duplicate))))
+    }
+}
+
+public func open(_ path: ReadSpan<u8>, writable: Bool) -> Result<system.File, StaticString> {
+    let LockedOpen(file: file, identity: _identity, probe: _probe) = open_locked(path, writable: writable, create_new: false)?
+    return .ok(consume file)
+}
+public func open_identified(_ path: ReadSpan<u8>, writable: Bool) -> Result<Opened, StaticString> {
+    let LockedOpen(file: file, identity: identity, probe: _probe) = open_locked(path, writable: writable, create_new: false)?
+    return .ok(Opened(file: consume file, identity: identity))
+}
+// Opens like open_identified and also retains an allocation probe for image
+// inspection tools. Runtime attachments do not need the extra descriptor.
+public func open_inspected(_ path: ReadSpan<u8>, writable: Bool) -> Result<Inspected, StaticString> {
+    let opened = open_locked(path, writable: writable, create_new: false, inspect: true)?
+    let LockedOpen(file: file, identity: identity, probe: maybe_probe) = consume opened
+    guard let probe = consume maybe_probe else { return .err("disk image inspection descriptor is missing") }
+    return .ok(Inspected(file: consume file, identity: identity, probe: consume probe))
+}
+
+// O_CREAT|O_EXCL rejects existing files and links without truncation. Keep the
+// same locked descriptor through initialization and later I/O. If locking or
+// initialization fails after creation, the new name remains for explicit
+// recovery; never unlink by path after failure and risk deleting a replacement.
+public func create_new(_ path: ReadSpan<u8>) -> Result<system.File, StaticString> {
+    // Retain the parent before creation, then fsync its directory entry as well
+    // as the caller's later file data. On the current macOS host a directory
+    // can be opened as a read-only File and synced; no descriptor escape or new
+    // native implementation is needed. External parent replacement remains
+    // outside the same cooperating-path contract as ordinary image opening.
+    var last_separator: Int = -1
+    for index in 0..<path.count { if path[index] == b'/' { last_separator = index } }
+    let parent_path: ReadSpan<u8> = if last_separator < 0 { core.string_bytes(".") }
+        else if last_separator == 0 { core.string_bytes("/") }
+        else { path[0..<last_separator] }
+    let parent: system.File
+    unsafe {
+        // Opening directory authority first rejects a regular file/FIFO parent
+        // without accidentally waiting for a pipe peer. Open "." relative to
+        // that validated directory to obtain the sync-capable File owner.
+        switch system.os_files().directory(parent_path, allocator: core.allocator()) {
+        case .err(_): return .err("could not open new image parent directory")
+        case .ok(let directory):
+            switch directory.open(core.string_bytes("."), options: system.OpenOptions(), allocator: core.allocator()) {
+            case .err(_): return .err("could not retain new image parent directory")
+            case .ok(let file): parent = consume file
+            }
+        }
+    }
+    let LockedOpen(file: file, identity: _identity, probe: _probe) = open_locked(path, writable: true, create_new: true)?
+    while true {
+        switch parent.sync() {
+        case .ok(_): return .ok(consume file)
+        case .err(let error):
+            if error.kind != .interrupted { return .err("could not sync new image parent directory") }
+        }
+    }
+}
+
+// Create and convert write to an exclusively locked temporary file in the
+// destination's directory, then sync the file, rename it over the destination
+// and sync the directory. A failed write leaves an existing image intact.
+//
+// An existing destination must be a regular file with a single link: renaming
+// over a symbolic link would replace the link rather than its target, and over
+// a hard link would separate it from its other names. Its exclusive lock is
+// held until the rename, so an image in use by a VM is never replaced. The
+// new file takes the old permission bits; a brand-new file is created 0644
+// subject to the umask.
+const new_image_permissions: u32 = 0o644
+const permission_bits: u32 = 0o777
+const maximum_name_bytes: Int = 255 // Darwin NAME_MAX for a single path component
+const temporary_random_bytes: Int = 8 // rendered as 16 hexadecimal digits
+
+struct DirectoryDescriptor {
+    let value: i32
+    deinit { unsafe { let _ = nativefilelock.close(self.value) } }
+}
+public struct Replacement {
+    public var file: system.File // the new image, exclusively locked
+    let directory: DirectoryDescriptor
+    let temporary_name: core.Array<u8> // NUL-terminated component
+    let final_name: core.Array<u8> // NUL-terminated component
+    let temporary_identity: Identity
+    var previous: Optional<system.File> = .none // exclusive lock on the replaced image
+    let previous_descriptor: i32 = -1 // owned by `previous`; -1 when there is none
+    let previous_identity: Identity = Identity(device: 0, inode: 0)
+}
+
+func terminated_component(_ name: ReadSpan<u8>, _ prefix: StaticString, _ suffix: ReadSpan<u8>) -> core.Array<u8> {
+    var bytes = core.buffer<u8>(capacity: name.count + 32)
+    for byte in core.string_bytes(prefix) { bytes.append(byte) }
+    for byte in name { bytes.append(byte) }
+    for byte in suffix { bytes.append(byte) }
+    bytes.append(0)
+    return core.freeze(consume bytes)
+}
+
+struct LockedDestination {
+    var file: system.File // held with an exclusive lock until the rename
+    let mode: u32 // permission bits copied to the replacement
+    let descriptor: i32 // owned by `file`
+    let identity: Identity
+}
+// Opens the existing destination, if any, and returns it locked together
+// with its permission bits.
+func lock_destination(_ directory: i32, _ name: ReadSpan<u8>) -> Result<Optional<LockedDestination>, StaticString> {
+    let empty: [u8; 0] = []
+    let terminated = terminated_component(name, "", empty[0..<0])
+    let pathname = terminated.span()
+    unsafe {
+        var listed = raw.assume_init<nativefilelock.stat>(raw.zeroed<nativefilelock.stat>())
+        if nativefilelock.fstatat(directory, raw.cast_const<u8, i8>(&pathname[0]), &listed, nativefilelock.AT_SYMLINK_NOFOLLOW) != 0 {
+            if nativefilelock.__error().pointee == nativefilelock.ENOENT { return .ok(.none) }
+            return .err("could not inspect the destination")
+        }
+        let kind = u32(listed.st_mode) & u32(nativefilelock.S_IFMT)
+        if kind == u32(nativefilelock.S_IFLNK) { return .err("destination is a symbolic link; name its target instead") }
+        if kind != u32(nativefilelock.S_IFREG) { return .err("destination exists and is not a regular file") }
+        if listed.st_nlink > 1 { return .err("destination has other hard links, which replacing it would separate") }
+        let flags = nativefilelock.O_RDWR | nativefilelock.O_NOFOLLOW | nativefilelock.O_NONBLOCK | nativefilelock.O_CLOEXEC
+        var descriptor: i32 = -1
+        while descriptor < 0 {
+            descriptor = nativefilelock.openat(directory, raw.cast_const<u8, i8>(&pathname[0]), flags, i32(0))
+            if descriptor < 0 && nativefilelock.__error().pointee != nativefilelock.EINTR { return .err("could not open the existing destination") }
+        }
+        let file = system.adopt_descriptor(Int(descriptor))
+        var opened = raw.assume_init<nativefilelock.stat>(raw.zeroed<nativefilelock.stat>())
+        while nativefilelock.fstat(descriptor, &opened) != 0 {
+            if nativefilelock.__error().pointee != nativefilelock.EINTR { return .err("could not identify the existing destination") }
+        }
+        if opened.st_dev != listed.st_dev || opened.st_ino != listed.st_ino { return .err("destination changed while it was being opened") }
+        acquire(Int(descriptor), true)?
+        let identity = Identity(device: u64(truncating: opened.st_dev), inode: u64(opened.st_ino))
+        return .ok(.some(LockedDestination(file: consume file, mode: u32(listed.st_mode) & permission_bits,
+                                           descriptor: descriptor, identity: identity)))
+    }
+}
+
+func temporary_suffix() -> Result<core.Array<u8>, StaticString> {
+    var random: [u8; 8] = [0; 8]
+    var entropy = host_entropy.source()
+    guard case .ok(_) = entropy.pointee.fill(inout random[0..<temporary_random_bytes]) else { return .err("could not obtain entropy for a temporary name") }
+    let digits = core.string_bytes("0123456789abcdef")
+    var suffix = core.buffer<u8>(capacity: 32)
+    for byte in core.string_bytes(".skopjemu-img-") { suffix.append(byte) }
+    for byte in random {
+        suffix.append(digits[Int(byte >> 4)])
+        suffix.append(digits[Int(byte & 15)])
+    }
+    return .ok(core.freeze(consume suffix))
+}
+
+public func prepare_replacement(_ path: ReadSpan<u8>) -> Result<Replacement, StaticString> {
+    if path.count == 0 || path.count > maximum_image_path_bytes { return .err("invalid destination path length") }
+    var last_separator: Int = -1
+    for index in 0..<path.count {
+        if path[index] == 0 { return .err("destination path contains NUL") }
+        if path[index] == b'/' { last_separator = index }
+    }
+    let name = path[last_separator + 1..<path.count]
+    let dot = core.string_bytes(".")
+    let dot_dot = core.string_bytes("..")
+    let dot_like = (name.count == 1 && name[0] == dot[0]) || (name.count == 2 && name[0] == dot_dot[0] && name[1] == dot_dot[1])
+    if name.count == 0 || dot_like { return .err("destination must name a file") }
+    let suffix = temporary_suffix()?
+    // ".NAME" plus the suffix must still be a valid single component.
+    if 1 + name.count + suffix.count() > maximum_name_bytes { return .err("destination file name is too long") }
+    var directory_path = core.buffer<u8>(capacity: core.max(last_separator, 1) + 1)
+    if last_separator < 0 { directory_path.append(b'.') }
+    else if last_separator == 0 { directory_path.append(b'/') }
+    else { for index in 0..<last_separator { directory_path.append(path[index]) } }
+    directory_path.append(0)
+    let directory_span = directory_path.span()
+    unsafe {
+        let directory_flags = nativefilelock.O_RDONLY | nativefilelock.O_DIRECTORY | nativefilelock.O_CLOEXEC
+        var directory_descriptor: i32 = -1
+        while directory_descriptor < 0 {
+            directory_descriptor = nativefilelock.open(raw.cast_const<u8, i8>(&directory_span[0]), directory_flags, i32(0))
+            if directory_descriptor < 0 && nativefilelock.__error().pointee != nativefilelock.EINTR { return .err("could not open the destination directory") }
+        }
+        let directory = DirectoryDescriptor(value: directory_descriptor)
+        let existing = lock_destination(directory.value, name)?
+        let temporary_name = terminated_component(name, ".", suffix.span())
+        let no_suffix: [u8; 0] = []
+        let final_name = terminated_component(name, "", no_suffix[0..<0])
+        let temporary = temporary_name.span()
+        let flags = nativefilelock.O_RDWR | nativefilelock.O_CREAT | nativefilelock.O_EXCL | nativefilelock.O_NOFOLLOW | nativefilelock.O_CLOEXEC
+        var descriptor: i32 = -1
+        while descriptor < 0 {
+            descriptor = nativefilelock.openat(directory.value, raw.cast_const<u8, i8>(&temporary[0]), flags, i32(new_image_permissions))
+            if descriptor < 0 && nativefilelock.__error().pointee != nativefilelock.EINTR { return .err("could not create a temporary image beside the destination") }
+        }
+        let file = system.adopt_descriptor(Int(descriptor))
+        var info = raw.assume_init<nativefilelock.stat>(raw.zeroed<nativefilelock.stat>())
+        while nativefilelock.fstat(descriptor, &info) != 0 {
+            if nativefilelock.__error().pointee != nativefilelock.EINTR { return .err("could not identify the temporary image") }
+        }
+        let identity = Identity(device: u64(truncating: info.st_dev), inode: u64(info.st_ino))
+        // From here on, a failure removes the temporary file it just created.
+        if case .err(let reason) = acquire(Int(descriptor), true) {
+            let _ = remove_if_same(directory.value, temporary, identity)
+            return .err(reason)
+        }
+        var previous: Optional<system.File> = .none
+        var previous_descriptor: i32 = -1
+        var previous_identity = Identity(device: 0, inode: 0)
+        if let locked = consume existing {
+            let LockedDestination(file: held, mode: mode, descriptor: held_descriptor, identity: held_identity) = consume locked
+            if nativefilelock.fchmod(descriptor, u16(mode)) != 0 {
+                let _ = remove_if_same(directory.value, temporary, identity)
+                return .err("could not copy the destination's permissions")
+            }
+            previous = .some(consume held)
+            previous_descriptor = held_descriptor
+            previous_identity = held_identity
+        }
+        return .ok(Replacement(file: consume file, directory: consume directory, temporary_name: temporary_name,
+            final_name: final_name, temporary_identity: identity, previous: consume previous,
+            previous_descriptor: previous_descriptor, previous_identity: previous_identity))
+    }
+}
+
+// The image being replaced, for reading and changing it before the switch
+// (skopjemu-img commit empties its top image this way). The descriptor is a
+// duplicate of the locked one: flock locks belong to the shared open file
+// description, so decoding through it neither conflicts with nor weakens the
+// exclusive lock the replacement holds.
+public func replaced_image(_ replacement: borrowing Replacement) -> Result<Opened, StaticString> {
+    if replacement.previous_descriptor < 0 { return .err("the destination does not exist yet") }
+    unsafe {
+        let duplicate = nativefilelock.fcntl(replacement.previous_descriptor, nativefilelock.F_DUPFD_CLOEXEC, i32(0))
+        if duplicate < 0 { return .err("could not reuse the destination's descriptor") }
+        return .ok(Opened(file: system.adopt_descriptor(Int(duplicate)), identity: replacement.previous_identity))
+    }
+}
+
+// Makes the new image visible under the destination name. The caller has
+// already synced the file's contents; the directory is synced after the
+// rename so the new name itself is durable before success is reported.
+public func publish_replacement(_ replacement: inout Replacement) -> Result<(), StaticString> {
+    let temporary = replacement.temporary_name.span()
+    let final_name = replacement.final_name.span()
+    unsafe {
+        let directory = replacement.directory.value
+        if nativefilelock.renameat(directory, raw.cast_const<u8, i8>(&temporary[0]), directory, raw.cast_const<u8, i8>(&final_name[0])) != 0 {
+            return .err("could not move the new image into place")
+        }
+        while nativefilelock.fsync(directory) != 0 {
+            if nativefilelock.__error().pointee != nativefilelock.EINTR { return .err("could not sync the destination directory") }
+        }
+    }
+    replacement.previous = .none // release the replaced image's lock
+    return .ok(())
+}
+
+// Removes the unpublished temporary file after a failure. The name is
+// unlinked only while it still identifies the file this process created, so a
+// concurrent replacement under that name is never deleted.
+public func abandon_replacement(_ replacement: inout Replacement) -> Result<(), StaticString> {
+    return remove_if_same(replacement.directory.value, replacement.temporary_name.span(), replacement.temporary_identity)
+}
+// `name` is NUL-terminated and relative to `directory`.
+func remove_if_same(_ directory: i32, _ name: ReadSpan<u8>, _ expected: Identity) -> Result<(), StaticString> {
+    unsafe {
+        var info = raw.assume_init<nativefilelock.stat>(raw.zeroed<nativefilelock.stat>())
+        if nativefilelock.fstatat(directory, raw.cast_const<u8, i8>(&name[0]), &info, nativefilelock.AT_SYMLINK_NOFOLLOW) != 0 {
+            return .err("the temporary image disappeared before it could be removed")
+        }
+        let identity = Identity(device: u64(truncating: info.st_dev), inode: u64(info.st_ino))
+        if identity != expected { return .err("the temporary image name was replaced; it was left in place") }
+        if nativefilelock.unlinkat(directory, raw.cast_const<u8, i8>(&name[0]), i32(0)) != 0 {
+            return .err("could not remove the temporary image")
+        }
+    }
+    return .ok(())
+}
+// The temporary component name without its NUL terminator, for diagnostics.
+public func temporary_name(_ replacement: borrowing Replacement) -> ReadSpan<u8> from replacement {
+    let bytes = replacement.temporary_name.span()
+    return bytes[0..<bytes.count - 1]
+}

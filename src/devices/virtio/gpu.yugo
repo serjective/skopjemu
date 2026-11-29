@@ -1,0 +1,147 @@
+import core
+import base.memory
+import devices.gpu
+import base.lifecycle
+
+const gpu_device_id: u32 = 16
+const control_queue: Int = 0
+const cursor_queue: Int = 1
+const events_read: u64 = 0
+const events_clear: u64 = 4
+const num_scanouts: u64 = 8
+const num_capsets: u64 = 12
+const event_display: u32 = 1 << 0
+public struct Gpu: Device, lifecycle.Retirable {
+    private var renderer: Unique<any gpu.Renderer>
+    private var pending: core.Buffer<Optional<gpu.Command>>
+    private var submissions: core.Buffer<Optional<gpu.SubmissionId>>
+    private var submission_generations: core.Buffer<u64>
+    private var events: u32 = 0
+    private var generation: u32 = 0
+    public func device_id() -> u32 { return gpu_device_id }
+    public func features() -> u64 { return self.renderer.pointee.features() }
+    public func queue_count() -> Int { return 2 }
+    public func config_size() -> u64 { return 16 }
+    public func config_generation() -> u32 { return self.generation }
+    public mutating func poll() -> Result<(), StaticString> {
+        if self.renderer.pointee.poll_display() {
+            self.events |= event_display
+            self.generation &+= 1
+        }
+        return .ok(())
+    }
+    public func config_read(_ offset: u64, _ width: Int) -> Result<u64, StaticString> {
+        if width != 4 || offset % 4 != 0 { return .err("GPU config requires aligned u32 access") }
+        switch offset {
+        case events_read: return .ok(u64(self.events))
+        case events_clear: return .ok(0) // write-only acknowledgement reads as zero
+        case num_scanouts: return .ok(1)
+        case num_capsets: return .ok(u64(self.renderer.pointee.capsets()))
+        default: return .err("unknown GPU config register")
+        }
+    }
+    public mutating func config_write(_ offset: u64, _ width: Int, _ value: u64) -> Result<(), StaticString> {
+        // Acknowledging the event does not alter EDID or config_generation. The
+        // transport's interrupt acknowledgement is a separate operation.
+        if offset != events_clear || width != 4 || value > 1 { return .err("invalid GPU config write") }
+        self.events &= ~u32(value)
+        return .ok(())
+    }
+    public mutating func reset() {
+        // Invalidate delivery before asking the renderer to cancel. Host work
+        // can finish later, but cannot reach old DMA, fences or display state.
+        for i in 0..<self.pending.count() {
+            self.pending[i] = .none
+            self.submissions[i] = .none
+        }
+        self.renderer.pointee.reset()
+        self.events = 0
+        self.generation = 0
+    }
+    public mutating func stop_queue(_ queue: Int) {
+        self.pending[queue] = .none
+        self.submissions[queue] = .none
+        self.renderer.pointee.stop_queue(queue)
+    }
+    public mutating func begin_retirement() {
+        // Shutdown cancels future delivery but preserves the last immutable
+        // scanout for final capture. A guest/device reset separately clears it.
+        for queue in 0..<self.pending.count() { self.stop_queue(queue) }
+    }
+    public mutating func poll_retirement() -> Result<lifecycle.Retirement, StaticString> {
+        return self.renderer.pointee.poll_retirement()
+    }
+    mutating func advance(_ queue: Int, _ command: borrowing gpu.Command, _ ram: inout any memory.Dma) -> Result<Optional<gpu.Reply>, StaticString> {
+        if let id = self.submissions[queue] {
+            switch self.renderer.pointee.poll(id)? {
+            case .pending: return .ok(.none)
+            case .ready(let completed):
+                if completed != id { return .err("GPU completion identity does not match live submission") }
+                return .ok(.some(self.renderer.pointee.finish(id, &ram)?))
+            }
+        }
+        // Never wrap: a stale host completion must not alias a new request,
+        // even after queue stop or device reset. Config generation is separate.
+        if self.submission_generations[queue] == u64.max_value { return .err("GPU submission generation exhausted") }
+        self.submission_generations[queue] += 1
+        let id = gpu.SubmissionId(queue: queue, generation: self.submission_generations[queue])
+        self.submissions[queue] = .some(id)
+        switch self.renderer.pointee.submit(id, command, &ram)? {
+        case .pending: return .ok(.none)
+        case .complete(let result): return .ok(.some(result))
+        }
+    }
+    public mutating func process(_ queue: Int, _ chain: borrowing Chain, _ ram: inout any memory.Dma, _ features: u64) -> Result<Optional<u32>, StaticString> {
+        if queue != control_queue && queue != cursor_queue { return .err("invalid GPU queue") }
+        if chain.readable < u64(gpu.header_bytes) || chain.readable > u64(gpu.command_limit) {
+            return .err("invalid GPU command length")
+        }
+        if case .none = self.pending[queue] {
+            // Capture once so guest edits cannot change a validated pending command.
+            let captured = chain.capture(ram, 0, Int(chain.readable))?
+            let bytes = captured.bytes()
+            var body = core.buffer<u8>(capacity: bytes.count - gpu.header_bytes)
+            if !core.try_append_bytes(&body, bytes[gpu.header_bytes..<bytes.count]) { return .err("GPU command allocation failed") }
+            self.pending[queue] = .some(gpu.Command(kind: u32(captured.read(0, 4)?), flags: u32(captured.read(4, 4)?),
+                fence: captured.read(8, 8)?, context: u32(captured.read(16, 4)?),
+                ring: u8(captured.read(20, 1)?), negotiated: features, body: core.freeze(consume body)))
+        }
+        guard let command = self.pending[queue] else { return .err("missing GPU command") }
+        // Validate the complete response capacity BEFORE executing any command.
+        // Linux cursorq posts only readable buffers; accept that convention and
+        // complete with used.len=0. Invalid response-less commands fail transport.
+        let no_response = queue == cursor_queue && chain.writable == 0
+        var response_size = gpu.header_bytes
+        if queue == control_queue {
+            if command.kind == gpu.get_display_info { response_size += gpu.display_info_bytes }
+            if command.kind == gpu.get_edid { response_size += gpu.edid_response_bytes }
+        }
+        if !no_response && chain.writable < u64(response_size) { return .err("GPU response buffer too short") }
+        if no_response && (command.flags & gpu.flag_fence) != 0 { return .err("fenced GPU command requires a response buffer") }
+        guard let result = self.advance(queue, command, &ram)? else { return .ok(.none) }
+        self.pending[queue] = .none
+        self.submissions[queue] = .none
+        if no_response {
+            if result.status != .ok { return .err("invalid response-less GPU cursor command") }
+            return .ok(.some(0))
+        }
+        var response = core.buffer_repeating<u8>(0, count: gpu.header_bytes + result.body.count())
+        gpu.write_word(response.mutable_span(), 0, u64(gpu.wire_status(result.status)))
+        if (command.flags & gpu.flag_fence) != 0 {
+            gpu.write_word(response.mutable_span(), 4, u64(gpu.flag_fence))
+            gpu.write_word(response.mutable_span(), 8, command.fence, 8)
+            gpu.write_word(response.mutable_span(), 16, u64(command.context))
+        }
+        for i in 0..<result.body.count() { response[gpu.header_bytes + i] = result.body[i] }
+        chain.scatter(&ram, 0, response.span())?
+        return .ok(.some(u32(response.count())))
+    }
+}
+public func graphics(_ renderer: Unique<any gpu.Renderer>) -> Gpu {
+    var pending = core.buffer<Optional<gpu.Command>>(capacity: 2)
+    pending.append(.none)
+    pending.append(.none)
+    return Gpu(renderer: consume renderer, pending: consume pending,
+        submissions: core.buffer_repeating<Optional<gpu.SubmissionId>>(.none, count: 2),
+        submission_generations: core.buffer_repeating<u64>(0, count: 2))
+}

@@ -1,0 +1,315 @@
+// A runtime-free EL1 kernel and one isolated EL0 task. Table policy is Yugolang;
+// assembly is limited to architectural access, entry, and deliberate test faults.
+import core
+import raw
+
+const ram_base: u64 = 0x40000000
+const kernel_code: u64 = ram_base + 0x80000
+const user_code: u64 = ram_base + 0xc0000 // kernel.ld gives this function its own page.
+const page_size: u64 = 4096
+const tables: u64 = ram_base + 0x100000
+const root_l0: u64 = tables
+const low_l1: u64 = tables + page_size
+const low_l2: u64 = tables + page_size * 2
+const ram_l2: u64 = tables + page_size * 3
+const ram_l3: u64 = tables + page_size * 4
+const user_l3: u64 = tables + page_size * 5
+const demand_page: u64 = ram_base + 0x1d0000
+const readonly_page: u64 = demand_page + page_size
+const nx_page: u64 = demand_page + page_size * 2
+const user_stack: u64 = ram_base + 0x1f0000
+const state: u64 = ram_base + 0x180000
+const protected_count: u64 = state
+const timer_count: u64 = state + 8
+const fault_count: u64 = state + 16
+const user_va: u64 = 0x20000000 // Distinct from every physical RAM address.
+const uart: u64 = 0x09000000
+const gicd: u64 = 0x08000000
+const gicr: u64 = 0x080a0000
+const virtual_timer_irq: u64 = 27 // PPI11, numbered from INTID 16
+
+// Long-descriptor fields: valid/table-or-page, AttrIndx=1 (normal memory), AF,
+// AP user/read-only permissions, and separate privileged/unprivileged XN bits.
+const desc_valid: u64 = 1 // bit 0
+const desc_table: u64 = 3 // valid[0] + table/page[1]
+const attr_normal: u64 = 1 << 2 // AttrIndx[4:2]=1
+const access_flag: u64 = 1 << 10 // AF[10]
+const ap_user: u64 = 1 << 6 // AP[1] at bit 6
+const ap_readonly: u64 = 1 << 7 // AP[2] at bit 7
+const pxn: u64 = 1 << 53 // PXN[53]
+const uxn: u64 = 1 << 54 // UXN[54]
+const normal_page: u64 = desc_table | attr_normal | access_flag
+const normal_block: u64 = desc_valid | attr_normal | access_flag
+const user_data: u64 = normal_page | ap_user | pxn | uxn
+const sctlr_boot: u64 = 0x30d00800 // Baseline RES1 bits 29,28,23,22,20,11; MMU/caches off.
+const sctlr_mmu: u64 = 1
+const tcr_48bit_low: u64 = 16 | (1 << 23) | (5 << 32) // T0SZ=16, EPD1=1, IPS=48.
+const ec_svc: u64 = 0x15
+const ec_data_abort_lower: u64 = 0x24
+const ec_instruction_abort_lower: u64 = 0x20
+const fsc_page_translation: u64 = 7 // FSC=4+L3
+const fsc_page_permission: u64 = 15 // FSC=12+L3
+const frame_elr: u64 = 256 // after 256-byte padded X0..X30 save area
+const frame_spsr: u64 = 264 // ELR followed by SPSR, each u64
+const frame_vector: u64 = 272 // u64 vector offset passed by trampoline
+const vector_lower_irq: u64 = 0x480 // lower-A64 bank 0x400 + IRQ slot 0x80
+
+unsafe func load(_ address: u64) -> u64 { return asm("ldr {value}, [{address}]", address: in address, value: out u64) }
+unsafe func store(_ address: u64, _ value: u64) { asm("str {value}, [{address}]", address: in address, value: in value) }
+unsafe func write32(_ address: u64, _ value: u32) { asm("str {value}, [{address}]", address: in address, value: in value) }
+unsafe func text(_ value: StaticString) { for byte in core.string_bytes(value) { asm("strb {value:w}, [{address}]", address: in uart, value: in byte) } }
+unsafe func hex(_ value: u64) {
+    let digits = core.string_bytes("0123456789abcdef")
+    for index in 0..<16 {
+        let byte = digits[Int((value >> u64((15 - index) * 4)) & 15)]
+        asm("strb {value:w}, [{address}]", address: in uart, value: in byte)
+    }
+}
+unsafe func shutdown() -> Never {
+    // Raw SMC #0 bypasses the assembler's feature rejection.
+    asm(".inst 0xd4000003", call: in("x0") u64(0x84000008))
+    while true { asm("wfi") }
+}
+unsafe func fail(_ reason: StaticString) -> Never { text("FAIL: "); text(reason); text("\n"); shutdown() }
+unsafe func pte(_ table: u64, _ index: u64, _ value: u64) { store(table + index * 8, value) }
+unsafe func maintain(_ va: u64) {
+    asm("dsb ishst\ntlbi vae1is, {value}\ndsb ish\nisb", value: in (va >> 12))
+}
+unsafe func setup_tables() {
+    // Six 4 KiB tables, 512 eight-byte entries per table.
+    for index in 0..<3072 { store(tables + u64(index) * 8, 0) }
+    pte(root_l0, 0, low_l1 | desc_table)
+    pte(low_l1, 0, low_l2 | desc_table)
+    pte(low_l1, 1, ram_l2 | desc_table)
+    pte(low_l2, uart >> 21, uart | desc_valid | access_flag | pxn | uxn)
+    pte(low_l2, gicd >> 21, gicd | desc_valid | access_flag | pxn | uxn)
+    pte(low_l2, user_va >> 21, user_l3 | desc_table)
+    // The acceptance kernel uses the default 64 MiB RAM configuration.
+    for index in 0..<32 { pte(ram_l2, u64(index), (ram_base + u64(index) * (1 << 21)) | normal_block | pxn | uxn) }
+    pte(ram_l2, 0, ram_l3 | desc_table)
+    for index in 0..<512 { pte(ram_l3, u64(index), (ram_base + u64(index) * page_size) | normal_page | pxn | uxn) }
+    // Text region 0x40080000..0x400bffff occupies L3 indices 128..191.
+    for index in 128..<192 { pte(ram_l3, u64(index), (ram_base + u64(index) * page_size) | normal_page | ap_readonly) }
+    pte(ram_l3, (user_code - ram_base) / page_size, user_code | normal_page | ap_user | ap_readonly | pxn)
+    pte(ram_l3, (user_stack - ram_base) / page_size, user_stack | user_data)
+    pte(ram_l3, (user_stack - ram_base) / page_size - 1, 0)
+    pte(ram_l3, (user_stack - ram_base) / page_size + 1, 0)
+    pte(user_l3, 1, readonly_page | user_data | ap_readonly)
+    pte(user_l3, 2, nx_page | user_data)
+    store(demand_page, 67); store(readonly_page, 88)
+    store(protected_count, 0); store(timer_count, 0); store(fault_count, 0)
+    asm("msr MAIR_EL1, {value}", value: in u64(0xff00)) // Attr0=device, Attr1=normal WB.
+    asm("msr TCR_EL1, {value}", value: in tcr_48bit_low)
+    asm("msr TTBR0_EL1, {value}", value: in root_l0)
+    asm("dsb sy\ntlbi vmalle1\ndsb sy\nisb")
+    asm("msr SCTLR_EL1, {value}\nisb", value: in (sctlr_boot | sctlr_mmu))
+}
+unsafe func setup_timer() {
+    write32(gicd, 0x12) // affinity routing[4] | Group 1 enable[1].
+    write32(gicr + 0x14, 0) // Redistributor awake.
+    write32(gicr + 0x10080, u32(u64(1) << virtual_timer_irq)) // IGROUPR0.
+    write32(gicr + 0x10100, u32(u64(1) << virtual_timer_irq)) // ISENABLER0.
+    asm("msr ICC_PMR_EL1, {value}", value: in u64(255))
+    asm("msr ICC_IGRPEN1_EL1, {value}", value: in u64(1))
+}
+unsafe func arm_timer() {
+    let frequency = asm("mrs {value}, CNTFRQ_EL0", value: out u64)
+    asm("msr CNTV_TVAL_EL0, {value}", value: in (frequency / 1000)) // 1 ms relative interval
+    asm("msr CNTV_CTL_EL0, {value}", value: in u64(1))
+}
+unsafe func syscall(_ number: u64, _ frame: u64) {
+    switch number {
+    case 1: text("EL0 syscall ok\n"); store(frame, 67)
+    case 2:
+        if load(frame) != 67 || load(fault_count) != 1 { fail("page retry") }
+        text("page fault repaired and retried\n")
+    case 3:
+        if load(protected_count) != 3 || load(readonly_page) != 88 { fail("protection") }
+        text("read-only, privileged, execute-never protected\n")
+        setup_timer(); arm_timer()
+    case 4: store(frame, load(timer_count))
+    case 5:
+        if load(timer_count) != 3 { fail("timer count") }
+        text("EL0 timer IRQ return ok\nPASS: paging, EL0, syscall, faults, timer\n"); shutdown()
+    default: fail("unknown syscall")
+    }
+}
+@export("C", name: "skopje_kernel_exception")
+unsafe func exception(_ frame: u64) {
+    if load(frame + frame_vector) == vector_lower_irq {
+        let id = asm("mrs {value}, ICC_IAR1_EL1", value: out u64)
+        if id != virtual_timer_irq || load(frame + frame_spsr) & 15 != 0 { fail("IRQ origin") }
+        let count = load(timer_count) + 1; store(timer_count, count)
+        if count < 3 { arm_timer() } else { asm("msr CNTV_CTL_EL0, xzr") }
+        asm("msr ICC_EOIR1_EL1, {value}", value: in id)
+        return
+    }
+    let esr = asm("mrs {value}, ESR_EL1", value: out u64)
+    let far = asm("mrs {value}, FAR_EL1", value: out u64)
+    // ESR.EC[31:26], abort FSC[5:0]; SVC immediate is ISS[15:0].
+    let ec = esr >> 26; let status = esr & 63
+    if ec == ec_svc { syscall(esr & 65535, frame); return }
+    if ec == ec_data_abort_lower && status == fsc_page_translation && far == user_va {
+        pte(user_l3, 0, demand_page | user_data); maintain(user_va)
+        store(fault_count, load(fault_count) + 1); return // Retry the original ELR.
+    }
+    if ec == ec_data_abort_lower && status == fsc_page_permission && (far == user_va + page_size || far == kernel_code) {
+        store(protected_count, load(protected_count) + 1)
+        store(frame + frame_elr, load(frame + frame_elr) + 4); return
+    }
+    if ec == ec_instruction_abort_lower && status == fsc_page_permission && far == user_va + page_size * 2 {
+        store(protected_count, load(protected_count) + 1)
+        store(frame + frame_elr, load(frame + 8)); return // x1 is the test's resume label.
+    }
+    text("unexpected ESR/FAR/ELR "); hex(esr); text(" "); hex(far); text(" "); hex(load(frame + frame_elr)); text("\n")
+    fail("exception")
+}
+@export("C", name: "skopje_kernel_main")
+unsafe func kernel() -> Never {
+    write32(uart + 0x30, 0x301) // UARTEN | TXE | RXE.
+    text("Skopjemu paged Yugolang kernel\n")
+    setup_tables(); text("paging enabled\n")
+    asm("msr SP_EL0, {value}", value: in (user_stack + page_size))
+    asm("msr ELR_EL1, {value}", value: in user_code)
+    asm("msr SPSR_EL1, xzr\neret") // EL0t, IRQs enabled.
+    while true { asm("b .") }
+}
+@export("C", name: "yugo_env_trap")
+unsafe func trap(_ site: *raw.TrapSite, _ a: u64, _ b: u64) -> Never { fail("Yugolang runtime check") }
+
+// GP-only frame: X0..X30 use 256 padded bytes, then ELR/SPSR/vector use 24;
+// round to 288 for stack alignment. Each vector slot pads 16 instruction bytes to 128.
+@naked @export("C", name: "_start")
+unsafe func start() -> Never {
+    asm("""
+        adr x9, 1f
+        msr VBAR_EL1, x9
+        bl {main}
+        b .
+        .balign 2048
+        1:
+        sub sp, sp, #288
+        stp x0, x1, [sp]
+        mov x0, #0
+        b 2f
+        .space 0x70
+        sub sp, sp, #288
+        stp x0, x1, [sp]
+        mov x0, #128
+        b 2f
+        .space 0x70
+        sub sp, sp, #288
+        stp x0, x1, [sp]
+        mov x0, #256
+        b 2f
+        .space 0x70
+        sub sp, sp, #288
+        stp x0, x1, [sp]
+        mov x0, #384
+        b 2f
+        .space 0x70
+        sub sp, sp, #288
+        stp x0, x1, [sp]
+        mov x0, #512
+        b 2f
+        .space 0x70
+        sub sp, sp, #288
+        stp x0, x1, [sp]
+        mov x0, #640
+        b 2f
+        .space 0x70
+        sub sp, sp, #288
+        stp x0, x1, [sp]
+        mov x0, #768
+        b 2f
+        .space 0x70
+        sub sp, sp, #288
+        stp x0, x1, [sp]
+        mov x0, #896
+        b 2f
+        .space 0x70
+        sub sp, sp, #288
+        stp x0, x1, [sp]
+        mov x0, #1024
+        b 2f
+        .space 0x70
+        sub sp, sp, #288
+        stp x0, x1, [sp]
+        mov x0, #1152
+        b 2f
+        .space 0x70
+        sub sp, sp, #288
+        stp x0, x1, [sp]
+        mov x0, #1280
+        b 2f
+        .space 0x70
+        sub sp, sp, #288
+        stp x0, x1, [sp]
+        mov x0, #1408
+        b 2f
+        .space 0x70
+        sub sp, sp, #288
+        stp x0, x1, [sp]
+        mov x0, #1536
+        b 2f
+        .space 0x70
+        sub sp, sp, #288
+        stp x0, x1, [sp]
+        mov x0, #1664
+        b 2f
+        .space 0x70
+        sub sp, sp, #288
+        stp x0, x1, [sp]
+        mov x0, #1792
+        b 2f
+        .space 0x70
+        sub sp, sp, #288
+        stp x0, x1, [sp]
+        mov x0, #1920
+        b 2f
+        .space 0x70
+        2:
+        str x0, [sp, #272]
+        stp x2, x3, [sp, #16]
+        stp x4, x5, [sp, #32]
+        stp x6, x7, [sp, #48]
+        stp x8, x9, [sp, #64]
+        stp x10, x11, [sp, #80]
+        stp x12, x13, [sp, #96]
+        stp x14, x15, [sp, #112]
+        stp x16, x17, [sp, #128]
+        stp x18, x19, [sp, #144]
+        stp x20, x21, [sp, #160]
+        stp x22, x23, [sp, #176]
+        stp x24, x25, [sp, #192]
+        stp x26, x27, [sp, #208]
+        stp x28, x29, [sp, #224]
+        str x30, [sp, #240]
+        mrs x0, ELR_EL1
+        mrs x1, SPSR_EL1
+        stp x0, x1, [sp, #256]
+        mov x0, sp
+        bl {handler}
+        ldp x0, x1, [sp, #256]
+        msr ELR_EL1, x0
+        msr SPSR_EL1, x1
+        ldp x0, x1, [sp, #0]
+        ldp x2, x3, [sp, #16]
+        ldp x4, x5, [sp, #32]
+        ldp x6, x7, [sp, #48]
+        ldp x8, x9, [sp, #64]
+        ldp x10, x11, [sp, #80]
+        ldp x12, x13, [sp, #96]
+        ldp x14, x15, [sp, #112]
+        ldp x16, x17, [sp, #128]
+        ldp x18, x19, [sp, #144]
+        ldp x20, x21, [sp, #160]
+        ldp x22, x23, [sp, #176]
+        ldp x24, x25, [sp, #192]
+        ldp x26, x27, [sp, #208]
+        ldp x28, x29, [sp, #224]
+        ldr x30, [sp, #240]
+        add sp, sp, #288
+        eret
+        """, main: sym kernel, handler: sym exception)
+}

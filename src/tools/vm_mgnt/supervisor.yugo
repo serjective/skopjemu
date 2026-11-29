@@ -1,0 +1,434 @@
+import core
+import net
+import system
+import nativefilelock
+
+// These budgets bound host startup/teardown, independently of guest boot time.
+const poll_ns: Int = 50 * 1000 * 1000
+const tpm_start_ns: Int = 5 * nanoseconds_per_second
+const tpm_stop_ns: Int = 5 * nanoseconds_per_second
+const vm_stop_ns: Int = 15 * nanoseconds_per_second
+
+func tick() {
+    unsafe { let _ = system.os_clock().sleep(seconds: 0, nanoseconds: poll_ns) }
+}
+func launch_lock(_ path: borrowing Bytes) -> Result<system.File, Bytes> {
+    let _ = ensure_directory(split_path(path).parent)?
+    var lock = open_file(path, system.OpenOptions(access: .read_write, creation: .create,
+                                                  nonblocking: true, no_follow: true, permissions: private_file))?
+    guard case .ok(let metadata) = lock.metadata(), metadata.kind == .regular else {
+        return .err(problem(path, "expected a regular lock file"))
+    }
+    if case .err(_) = lock.lock_exclusive() {
+        return .err(problem(path, "VM or TPM state is already in use or could not be locked"))
+    }
+    return .ok(consume lock)
+}
+func guard_images(_ plan: borrowing LaunchPlan) -> Result<core.Buffer<system.File>, Bytes> {
+    var guards = core.buffer<system.File>(capacity: plan.files.count())
+    for item in plan.files.span() {
+        if !item.guarded() { continue }
+        var image = open_file(item.path, system.OpenOptions(nonblocking: true))?
+        let locked = if item.kind == .write_locked { image.lock_exclusive() } else { image.lock_shared() }
+        if case .err(_) = locked { return .err(problem(item.path, "guest file is already in use or could not be locked")) }
+        guards.append(consume image)
+    }
+    return .ok(consume guards)
+}
+func new_run(_ path: borrowing Bytes) -> Result<Bytes, Bytes> {
+    let parent = ensure_directory(path)?
+    unsafe {
+        provide system.Entropy = system.os_entropy() {
+            guard case .ok(var temporary) = system.temporary_directory(parent: parent, allocator: core.allocator()) else {
+                return .err(problem(path, "could not create private run directory"))
+            }
+            let name = joined(core.string_bytes("run-"), "", temporary.name())
+            let real = path_join(path, name)
+            rename_exclusive(parent, temporary.name(), name: name.span(), destination: real)?
+            temporary.keep()
+            return .ok(real)
+        }
+    }
+}
+func process_command(_ args: borrowing Arguments) -> Result<system.Command, Bytes> {
+    let span = args.span()
+    unsafe {
+        let allocator = core.allocator()
+        guard case .ok(let environment) = system.os_environment().variables(allocator: allocator) else {
+            return .err(literal("could not read child process environment"))
+        }
+        guard case .ok(let cmd) = system.command_bytes(span[0].span(), arguments: span[1..<span.count],
+                                                       environment: environment.span(), allocator: allocator) else {
+            return .err(problem(span[0], "invalid launch arguments or environment"))
+        }
+        return .ok(cmd)
+    }
+}
+func spawn(_ command: borrowing system.Command, _ role: StaticString) -> Result<system.Child, Bytes> {
+    unsafe {
+        switch system.os_process().spawn(command, allocator: core.allocator()) {
+        case .ok(let child): return .ok(consume child)
+        case .err(let error):
+            let reason = joined(core.string_bytes(role), " spawn failed (errno ", decimal(Int(error.native_code)).span())
+            let detail = joined(reason.span(), ")", core.string_bytes(""))
+            return .err(joined(command.program.span(), ": ", detail.span()))
+        }
+    }
+}
+func process_status(_ child: inout system.Child) -> Result<Optional<system.ExitStatus>, Bytes> {
+    guard case .ok(let status) = child.try_wait() else { return .err(literal("could not read owned child exit status")) }
+    return .ok(status)
+}
+func require_exit(_ child: inout system.Child) -> Result<system.ExitStatus, Bytes> {
+    guard case .ok(let status) = child.wait() else { return .err(literal("could not reap owned child")) }
+    return .ok(status)
+}
+
+struct TerminalRestore {
+    var file: system.File
+    var settings: Optional<system.TerminalSettings>
+
+    mutating func restore() -> Result<(), Bytes> {
+        if let settings = self.settings {
+            if case .err(_) = self.file.set_terminal_settings(settings) {
+                return .err(literal("could not restore terminal settings"))
+            }
+            self.settings = .none
+        }
+        return .ok(())
+    }
+    deinit { let _ = self.restore() }
+}
+func terminal_snapshot() -> Result<TerminalRestore, Bytes> {
+    unsafe {
+        guard case .ok(let input) = system.os_files().standard(.input, allocator: core.allocator()),
+              case .ok(let terminal) = input.is_terminal() else {
+            return .err(literal("could not inspect standard input"))
+        }
+        var saved: Optional<system.TerminalSettings> = .none
+        if terminal {
+            guard case .ok(let settings) = input.terminal_settings() else { return .err(literal("could not save terminal settings")) }
+            saved = .some(settings)
+        }
+        return .ok(TerminalRestore(file: consume input, settings: saved))
+    }
+}
+func shutdown_signals() -> Result<system.SignalSubscription, Bytes> {
+    let selected = system.no_signals().including(.interrupt).including(.terminate).including(.hangup)
+    unsafe {
+        guard case .ok(let signals) = system.os_process().signals(selected, allocator: core.allocator()) else {
+            return .err(literal("could not subscribe to shutdown signals"))
+        }
+        return .ok(consume signals)
+    }
+}
+func signal_number(_ signals: inout system.SignalSubscription) -> Result<Int, Bytes> {
+    guard case .ok(let pending) = signals.poll() else { return .err(literal("could not poll shutdown signals")) }
+    if pending.contains(.interrupt) { return .ok(Int(nativefilelock.SIGINT)) }
+    if pending.contains(.terminate) { return .ok(Int(nativefilelock.SIGTERM)) }
+    if pending.contains(.hangup) { return .ok(Int(nativefilelock.SIGHUP)) }
+    return .ok(0)
+}
+
+struct RunResult {
+    var guest_exit: Optional<system.ExitStatus> = .none
+    var signal: Int = 0
+    var forced_vm: Bool = false
+    var forced_tpm: Bool = false
+    var error: Optional<Bytes> = .none
+    var tpm_error: Optional<Bytes> = .none
+
+    func exit_code() -> Int {
+        if self.forced_vm || self.forced_tpm || core.is_some(self.error) || core.is_some(self.tpm_error) { return 1 }
+        if self.signal != 0 { return 128 + self.signal } // POSIX shell convention for a signal.
+        if let status = self.guest_exit { return if status.kind == .signaled { 128 + status.code } else { status.code } }
+        return 1
+    }
+    func record() -> Bytes {
+        var entry = json_object()
+        entry.number("version", 1)
+        if let status = self.guest_exit {
+            entry.number("guest_exit_code", if status.kind == .signaled { -status.code } else { status.code })
+        } else { entry.raw("guest_exit_code", literal("null")) }
+        if self.signal != 0 { entry.number("requested_signal", self.signal) }
+        else { entry.raw("requested_signal", literal("null")) }
+        entry.boolean("forced_vm_stop", self.forced_vm)
+        entry.boolean("forced_tpm_stop", self.forced_tpm)
+        entry.optional("error", self.error)
+        entry.optional("tpm_cleanup_error", self.tpm_error)
+        return entry.finish()
+    }
+}
+struct OwnedSocket {
+    let path: Bytes
+    let identity: system.FileIdentity
+}
+func socket_identity(_ path: borrowing Bytes) -> Result<Optional<system.FileIdentity>, Bytes> {
+    guard let found = entry(path)? else { return .ok(.none) }
+    if found.kind != .socket { return .err(problem(path, "refusing to remove a non-socket TPM endpoint")) }
+    return .ok(.some(found.identity))
+}
+func remove_socket(_ socket: borrowing OwnedSocket) -> Result<(), Bytes> {
+    guard let found = socket_identity(socket.path)? else { return .ok(()) }
+    if found != socket.identity { return .err(problem(socket.path, "TPM endpoint was replaced; leaving it intact")) }
+    let parts = split_path(socket.path)
+    let parent = directory(parts.parent)?
+    if case .err(let error) = parent.remove(parts.name.span(), allocator: core.allocator()) {
+        if error.kind != .not_found { return .err(problem(socket.path, "could not remove owned TPM endpoint")) }
+    }
+    return .ok(())
+}
+func discard_stale_tpm(_ tpm: borrowing Tpm) -> Result<(), Bytes> {
+    var stale = core.buffer<OwnedSocket>(capacity: 2)
+    // Classify both names before touching either one. An unresponsive or
+    // listening socket could belong to another launcher.
+    for path in [tpm.data(), tpm.control()] {
+        if let identity = socket_identity(path)? {
+            guard case .ok(let address) = net.unix_address(path.span()) else {
+                return .err(problem(path, "invalid TPM socket path"))
+            }
+            switch unix_connect(address, poll_ns) {
+            case .ok(_): return .err(problem(path, "an external TPM is already listening"))
+            case .err(let error):
+                if error.kind != .connection_refused && error.kind != .not_found {
+                    return .err(problem(path, "TPM socket could not be confirmed stale"))
+                }
+            }
+            stale.append(OwnedSocket(path: path, identity: identity))
+        }
+    }
+    for socket in stale.span() { remove_socket(socket)? }
+    return .ok(())
+}
+func tpm_command(_ tpm: borrowing Tpm) -> Arguments {
+    let state = joined(core.string_bytes("dir="), "", tpm.state.span())
+    let data = joined(core.string_bytes("type=unixio,path="), "", tpm.data().span())
+    let control = joined(core.string_bytes("type=unixio,path="), "", tpm.control().span())
+    var args = core.buffer<Bytes>(capacity: 11)
+    for item in [tpm.executable, literal("socket"), literal("--tpm2"), literal("--tpmstate"),
+                 joined(state.span(), ",mode=0600", core.string_bytes("")),
+                 literal("--server"), joined(data.span(), ",mode=0600", core.string_bytes("")),
+                 literal("--ctrl"), joined(control.span(), ",mode=0600", core.string_bytes("")),
+                 literal("--flags"), literal("startup-none")] {
+        args.append(item)
+    }
+    return core.freeze(consume args)
+}
+
+struct Running {
+    var guest: Optional<system.Child> = .none
+    var tpm: Optional<system.Child> = .none
+    var tpm_log: Optional<system.File> = .none
+    var tpm_sockets: core.Buffer<OwnedSocket>
+    var result: RunResult
+
+    mutating func drain_tpm_log() -> Result<(), Bytes> {
+        if let child = inout self.tpm {
+            // Limiting each drain keeps signal and exit checks responsive even
+            // when the sidecar writes continuously.
+            var bytes: [u8; 4096] = [0; 4096]
+            for stderr in [false, true] {
+                for _ in 0..<8 {
+                    switch child.pointee.read_output(inout bytes[0..<4096], error: stderr) {
+                    case .ok(let count):
+                        if count == 0 { break }
+                        if let log = inout self.tpm_log { write_all(&log.pointee, bytes[0..<count])? }
+                    case .err(let failure):
+                        if failure.kind == .would_block { break }
+                        if failure.kind != .interrupted { return .err(literal("could not read swtpm log")) }
+                    }
+                }
+            }
+        }
+        return .ok(())
+    }
+    mutating func start_tpm(_ config: borrowing Tpm, _ run: borrowing Bytes,
+                            _ signals: inout system.SignalSubscription) -> Result<(), Bytes> {
+        discard_stale_tpm(config)?
+        let log_path = path_join(run, literal("swtpm.log"))
+        let log = open_file(log_path, system.OpenOptions(access: .write, creation: .create_new, permissions: private_file))?
+        self.tpm_log = .some(consume log)
+        var command = process_command(tpm_command(config))?
+        command.stdin = .pipe
+        command.stdout = .pipe
+        command.stderr = .pipe
+        // Terminal signals must reach the guest first. The sidecar is retired
+        // explicitly after the guest releases its state and sockets.
+        command.new_process_group = true
+        let child = spawn(command, "swtpm")?
+        self.tpm = .some(consume child)
+        if let owned = inout self.tpm {
+            if case .err(_) = owned.pointee.prepare_capture() { return .err(literal("could not configure swtpm log capture")) }
+            let _ = owned.pointee.close_input()
+        }
+        let deadline = now() + tpm_start_ns
+        while true {
+            for path in [config.data(), config.control()] {
+                if let identity = socket_identity(path)? {
+                    var tracked = false
+                    for socket in self.tpm_sockets.span() {
+                        if core.bytes_equal(socket.path.span(), path.span()) {
+                            if socket.identity != identity { return .err(problem(path, "TPM endpoint changed during startup")) }
+                            tracked = true
+                        }
+                    }
+                    if !tracked { self.tpm_sockets.append(OwnedSocket(path: path, identity: identity)) }
+                }
+            }
+            self.drain_tpm_log()?
+            if let owned = inout self.tpm {
+                if core.is_some(process_status(&owned.pointee)?) { break }
+            }
+            self.result.signal = signal_number(&signals)?
+            if self.result.signal != 0 || self.tpm_sockets.count() == 2 { return .ok(()) }
+            if now() >= deadline { break }
+            tick()
+        }
+        return .err(problem(log_path, "TPM failed to start; see swtpm.log"))
+    }
+    mutating func execute(_ plan: borrowing LaunchPlan, _ command: borrowing Arguments,
+                           _ path: borrowing Bytes, _ signals: inout system.SignalSubscription) -> Result<(), Bytes> {
+        let images = guard_images(plan)?
+        if let config = plan.tpm { self.start_tpm(config, path, &signals)? }
+        if self.result.signal == 0 { self.result.signal = signal_number(&signals)? }
+        if self.result.signal != 0 { return .ok(()) }
+
+        // The emulator must open and hold its own inode-based image locks.
+        // Keep the profile and TPM locks through the full child lifecycle.
+        drop(images)
+        let child = spawn(process_command(command)?, "VM")?
+        self.guest = .some(consume child)
+        while true {
+            if let guest = inout self.guest {
+                if let status = process_status(&guest.pointee)? {
+                    self.result.guest_exit = .some(status)
+                    break
+                }
+            }
+            if let owned = inout self.tpm {
+                if core.is_some(process_status(&owned.pointee)?) {
+                    return .err(literal("TPM exited while the VM was running"))
+                }
+            }
+            self.drain_tpm_log()?
+            self.result.signal = signal_number(&signals)?
+            if self.result.signal != 0 { return .ok(()) }
+            tick()
+        }
+        self.result.signal = signal_number(&signals)?
+        return .ok(())
+    }
+    mutating func stop_guest() -> Result<(), Bytes> {
+        if let owned = inout self.guest {
+            if case .ok(.some(let status)) = owned.pointee.try_wait() {
+                self.result.guest_exit = .some(status)
+                return .ok(())
+            }
+            let _ = owned.pointee.terminate()
+        } else { return .ok(()) }
+        let deadline = now() + vm_stop_ns
+        while now() < deadline {
+            if let owned = inout self.guest {
+                if case .ok(.some(let status)) = owned.pointee.try_wait() {
+                    self.result.guest_exit = .some(status)
+                    return .ok(())
+                }
+            }
+            self.keep_draining()
+            tick()
+        }
+        self.result.forced_vm = true
+        report("VM did not stop within 15 seconds; killing the owned process")
+        if let owned = inout self.guest {
+            let _ = owned.pointee.terminate(force: true)
+            self.result.guest_exit = .some(require_exit(&owned.pointee)?)
+        }
+        return .ok(())
+    }
+    mutating func keep_draining() {
+        if case .err(let message) = self.drain_tpm_log() {
+            if !core.is_some(self.result.tpm_error) { self.result.tpm_error = .some(message) }
+            self.tpm_log = .none
+        }
+    }
+    mutating func stop_tpm() -> Result<(), Bytes> {
+        var status: Optional<system.ExitStatus> = .none
+        if let owned = inout self.tpm {
+            if case .ok(let observed) = owned.pointee.try_wait() { status = observed }
+            if !core.is_some(status) { let _ = owned.pointee.terminate() }
+        } else { return .ok(()) }
+        let deadline = now() + tpm_stop_ns
+        while !core.is_some(status) && now() < deadline {
+            self.keep_draining()
+            if let owned = inout self.tpm {
+                if case .ok(let observed) = owned.pointee.try_wait() { status = observed }
+            }
+            if !core.is_some(status) { tick() }
+        }
+        if !core.is_some(status) {
+            self.result.forced_tpm = true
+            report("swtpm did not stop within 5 seconds; killing the owned process")
+            if let owned = inout self.tpm {
+                let _ = owned.pointee.terminate(force: true)
+                status = .some(require_exit(&owned.pointee)?)
+            }
+        }
+        self.keep_draining()
+        for socket in self.tpm_sockets.span() {
+            if case .err(let message) = remove_socket(socket) {
+                if !core.is_some(self.result.tpm_error) { self.result.tpm_error = .some(message) }
+            }
+        }
+        if let exit = status {
+            if !exit.success() && !(exit.kind == .signaled && exit.code == Int(nativefilelock.SIGTERM)) {
+                return .err(literal("swtpm exited unsuccessfully"))
+            }
+        }
+        return .ok(())
+    }
+}
+func launch_record(_ plan: borrowing LaunchPlan, _ command: borrowing Arguments) -> Bytes {
+    var record = json_object()
+    record.number("version", 1)
+    record.string("profile", plan.source)
+    record.string("name", plan.name)
+    record.string("action", literal(plan.action.name()))
+    record.raw("command", json_arguments(command))
+    unsafe { record.number("launcher_pid", system.os_process().id()) }
+    return record.finish()
+}
+func launch(_ plan: borrowing LaunchPlan) -> Result<Int, Bytes> {
+    var signals = shutdown_signals()?
+    var terminal = terminal_snapshot()?
+    let profile_lock = launch_lock(plan.lock)?
+    var tpm_lock: Optional<system.File> = .none
+    if let config = plan.tpm {
+        tpm_lock = .some(launch_lock(config.lock())?)
+    }
+    let path = new_run(plan.runtime)?
+    let command = plan.command(.some(path))
+    let intent = launch_record(plan, command)
+    publish_file(path_join(path, literal("launch.json")), intent.span())?
+    diagnostic(joined(plan.name.span(), " run record: ", path.span()))
+    if plan.action == .install { report("Installer media attached. Select it in the guest firmware if needed.") }
+
+    var running = Running(tpm_sockets: core.buffer<OwnedSocket>(capacity: 2), result: RunResult())
+    if case .err(let message) = running.execute(plan, command, path, &signals) { running.result.error = .some(message) }
+    if case .err(let message) = running.stop_guest() {
+        // The TPM must not be retired before the guest releases it.
+        running.result.error = .some(message)
+    } else if case .err(let message) = running.stop_tpm() {
+        if !core.is_some(running.result.tpm_error) { running.result.tpm_error = .some(message) }
+    }
+    if case .err(let message) = terminal.restore() {
+        if !core.is_some(running.result.error) { running.result.error = .some(message) }
+    }
+    let result = running.result.record()
+    publish_file(path_join(path, literal("result.json")), result.span())?
+    if let message = running.result.error { diagnostic(message) }
+    if let message = running.result.tpm_error { diagnostic(message) }
+    // Keep both advisory locks through the last run record.
+    drop(tpm_lock)
+    drop(profile_lock)
+    return .ok(running.result.exit_code())
+}

@@ -1,0 +1,472 @@
+import base.checkpoint
+import core
+import io
+import raw
+import cpu.aarch64
+import base.execution
+import base.memory
+import base.mapped_memory
+import base.diagnostics
+import jit.host as host_jit
+import jit.aarch64 as jit_aarch64
+import jit.float as jit_float
+import jit.host.float as host_jit_float
+import jit.host.vector as host_jit_vector
+import jit.ir.optimize as jit_ir_optimize
+import jit.dispatch as jit_dispatch
+import jit.runtime.links as jit_links
+import jit.runtime.native as jit_native
+
+public struct Statistics {
+    public var compiled: u64 = 0
+    public var fallback: u64 = 0
+    public var helpers: u64 = 0
+    public var compilations: u64 = 0
+    public var cache_hits: u64 = 0
+    public var cache_flushes: u64 = 0
+    public var blocks: u64 = 0
+    public var linked_blocks: u64 = 0
+    public var native_entries: u64 = 0
+    public var invalidations: u64 = 0
+    public var native_memory: u64 = 0
+    public var memory_exits: u64 = 0
+    public var block_float: u64 = 0
+    public var block_vector: u64 = 0
+    public var fp_exits: u64 = 0
+}
+enum BlockExit { case complete; case memory(u64); case floating }
+struct BlockResult {
+    let executed: Int
+    let exit: BlockExit
+}
+enum Cached {
+    case compiled(Int)
+    case fp_native(Int)
+    case fp_helper(aarch64.FpInstruction)
+    case simd_helper(aarch64.SimdInstruction)
+    case memory_helper(aarch64.DecodedMemory)
+    case vector_memory_helper(aarch64.VectorMemory)
+    case system_helper(aarch64.DecodedSystem)
+    case fallback
+}
+public struct Jit: execution.Backend {
+    public mutating func checkpoint(_ archive: inout checkpoint.Archive) -> Result<(), StaticString> {
+        archive.tag("aarch64-jit")?
+        archive.expect(self.policy)?
+        self.machine.checkpoint(&archive)?
+        // Generated host instructions and RAM caches are process-local. The
+        // canonical interpreter state is sufficient to compile fresh blocks.
+        if archive.restoring() { self.flush(); self.ram_cache.clear() }
+        return .ok(())
+    }
+
+    // One canonical software CPU also owns pending device completion and PMU
+    // state. Fallback never copies or reconstructs a second architectural bank.
+    public var machine: aarch64.Interpreter
+    public var statistics: Statistics = Statistics()
+    private let show_statistics: Bool
+    private var reported: Bool = false
+    private var reported_fallback: Bool = false
+    private let policy: execution.Fallback
+    private var code: Optional<host_jit.Code>
+    private var optimizer: jit_ir_optimize.Workspace
+    private var entries: core.HashMap<u64, Cached>
+    private var blocks: core.HashMap<u64, CompiledBlock>
+    private var links: jit_links.LinkTable
+    private var epoch: jit_links.Epoch = jit_links.Epoch()
+    private var ram_cache: RamCache
+    private var ram_window: Bool = false
+    public func capabilities() -> execution.Capabilities { return self.machine.capabilities() }
+    public func pc() -> u64 { return self.machine.pc() }
+    public func counter() -> u64 { return self.machine.counter() }
+    public func frequency() -> u64 { return self.machine.frequency() }
+    public func performance_interrupt(_ cpu: Int) -> Bool { return self.machine.performance_interrupt(cpu) }
+    public mutating func set_irq(_ asserted: Bool) { self.machine.set_irq(asserted) }
+    public mutating func advance_idle(_ deadline: u64) { self.machine.advance_idle(deadline) }
+    public mutating func pause(_ enabled: Bool) -> Result<(), StaticString> { return self.machine.pause(enabled) }
+    public mutating func complete(_ value: u64) -> Result<(), StaticString> { return self.machine.complete(value) }
+    public mutating func discard_ram(_ ram: inout memory.Ram, _ range: memory.Range) -> Result<(), StaticString> {
+        return self.machine.discard_ram(&ram, range)
+    }
+    public mutating func map_readonly(_ region: borrowing mapped_memory.Region, executable: Bool) -> Result<(), StaticString> {
+        return self.machine.map_readonly(region, executable: executable)
+    }
+    public mutating func unmap_readonly(_ base: u64, _ size: u64) -> Result<(), StaticString> {
+        return self.machine.unmap_readonly(base, size)
+    }
+    public mutating func capture_state(_ report: inout diagnostics.Report) -> Result<(), StaticString> {
+        self.machine.capture_state(&report)?
+        report.group("jit")
+        report.value("compiled_instructions", self.statistics.compiled)
+        report.value("fallback_instructions", self.statistics.fallback)
+        report.value("semantic_helpers", self.statistics.helpers)
+        report.value("compilations", self.statistics.compilations)
+        report.value("cache_hits", self.statistics.cache_hits)
+        report.value("cache_flushes", self.statistics.cache_flushes)
+        report.value("blocks", self.statistics.blocks)
+        report.value("linked_blocks", self.statistics.linked_blocks)
+        report.value("native_entries", self.statistics.native_entries)
+        report.value("invalidations", self.statistics.invalidations)
+        report.value("native_memory", self.statistics.native_memory)
+        report.value("memory_exits", self.statistics.memory_exits)
+        report.value("block_float", self.statistics.block_float)
+        report.value("block_vector", self.statistics.block_vector)
+        report.value("fp_exits", self.statistics.fp_exits)
+        return .ok(())
+    }
+    public mutating func close() -> Result<(), StaticString> {
+        self.optimizer = jit_ir_optimize.workspace()
+        if self.show_statistics && !self.reported {
+            io.eprint_line("JIT: compiled=\(self.statistics.compiled) fallback=\(self.statistics.fallback) helpers=\(self.statistics.helpers) compilations=\(self.statistics.compilations) hits=\(self.statistics.cache_hits) flushes=\(self.statistics.cache_flushes) blocks=\(self.statistics.blocks) linked=\(self.statistics.linked_blocks) entries=\(self.statistics.native_entries) invalidations=\(self.statistics.invalidations) ram=\(self.statistics.native_memory) ram_exits=\(self.statistics.memory_exits) block_fp=\(self.statistics.block_float) block_vector=\(self.statistics.block_vector) fp_exits=\(self.statistics.fp_exits)")
+            self.reported = true
+        }
+        self.entries.clear()
+        self.blocks.clear()
+        self.advance_epoch()
+        self.code = .none
+        return .ok(())
+    }
+    mutating func lookup(_ instruction: u32) -> Result<Cached, StaticString> {
+        // Bound negative entries too: a stream of unsupported opcodes must not
+        // grow metadata without consuming executable-cache space.
+        if self.entries.count() >= 32768 { self.flush() }
+        let stack_el1 = self.machine.cpu.pstate & 1 != 0
+        // Entries are position-independent and specialize only the SP bank.
+        // Every dispatch re-fetches through current permissions, so different
+        // PCs, aliases, DMA and remapping cannot reuse stale guest code bytes.
+        let key = u64(instruction) | (if stack_el1 { u64(1) << 32 } else { 0 })
+        if let cached = self.entries.get(key) {
+            self.statistics.cache_hits &+= 1
+            return .ok(cached.pointee)
+        }
+        if let fp = aarch64.decode_fp(instruction) {
+            if fp.kind == .binary && !fp.negate_product {
+                let vectors = raw.offset_of<aarch64.Cpu>("v")
+                let operation = jit_float.Binary(operation: fp.operation, precision: fp.precision,
+                    left: vectors + fp.rn * 16, right: vectors + fp.rm * 16, destination: vectors + fp.rd * 16,
+                    control: raw.offset_of<aarch64.Cpu>("fpcr"), status: raw.offset_of<aarch64.Cpu>("fpsr"), pc: raw.offset_of<aarch64.Cpu>("pc"))
+                let words = host_jit_float.emit(operation, state_bytes: raw.size_of<aarch64.Cpu>())?
+                let entry = self.publish(words.span())?
+                let _ = self.entries.insert(key, .fp_native(entry))
+                return .ok(.fp_native(entry))
+            }
+            if floating_bits_kind(fp.kind) {
+                // Exact transfers use integer-only native code. fp_native
+                // checks CPACR before executing even a discarded destination.
+                guard let program = lower_floating_bits(fp, guard_prefix: .none) else { return .err("missing native FP bit transfer") }
+                let optimized = self.optimizer.optimize_validated(program, state_bytes: raw.size_of<aarch64.Cpu>())?
+                let words = jit_aarch64.emit_validated(optimized)?
+                let entry = self.publish(words.span())?
+                let _ = self.entries.insert(key, .fp_native(entry))
+                return .ok(.fp_native(entry))
+            }
+            let _ = self.entries.insert(key, .fp_helper(fp))
+            return .ok(.fp_helper(fp))
+        }
+        if let simd = aarch64.decode_simd(instruction) {
+            if let shape = vector_shift_shape(simd) {
+                let vectors = raw.offset_of<aarch64.Cpu>("v")
+                let right = if shape.operation == .variable { simd.rm } else { simd.rn }
+                let context = host_jit_vector.Context(left: vectors + simd.rn * 16, right: vectors + right * 16,
+                    destination: vectors + simd.rd * 16, control: raw.offset_of<aarch64.Cpu>("fpcr"),
+                    status: raw.offset_of<aarch64.Cpu>("fpsr"), pc: raw.offset_of<aarch64.Cpu>("pc"))
+                let words = host_jit_vector.emit_shift(shape, context: context, state_bytes: raw.size_of<aarch64.Cpu>())?
+                let entry = self.publish(words.span())?
+                let _ = self.entries.insert(key, .fp_native(entry))
+                return .ok(.fp_native(entry))
+            }
+            if let operation = lower_vector(simd) {
+                let words = host_jit_vector.emit(operation, state_bytes: raw.size_of<aarch64.Cpu>())?
+                let entry = self.publish(words.span())?
+                let _ = self.entries.insert(key, .fp_native(entry))
+                return .ok(.fp_native(entry))
+            }
+            if let program = lower_vector_route(simd, guard_prefix: .none) {
+                let optimized = self.optimizer.optimize_validated(program, state_bytes: raw.size_of<aarch64.Cpu>())?
+                let words = jit_aarch64.emit_validated(optimized)?
+                let entry = self.publish(words.span())?
+                let _ = self.entries.insert(key, .fp_native(entry))
+                return .ok(.fp_native(entry))
+            }
+            if let program = lower_vector_table(simd, guard_prefix: .none) {
+                let optimized = self.optimizer.optimize_validated(program, state_bytes: raw.size_of<aarch64.Cpu>())?
+                let words = jit_aarch64.emit_validated(optimized)?
+                let entry = self.publish(words.span())?
+                let _ = self.entries.insert(key, .fp_native(entry))
+                return .ok(.fp_native(entry))
+            }
+            let _ = self.entries.insert(key, .simd_helper(simd))
+            return .ok(.simd_helper(simd))
+        }
+        if let memory = aarch64.decode_memory(instruction) {
+            let _ = self.entries.insert(key, .memory_helper(memory))
+            return .ok(.memory_helper(memory))
+        }
+        if let memory = aarch64.decode_vector_memory(instruction) {
+            let _ = self.entries.insert(key, .vector_memory_helper(memory))
+            return .ok(.vector_memory_helper(memory))
+        }
+        if let system = aarch64.decode_system(instruction) {
+            let _ = self.entries.insert(key, .system_helper(system))
+            return .ok(.system_helper(system))
+        }
+        guard let program = lower(instruction, stack_el1: stack_el1) else {
+            let _ = self.entries.insert(key, .fallback)
+            return .ok(.fallback)
+        }
+        let optimized = self.optimizer.optimize_validated(program, state_bytes: raw.size_of<aarch64.Cpu>())?
+        let words = jit_aarch64.emit_validated(optimized)?
+        let entry = self.publish(words.span())?
+        let _ = self.entries.insert(key, .compiled(entry))
+        return .ok(.compiled(entry))
+    }
+    // Keep RAM-frame setup out of line so pure blocks avoid its entry-path cost.
+    @inline(.never) mutating func attach_ram_windows(_ frame: inout jit_dispatch.Frame) {
+        // RAM tag fast path: the FastEntry table and the tag for this frame's
+        // epoch. Pure blocks leave both zero, which native entry replaces with
+        // the shared table that sends every access to the exact path.
+        let selection = self.ram_cache.windows.native_selection(self.epoch.value)
+        let mappings = self.ram_cache.windows.entries.mutable_span()
+        let guards = self.ram_cache.windows.guards.mutable_span()
+        unsafe {
+            frame.ram = raw.as_const(&mappings[0])
+            frame.store_guards = raw.as_const(&guards[0])
+        }
+        frame.sp_alignment_mask = aarch64.stack_alignment_mask(self.machine.cpu)
+        frame.ram_fast = selection.fast_table
+        frame.ram_tag = selection.fast_tag
+    }
+    mutating func advance_epoch() {
+        self.ram_window = false
+        if self.epoch.advance() {
+            // Never revive a link after counter wrap. Zero tags stay invalid.
+            self.links.clear()
+            self.ram_cache.clear()
+        }
+    }
+    mutating func flush() {
+        self.entries.clear()
+        self.blocks.clear()
+        self.advance_epoch()
+        if let cache = inout self.code { cache.pointee.clear() }
+        self.statistics.cache_flushes &+= 1
+    }
+    mutating func publish(_ words: ReadSpan<u32>) -> Result<Int, StaticString> {
+        var available = 0
+        if let cache = inout self.code { available = cache.pointee.capacity_bytes() - cache.pointee.used_bytes() }
+        if words.count > available / 4 { self.flush() }
+        guard let cache = inout self.code else { return .err("JIT backend is closed") }
+        let entry = cache.pointee.publish(words)?
+        self.statistics.compilations &+= 1
+        return .ok(entry)
+    }
+    mutating func lookup_block(_ ram: borrowing memory.Ram) -> Result<Optional<CompiledBlock>, StaticString> {
+        // PCs are instruction-aligned; bit zero distinguishes the active SP
+        // bank without discarding any VA or confusing address zero with absence.
+        let key = self.pc() | (self.machine.cpu.pstate & 1)
+        if let cached = self.blocks.get(key) {
+            if current_block(self.machine.cpu, ram, cached.pointee) {
+                self.statistics.cache_hits &+= 1
+                return .ok(.some(cached.pointee))
+            }
+            self.statistics.invalidations &+= 1
+        }
+        if self.blocks.count() >= 4096 { self.flush() } // bounded block metadata
+        guard let source = build_block(self.machine.cpu, ram) else { return .ok(.none) }
+        let optimized = self.optimizer.optimize_validated(source.program, state_bytes: raw.size_of<aarch64.Cpu>(), cache_state: true)?
+        let descriptor = jit_dispatch.Block(instructions: source.count, key_offset: pc_offset())
+        let words = jit_aarch64.emit_validated(optimized, link: .some(descriptor))?
+        let entry = self.publish(words.span())?
+        let compiled = CompiledBlock(words: source.words, count: source.count, entry: entry, memory: source.memory)
+        let _ = self.blocks.insert(key, compiled)
+        return .ok(.some(compiled))
+    }
+    mutating func execute_block(_ block: CompiledBlock, _ budget: Int, _ ram: inout memory.Ram) -> Result<BlockResult, StaticString> {
+        if block.memory && !self.ram_window {
+            // Pure integer/FP workloads need no RAM dependency bookkeeping.
+            // Activating native RAM invalidates earlier unprotected links;
+            // every subsequently linked block is protected in this new window.
+            self.advance_epoch()
+            self.ram_window = true
+        }
+        if self.ram_window { self.ram_cache.protect_code(self.machine.cpu, ram, self.epoch.value)? }
+        var outcome = jit_native.NativeResult()
+        var exit = BlockExit.complete
+        if let cache = inout self.code {
+            unsafe {
+                self.links.publish(pc: self.pc(), host_entry: cache.pointee.entry_address(block.entry),
+                    instructions: block.count, epoch: self.epoch.value)
+                // This buffer is fully sized at creation and never grows. Both
+                // context and link metadata remain owned throughout native entry.
+                let entries = self.links.entries.mutable_span()
+                var frame = jit_dispatch.Frame(entries: raw.as_const(&entries[self.links.offset()]), ram: nil,
+                    store_guards: nil, epoch: self.epoch.value, remaining: u64(budget),
+                    fp_allowed: if aarch64.fp_enabled(self.machine.cpu.cpacr, user: self.machine.cpu.user()) { 1 } else { 0 },
+                    fp_control: self.machine.cpu.fpcr, fp_status: self.machine.cpu.fpsr,
+                    fp_status_offset: u64(raw.offset_of<aarch64.Cpu>("fpsr")))
+                if self.ram_window { self.attach_ram_windows(&frame) }
+                // A pure window cannot link into a RAM block: activating one
+                // advances the epoch before publishing its first native entry.
+                outcome = jit_native.invoke(cache.pointee, entry: block.entry, state: raw.erase(&self.machine.cpu), frame: &frame)
+                if outcome.memory_exit { exit = .memory(outcome.memory_address) }
+                if outcome.fp_exit { exit = .floating }
+                self.statistics.native_memory &+= outcome.native_memory
+                self.statistics.block_float &+= outcome.native_float
+                self.statistics.block_vector &+= outcome.native_vector
+            }
+        }
+        let executed = outcome.executed
+        let blocks = outcome.blocks
+        assert((executed > 0 || outcome.memory_exit || outcome.fp_exit) && executed <= u64(budget))
+        let _ = jit_native.complete_native_stores(&ram, outcome)
+        if executed > 0 { self.machine.retire_block(executed) }
+        self.statistics.compiled &+= executed
+        self.statistics.blocks &+= blocks
+        if blocks > 0 { self.statistics.linked_blocks &+= blocks - 1 }
+        self.statistics.native_entries &+= 1
+        return .ok(BlockResult(executed: Int(executed), exit: exit))
+    }
+    public mutating func run(_ ram: inout memory.Ram, budget: Int) -> execution.Exit {
+        if case .none = borrow self.code { return execution.fault(self.pc(), 0, "JIT backend is closed") }
+        // RAM/devices belong exclusively to this software CPU's worker. No
+        // outside mutation can occur until run returns. General helpers start a
+        // new window; validated ordinary RAM completions may retain it. Native
+        // store guards protect all currently cached code/table dependencies.
+        self.advance_epoch()
+        var remaining = budget
+        while remaining > 0 {
+            let available = remaining
+            remaining -= 1
+            var instruction: u32 = 0
+            switch self.machine.prepare_instruction(ram) {
+            case .err(let event):
+                // Exception entry changes privilege and potentially the SP
+                // bank. Previously validated links belong to the old context.
+                self.advance_epoch()
+                if event.kind != .progress { return event }
+                continue
+            case .ok(let word): instruction = word
+            }
+            if available > 1 && block_candidate(instruction) {
+                switch self.lookup_block(ram) {
+                case .err(let error): return execution.fault(self.pc(), instruction, error)
+                case .ok(let candidate):
+                    if let block = candidate {
+                        if block.count <= available {
+                            var result = BlockResult(executed: 0, exit: .complete)
+                            switch self.execute_block(block, available, &ram) {
+                            case .err(let error): return execution.fault(self.pc(), instruction, error)
+                            case .ok(let value): result = value
+                            }
+                            remaining = available - result.executed
+                            if case .complete = result.exit { continue }
+                            // The first attempt was charged before native entry.
+                            // A prefix consumes it; then charge the guarded
+                            // instruction once. Zero-prefix exits reuse that attempt.
+                            remaining -= 1
+                            if result.executed > 0 {
+                                switch self.machine.prepare_instruction(ram) {
+                                case .err(let event):
+                                    self.advance_epoch()
+                                    if event.kind != .progress { return event }
+                                    continue
+                                case .ok(let word): instruction = word
+                                }
+                            }
+                            var event = execution.Exit(kind: .progress)
+                            switch result.exit {
+                            case .memory(let address):
+                                self.statistics.memory_exits &+= 1
+                                let retained = self.ram_cache.fill(self.machine.cpu, ram, address, instruction, self.epoch.value)
+                                if !retained { self.advance_epoch() }
+                                self.statistics.helpers &+= 1
+                                if let decoded = aarch64.decode_memory(instruction) {
+                                    event = self.machine.execute_memory_fetched(decoded, word: instruction, &ram)
+                                } else if let decoded = aarch64.decode_vector_memory(instruction) {
+                                    event = self.machine.execute_vector_memory_fetched(decoded, word: instruction, &ram)
+                                } else { return execution.fault(self.pc(), instruction, "JIT RAM exit is not a memory instruction") }
+                            case .floating:
+                                self.statistics.fp_exits &+= 1
+                                self.advance_epoch()
+                                self.statistics.helpers &+= 1
+                                if let decoded = aarch64.decode_fp(instruction) {
+                                    event = self.machine.execute_fp_fetched(decoded, word: instruction)
+                                } else if let decoded = aarch64.decode_simd(instruction) {
+                                    event = self.machine.execute_simd_fetched(decoded, word: instruction)
+                                } else if let decoded = aarch64.decode_vector_memory(instruction) {
+                                    event = self.machine.execute_vector_memory_fetched(decoded, word: instruction, &ram)
+                                } else { return execution.fault(self.pc(), instruction, "JIT FP exit is not a floating instruction") }
+                            case .complete: continue
+                            }
+                            if self.machine.cpu.instruction_faulted || event.kind != .progress { self.advance_epoch() }
+                            if event.kind != .progress { return event }
+                            continue
+                        }
+                    }
+                }
+            }
+            // Single-step/tail execution retains the old strict native/helper
+            // path. An insufficient block budget never executes extra guests.
+            self.advance_epoch()
+            var cached = Cached.fallback
+            switch self.lookup(instruction) {
+            case .err(let error): return execution.fault(self.pc(), instruction, error)
+            case .ok(let entry): cached = entry
+            }
+            switch cached {
+            case .fallback:
+                if self.policy == .error { return execution.fault(self.pc(), instruction, "JIT interpreter fallback is disabled") }
+                if !self.reported_fallback {
+                    io.eprint_line("JIT: interpreter fallback at PC \(self.pc()), instruction \(instruction); use --jit-stats for counts")
+                    self.reported_fallback = true
+                }
+                self.statistics.fallback &+= 1
+                let event = self.machine.execute_fetched(instruction, &ram)
+                if event.kind != .progress { return event }
+            case .fp_helper(let decoded):
+                self.statistics.helpers &+= 1
+                let event = self.machine.execute_fp_fetched(decoded, word: instruction)
+                if event.kind != .progress { return event }
+            case .simd_helper(let decoded):
+                self.statistics.helpers &+= 1
+                let event = self.machine.execute_simd_fetched(decoded, word: instruction)
+                if event.kind != .progress { return event }
+            case .memory_helper(let decoded):
+                self.statistics.helpers &+= 1
+                let event = self.machine.execute_memory_fetched(decoded, word: instruction, &ram)
+                if event.kind != .progress { return event }
+            case .vector_memory_helper(let decoded):
+                self.statistics.helpers &+= 1
+                let event = self.machine.execute_vector_memory_fetched(decoded, word: instruction, &ram)
+                if event.kind != .progress { return event }
+            case .system_helper(let decoded):
+                self.statistics.helpers &+= 1
+                let event = self.machine.execute_system_fetched(decoded, word: instruction)
+                if event.kind != .progress { return event }
+            case .fp_native(let entry):
+                if !aarch64.fp_allowed(&self.machine.cpu) {
+                    let event = self.machine.exception_event(instruction)
+                    if event.kind != .progress { return event }
+                    continue
+                }
+                if let cache = inout self.code { unsafe { cache.pointee.execute(entry, state: raw.erase(&self.machine.cpu)) } }
+                self.machine.retire_compiled()
+                self.statistics.compiled &+= 1
+                self.statistics.native_entries &+= 1
+            case .compiled(let entry):
+                if let cache = inout self.code {
+                    unsafe { cache.pointee.execute(entry, state: raw.erase(&self.machine.cpu)) }
+                }
+                self.machine.retire_compiled()
+                self.statistics.compiled &+= 1
+                self.statistics.native_entries &+= 1
+            }
+        }
+        return execution.Exit(kind: .timeslice, pc: self.pc())
+    }
+}
+public func create(_ machine: aarch64.Interpreter, policy: execution.Fallback = .allow, statistics: Bool = false) -> Result<Jit, StaticString> {
+    let code = host_jit.allocate()?
+    let links = jit_links.link_table()
+    return .ok(Jit(machine: machine, show_statistics: statistics, policy: policy, code: .some(consume code), optimizer: jit_ir_optimize.workspace(), entries: core.hash_map<u64, Cached>(capacity: 1024), blocks: core.hash_map<u64, CompiledBlock>(capacity: 1024), links: consume links, ram_cache: ram_cache()))
+}

@@ -1,0 +1,428 @@
+import core
+import base.diagnostics
+import devices.zscc
+import test
+
+const extended_reads: u8 = 0x40 // WR7' D6.
+const reset_tx_pending: u8 = 0x28 // WR0 command 5.
+const serial_queue_bound: Int = 64 * 1024 // Portable completed-output queue contract.
+
+func control(_ device: inout zscc.Controller, _ channel: zscc.Channel, _ value: u8) {
+    test.expect_ok(device.access(channel, .control, write: true, value: value))
+}
+func register(_ device: inout zscc.Controller, _ channel: zscc.Channel, _ number: u8, _ value: u8) {
+    control(&device, channel, number)
+    control(&device, channel, value)
+}
+func read_register(_ device: inout zscc.Controller, _ channel: zscc.Channel, _ number: u8) -> u8 {
+    control(&device, channel, number)
+    return test.expect_ok(device.access(channel, .control, write: false))
+}
+func setup(_ device: inout zscc.Controller, _ channel: zscc.Channel) {
+    register(&device, channel, 4, 0x45) // Parity enabled, async, x16 clock, one stop.
+    register(&device, channel, 3, 0xc1) // Eight-bit RX enabled.
+    register(&device, channel, 5, 0xea) // Eight-bit TX enabled, RTS/DTR asserted.
+    register(&device, channel, 1, 0x12) // TX plus RX-all interrupts.
+    register(&device, channel, 9, 8) // MIE.
+}
+func enable_reads(_ device: inout zscc.Controller, _ channel: zscc.Channel) {
+    register(&device, channel, 15, 1)
+    register(&device, channel, 7, extended_reads)
+    register(&device, channel, 15, 0) // Bank select does not gate already-enabled reads.
+}
+func captured_register(_ device: zscc.Controller, _ index: u64) -> u64 {
+    var report = diagnostics.report()
+    device.capture_state(&report)
+    for entry in report.span() {
+        if entry.name == "WR" && entry.index == index { return entry.value }
+    }
+    assert(false)
+    return 0
+}
+
+@test func inactive_wait_request_selectors_preserve_polled_receive_and_parity_status() {
+    // D7=0 disables /W//REQ regardless of D6:D5; Mac boot stages selectors with 0x64.
+    for channel in [zscc.Channel.a, zscc.Channel.b] {
+        let bank: u64 = if channel == .a { 16 } else { 0 }
+        for selectors in [u8(0), 0x20, 0x40, 0x60] {
+            let console = zscc.console()
+            var device = zscc.controller(console)
+            setup(&device, channel)
+            register(&device, channel, 1, selectors | 4) // WR1 D2: parity is a special receive condition.
+            assert(captured_register(device, bank + 1) == u64(selectors | 4))
+            assert(device.receive_character(channel, zscc.ReceivedByte(value: 0x55, parity_error: true)))
+            assert(!device.irq() && read_register(&device, .a, 3) == 0)
+            assert(read_register(&device, channel, 1) & 0x10 != 0) // RR1 D4 reports parity independently of IRQs.
+            assert(test.expect_ok(device.access(channel, .data, write: false)) == 0x55)
+            assert(!console.pending()) // Inactive selectors cannot produce a transfer.
+        }
+    }
+}
+
+@test func unsupported_wait_transmit_request_rejection_preserves_selection_and_pending_receive() {
+    for channel in [zscc.Channel.a, zscc.Channel.b] {
+        let bank: u64 = if channel == .a { 16 } else { 0 }
+        for selectors in [u8(0), 0x20, 0x40] {
+            var device = zscc.controller(zscc.console())
+            setup(&device, channel)
+            register(&device, channel, 1, 0x64) // Captured inactive request/RX configuration.
+            assert(device.receive(channel, 0x37) && !device.irq())
+            control(&device, channel, 1)
+            // D7 activates WAIT or TX requests. Low bits would enable
+            // RX-all, TX and external interrupts if a rejected write leaked.
+            test.expect_err(device.access(channel, .control, write: true, value: 0x80 | selectors | 0x13))
+            assert(captured_register(device, bank + 1) == 0x64 && !device.irq())
+            control(&device, channel, 0x10 | selectors) // Retry WR1 directly: RX-all, handshake disabled.
+            assert(captured_register(device, bank + 1) == u64(0x10 | selectors) && device.irq())
+            assert(test.expect_ok(device.access(channel, .data, write: false)) == 0x37)
+            assert(!device.irq())
+        }
+    }
+}
+
+func receive_request(_ device: zscc.Controller, _ channel: zscc.Channel) -> Bool {
+    var report = diagnostics.report()
+    device.capture_state(&report)
+    let index: u64 = if channel == .b { 0 } else { 1 }
+    for entry in report.span() {
+        if entry.name == "RX-DMA-request" && entry.index == index { return entry.value != 0 }
+    }
+    assert(false)
+    return false
+}
+
+@test func receive_dma_request_tracks_fifo_without_consuming_data_or_requesting_interrupts() {
+    // RX and master IRQ enables must not gate already-buffered DMA requests.
+    for variant in [zscc.Variant.scc, zscc.Variant.escc] {
+        for channel in [zscc.Channel.a, zscc.Channel.b] {
+            let other: zscc.Channel = if channel == .a { .b } else { .a }
+            var device = zscc.controller(zscc.console(), variant: variant)
+            setup(&device, channel)
+            register(&device, channel, 1, 0xe4) // Captured Mac OS receive DMA + parity-special setup.
+            assert(!receive_request(device, channel) && !device.irq())
+            assert(device.receive(channel, 0x37) && device.receive(channel, 0x91))
+            assert(receive_request(device, channel) && !receive_request(device, other))
+            assert(!device.irq())
+            register(&device, channel, 3, 0xc0) // Stop new input without discarding buffered bytes.
+            register(&device, channel, 9, 0) // MIE disabled.
+            assert(receive_request(device, channel))
+            register(&device, channel, 1, 0x64) // Disable request only.
+            assert(!receive_request(device, channel))
+            register(&device, channel, 1, 0xe4)
+            assert(receive_request(device, channel))
+            assert(test.expect_ok(device.access(channel, .data, write: false)) == 0x37)
+            assert(receive_request(device, channel))
+            assert(read_register(&device, channel, 8) == 0x91) // RR8 aliases the data port.
+            assert(!receive_request(device, channel) && !device.irq())
+        }
+    }
+}
+
+@test func receive_dma_ignores_escc_receive_interrupt_fifo_threshold() {
+    var device = zscc.controller(zscc.console())
+    setup(&device, .b)
+    register(&device, .b, 15, 1)
+    register(&device, .b, 7, 8) // WR7' D3: interrupt only at four bytes or a special condition.
+    register(&device, .b, 1, 0xf0) // Receive DMA and RX-all interrupts.
+    assert(device.receive(.b, 0x5a))
+    assert(receive_request(device, .b) && !device.irq())
+    assert(test.expect_ok(device.access(.b, .data, write: false)) == 0x5a)
+    assert(!receive_request(device, .b))
+}
+
+@test func receive_dma_error_lock_prevents_repeat_requests_until_error_reset() {
+    for mode in [u8(8), 0x18] { // First-character and special-only receive interrupt modes.
+        for channel in [zscc.Channel.a, zscc.Channel.b] {
+            var device = zscc.controller(zscc.console())
+            setup(&device, channel)
+            register(&device, channel, 1, 0xe4 | mode)
+            assert(device.receive_character(channel, zscc.ReceivedByte(value: 0x41, parity_error: true)))
+            assert(device.receive(channel, 0x42))
+            assert(receive_request(device, channel))
+            assert(test.expect_ok(device.access(channel, .data, write: false)) == 0x41)
+            assert(!receive_request(device, channel) && device.irq())
+            assert(test.expect_ok(device.access(channel, .data, write: false)) == 0x41) // CPU can still inspect locked data.
+            assert(!receive_request(device, channel))
+            control(&device, channel, 0x30) // WR0 Error Reset discards the locked character.
+            assert(receive_request(device, channel))
+            assert(test.expect_ok(device.access(channel, .data, write: false)) == 0x42)
+            assert(!receive_request(device, channel))
+        }
+    }
+}
+
+@test func receive_dma_reset_clears_request_and_fifo_without_changing_other_channel() {
+    for full_reset in [false, true] {
+        var device = zscc.controller(zscc.console())
+        for channel in [zscc.Channel.a, zscc.Channel.b] {
+            setup(&device, channel)
+            register(&device, channel, 1, 0xe4)
+            assert(device.receive(channel, 0x55))
+        }
+        register(&device, .b, 9, if full_reset { 0xc0 } else { 0x40 })
+        assert(!receive_request(device, .b))
+        assert(receive_request(device, .a) == !full_reset)
+        assert(captured_register(device, 1) == 0x24) // Reset retains WR1 D5/D2 only.
+        device.reset()
+        assert(!receive_request(device, .a) && !receive_request(device, .b))
+    }
+}
+
+@test func resets_preserve_wait_request_direction_but_clear_its_function_selection() {
+    // Reset preserves undefined WR1 D5/D2 while clearing D6 and IRQ enables.
+    for full_reset in [false, true] {
+        for channel in [zscc.Channel.a, zscc.Channel.b] {
+            let bank: u64 = if channel == .a { 16 } else { 0 }
+            var device = zscc.controller(zscc.console())
+            register(&device, channel, 1, 0x7f) // Every supported WR1 bit set, D7 disabled.
+            let reset: u8 = if full_reset { 0xc0 } else { if channel == .a { 0x80 } else { 0x40 } }
+            register(&device, channel, 9, reset)
+            assert(captured_register(device, bank + 1) == 0x24)
+            assert(!device.irq())
+        }
+    }
+}
+
+@test func ordinary_read_aliases_report_live_status_without_consuming_receive_data() {
+    var device = zscc.controller(zscc.console())
+    for channel in [zscc.Channel.a, zscc.Channel.b] {
+        setup(&device, channel)
+        register(&device, channel, 13, 0x5a)
+        register(&device, channel, 15, 0xa8) // Break, CTS and DCD masks.
+        assert(device.receive_character(channel, zscc.ReceivedByte(value: 0xff, parity_error: true)))
+        device.set_modem_inputs(channel, zscc.ModemInputs(clear_to_send: true))
+        assert(read_register(&device, channel, 4) == 0x25) // CTS, TX empty, RX ready.
+        assert(read_register(&device, channel, 5) == 0x11) // Parity error and ALL SENT.
+        assert(read_register(&device, channel, 7) == read_register(&device, channel, 3))
+        assert(read_register(&device, channel, 9) == 0x5a)
+        assert(read_register(&device, channel, 11) == 0xa8)
+        assert(read_register(&device, channel, 10) == 0 && read_register(&device, channel, 14) == 0)
+        assert(test.expect_ok(device.access(channel, .data, write: false)) == 0xff)
+    }
+}
+
+@test func inactive_request_timing_retains_readback_without_changing_modem_or_byte_output() {
+    // WR7' D4 affects request timing only; WR5 D7 still controls ordinary /DTR.
+    for variant in [zscc.Variant.scc, zscc.Variant.escc] {
+        for channel in [zscc.Channel.a, zscc.Channel.b] {
+            let bank: u64 = if channel == .a { 16 } else { 0 }
+            let console = zscc.console()
+            var device = zscc.controller(console, variant: variant)
+            setup(&device, channel)
+            register(&device, channel, 7, 0xa5) // Separate inactive sync character.
+            register(&device, channel, 15, 1)
+            register(&device, channel, 7, 0x50) // Extended reads plus fast request timing.
+            register(&device, channel, 15, 0) // Readback remains enabled after write-bank selection clears.
+            assert(read_register(&device, channel, 14) == 0x50)
+            assert(captured_register(device, bank + 7) == 0xa5)
+            for dtr in [false, true] {
+                register(&device, channel, 5, if dtr { 0xea } else { 0x6a }) // Eight-bit TX, RTS, selected DTR.
+                let pins = device.modem_outputs(channel)
+                assert(pins.data_terminal_ready == dtr && pins.request_to_send)
+                test.expect_ok(device.access(channel, .data, write: true, value: 0x55))
+                let output = console.drain()
+                assert(output.count() == 1 && output[0].value == 0x55 && output[0].channel == channel)
+            }
+            register(&device, channel, 9, if channel == .a { 0x80 } else { 0x40 })
+            var report = diagnostics.report()
+            device.capture_state(&report)
+            for item in report.span() {
+                if item.name == "WR7-prime" && item.index == bank / 16 {
+                    assert(item.value == (if variant == .escc { u64(0x20) } else { 0 }))
+                }
+            }
+            assert(!device.modem_outputs(channel).data_terminal_ready)
+        }
+    }
+}
+
+@test func request_mode_activation_is_rejected_with_both_fast_and_normal_timing() {
+    for fast in [false, true] {
+        for channel in [zscc.Channel.a, zscc.Channel.b] {
+            let bank: u64 = if channel == .a { 16 } else { 0 }
+            var device = zscc.controller(zscc.console())
+            setup(&device, channel)
+            register(&device, channel, 14, 3) // Enabled BRG with ordinary /DTR mode.
+            register(&device, channel, 15, 1)
+            let timing: u8 = if fast { 0x50 } else { 0x40 }
+            register(&device, channel, 7, timing)
+            control(&device, channel, 14)
+            for enabled in [u8(4), 7] { // WR14 D2: request mode, with/without BRG enable/source.
+                test.expect_err(device.access(channel, .control, write: true, value: enabled))
+                assert(captured_register(device, bank + 14) == 3)
+                assert(device.modem_outputs(channel).data_terminal_ready)
+            }
+            control(&device, channel, 0) // Retry the still-selected WR14 directly.
+            assert(captured_register(device, bank + 14) == 0)
+            assert(read_register(&device, channel, 14) == timing)
+        }
+    }
+}
+
+@test func extended_read_mapping_is_per_channel_and_independent_of_write_bank_select() {
+    var device = zscc.controller(zscc.console())
+    setup(&device, .a)
+    setup(&device, .b)
+    register(&device, .a, 7, 0xab) // Keep the ordinary sync register distinct from WR7'.
+    enable_reads(&device, .a)
+    assert(read_register(&device, .a, 4) == 0x45)
+    assert(read_register(&device, .a, 5) == 0xea)
+    assert(read_register(&device, .a, 9) == 0xc1)
+    assert(read_register(&device, .a, 11) == 0)
+    assert(read_register(&device, .a, 14) == extended_reads)
+    assert(read_register(&device, .b, 4) == 4) // B still exposes RR0, not WR4.
+    assert(captured_register(device, 16 + 7) == 0xab)
+    register(&device, .a, 15, 1)
+    control(&device, .a, 7)
+    test.expect_err(device.access(.a, .control, write: true, value: 0x80)) // Reserved WR7' bit.
+    control(&device, .a, 0) // Retry still addresses WR7'; disable extended reads.
+    assert(read_register(&device, .a, 4) == 4)
+    assert(read_register(&device, .a, 14) == 0)
+}
+
+@test func indirect_data_access_uses_the_same_receive_errors_interrupts_and_transmitter() {
+    let console = zscc.console()
+    var device = zscc.controller(console)
+    setup(&device, .a)
+    register(&device, .a, 1, 0x1a) // RX special-only plus TX interrupts.
+    assert(device.receive_character(.a, zscc.ReceivedByte(value: 0xd6, framing_error: true)))
+    assert(!device.irq()) // Special-only interrupts start after the character read.
+    assert(read_register(&device, .a, 8) == 0xd6 && device.irq())
+    assert(read_register(&device, .a, 8) == 0xd6) // Locked FIFO head.
+    control(&device, .a, 0x30) // Error Reset pops the locked character.
+    assert(!device.irq() && read_register(&device, .a, 0) == 4)
+    register(&device, .a, 8, 0x80)
+    assert(read_register(&device, .a, 3) == 16) // A TX pending.
+    let output = console.drain()
+    assert(output.count() == 1 && output[0].value == 0x80 && output[0].channel == .a)
+    control(&device, .a, reset_tx_pending)
+    register(&device, .a, 14, 0x10) // Local loopback.
+    register(&device, .a, 8, 0xff)
+    assert(read_register(&device, .a, 8) == 0xff && !console.pending())
+}
+
+@test func direct_data_access_preserves_the_selected_control_register() {
+    let console = zscc.console()
+    var device = zscc.controller(console)
+    setup(&device, .b)
+    register(&device, .b, 12, 0x5a)
+    assert(device.receive(.b, 0xab))
+    control(&device, .b, 12)
+    assert(test.expect_ok(device.access(.b, .data, write: false)) == 0xab)
+    test.expect_ok(device.access(.b, .data, write: true, value: 0xcd))
+    assert(test.expect_ok(device.access(.b, .control, write: false)) == 0x5a)
+    assert(test.expect_ok(device.access(.b, .control, write: false)) == 4)
+    let output = console.drain()
+    assert(output.count() == 1 && output[0].value == 0xcd)
+}
+
+@test func indirect_transmit_failure_preserves_selection_and_retries_without_duplicate_output() {
+    let console = zscc.console()
+    var device = zscc.controller(console)
+    setup(&device, .b)
+    for _ in 0..<serial_queue_bound {
+        test.expect_ok(device.access(.b, .data, write: true, value: 0x55))
+    }
+    // Host backlog is full; four more bytes fit in the ESCC hardware FIFO.
+    for _ in 0..<4 { test.expect_ok(device.access(.b, .data, write: true, value: 0x66)) }
+    control(&device, .b, reset_tx_pending)
+    control(&device, .b, 8)
+    test.expect_err(device.access(.b, .control, write: true, value: 0xff))
+    assert(!device.irq()) // Failed host delivery cannot create TX pending.
+    assert(console.drain().count() == serial_queue_bound)
+    device.poll_output() // Free the hardware FIFO while preserving selected WR8.
+    control(&device, .b, 0xff) // Retry the selected WR8, not a WR0 command.
+    assert(device.irq())
+    let output = console.drain()
+    assert(output.count() == 5 && output[4].value == 0xff && output[4].channel == .b)
+    for index in 0..<4 { assert(output[index].value == 0x66) }
+    assert(test.expect_ok(device.access(.b, .control, write: false)) == 4)
+}
+
+@test func channel_and_hardware_reset_preserve_programmed_fields_with_distinct_clock_resets() {
+    var device = zscc.controller(zscc.console())
+    for channel in [zscc.Channel.a, zscc.Channel.b] {
+        setup(&device, channel)
+        enable_reads(&device, channel)
+        register(&device, channel, 11, 0x50) // BRG supplies both serial clocks.
+        register(&device, channel, 12, 0x12)
+        register(&device, channel, 13, 0x34)
+    }
+    register(&device, .b, 9, 0x88) // Reset A through B; MIE remains set.
+    assert(read_register(&device, .a, 14) == 0) // Extended reads cleared; RR14 aliases RR10.
+    register(&device, .a, 15, 1)
+    register(&device, .a, 7, extended_reads | 0x20) // Expose reset WR7' D5 without changing it.
+    assert(read_register(&device, .a, 9) == 0xc0) // RX length retained, enable cleared.
+    assert(read_register(&device, .a, 5) == 0x60) // TX length retained; enable/RTS/DTR cleared.
+    assert(read_register(&device, .a, 4) == 0x45)
+    assert(read_register(&device, .a, 14) == (extended_reads | 0x20))
+    assert(read_register(&device, .b, 9) == 0xc1)
+    assert(captured_register(device, 16 + 11) == 0x50)
+    register(&device, .a, 9, 0xc8) // Hardware reset both channels; MIE forced clear.
+    for channel in [zscc.Channel.a, zscc.Channel.b] {
+        assert(read_register(&device, channel, 14) == 0) // Reset disabled enhanced readback.
+        register(&device, channel, 15, 1)
+        register(&device, channel, 7, extended_reads)
+        register(&device, channel, 15, 0xf8) // Restore the reset external masks after selecting WR7'.
+        assert(read_register(&device, channel, 9) == 0xc0)
+        assert(read_register(&device, channel, 5) == 0x60)
+        assert(read_register(&device, channel, 12) == 0x12)
+        assert(read_register(&device, channel, 13) == 0x34)
+        assert(read_register(&device, channel, 15) == 0xf8)
+    }
+    assert(captured_register(device, 11) == 8 && captured_register(device, 16 + 11) == 8)
+    assert(!device.irq())
+}
+
+@test func combined_wr0_commands_apply_the_action_and_select_the_next_low_register() {
+    let console = zscc.console()
+    var device = zscc.controller(console)
+    setup(&device, .a)
+    test.expect_ok(device.access(.a, .data, write: true, value: 0x80))
+    assert(device.irq())
+    control(&device, .a, 0x2d) // Reset TX pending (command 5), select WR5.
+    assert(!device.irq())
+    control(&device, .a, 0x60) // Eight-bit TX, disabled.
+    test.expect_ok(device.access(.a, .data, write: true, value: 0xff))
+    assert(console.drain().count() == 1)
+    register(&device, .a, 1, 8) // First-character mode.
+    assert(device.receive(.a, 1) && device.irq())
+    assert(read_register(&device, .a, 8) == 1)
+    assert(device.receive(.a, 2) && !device.irq())
+    control(&device, .a, 0x23) // Rearm next RX (command 4), select RR3.
+    assert(device.irq())
+    assert(test.expect_ok(device.access(.a, .control, write: false)) == 32)
+    assert(read_register(&device, .a, 8) == 2)
+}
+
+@test func combined_error_and_external_acknowledgments_preserve_other_sources() {
+    var device = zscc.controller(zscc.console())
+    setup(&device, .a)
+    register(&device, .a, 15, 0x20) // CTS transition mask.
+    register(&device, .a, 1, 0x19) // Special-only receive plus external interrupts.
+    device.set_modem_inputs(.a, zscc.ModemInputs(clear_to_send: true))
+    assert(device.receive_character(.a, zscc.ReceivedByte(value: 1, framing_error: true)))
+    assert(read_register(&device, .a, 8) == 1)
+    assert(read_register(&device, .a, 3) == 40) // A external plus RX.
+    control(&device, .a, 0x31) // Error Reset, select RR1.
+    assert(test.expect_ok(device.access(.a, .control, write: false)) == 1)
+    assert(read_register(&device, .a, 3) == 8) // Modem request remains.
+    control(&device, .a, 0x13) // Reset external/status, select RR3.
+    assert(test.expect_ok(device.access(.a, .control, write: false)) == 0 && !device.irq())
+}
+
+@test func unsupported_combined_commands_reject_before_acknowledgment_or_selection() {
+    var device = zscc.controller(zscc.console())
+    setup(&device, .a)
+    test.expect_ok(device.access(.a, .data, write: true, value: 0x80))
+    for invalid in [u8(0x6b), u8(0x1b)] {
+        // 0x6b combines unsupported RX CRC reset with TX IRQ reset and RR3.
+        // 0x1b combines unsupported SDLC Send Abort with RR3 selection.
+        test.expect_err(device.access(.a, .control, write: true, value: invalid))
+        assert(device.irq())
+        assert(test.expect_ok(device.access(.a, .control, write: false)) == 4) // Still RR0.
+        assert(read_register(&device, .a, 3) == 16) // TX pending was not acknowledged.
+    }
+    control(&device, .a, 0x3b) // Supported Reset Highest IUS, select RR3; no SCC INTACK occurred.
+    assert(test.expect_ok(device.access(.a, .control, write: false)) == 16 && device.irq())
+}

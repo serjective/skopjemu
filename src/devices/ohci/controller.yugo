@@ -1,0 +1,335 @@
+import core
+import base.diagnostics
+import base.memory
+import devices.usb
+import base.lifecycle
+
+// A transfer targeting an empty port stays pending.
+public struct Controller {
+    private let port_count: Int
+    private var ports: core.Buffer<Port>
+    private var control_value: u32 = 0
+    private var commands: u32 = 0
+    private var pending: u32 = 0
+    private var enabled: u32 = interrupt_master
+    private var hcca_physical: u32 = 0 // Zero is a valid guest physical address.
+    private var control_head_physical: u32 = 0
+    private var control_current_physical: u32 = 0
+    private var bulk_head_physical: u32 = 0
+    private var bulk_current_physical: u32 = 0
+    private var interval: u32 = default_interval
+    private var periodic: u32 = 0
+    private var threshold: u32 = default_low_speed_threshold
+    private var hub_status: u32 = 0
+    private var now_microseconds: u64 = 0
+    private var frame_start_microseconds: u64 = 0
+    private var next_frame: Optional<u64> = .none
+    private var frame: u32 = 0
+    private var remaining_toggle: u32 = 0
+    private var done: DoneQueue = DoneQueue()
+    private var last_error: Optional<StaticString> = .none
+    // Cold attachment only. Hot removal requires its own class-retirement and
+    // change-acknowledgment protocol before ownership can be replaced.
+    public mutating func attach_at(_ port: Int, _ peripheral: usb.Peripheral) -> Result<(), StaticString> {
+        if port < 1 || port > self.port_count { return .err("OHCI attachment port outside root hub") }
+        if self.control_value & functional_state != usb_reset { return .err("OHCI attachment requires controller reset state") }
+        if self.ports[port - 1].attached { return .err("OHCI attachment port is occupied") }
+        if peripheral.speed() != .full { return .err("OHCI attachment currently requires a full-speed USB function") }
+        self.ports[port - 1] = Port(device: usb.packets(consume peripheral),
+            status: port_connected | port_connect_change, attached: true)
+        self.pending |= interrupt_root_change
+        return .ok(())
+    }
+    public mutating func pause(_ paused: Bool) {
+        for index in 0..<self.port_count { self.ports[index].device.pause(paused) }
+    }
+    public mutating func begin_retirement() {
+        self.next_frame = .none
+        for index in 0..<self.port_count { self.ports[index].device.begin_retirement() }
+    }
+    public mutating func poll_retirement() -> Result<lifecycle.Retirement, StaticString> {
+        var result = lifecycle.Retirement.retired
+        for index in 0..<self.port_count {
+            if self.ports[index].device.poll_retirement()? == .pending { result = .pending }
+        }
+        return .ok(result)
+    }
+    public func diagnostic() -> Optional<StaticString> { return self.last_error }
+    public func next_poll_microseconds() -> Optional<u64> { return self.next_frame }
+    public mutating func tick(_ microseconds: u64) {
+        // The owning session supplies pause-adjusted, monotonic machine time.
+        // A stale tick must neither rewind the frame counter nor repeat DMA.
+        self.now_microseconds = core.max(self.now_microseconds, microseconds)
+        for index in 0..<self.port_count { self.ports[index].device.poll(self.now_microseconds / 1000) }
+    }
+    mutating func schedule_frame(after start: u64) {
+        self.frame_start_microseconds = start
+        self.next_frame = if start <= 0xffffffffffffffff - frame_microseconds {
+            .some(start + frame_microseconds)
+        } else { .none } // No representable future deadline; never wrap into the past.
+    }
+    func remaining_bits() -> u32 {
+        if self.control_value & functional_state != usb_operational { return self.remaining_toggle }
+        let elapsed = self.now_microseconds - self.frame_start_microseconds
+        if elapsed >= frame_microseconds { return self.remaining_toggle }
+        // Compute FmRemaining with the fixed frame period, an 83-ns USB bit
+        // approximation and 16-bit subtraction. FI writes do not change the period.
+        let elapsed_bits = elapsed * 1000 / reference_bit_nanoseconds
+        let counter = u32((u64(self.interval & interval_bits_mask) + u64(frame_number_modulus) - elapsed_bits) & u64(frame_number_mask))
+        return self.remaining_toggle | counter
+    }
+    mutating func finish_frame(_ ram: inout any memory.Dma) -> Result<(), StaticString> {
+        let physical = u64(self.hcca_physical)
+        if !ram.contains(physical, hcca_used_bytes) { return .err("OHCI HCCA outside guest RAM") }
+        var completed_head = u32(ram.read(physical + hcca_done_offset, 4)?)
+        if self.control_value & periodic_list_enable != 0 {
+            let slot = self.frame & periodic_slot_mask
+            let head = u32(ram.read(physical + u64(slot * 4), 4)?)
+            let _ = visit_endpoint_list(head, frame: self.frame, done: &self.done, ports: &self.ports, &ram)?
+        }
+        if self.control_value & control_list_enable != 0 && self.commands & control_list_filled != 0 {
+            if !visit_endpoint_list(self.control_head_physical, frame: self.frame, done: &self.done, ports: &self.ports, &ram)? {
+                self.control_current_physical = 0
+                self.commands &= ~control_list_filled
+            }
+        }
+        if self.control_value & bulk_list_enable != 0 && self.commands & bulk_list_filled != 0 {
+            if !visit_endpoint_list(self.bulk_head_physical, frame: self.frame, done: &self.done, ports: &self.ports, &ram)? {
+                self.bulk_current_physical = 0
+                self.commands &= ~bulk_list_filled
+            }
+        }
+        let publish_done = self.done.head != 0 && self.done.delay == 0 && self.pending & interrupt_done == 0
+        if publish_done {
+            completed_head = self.done.head
+            // HccaDoneHead bit 0 asks software to inspect another enabled,
+            // pending source. WDH and the new SOF are raised after publication.
+            if self.pending & self.enabled != 0 { completed_head |= 1 }
+        }
+        let next = (self.frame + 1) & frame_number_mask
+        // Publish the LE frame and mandatory zero padding together. Preserve
+        // the interrupt table, done head and reserved bytes. Only after DMA
+        // succeeds may registers/interrupts expose this completed frame. The
+        // done-head word changes only when its publication handshake permits.
+        ram.write(physical + hcca_frame_offset, 8, (u64(completed_head) << 32) | u64(next))?
+        if publish_done {
+            self.done = DoneQueue()
+            self.pending |= interrupt_done
+        } else if self.done.delay > 0 && self.done.delay < no_done_interrupt { self.done.delay -= 1 }
+        if (self.frame ^ next) & frame_number_high_bit != 0 { self.pending |= interrupt_frame_overflow }
+        self.frame = next
+        self.remaining_toggle = self.interval & interval_toggle
+        self.pending |= interrupt_frame
+        return .ok(())
+    }
+    public mutating func poll(_ ram: inout any memory.Dma) {
+        if self.pending & interrupt_unrecoverable != 0 {
+            // Re-entering OPERATIONAL does not cure an uncleared fatal error.
+            // The frame callback stops again while UE is latched. Clearing
+            // the interrupt alone also cannot re-arm a canceled deadline.
+            self.next_frame = .none
+            return
+        }
+        for _ in 0..<maximum_frames_per_poll {
+            guard let deadline = self.next_frame else { return }
+            if deadline > self.now_microseconds { return }
+            switch self.finish_frame(&ram) {
+            case .err(let reason):
+                // A fatal DMA error stops scheduling and sets UE without
+                // changing HCFS. HCR clears the diagnostic and permits recovery.
+                self.last_error = .some(reason)
+                self.pending |= interrupt_unrecoverable
+                self.next_frame = .none
+                return
+            case .ok(_): self.schedule_frame(after: deadline)
+            }
+        }
+        // An overdue deadline remains visible so the owner can poll again.
+    }
+    public func irq() -> Bool {
+        return self.enabled & interrupt_master != 0 && self.pending & self.enabled != 0
+    }
+    public func capture_state(_ report: inout diagnostics.Report, requester: u64 = 0) {
+        report.group("ohci", requester)
+        report.value("HcControl", u64(self.control_value))
+        report.value("HcCommandStatus", u64(self.commands))
+        report.value("HcInterruptStatus", u64(self.pending))
+        report.value("HcInterruptEnable", u64(self.enabled))
+        report.value("HcHCCA_gpa", u64(self.hcca_physical))
+        report.value("HcFmNumber", u64(self.frame))
+        report.value("HcFmRemaining", u64(self.remaining_bits()))
+        report.value("HcRhStatus", u64(self.hub_status))
+        for index in 0..<self.port_count {
+            report.value("HcRhPortStatus", u64(self.ports[index].status | port_power), index: u64(index + 1))
+        }
+    }
+    mutating func reset_root_hub() {
+        self.hub_status = 0
+        for index in 0..<self.port_count {
+            self.ports[index].status = 0
+            if self.ports[index].attached {
+                self.ports[index].device.reset()
+                self.ports[index].addressable = true
+                self.ports[index].status = port_connected | port_connect_change
+                self.pending |= interrupt_root_change
+            }
+        }
+    }
+    mutating func reset_host_controller() {
+        // HCR preserves root-hub state, sets HCFS to Suspend and enables MIE.
+        self.control_value = usb_suspend
+        self.commands = 0
+        self.pending = 0
+        self.enabled = interrupt_master
+        self.hcca_physical = 0
+        self.control_head_physical = 0
+        self.control_current_physical = 0
+        self.bulk_head_physical = 0
+        self.bulk_current_physical = 0
+        self.interval = default_interval
+        self.periodic = 0
+        self.threshold = default_low_speed_threshold
+        self.next_frame = .none
+        self.frame = 0
+        self.remaining_toggle = 0
+        self.done = DoneQueue()
+        self.last_error = .none
+    }
+    public mutating func reset() {
+        self.reset_host_controller()
+        self.control_value = usb_reset
+        self.reset_root_hub()
+    }
+    mutating func write_control(_ value: u32) -> Result<(), StaticString> {
+        // Reserved bits are retained for readback without affecting controller state.
+        // Mac OS 9's reset sequence writes its native-endian list-enable value
+        // directly (wire word 0x3c000000), then byte-swaps the restored state.
+        // HCFS still selects RESET correctly; do not turn those high bits into
+        // an emulator stop or invent extra controller functionality for them.
+        if value & interrupt_routing != 0 { return .err("OHCI system-management ownership is unsupported") }
+        let next_state = value & functional_state
+        let previous_state = self.control_value & functional_state
+        self.control_value = value
+        if next_state != previous_state {
+            if next_state == usb_operational {
+                // Delay the first SOF/HCCA update by one frame so
+                // an initializing driver can finish programming its interrupts.
+                self.schedule_frame(after: self.now_microseconds)
+            } else { self.next_frame = .none }
+            if next_state == usb_reset { self.reset_root_hub() }
+            if next_state == usb_suspend { self.pending &= ~interrupt_frame }
+        }
+        return .ok(())
+    }
+    mutating func write_port(_ index: Int, _ value: u32) {
+        let previous = self.ports[index].status
+        var current = previous & ~(value & port_change_mask)
+        if value & port_clear_enable != 0 { current &= ~port_enable }
+        let connected_commands = value & (port_enable | port_suspend | port_reset)
+        if connected_commands != 0 {
+            if current & port_connected != 0 {
+                current |= connected_commands
+                if value & port_reset != 0 {
+                    // Complete reset synchronously. Reset class state and
+                    // EP0 staging before enabling address-zero transactions.
+                    self.ports[index].device.reset()
+                    self.ports[index].addressable = true
+                    current &= ~port_reset
+                    current |= port_enable | port_reset_change
+                }
+            } else {
+                current |= port_connect_change
+                if self.hub_status & hub_remote_wakeup != 0 && self.control_value & functional_state == usb_suspend {
+                    self.control_value = (self.control_value & ~functional_state) | usb_resume
+                    self.pending |= interrupt_resume
+                }
+            }
+        }
+        // When NPS is set, the power aliases retain PES even on power clear.
+        // PPS readback is always one. Power-on alone does not reconnect CCS.
+        if value & port_clear_power != 0 { current &= ~(port_power | port_connected | port_suspend | port_reset) }
+        if value & port_power != 0 { current |= port_power }
+        self.ports[index].status = current
+        if current != previous { self.pending |= interrupt_root_change }
+    }
+    mutating func write_hub(_ value: u32) {
+        let previous = self.hub_status
+        for index in 0..<self.port_count {
+            // With NPS set, readback always reports PPS. Power
+            // clear also drops CCS/suspend/reset but retains PES; neither hub
+            // power alias synthesizes connection or status-change events.
+            if value & hub_clear_power != 0 { self.ports[index].status &= ~(port_power | port_connected | port_suspend | port_reset) }
+            if value & hub_set_power != 0 { self.ports[index].status |= port_power }
+        }
+        if value & hub_remote_wakeup != 0 { self.hub_status |= hub_remote_wakeup }
+        if value & hub_clear_wakeup != 0 { self.hub_status &= ~hub_remote_wakeup }
+        if self.hub_status != previous { self.pending |= interrupt_root_change }
+    }
+    public mutating func access(_ offset: u64, width: Int, write: Bool, value: u64 = 0) -> Result<u64, StaticString> {
+        if width != 4 || offset % 4 != 0 || offset >= register_bytes {
+            return .err("OHCI registers require aligned dword accesses")
+        }
+        let word = u32(truncating: value)
+        if offset >= first_port && offset < first_port + u64(self.port_count * 4) {
+            let index = Int((offset - first_port) / 4)
+            if write { self.write_port(index, word); return .ok(0) }
+            return .ok(u64(self.ports[index].status | port_power))
+        }
+        if write { self.write_register(offset, word)?; return .ok(0) }
+        return self.read_register(offset)
+    }
+    mutating func write_register(_ offset: u64, _ value: u32) -> Result<(), StaticString> {
+        switch offset {
+        case control: self.write_control(value)?
+        case command_status:
+            if value & ~command_fields != 0 { return .err("reserved OHCI command fields") }
+            if value & ownership_change != 0 { return .err("OHCI ownership handoff is unsupported") }
+            if value & host_controller_reset != 0 { self.reset_host_controller() }
+            else { self.commands |= value & ~scheduling_overruns }
+        case interrupt_status: self.pending &= ~value
+        case interrupt_enable: self.enabled |= value
+        case interrupt_disable: self.enabled &= ~value
+        case hcca: self.hcca_physical = value & hcca_pointer_mask
+        case control_head: self.control_head_physical = value & endpoint_pointer_mask
+        case control_current: self.control_current_physical = value & endpoint_pointer_mask
+        case bulk_head: self.bulk_head_physical = value & endpoint_pointer_mask
+        case bulk_current: self.bulk_current_physical = value & endpoint_pointer_mask
+        case frame_interval: self.interval = value & interval_mask
+        case periodic_start: self.periodic = value & 0xffff // Only PeriodicStart bits 15:0 are retained.
+        case low_speed_threshold: self.threshold = value & 0xffff
+        case root_status: self.write_hub(value)
+        case revision, periodic_current, done_head, frame_remaining, frame_number,
+             root_descriptor_a, root_descriptor_b: {} // Read-only in this fixed root-hub profile.
+        default: return .err("unimplemented OHCI register")
+        }
+        return .ok(())
+    }
+    func read_register(_ offset: u64) -> Result<u64, StaticString> {
+        switch offset {
+        case revision: return .ok(u64(hci_revision))
+        case control: return .ok(u64(self.control_value))
+        case command_status: return .ok(u64(self.commands))
+        case interrupt_status: return .ok(u64(self.pending))
+        case interrupt_enable, interrupt_disable: return .ok(u64(self.enabled))
+        case hcca: return .ok(u64(self.hcca_physical))
+        case control_head: return .ok(u64(self.control_head_physical))
+        case control_current: return .ok(u64(self.control_current_physical))
+        case bulk_head: return .ok(u64(self.bulk_head_physical))
+        case bulk_current: return .ok(u64(self.bulk_current_physical))
+        case frame_interval: return .ok(u64(self.interval))
+        case frame_remaining: return .ok(u64(self.remaining_bits()))
+        case frame_number: return .ok(u64(self.frame))
+        case done_head: return .ok(u64(self.done.head))
+        case periodic_start: return .ok(u64(self.periodic))
+        case low_speed_threshold: return .ok(u64(self.threshold))
+        case root_descriptor_a: return .ok(u64(no_power_switching) | u64(self.port_count))
+        case root_status: return .ok(u64(self.hub_status))
+        case periodic_current, root_descriptor_b: return .ok(0)
+        default: return .err("unimplemented OHCI register")
+        }
+    }
+}
+public func controller(port_count: Int = 3) -> Controller {
+    assert(port_count > 0 && port_count <= maximum_ports)
+    return Controller(port_count: port_count, ports: root_ports(port_count))
+}

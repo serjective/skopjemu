@@ -1,0 +1,514 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import base.memory
+import test
+import x86_exception_fixture as fixture
+
+const device_address: u64 = 0xfee00000 // LAPIC physical window, deliberately outside fixture RAM.
+@test func external_shadow_reads_and_writes_obey_independent_routing_in_both_engines() {
+    // MOV EAX,[EBX]; MOV [EBX],EAX; STOSD; MOVSD. No shared production decoder.
+    let instructions: [[u8; 2]; 4] = [[0x8b, 3], [0x89, 3], [0xab, 0x90], [0xa5, 0x90]]
+    let payload: u64 = 0x12345678
+    for native in [false, true] {
+        for read_ram in [false, true] {
+            for write_ram in [false, true] {
+                for operation in 0..<4 {
+                    var ram = fixture.ram()
+                    test.expect_ok(ram.install_shadow(memory.Range(base: device_address, bytes: 16384)))
+                    test.expect_ok(ram.route_shadow_to_bus(device_address))
+                    test.expect_ok(ram.configure_shadow(device_address, read_from_ram: true, write_to_ram: true))
+                    test.expect_ok(ram.cpu_write(device_address, 4, payload))
+                    test.expect_ok(ram.configure_shadow(device_address, read_from_ram: read_ram, write_to_ram: write_ram))
+                    test.expect_ok(ram.copy(instructions[operation][0..<2], at: fixture.entry))
+                    let source = fixture.entry + 256 // Ordinary backed source for MOVSD.
+                    test.expect_ok(ram.write(source, 4, payload))
+                    var cpu = x86.interpreter(entry: fixture.entry, mode: .protected32)
+                    cpu.device_memory = true
+                    cpu.cpu.gpr[0] = payload
+                    cpu.cpu.gpr[3] = device_address
+                    cpu.cpu.gpr[6] = source
+                    cpu.cpu.gpr[7] = device_address
+                    var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error,
+                        engine: if native { .jit } else { .interp }))
+                    let event = jit.run(&ram, budget: 1)
+                    let backed = if operation == 0 { read_ram } else { write_ram }
+                    if !backed {
+                        assert(event.kind == (if operation == 0 { .read } else { .write }))
+                        assert(event.address == device_address && event.width == 4)
+                        if operation != 0 { assert(event.value == payload) }
+                        test.expect_ok(jit.complete(payload))
+                    }
+                    assert(jit.machine.cpu.retired == 1)
+                    assert(jit.machine.cpu.gpr[0] == payload)
+                    assert(!ram.contains(device_address, 4)) // Still never ordinary DMA backing.
+                }
+            }
+        }
+    }
+}
+@test func asymmetric_shadow_read_modify_write_fails_before_any_side_effect() {
+    let instructions: [[u8; 2]; 3] = [[0x87, 3], [0x09, 3], [0xf7, 0x13]] // XCHG, OR, NOT [EBX].
+    for native in [false, true] {
+        for read_ram in [false, true] {
+            for code in instructions {
+                var ram = fixture.ram()
+                test.expect_ok(ram.install_shadow(memory.Range(base: device_address, bytes: 16384)))
+                test.expect_ok(ram.route_shadow_to_bus(device_address))
+                test.expect_ok(ram.configure_shadow(device_address, read_from_ram: read_ram, write_to_ram: !read_ram))
+                test.expect_ok(ram.copy(code[0..<2], at: fixture.entry))
+                var cpu = x86.interpreter(entry: fixture.entry, mode: .protected32)
+                cpu.device_memory = true
+                cpu.cpu.gpr[0] = 0x12345678
+                cpu.cpu.gpr[3] = device_address
+                var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error,
+                    engine: if native { .jit } else { .interp }))
+                let event = jit.run(&ram, budget: 1)
+                assert(event.kind == .fault && event.detail == "x86 read-modify-write across RAM/device shadow routing is not implemented")
+                assert(jit.machine.cpu.retired == 0)
+                assert(jit.machine.cpu.gpr[0] == 0x12345678)
+                test.expect_ok(ram.configure_shadow(device_address, read_from_ram: true, write_to_ram: true))
+                assert(test.expect_ok(ram.cpu_read(device_address, 4)) == 0)
+            }
+        }
+    }
+}
+@test func shadow_routing_does_not_hide_a_write_permission_fault() {
+    let code: [u8; 2] = [0x09, 3] // OR dword [EBX],EAX: write permission precedes its read.
+    for native in [false, true] {
+        var ram = fixture.ram()
+        test.expect_ok(ram.install_shadow(memory.Range(base: device_address, bytes: 16384)))
+        test.expect_ok(ram.route_shadow_to_bus(device_address))
+        test.expect_ok(ram.copy(code[0..<2], at: fixture.entry))
+        var cpu = x86.interpreter(entry: fixture.entry)
+        cpu.cpu = fixture.cpu(&ram, mode: .long64, privilege: 3)
+        cpu.cpu.ds.privilege = 3
+        cpu.device_memory = true
+        fixture.enable_paging(&cpu.cpu, &ram)
+        // Present, user, read-only page; the readable device probe succeeds
+        // but a speculative write probe fails before deciding bus backing.
+        test.expect_ok(ram.write(fixture.leaf(.long64, linear: 0x4000), 8, device_address | 5))
+        cpu.cpu.gpr[3] = 0x4000
+        var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error,
+            engine: if native { .jit } else { .interp }))
+        let event = jit.run(&ram, budget: 1)
+        assert(event.kind == .guest_trap && event.value == 14 && event.argument2 == 7) // #PF: present/write/user.
+        assert(jit.machine.cpu.paging.cr2 == 0x4000 && jit.machine.cpu.retired == 0)
+    }
+}
+func comparison(_ code: ReadSpan<u8>, mode: x86.Mode, width: Int, register: u64, device: u64, flags: u64) {
+    for native in [false, true] {
+        var ram = fixture.ram()
+        test.expect_ok(ram.copy(code, at: fixture.entry))
+        var cpu = x86.interpreter(entry: fixture.entry, mode: mode)
+        cpu.device_memory = true
+        cpu.cpu.gpr[0] = register
+        cpu.cpu.gpr[3] = device_address
+        cpu.cpu.flags.set(2 | x86.direction_flag)
+        // Leave deferred SUB flags, including AF, to check preservation before
+        // completion and the established undefined-AF policy for TEST.
+        cpu.cpu.flags.defer_arithmetic(x86.flags_subtract, width: 1, left: 0, right: 1, result: ~u64(0))
+        let before_flags = cpu.cpu.flags.read()
+        var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error, engine: if native { .jit } else { .interp }))
+        let event = jit.run(&ram, budget: 1)
+        assert(event.kind == .read && event.address == device_address && event.width == width)
+        assert(event.value == 0) // The captured comparison operand is CPU state, not bus write data.
+        assert(event.virtual_address == .some(device_address))
+        assert(jit.machine.cpu.flags.read() == before_flags && jit.machine.cpu.gpr[0] == register)
+        assert(jit.machine.cpu.rip == fixture.entry && jit.machine.cpu.retired == 0)
+        // A pending comparison owns its register value just like a pending
+        // store. Servicing the exit cannot make it reread a different operand.
+        jit.machine.cpu.gpr[0] = 0x12345678
+        test.expect_ok(jit.complete(device))
+        assert(jit.machine.cpu.flags.read() == (2 | x86.direction_flag | flags))
+        assert(jit.machine.cpu.gpr[0] == 0x12345678 && jit.machine.cpu.gpr[3] == device_address)
+        assert(jit.machine.cpu.rip == fixture.entry + u64(code.count) && jit.machine.cpu.retired == 1)
+        test.expect_err(jit.complete(0))
+        assert(jit.machine.cpu.flags.read() == (2 | x86.direction_flag | flags) && jit.machine.cpu.retired == 1)
+    }
+}
+@test func mmio_comparisons_preserve_operand_order_width_and_flags_until_completion() {
+    let memory_left: [u8; 2] = [0x39, 0x03] // CMP dword [EBX/RBX],EAX: 0 - 1.
+    let register_left: [u8; 2] = [0x3b, 0x03] // CMP EAX,dword [EBX/RBX]: 1 - 0.
+    let immediate_word: [u8; 5] = [0x66, 0x81, 0x3b, 0x34, 0x12] // CMP word [EBX/RBX],1234h.
+    let high_byte: [u8; 2] = [0x3a, 0x23] // CMP AH,byte [EBX/RBX]: signed -128 - 1 overflows.
+    let test_byte: [u8; 2] = [0x84, 0x03] // TEST byte [EBX/RBX],AL: 80h & 80h.
+    let test_word: [u8; 5] = [0x66, 0xf7, 0x03, 0, 0] // TEST word [EBX/RBX],0.
+    for mode in [x86.Mode.protected32, .long64] {
+        comparison(memory_left[0..<2], mode: mode, width: 4, register: 1, device: 0,
+            flags: x86.carry_flag | x86.parity_flag | x86.auxiliary_flag | x86.sign_flag)
+        comparison(register_left[0..<2], mode: mode, width: 4, register: 1, device: 0, flags: 0)
+        comparison(immediate_word[0..<5], mode: mode, width: 2, register: 0, device: 0xffff1234,
+            flags: x86.zero_flag | x86.parity_flag)
+        comparison(high_byte[0..<2], mode: mode, width: 1, register: 0x8000, device: 0xff01,
+            flags: x86.overflow_flag | x86.auxiliary_flag)
+        comparison(test_byte[0..<2], mode: mode, width: 1, register: 0x80, device: 0xff80,
+            flags: x86.sign_flag | x86.auxiliary_flag)
+        comparison(test_word[0..<5], mode: mode, width: 2, register: 0, device: ~u64(0),
+            flags: x86.zero_flag | x86.parity_flag | x86.auxiliary_flag)
+    }
+    let signed_qword: [u8; 4] = [0x48, 0x83, 0x3b, 0xff] // CMP qword [RBX],sign-extended -1: 0 - (-1).
+    comparison(signed_qword[0..<4], mode: .long64, width: 8, register: 0, device: 0,
+        flags: x86.carry_flag | x86.auxiliary_flag)
+    let test_qword: [u8; 7] = [0x48, 0xf7, 0x03, 0xff, 0xff, 0xff, 0xff] // TEST qword [RBX],sign-extended -1.
+    comparison(test_qword[0..<7], mode: .long64, width: 8, register: 0, device: 1 << 63,
+        flags: x86.sign_flag | x86.parity_flag | x86.auxiliary_flag)
+}
+@test func mmio_comparison_read_permissions_and_faults_precede_bus_access() {
+    let encodings: [[u8; 2]; 2] = [[0x39, 0x03], [0x85, 0x03]] // CMP/TEST dword [RBX],EAX.
+    for native in [false, true] {
+        for code in encodings {
+            for scenario in 0..<4 {
+                var ram = fixture.ram()
+                test.expect_ok(ram.copy(code[0..<2], at: fixture.entry))
+                var cpu = x86.interpreter(entry: fixture.entry)
+                cpu.cpu = fixture.cpu(&ram, mode: .long64, privilege: 3)
+                cpu.device_memory = true
+                cpu.cpu.ds.privilege = 3
+                fixture.enable_paging(&cpu.cpu, &ram)
+                // P|U/S, without R/W: both comparisons must use read access.
+                // The last scenario denies user access instead.
+                let permissions: u64 = if scenario == 3 { 1 } else { 5 }
+                test.expect_ok(ram.write(fixture.leaf(.long64, linear: 0x4000), 8, device_address | permissions))
+                fixture.page(&ram, mode: .long64, linear: 0x5000, flags: 0)
+                cpu.cpu.gpr[3] = if scenario == 2 { 0x4ffe } else if scenario == 0 { 0x4000 } else { 0x4001 }
+                // CR0.PE/ET/AM and RFLAGS.AC: unaligned user data raises #AC,
+                // but a missing second page or denied user page raises #PF first.
+                cpu.cpu.controls = .some(x86.ControlRegisters(cr0: (1 << 0) | (1 << 4) | (1 << 18),
+                    efer: (1 << 8) | (1 << 10))) // LME/LMA for the synthetic long-mode entry.
+                cpu.cpu.flags.set(2 | x86.alignment_flag | x86.carry_flag)
+                let flags = cpu.cpu.flags.read()
+                var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error, engine: if native { .jit } else { .interp }))
+                let event = jit.run(&ram, budget: 1)
+                assert(jit.machine.cpu.flags.read() == flags && jit.machine.cpu.retired == 0)
+                assert(jit.machine.cpu.rip == fixture.entry)
+                if scenario == 0 {
+                    assert(event.kind == .read && event.address == device_address && event.width == 4)
+                    test.expect_ok(jit.complete(0))
+                } else {
+                    assert(event.kind == .guest_trap && event.value == (if scenario == 1 { 17 } else { 14 }))
+                    if scenario == 2 { assert(jit.machine.cpu.paging.cr2 == 0x5000) }
+                    if scenario == 3 { assert(jit.machine.cpu.paging.cr2 == 0x4001) }
+                    test.expect_err(jit.complete(0))
+                }
+                // Translation may set A but a comparison must never set D.
+                let pte = test.expect_ok(ram.read(fixture.leaf(.long64, linear: 0x4000), 8))
+                assert(pte & (1 << 6) == 0) // Page-table Dirty bit.
+            }
+        }
+    }
+}
+@test func locked_mmio_comparisons_are_invalid_before_a_device_read() {
+    let encodings: [[u8; 3]; 2] = [[0xf0, 0x39, 0x03], [0xf0, 0x85, 0x03]] // LOCK CMP/TEST [RBX],EAX: forbidden LOCK prefix.
+    for native in [false, true] {
+        for code in encodings {
+            var ram = fixture.ram()
+            test.expect_ok(ram.copy(code[0..<3], at: fixture.entry))
+            var cpu = x86.interpreter(entry: fixture.entry)
+            cpu.device_memory = true
+            cpu.cpu.gpr[3] = device_address
+            var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error, engine: if native { .jit } else { .interp }))
+            let event = jit.run(&ram, budget: 1)
+            assert(event.kind == .guest_trap && event.value == 6 && jit.machine.cpu.retired == 0)
+            test.expect_err(jit.complete(0))
+        }
+    }
+}
+@test func scalar_mmio_load_store_defer_state_in_both_engines() {
+    // MOV EAX,[EBX/RBX]; MOV [EBX/RBX+4],EAX; NOP.
+    let code: [u8; 6] = [0x8b, 0x03, 0x89, 0x43, 4, 0x90]
+    for mode in [x86.Mode.protected32, .long64] {
+        for native in [false, true] {
+            var ram = fixture.ram()
+            var cpu = x86.interpreter(entry: fixture.entry, mode: mode)
+            cpu.device_memory = true
+            cpu.cpu.gpr[3] = device_address
+            cpu.cpu.gpr[0] = 0x7777777777777777
+            test.expect_ok(ram.copy(code[0..<6], at: fixture.entry))
+            var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+            let input = if native { jit.run(&ram, budget: 10) } else { jit.machine.run(&ram, budget: 10) }
+            assert(input.kind == .read && input.address == device_address && input.width == 4)
+            assert(input.virtual_address == .some(device_address))
+            assert(jit.machine.cpu.rip == fixture.entry && jit.machine.cpu.retired == 0)
+            assert(jit.machine.cpu.gpr[0] == 0x7777777777777777)
+            assert(jit.run(&ram, budget: 1).kind == .fault)
+            test.expect_ok(jit.complete_with_ram(&ram, 0xabcdef1234567890))
+            assert(jit.machine.cpu.gpr[0] == 0x34567890 && jit.machine.cpu.retired == 1)
+            let output = if native { jit.run(&ram, budget: 10) } else { jit.machine.run(&ram, budget: 10) }
+            assert(output.kind == .write && output.address == device_address + 4 && output.value == 0x34567890)
+            assert(jit.machine.cpu.rip == fixture.entry + 2 && jit.machine.cpu.retired == 1)
+            test.expect_ok(jit.complete(0))
+            test.expect_err(jit.complete(0))
+            assert(jit.machine.cpu.rip == fixture.entry + 5 && jit.machine.cpu.retired == 2)
+        }
+    }
+}
+@test func mmio_sign_extension_and_high_byte_destination() {
+    // MOVSX RAX,byte [RBX]; MOV AH,[RBX].
+    let code: [u8; 6] = [0x48, 0x0f, 0xbe, 0x03, 0x8a, 0x23]
+    var ram = fixture.ram()
+    var cpu = x86.interpreter(entry: fixture.entry)
+    cpu.device_memory = true
+    cpu.cpu.gpr[3] = device_address
+    test.expect_ok(ram.copy(code[0..<6], at: fixture.entry))
+    assert(cpu.run(&ram, budget: 1).kind == .read)
+    test.expect_ok(cpu.complete(0xff80))
+    assert(cpu.cpu.gpr[0] == 0xffffffffffffff80)
+    assert(cpu.run(&ram, budget: 1).kind == .read)
+    test.expect_ok(cpu.complete(0x12))
+    assert(cpu.cpu.gpr[0] == 0xffffffffffff1280)
+}
+@test func mmio_preflights_second_page_before_any_device_exit() {
+    var ram = fixture.ram()
+    var cpu = x86.interpreter(entry: fixture.entry)
+    cpu.cpu = fixture.cpu(&ram, mode: .long64)
+    cpu.device_memory = true
+    fixture.enable_paging(&cpu.cpu, &ram)
+    // Map virtual page 0x4000 to an MMIO page, leave its successor absent.
+    test.expect_ok(ram.write(fixture.leaf(.long64, linear: 0x4000), 8, device_address | 7))
+    fixture.page(&ram, mode: .long64, linear: 0x5000, flags: 0)
+    let code: [u8; 2] = [0x8b, 0x03] // MOV EAX,[RBX], straddling those pages.
+    test.expect_ok(ram.copy(code[0..<2], at: fixture.entry))
+    cpu.cpu.gpr[3] = 0x4ffe
+    let event = cpu.run(&ram, budget: 1)
+    assert(event.kind == .guest_trap && event.value == 14 && cpu.cpu.paging.cr2 == 0x5000)
+    assert(cpu.cpu.rip == fixture.entry && cpu.cpu.retired == 0)
+    test.expect_err(cpu.complete(0))
+}
+@test func freestanding_unbacked_memory_remains_a_failure() {
+    var ram = fixture.ram()
+    var cpu = x86.interpreter(entry: fixture.entry)
+    cpu.cpu.gpr[3] = device_address
+    let code: [u8; 2] = [0x8b, 0x03]
+    test.expect_ok(ram.copy(code[0..<2], at: fixture.entry))
+    assert(cpu.run(&ram, budget: 1).kind == .fault)
+}
+@test func repeated_mmio_moves_commit_one_element_and_require_destination_ram() {
+    let code: [u8; 2] = [0xf3, 0xa4] // REP MOVSB: one completion per element.
+    for native in [false, true] {
+        for input in [false, true] {
+            var ram = fixture.ram()
+            test.expect_ok(ram.copy(code[0..<2], at: fixture.entry))
+            test.expect_ok(ram.write(0x6000, 2, 0x6251))
+            var cpu = x86.interpreter(entry: fixture.entry, mode: .protected32)
+            cpu.device_memory = true
+            cpu.cpu.gpr[1] = 2
+            cpu.cpu.gpr[6] = if input { device_address } else { 0x6000 }
+            cpu.cpu.gpr[7] = if input { 0x6000 } else { device_address }
+            var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error, engine: if native { .jit } else { .interp }))
+            for index in 0..<2 {
+                let event = jit.run(&ram, budget: 10)
+                assert(event.kind == (if input { .read } else { .write }))
+                assert(event.address == device_address + u64(index) && event.width == 1)
+                assert(jit.machine.cpu.gpr[1] == u64(2 - index) && jit.machine.cpu.retired == 0)
+                if input { test.expect_err(jit.complete(0)) }
+                else { assert(event.value == (if index == 0 { u64(0x51) } else { 0x62 })) }
+                test.expect_ok(jit.complete_with_ram(&ram, u64(0x70 + index)))
+            }
+            assert(jit.machine.cpu.rip == fixture.entry + 2 && jit.machine.cpu.retired == 1 && jit.machine.cpu.gpr[1] == 0)
+            if input { assert(test.expect_ok(ram.read(0x6000, 2)) == 0x7170) }
+        }
+    }
+}
+@test func string_mmio_destination_fault_precedes_device_read() {
+    var ram = fixture.ram()
+    var cpu = x86.interpreter(entry: fixture.entry)
+    cpu.cpu = fixture.cpu(&ram, mode: .long64)
+    fixture.enable_paging(&cpu.cpu, &ram)
+    cpu.device_memory = true
+    test.expect_ok(ram.write(fixture.leaf(.long64, linear: 0x4000), 8, device_address | 7))
+    fixture.page(&ram, mode: .long64, linear: 0x5000, flags: 0)
+    let code: [u8; 2] = [0xf3, 0xa4]
+    test.expect_ok(ram.copy(code[0..<2], at: fixture.entry))
+    cpu.cpu.gpr[1] = 1
+    cpu.cpu.gpr[6] = 0x4000
+    cpu.cpu.gpr[7] = 0x5000
+    let event = cpu.run(&ram, budget: 1)
+    assert(event.kind == .guest_trap && event.value == 14 && cpu.cpu.paging.cr2 == 0x5000)
+    assert(cpu.cpu.gpr[1] == 1 && cpu.cpu.gpr[6] == 0x4000 && cpu.cpu.gpr[7] == 0x5000)
+    test.expect_err(cpu.complete_with_ram(&ram, 0))
+}
+
+func logic_read(_ code: ReadSpan<u8>, mode: x86.Mode, width: Int,
+                register: u64, device: u64, result: u64, flags: u64) {
+    for native in [false, true] {
+        var ram = fixture.ram()
+        test.expect_ok(ram.copy(code, at: fixture.entry))
+        var cpu = x86.interpreter(entry: fixture.entry, mode: mode)
+        cpu.device_memory = true
+        cpu.cpu.gpr[0] = register
+        cpu.cpu.gpr[3] = device_address
+        let retained = x86.reserved_flag | x86.direction_flag | x86.auxiliary_flag
+        let before = retained | x86.carry_flag | x86.overflow_flag
+        cpu.cpu.flags.set(before)
+        var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error, engine: if native { .jit } else { .interp }))
+        let event = jit.run(&ram, budget: 1)
+        assert(event.kind == .read && event.width == width && event.address == device_address && event.value == 0)
+        assert(jit.machine.cpu.flags.read() == before && jit.machine.cpu.gpr[0] == register)
+        assert(jit.machine.cpu.rip == fixture.entry && jit.machine.cpu.retired == 0)
+        test.expect_ok(jit.complete(device))
+        assert(jit.machine.cpu.gpr[0] == result && jit.machine.cpu.flags.read() == retained | flags)
+        assert(jit.machine.cpu.rip == fixture.entry + u64(code.count) && jit.machine.cpu.retired == 1)
+        test.expect_err(jit.complete(0))
+        assert(jit.machine.cpu.gpr[0] == result && jit.machine.cpu.retired == 1)
+    }
+}
+@test func mmio_register_logic_commits_width_correct_results_and_defined_flags_once() {
+    let high_and: [u8; 2] = [0x22, 0x23] // AND AH,byte [EBX/RBX].
+    let word_or: [u8; 3] = [0x66, 0x0b, 0x03] // OR AX,word [EBX/RBX].
+    let dword_xor: [u8; 2] = [0x33, 0x03] // XOR EAX,dword [EBX/RBX].
+    for mode in [x86.Mode.protected32, .long64] {
+        logic_read(high_and[0..<2], mode: mode, width: 1, register: 0x1234ff56, device: 0xff0f,
+            result: 0x12340f56, flags: x86.parity_flag)
+        logic_read(word_or[0..<3], mode: mode, width: 2, register: 0x12348000, device: 0xffff0001,
+            result: 0x12348001, flags: x86.sign_flag)
+        logic_read(dword_xor[0..<2], mode: mode, width: 4, register: 0x12345678ffffffff, device: ~u64(0),
+            result: 0, flags: x86.zero_flag | x86.parity_flag)
+    }
+    let qword_and: [u8; 3] = [0x48, 0x23, 0x03] // AND RAX,qword [RBX].
+    logic_read(qword_and[0..<3], mode: .long64, width: 8, register: ~u64(0), device: u64(1) << 63,
+        result: u64(1) << 63, flags: x86.sign_flag | x86.parity_flag)
+}
+@test func protected16_vga_logic_reads_es_di_and_owns_its_register_operand() {
+    var ram = fixture.ram()
+    let code: [u8; 3] = [0x26, 0x22, 0x05] // Windows 3.1 icon drawing: AND AL,[ES:DI].
+    test.expect_ok(ram.copy(code[0..<3], at: fixture.entry))
+    var cpu = x86.interpreter(entry: fixture.entry, mode: .protected32)
+    cpu.device_memory = true
+    cpu.cpu.cs.default32 = false
+    cpu.cpu.es.base = 0xa0000 // VGA aperture; descriptor base is separate from DI.
+    cpu.cpu.es.limit = 65535
+    cpu.cpu.gpr[7] = 0xd940
+    cpu.cpu.gpr[0] = 15
+    let event = cpu.run(&ram, budget: 1)
+    assert(event.kind == .read && event.address == 0xad940 && event.width == 1)
+    cpu.cpu.gpr[0] = 0 // The pending operation owns the old AL, not a live register reference.
+    test.expect_ok(cpu.complete(0xf3))
+    assert(cpu.cpu.gpr[0] == 3 && cpu.cpu.rip == fixture.entry + 3 && cpu.cpu.retired == 1)
+}
+@test func mmio_logic_checks_all_pages_and_lock_before_publishing_a_read() {
+    for locked in [false, true] {
+        var ram = fixture.ram()
+        var cpu = x86.interpreter(entry: fixture.entry)
+        cpu.cpu = fixture.cpu(&ram, mode: .long64)
+        cpu.device_memory = true
+        fixture.enable_paging(&cpu.cpu, &ram)
+        const first_page: u64 = 0x4000
+        test.expect_ok(ram.write(fixture.leaf(.long64, linear: first_page), 8, device_address | 7)) // P/RW/US.
+        fixture.page(&ram, mode: .long64, linear: first_page + fixture.page_bytes, flags: 0)
+        let code: [u8; 3] = [0xf0, 0x23, 0x03] // LOCK AND EAX,[RBX] is #UD: destination is a register.
+        test.expect_ok(ram.copy(code[(if locked { 0 } else { 1 })..<3], at: fixture.entry))
+        cpu.cpu.gpr[3] = first_page + fixture.page_bytes - 2 // A dword crosses into an absent page.
+        cpu.cpu.gpr[0] = 0x12345678
+        let flags = x86.reserved_flag | x86.carry_flag | x86.zero_flag
+        cpu.cpu.flags.set(flags)
+        let event = cpu.run(&ram, budget: 1)
+        assert(event.kind == .guest_trap && event.value == (if locked { u64(6) } else { 14 }))
+        assert(cpu.cpu.gpr[0] == 0x12345678 && cpu.cpu.flags.read() == flags)
+        assert(cpu.cpu.rip == fixture.entry && cpu.cpu.retired == 0)
+        test.expect_err(cpu.complete(0))
+    }
+}
+
+@test func logical_mmio_rmw_orders_read_write_and_commits_flags_only_after_the_write() {
+    for native in [false, true] {
+        for width in [1, 2, 4, 8] {
+            for operation in 0..<3 {
+                var ram = fixture.ram()
+                var code: [u8; 3] = [0; 3]
+                var length = 0
+                if width == 2 || width == 8 {
+                    code[length] = if width == 2 { 0x66 } else { 0x48 }
+                    length += 1
+                }
+                // AND/OR/XOR [RBX],AL/AX/EAX/RAX, independently encoded.
+                let byte_opcode: u8 = if operation == 0 { 0x20 } else { if operation == 1 { 0x08 } else { 0x30 } }
+                code[length] = byte_opcode + (if width == 1 { u8(0) } else { 1 })
+                code[length + 1] = 3
+                length += 2
+                test.expect_ok(ram.copy(code[0..<length], at: fixture.entry))
+                var cpu = x86.interpreter(entry: fixture.entry)
+                cpu.device_memory = true
+                let sign = u64(1) << u64(width * 8 - 1)
+                let old = sign | 0x81
+                let incoming = sign | 0xf0
+                let expected = if operation == 0 { sign | 0x80 } else { if operation == 1 { sign | 0xf1 } else { u64(0x71) } }
+                let expected_flags = if operation == 2 { x86.parity_flag } else { x86.sign_flag }
+                let retained = x86.reserved_flag | x86.direction_flag | x86.auxiliary_flag
+                let before = retained | x86.carry_flag | x86.overflow_flag
+                cpu.cpu.gpr[0] = incoming
+                cpu.cpu.gpr[3] = device_address
+                cpu.cpu.flags.set(before)
+                var engine = test.expect_ok(x86_jit.create(consume cpu, fallback: .error,
+                    engine: if native { .jit } else { .interp }))
+                let read = engine.run(&ram, budget: 1)
+                assert(read.kind == .read && read.address == device_address && read.width == width)
+                assert(engine.machine.cpu.flags.read() == before && engine.machine.cpu.retired == 0)
+                test.expect_ok(engine.complete(old))
+                assert(engine.machine.cpu.flags.read() == before && engine.machine.cpu.rip == fixture.entry)
+                test.expect_err(engine.complete(0)) // A queued write has not yet been issued.
+                engine.machine.cpu.gpr[3] = 0 // The write must use its captured address.
+                let work = engine.counter()
+                let write = engine.run(&ram, budget: 1)
+                assert(write.kind == .write && write.address == device_address && write.width == width && write.value == expected)
+                assert(engine.counter() == work && engine.machine.cpu.retired == 0 && engine.machine.cpu.flags.read() == before)
+                test.expect_ok(engine.complete(0))
+                assert(engine.machine.cpu.flags.read() == retained | expected_flags)
+                assert(engine.machine.cpu.gpr[0] == incoming && engine.machine.cpu.retired == 1)
+                assert(engine.machine.cpu.rip == fixture.entry + u64(length))
+                test.expect_err(engine.complete(0))
+            }
+        }
+    }
+}
+@test func logical_rmw_checks_write_permission_and_does_not_accept_locked_device_access() {
+    for locked in [false, true] {
+        var ram = fixture.ram()
+        var cpu = x86.interpreter(entry: fixture.entry)
+        cpu.cpu = fixture.cpu(&ram, mode: .long64)
+        cpu.device_memory = true
+        fixture.enable_paging(&cpu.cpu, &ram)
+        const linear: u64 = 0x4000
+        test.expect_ok(ram.write(fixture.leaf(.long64, linear: linear), 8, device_address | (if locked { u64(7) } else { 1 }))) // Read-only for #PF; writable for unsupported LOCK.
+        let code: [u8; 3] = [0xf0, 0x31, 0x03] // XOR [RBX],EAX; LOCK requires an atomic bus adapter.
+        test.expect_ok(ram.copy(code[(if locked { 0 } else { 1 })..<3], at: fixture.entry))
+        cpu.cpu.gpr[3] = linear
+        let flags = x86.reserved_flag | x86.carry_flag
+        cpu.cpu.flags.set(flags)
+        let event = cpu.run(&ram, budget: 1)
+        if locked {
+            assert(event.kind == .fault && event.detail == "x86 locked logical MMIO is not implemented")
+        } else {
+            assert(event.kind == .guest_trap && event.value == 14 && event.argument2 == 3)
+            assert(cpu.cpu.paging.cr2 == linear)
+        }
+        assert(cpu.cpu.rip == fixture.entry && cpu.cpu.retired == 0 && cpu.cpu.flags.read() == flags)
+        test.expect_err(cpu.complete(0))
+    }
+}
+@test func protected16_logical_rmw_finishes_its_write_before_interrupts_after_pause() {
+    var ram = fixture.ram()
+    let code: [u8; 3] = [0x26, 0x31, 0x05] // SVGA256.DRV: XOR word [ES:DI],AX.
+    test.expect_ok(ram.copy(code[0..<3], at: fixture.entry))
+    var cpu = x86.interpreter(entry: fixture.entry, mode: .protected32)
+    cpu.device_memory = true
+    cpu.cpu.cs.default32 = false
+    cpu.cpu.es.base = 0xa0000
+    cpu.cpu.es.limit = 65535
+    cpu.cpu.gpr[7] = 0x2241a // Address size 16 uses DI while preserving high EDI.
+    cpu.cpu.gpr[0] = 0xff00ff00
+    let flags = x86.reserved_flag | x86.interrupt_flag | x86.carry_flag
+    cpu.cpu.flags.set(flags)
+    let read = cpu.run(&ram, budget: 1)
+    assert(read.kind == .read && read.address == 0xa241a && read.width == 2)
+    test.expect_ok(cpu.complete(0xff00))
+    cpu.set_irq(true)
+    test.expect_ok(cpu.pause(true))
+    assert(cpu.run(&ram, budget: 1).kind == .timeslice && cpu.cpu.flags.read() == flags)
+    test.expect_ok(cpu.pause(false))
+    let write = cpu.run(&ram, budget: 1)
+    assert(write.kind == .write && write.address == read.address && write.value == 0)
+    assert(cpu.cpu.flags.read() == flags && cpu.cpu.gpr[7] == 0x2241a && cpu.counter() == 1)
+    test.expect_ok(cpu.complete(0))
+    assert(cpu.cpu.flags.read() == x86.reserved_flag | x86.interrupt_flag | x86.zero_flag | x86.parity_flag)
+    assert(cpu.cpu.retired == 1 && cpu.run(&ram, budget: 1).kind == .interrupt_acknowledge)
+}

@@ -1,0 +1,175 @@
+import base.diagnostics
+import base.memory
+import cpu.powerpc
+import cpu.powerpc.jit as powerpc_jit
+import test
+
+const entry: u32 = 0x1000
+const data: u32 = 0x4000
+const multiply_two: u32 = 0x1c630002 // mulli r3,r3,2: canonical register helper, no native block.
+const table: u32 = 0x10000 // Minimum 750 hashed page table, separate from code/data.
+const effective: u32 = 0x20003000
+const vsid: u32 = 0x123
+const group: u32 = table + ((vsid ^ 3) & 1023) * 64
+const tag: u32 = 0x80000000 | (vsid << 7) // Valid primary PTE, API0.
+const referenced_rw: u32 = 0x102 // PTE1.R already set, PP10 read/write.
+func ram_fixture() -> memory.Ram {
+    let ranges = [memory.Range(base: 0, bytes: 1024 * 1024)]
+    return test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+}
+func put(_ ram: inout memory.Ram, _ address: u32, _ word: u32) {
+    test.expect_ok(powerpc.write_big(&ram, physical: address, width: 4, value: u64(word)))
+}
+func cpu() -> powerpc_jit.Jit {
+    var jit = test.expect_ok(powerpc_jit.create(powerpc.interpreter(entry: entry)))
+    jit.machine.cpu.msr = 0
+    jit.machine.cpu.gpr[3] = 1
+    return consume jit
+}
+func tlb_misses(_ jit: inout powerpc_jit.Jit) -> u64 {
+    var report = diagnostics.report()
+    test.expect_ok(jit.capture_state(&report))
+    for value in report.span() {
+        if value.section == "powerpc.tlb" && value.name == "misses" { return value.value }
+    }
+    test.fail("missing TLB statistics")
+}
+func hashed(_ jit: inout powerpc_jit.Jit) {
+    jit.machine.cpu.pc = effective
+    jit.machine.cpu.msr = powerpc.msr_ir
+    jit.machine.cpu.sdr1 = table
+    jit.machine.cpu.segment[2] = vsid
+}
+
+@test func helper_only_hashed_fetches_reuse_certificates_without_compiling_or_skipping_semantics() {
+    var ram = ram_fixture()
+    put(&ram, entry, multiply_two)
+    put(&ram, group, tag)
+    put(&ram, group + 4, entry | referenced_rw)
+    var jit = cpu()
+    hashed(&jit)
+    assert(jit.run(&ram, budget: 1).kind == .timeslice)
+    let misses = tlb_misses(&jit)
+    for _ in 0..<4 {
+        jit.machine.cpu.pc = effective
+        assert(jit.run(&ram, budget: 1).kind == .timeslice)
+    }
+    assert(jit.machine.cpu.gpr[3] == 32 && jit.counter() == 5 && jit.instruction_attempts() == 5)
+    assert(jit.statistics.native_instructions == 0 && jit.statistics.fallback_instructions == 5)
+    assert(jit.statistics.compilations == 0 && jit.statistics.fast_entries == 0)
+    assert(tlb_misses(&jit) == misses && jit.statistics.fetch_reuses == 4)
+}
+
+@test func canonical_multi_store_retires_its_cached_fetch_when_the_operand_becomes_its_own_code() {
+    var ram = ram_fixture()
+    const store_last_register: u32 = 0xbfe40000 // stmw r31,0(r4): one-word canonical multi-register transfer.
+    put(&ram, entry, store_last_register)
+    var jit = cpu()
+    jit.machine.cpu.gpr[3] = 2
+    jit.machine.cpu.gpr[4] = data
+    jit.machine.cpu.gpr[31] = 0x1c630007 // Replacement mulli r3,r3,7.
+    assert(jit.run(&ram, budget: 1).kind == .timeslice)
+    jit.machine.cpu.pc = entry
+    jit.machine.cpu.gpr[4] = entry
+    assert(jit.run(&ram, budget: 1).kind == .timeslice)
+    assert(jit.statistics.fetch_reuses == 1)
+    jit.machine.cpu.pc = entry
+    assert(jit.run(&ram, budget: 1).kind == .timeslice)
+    assert(jit.machine.cpu.gpr[3] == 14 && jit.statistics.fetch_reuses == 1)
+    assert(jit.instruction_attempts() == 3)
+}
+
+@test func cached_helper_observes_pte_remapping_and_pending_reference_history() {
+    var ram = ram_fixture()
+    put(&ram, entry, multiply_two)
+    put(&ram, data, 0x1c630007) // mulli r3,r3,7 at the replacement physical mapping.
+    put(&ram, group, tag)
+    put(&ram, group + 4, entry | referenced_rw)
+    var jit = cpu()
+    hashed(&jit)
+    assert(jit.run(&ram, budget: 1).kind == .timeslice)
+    jit.machine.cpu.pc = effective
+    put(&ram, group + 4, data | 2) // Remap and clear PTE1.R; fetch must commit history first.
+    assert(jit.run(&ram, budget: 1).kind == .timeslice)
+    assert(jit.machine.cpu.gpr[3] == 14 && jit.statistics.fetch_reuses == 0)
+    assert(test.expect_ok(powerpc.read_big(ram, physical: group + 4, width: 4)) == u64(data | referenced_rw))
+}
+
+@test func debug_controls_revoke_helper_fetch_reuse_before_breakpoints_and_trace() {
+    for trace in [false, true] {
+        var ram = ram_fixture()
+        put(&ram, entry, multiply_two)
+        var jit = cpu()
+        assert(jit.run(&ram, budget: 1).kind == .timeslice)
+        jit.machine.cpu.pc = entry
+        if trace { jit.machine.cpu.msr = powerpc.msr_se }
+        else { jit.machine.cpu.iabr = entry | 2 } // IABR bit1 BE=1; bit0 TE=0 for physical fetch.
+        assert(jit.run(&ram, budget: 1).kind == .progress)
+        assert(jit.pc() == (if trace { u64(0xd00) } else { u64(0x1300) }))
+        assert(jit.machine.cpu.gpr[3] == (if trace { u32(4) } else { u32(2) }))
+        assert(jit.statistics.fetch_reuses == 0 && jit.instruction_attempts() == 2)
+    }
+}
+
+@test func interrupt_and_decrementer_boundaries_stay_precise_for_warm_helper_fetches() {
+    for external in [false, true] {
+        var ram = ram_fixture()
+        put(&ram, entry, multiply_two)
+        var jit = cpu()
+        jit.machine.cpu.msr = powerpc.msr_ee
+        jit.machine.cpu.decrementer = 1000
+        assert(jit.run(&ram, budget: 1).kind == .timeslice)
+        jit.machine.cpu.pc = entry
+        if external { jit.set_irq(true) } else { jit.machine.cpu.decrementer = 0 }
+        assert(jit.run(&ram, budget: 2).kind == .progress)
+        assert(jit.pc() == (if external { u64(0x500) } else { u64(0x900) }))
+        assert(jit.machine.cpu.gpr[3] == (if external { u32(2) } else { u32(4) }))
+        assert(jit.instruction_attempts() == (if external { u64(1) } else { u64(2) }))
+        assert(jit.counter() == jit.instruction_attempts())
+        assert(jit.statistics.fetch_reuses == (if external { u64(0) } else { u64(1) }))
+    }
+}
+
+@test func single_step_ram_helpers_can_later_promote_to_native_and_preserve_failed_update_ordering() {
+    for fail in [false, true] {
+        var ram = ram_fixture()
+        put(&ram, entry, 0x84640000) // lwzu r3,0(r4); b entry.
+        put(&ram, entry + 4, 0x4bfffffc)
+        put(&ram, data, 23)
+        var jit = cpu()
+        jit.machine.cpu.msr = powerpc.msr_dr
+        jit.machine.cpu.dbat[0] = powerpc.Bat(upper: 2, lower: 2) // Supervisor-valid, low128KiB RW.
+        jit.machine.cpu.gpr[4] = data
+        assert(jit.run(&ram, budget: 1).kind == .timeslice)
+        jit.machine.cpu.pc = entry
+        if fail { jit.machine.cpu.gpr[4] = 0x20000000 } // Unmapped effective data region.
+        let event = jit.run(&ram, budget: 8)
+        assert(jit.machine.cpu.gpr[3] == 23 && jit.statistics.fetch_reuses >= 1)
+        if fail {
+            assert(event.kind == .progress && jit.pc() == 0x300)
+            assert(jit.machine.cpu.gpr[4] == 0x20000000 && jit.machine.cpu.dar == 0x20000000)
+            assert(jit.statistics.native_memory == 0 && jit.instruction_attempts() == 2)
+        } else {
+            assert(event.kind == .timeslice && jit.machine.cpu.gpr[4] == data)
+            assert(jit.statistics.native_memory == 4 && jit.instruction_attempts() == 9)
+        }
+    }
+}
+
+@test func raw_source_edits_and_replacement_owners_never_reuse_a_helper_certificate() {
+    for replacement in [false, true] {
+        var ram = ram_fixture()
+        var other = ram_fixture()
+        put(&ram, entry, multiply_two)
+        put(&other, entry, 0x1c630007)
+        var jit = cpu()
+        assert(jit.run(&ram, budget: 1).kind == .timeslice)
+        jit.machine.cpu.pc = entry
+        if replacement { assert(jit.run(&other, budget: 1).kind == .timeslice) }
+        else {
+            unsafe { ram.host_pointer(0)[Int(entry + 3)] = 7 } // Big-endian immediate byte, without tracked write.
+            assert(jit.run(&ram, budget: 1).kind == .timeslice)
+        }
+        assert(jit.machine.cpu.gpr[3] == 14 && jit.statistics.fetch_reuses == 0)
+    }
+}

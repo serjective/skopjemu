@@ -1,0 +1,457 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import x86_page_fixture as paged
+import base.memory
+import test
+
+const initial_flags: u64 = 0x3ed7 // All arithmetic flags, IF/DF/IOPL3, and reserved bit 1.
+const zero_flag: u64 = 1 << 6
+const rpl_mask: u64 = 3 // Selector bits 1:0; neither TI nor index participates.
+const initial_destination: u64 = 0xfedcba987654fabc
+const initial_source: u64 = 0x123456789abc5430
+const data_address: u64 = 0x6000 // Separate from executable memory and the fixture stack.
+
+func machine(_ compatibility: Bool) -> x86.Interpreter {
+    var result = x86.interpreter(mode: .protected32)
+    result.cpu.controls = .some(x86.ControlRegisters(cr0: x86.cr0_pe | x86.cr0_et,
+        cr4: x86.cr4_umip,efer: if compatibility { x86.efer_lma } else { 0 }))
+    return consume result
+}
+func expected_flags(_ old: u64, adjusted: Bool) -> u64 {
+    return (old & ~zero_flag) | (if adjusted { zero_flag } else { 0 })
+}
+func expect_fault(_ error: x86.CpuError, vector: u64) {
+    switch error {
+    case .guest(let fault): assert(fault.vector == vector)
+    default: assert(false)
+    }
+}
+
+@test func arpl_decodes_fixed_word_operands_and_keeps_movsxd_in_64_bit_code() {
+    for destination in 0..<8 {
+        for source in 0..<8 {
+            let modrm = u8(0xc0 | (source<<3) | destination)
+            for prefix in [false,true] {
+                let code: [u8;3] = [0x66,0x63,modrm]
+                let start = if prefix { 0 } else { 1 }
+                let decoded = test.expect_ok(x86.decode(code[start..<3],mode: .protected32))
+                assert(decoded.operation == .adjust_rpl && decoded.destination.width == 2 && decoded.source.width == 2)
+                assert(decoded.destination.register == destination && decoded.source.register == source)
+                assert(decoded.length == 3-start)
+                for end in start..<3 { assert(test.expect_err(x86.decode(code[start..<end],mode: .protected32)) == .need_byte) }
+                let long = test.expect_ok(x86.decode(code[start..<3],mode: .long64))
+                assert(long.operation == .move_sign_extend && long.destination.width == (if prefix { 2 } else { 4 }))
+            }
+            for prefix in [u8(0xf0),0xf2,0xf3] {
+                let code: [u8;3] = [prefix,0x63,modrm]
+                assert(test.expect_err(x86.decode(code[0..<3],mode: .protected32)) == (if prefix == 0xf0 { .invalid } else { .unsupported }))
+            }
+        }
+    }
+    let address: [u8;5] = [0x64,0x67,0x66,0x63,0x0f] // ARPL [FS:BX],CX; 66 does not change the word width.
+    let decoded = test.expect_ok(x86.decode(address[0..<5],mode: .protected32))
+    assert(decoded.destination.address.width == 2 && decoded.destination.address.base == 3)
+    assert(decoded.destination.address.segment == .fs && decoded.destination.width == 2)
+    let locked: [u8;3] = [0xf0,0x63,0x0b] // LOCK is invalid even for memory destinations.
+    assert(test.expect_err(x86.decode(locked[0..<3],mode: .protected32)) == .invalid)
+    let real: [u8;2] = [0x63,0xc8]
+    assert(test.expect_err(x86.decode(real[0..<2],mode: .real16)) == .invalid)
+    let extended: [u8;3] = [0x4d,0x63,0xc1] // MOVSXD R8,R9D, not ARPL in CS64.
+    let long = test.expect_ok(x86.decode(extended[0..<3],mode: .long64))
+    assert(long.operation == .move_sign_extend && long.destination.register == 8 && long.source.register == 9)
+    assert(long.destination.width == 8 && long.source.width == 4)
+}
+
+@test func arpl_exhausts_register_aliases_cpl_and_rpl_without_descriptor_queries() {
+    for compatibility in [false,true] {
+        var ram = paged.ram()
+        var jit = test.expect_ok(x86_jit.create(machine(compatibility),fallback: .error))
+        for destination in 0..<8 {
+            for source in 0..<8 {
+                let code: [u8;2] = [0x63,u8(0xc0 | (source<<3) | destination)]
+                test.expect_ok(ram.copy(code[0..<2],at: 0))
+                for privilege in [u8(0),1,2,3] {
+                    for destination_rpl in 0..<4 {
+                        for source_rpl in 0..<4 {
+                            var cpu = machine(compatibility)
+                            cpu.cpu.privilege = privilege
+                            cpu.cpu.gdtr = x86.DescriptorTable(base: 0x0000800000000000,limit: 0) // An unusable table must never be consulted.
+                            cpu.cpu.gpr[source] = initial_source | u64(source_rpl)
+                            cpu.cpu.gpr[destination] = initial_destination | u64(destination_rpl)
+                            cpu.cpu.flags.set(initial_flags)
+                            if source_rpl & 1 != 0 { cpu.cpu.flags.defer_arithmetic(x86.flags_subtract,width: 1,left: 0,right: 1,result: 255) }
+                            let old = cpu.cpu
+                            let incoming_rpl = old.gpr[source] & rpl_mask
+                            let adjusted = old.gpr[destination] & rpl_mask < incoming_rpl
+                            let expected = if adjusted { (old.gpr[destination] & ~rpl_mask) | incoming_rpl } else { old.gpr[destination] }
+                            jit.machine.cpu = old
+                            assert(cpu.run(&ram,budget: 1).kind == .timeslice && jit.run(&ram,budget: 1).kind == .timeslice)
+                            for actual in [cpu.cpu,jit.machine.cpu] {
+                                for index in 0..<16 { assert(actual.gpr[index] == (if index == destination { expected } else { old.gpr[index] })) }
+                                assert(actual.flags.read() == expected_flags(old.flags.read(),adjusted: adjusted))
+                                assert(actual.flags.operation == old.flags.operation && actual.flags.changed == old.flags.changed & ~zero_flag)
+                                assert(actual.rip == 2 && actual.retired == 1)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert(jit.statistics.native_instructions == 4096 && jit.statistics.fallback_instructions == 0)
+        assert(jit.statistics.predicate_helpers == 0 && jit.statistics.memory_helpers == 0)
+    }
+}
+
+@test func arpl_memory_addresses_preserve_sources_and_adjacent_bytes() {
+    for compatibility in [false,true] {
+        for address16 in [false,true] {
+            for use_fs in [false,true] {
+                var ram = paged.ram()
+                var jit = test.expect_ok(x86_jit.create(machine(compatibility),fallback: .error))
+                for source in 0..<8 {
+                    for destination_rpl in 0..<4 {
+                        for source_rpl in 0..<4 {
+                            var code: [u8;5] = [0;5]
+                            code[0] = 0x66
+                            var length = 1
+                            if use_fs {
+                                code[length] = 0x64
+                                length += 1
+                            }
+                            if address16 {
+                                code[length] = 0x67
+                                length += 1
+                            }
+                            code[length] = 0x63
+                            code[length+1] = u8((source<<3) | (if address16 { 7 } else { 3 }))
+                            length += 2
+                            test.expect_ok(ram.copy(code[0..<length],at: 0))
+                            let address = data_address+u64(source_rpl)
+                            let old: u64 = 0xa5a5fabc | u64(destination_rpl)
+                            for native in [false,true] {
+                                test.expect_ok(ram.write(address,4,old))
+                                var cpu = machine(compatibility)
+                                cpu.cpu.flags.set(initial_flags)
+                                let base: u64 = if use_fs { 0x1000 } else { 0 }
+                                cpu.cpu.fs.base = base
+                                cpu.cpu.gpr[source] = initial_source | u64(source_rpl)
+                                cpu.cpu.gpr[3] = address-base
+                                if address16 { cpu.cpu.gpr[3] |= 0xfedcba9876540000 }
+                                let before = cpu.cpu
+                                if native {
+                                    jit.machine.cpu = before
+                                    assert(jit.run(&ram,budget: 1).kind == .timeslice)
+                                    cpu.cpu = jit.machine.cpu
+                                } else { assert(cpu.run(&ram,budget: 1).kind == .timeslice) }
+                                let adjusted = destination_rpl < source_rpl
+                                assert(test.expect_ok(ram.read(address,4)) == (if adjusted { (old & ~rpl_mask) | u64(source_rpl) } else { old }))
+                                for index in 0..<16 { assert(cpu.cpu.gpr[index] == before.gpr[index]) }
+                                assert(cpu.cpu.flags.read() == expected_flags(initial_flags,adjusted: adjusted))
+                            }
+                        }
+                    }
+                }
+                assert(jit.statistics.fallback_instructions == 0 && jit.statistics.predicate_helpers == 0)
+            }
+        }
+    }
+}
+
+@test func arpl_vm86_and_real_mode_reject_before_operand_access_or_flags() {
+    for memory_operand in [false,true] {
+        let code: [u8;2] = [0x63,if memory_operand { 0x0b } else { 0xc8 }]
+        var ram = paged.ram()
+        test.expect_ok(ram.copy(code[0..<2],at: 0))
+        var cpu = machine(false)
+        cpu.cpu.flags.set(initial_flags | x86.virtual_mode_flag)
+        cpu.cpu.gpr[0] = initial_destination
+        cpu.cpu.gpr[1] = initial_source | 3
+        cpu.cpu.gpr[3] = 0xfffff000 // Unbacked source must not hide #UD.
+        let old = cpu.cpu
+        // VM86 runs only the audited segmented lowerings (jit/segmented.yugo).
+        // ARPL is not among them, so the JIT completes it through checked fallback.
+        var jit = test.expect_ok(x86_jit.create(machine(false),fallback: .allow))
+        jit.machine.cpu = old
+        let canonical = cpu.run(&ram,budget: 1)
+        let native = jit.run(&ram,budget: 1)
+        assert(canonical.kind == .guest_trap && canonical.value == 6 && native.kind == .guest_trap && native.value == 6)
+        assert(jit.statistics.native_instructions == 0 && jit.statistics.fallback_instructions == 1)
+        for actual in [cpu.cpu,jit.machine.cpu] {
+            assert(actual.rip == 0 && actual.retired == 0 && actual.flags.read() == old.flags.read())
+            for index in 0..<16 { assert(actual.gpr[index] == old.gpr[index]) }
+        }
+        let instruction = test.expect_ok(x86.decode(code[0..<2],mode: .protected32))
+        cpu.cpu = old
+        cpu.cpu.mode = .real16
+        expect_fault(test.expect_err(x86.execute(&cpu.cpu, &ram,instruction)),vector: 6)
+        assert(cpu.cpu.retired == 0 && cpu.cpu.flags.read() == old.flags.read())
+    }
+}
+
+@test func arpl_requires_writable_segments_even_without_an_rpl_change() {
+    for compatibility in [false,true] {
+        for stack in [false,true] {
+            for adjusted in [false,true] {
+                for scenario in 0..<3 {
+                    var ram = paged.ram()
+                    let code: [u8;3] = [if stack { 0x36 } else { 0x3e },0x63,0x0b]
+                    test.expect_ok(ram.copy(code[0..<3],at: 0))
+                    test.expect_ok(ram.write(data_address,2,if adjusted { 0xfabc } else { 0xfabf }))
+                    var cpu = machine(compatibility)
+                    cpu.cpu.flags.set(initial_flags)
+                    cpu.cpu.gpr[1] = initial_source | 3
+                    cpu.cpu.gpr[3] = data_address
+                    var cache = x86.SegmentCache()
+                    if scenario == 0 { cache.writable = false }
+                    if scenario == 1 { cache.usable = false }
+                    if scenario == 2 { cache.limit = data_address } // The first byte fits; the second must fault.
+                    if stack { cpu.cpu.ss = cache } else { cpu.cpu.ds = cache }
+                    let old = cpu.cpu
+                    var jit = test.expect_ok(x86_jit.create(machine(compatibility)))
+                    jit.machine.cpu = old
+                    let canonical = cpu.run(&ram,budget: 1)
+                    let native = jit.run(&ram,budget: 1)
+                    let vector: u64 = if stack { 12 } else { 13 }
+                    assert(canonical.kind == .guest_trap && canonical.value == vector && canonical.argument2 == 0)
+                    assert(native.kind == .guest_trap && native.value == vector && native.argument2 == 0)
+                    for actual in [cpu.cpu,jit.machine.cpu] {
+                        assert(actual.rip == 0 && actual.retired == 0 && actual.flags.read() == old.flags.read())
+                    }
+                    assert(test.expect_ok(ram.read(data_address,2)) == (if adjusted { 0xfabc } else { 0xfabf }))
+                }
+            }
+        }
+    }
+}
+
+@test func arpl_write_faults_are_precise_after_a_native_prefix_and_retry_without_replay() {
+    for paging_mode in [x86.PagingMode.legacy32,.pae32,.long64] {
+        for split in [false,true] {
+            for absent in [false,true] {
+                for adjusted in [false,true] {
+                    for native in [false,true] {
+                        var ram = paged.ram()
+                        var cpu = paged.engine(&ram,paging_mode)
+                        cpu.cpu.mode = .protected32 // Four-level paging here is compatibility code, not CS64.
+                        cpu.cpu.privilege = 3
+                        let offset: u64 = if split { paged.page_bytes-1 } else { 0 }
+                        let second = paged.data_linear+paged.page_bytes
+                        let fault_address = if split { second } else { paged.data_linear }
+                        paged.map(&ram,paging_mode,linear: second,physical: paged.other_data)
+                        paged.map(&ram,paging_mode,linear: fault_address,
+                            physical: if split { paged.other_data } else { paged.data_physical },
+                            flags: if absent { 0 } else { paged.present | paged.user })
+                        test.expect_ok(ram.write(paged.data_physical+offset,1,if adjusted { 0xbc } else { 0xbf }))
+                        test.expect_ok(ram.write(if split { paged.other_data } else { paged.data_physical+1 },1,0xfa))
+                        // ADD EDI,1; ARPL [EBX],CX; HLT. The failed ARPL must
+                        // preserve ADD's flags and never partially store a word.
+                        let code: [u8;6] = [0x83,0xc7,1,0x63,0x0b,0xf4]
+                        test.expect_ok(ram.copy(code[0..<6],at: paged.code_physical))
+                        cpu.cpu.gpr[3] = paged.data_linear+offset
+                        cpu.cpu.gpr[1] = initial_source | 3
+                        var jit = test.expect_ok(x86_jit.create(x86.interpreter(mode: .protected32),fallback: .error))
+                        jit.machine.cpu = cpu.cpu
+                        let event = if native { jit.run(&ram,budget: 2) } else { cpu.run(&ram,budget: 2) }
+                        let failed = if native { jit.machine.cpu } else { cpu.cpu }
+                        let error: u64 = if absent { 6 } else { 7 } // W|U, plus P only for protection violations.
+                        assert(event.kind == .guest_trap && event.value == 14 && event.argument2 == error)
+                        assert(failed.rip == paged.code_linear+3 && failed.retired == 1 && failed.gpr[7] == 1)
+                        assert(failed.paging.cr2 == fault_address && failed.flags.read() == 2)
+                        assert(test.expect_ok(ram.read(paged.data_physical+offset,1)) == (if adjusted { 0xbc } else { 0xbf }))
+                        assert(test.expect_ok(ram.read(if split { paged.other_data } else { paged.data_physical+1 },1)) == 0xfa)
+                        paged.map(&ram,paging_mode,linear: fault_address,
+                            physical: if split { paged.other_data } else { paged.data_physical })
+                        let retry = if native { jit.run(&ram,budget: 1) } else { cpu.run(&ram,budget: 1) }
+                        let actual = if native { jit.machine.cpu } else { cpu.cpu }
+                        assert(retry.kind == .timeslice && actual.retired == 2 && actual.rip == paged.code_linear+5)
+                        assert(actual.gpr[7] == 1 && actual.flags.read() == expected_flags(2,adjusted: adjusted))
+                        assert(test.expect_ok(ram.read(paged.data_physical+offset,1)) == 0xbf)
+                        assert(test.expect_ok(ram.read(if split { paged.other_data } else { paged.data_physical+1 },1)) == 0xfa)
+                        if native { assert(jit.statistics.fallback_instructions == 0) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@test func unchanged_arpl_still_performs_write_translation_for_a_page_table_operand() {
+    for paging_mode in [x86.PagingMode.legacy32,.pae32,.long64] {
+        for native in [false,true] {
+            var ram = paged.ram()
+            var cpu = paged.engine(&ram,paging_mode)
+            cpu.cpu.mode = .protected32
+            let code: [u8;2] = [0x63,0x0b] // ARPL [EBX],CX.
+            test.expect_ok(ram.copy(code[0..<2],at: paged.code_physical))
+            let table = paged.leaf_table(paging_mode)
+            let leaf = paged.leaf_address(paging_mode,paged.data_linear)
+            paged.map(&ram,paging_mode,linear: paged.data_linear,physical: table)
+            cpu.cpu.gpr[3] = paged.data_linear+(leaf%paged.page_bytes)
+            cpu.cpu.gpr[1] = 3 // A writable/present PTE already has RPL=3: no selector adjustment.
+            cpu.cpu.flags.set(initial_flags)
+            var jit = test.expect_ok(x86_jit.create(x86.interpreter(mode: .protected32),fallback: .error))
+            jit.machine.cpu = cpu.cpu
+            let event = if native { jit.run(&ram,budget: 1) } else { cpu.run(&ram,budget: 1) }
+            let actual = if native { jit.machine.cpu } else { cpu.cpu }
+            assert(event.kind == .timeslice && actual.flags.read() == initial_flags & ~zero_flag)
+            let updated = table | paged.user_rw | paged.accessed | paged.dirty
+            assert(test.expect_ok(ram.read(leaf,paged.entry_bytes(paging_mode))) == updated)
+            assert(actual.gpr[1] == 3 && actual.gpr[3] == cpu.cpu.gpr[3])
+            if native { assert(jit.statistics.fallback_instructions == 0) }
+        }
+    }
+}
+
+@test func arpl_watched_code_recovery_uses_the_updated_following_instruction() {
+    for adjusted in [false,true] {
+        // ARPL [EBX],CX adjusts the low two bits of the following MOV's
+        // immediate. A no-adjustment case still checks write permission but
+        // leaves its original bytes alone in canonical recovery.
+        let old: u8 = if adjusted { 0x10 } else { 0x13 }
+        let code: [u8;7] = [0x63,0x0b,0xb8,old,0,0,0]
+        var ram = paged.ram()
+        test.expect_ok(ram.copy(code[0..<7],at: 0))
+        var cpu = machine(true)
+        cpu.cpu.gpr[3] = 3 // Low word of MOV EAX,imm32's immediate.
+        cpu.cpu.gpr[1] = 3
+        cpu.cpu.flags.set(initial_flags)
+        var jit = test.expect_ok(x86_jit.create(consume cpu,fallback: .error))
+        assert(jit.run(&ram,budget: 2).kind == .timeslice)
+        assert(jit.machine.cpu.gpr[0] == 0x13 && jit.machine.cpu.retired == 2 && jit.machine.cpu.rip == 7)
+        assert(jit.machine.cpu.flags.read() == expected_flags(initial_flags,adjusted: adjusted))
+        assert(jit.statistics.memory_helpers == 1 && jit.statistics.native_instructions == 1)
+        assert(jit.statistics.fallback_instructions == 0)
+    }
+}
+
+@test func dense_arpl_forwards_zf_preserves_deferred_flags_and_fits_complex_address_blocks() {
+    for compatibility in [false,true] {
+        var ram = paged.ram()
+        // ARPL [FS:EBX+EBP*8+124],CX; SETZ DL. The first adjustment sets
+        // ZF, later equal-RPL cases clear it, including across budget slices.
+        let element: [u8;12] = [0x64,0x66,0x63,0x8c,0xeb,124,0,0,0,0x0f,0x94,0xc2]
+        for index in 0..<96 { test.expect_ok(ram.copy(element[0..<12],at: u64(index*12))) }
+        let linear: u64 = 0x1000+0x1000+8+124 // FS base + EBX + EBP*8 + disp32.
+        test.expect_ok(ram.write(linear,2,0xfabc))
+        var cpu = machine(compatibility)
+        cpu.cpu.fs.base = 0x1000
+        cpu.cpu.gpr[3] = 0x1000
+        cpu.cpu.gpr[5] = 1
+        cpu.cpu.gpr[1] = 3
+        cpu.cpu.flags.defer_arithmetic(x86.flags_subtract,width: 1,left: 0,right: 1,result: 255)
+        let old = cpu.cpu.flags
+        var jit = test.expect_ok(x86_jit.create(consume cpu,fallback: .error))
+        assert(jit.run(&ram,budget: 2).kind == .timeslice && jit.machine.cpu.gpr[2] == 1)
+        assert(jit.run(&ram,budget: 95).kind == .timeslice)
+        assert(jit.run(&ram,budget: 95).kind == .timeslice)
+        assert(jit.machine.cpu.gpr[2] == 0 && jit.machine.cpu.retired == 192 && jit.machine.cpu.rip == 96*12)
+        assert(jit.machine.cpu.flags.read() == old.read() & ~zero_flag)
+        assert(jit.machine.cpu.flags.operation == old.operation && jit.machine.cpu.flags.changed == old.changed & ~zero_flag)
+        assert(test.expect_ok(ram.read(linear,2)) == 0xfabf)
+        assert(jit.statistics.native_instructions == 192 && jit.statistics.fallback_instructions == 0)
+        assert(jit.statistics.memory_helpers == 0 && jit.statistics.predicate_helpers == 0)
+        assert(jit.statistics.compilations < 48) // Dense streams must not fall back to single-instruction blocks.
+    }
+}
+
+@test func arpl_new_zf_and_preserved_cf_feed_consumers_across_every_budget_boundary() {
+    for compatibility in [false,true] {
+        for adjusted in [false,true] {
+            for boundary in 0..<6 {
+                var ram = paged.ram()
+                // SUB AL,1; ARPL BX,CX; SETZ DL; SETB DH; ADC EDI,0.
+                // The last instruction consumes SUB's CF through ARPL, while
+                // SETZ consumes ARPL's new ZF. No result is inferred from the
+                // interpreter: the five architectural results are explicit.
+                let code: [u8;13] = [0x2c,1,0x63,0xcb,0x0f,0x94,0xc2,0x0f,0x92,0xc6,0x83,0xd7,0]
+                test.expect_ok(ram.copy(code[0..<13],at: 0))
+                var cpu = machine(compatibility)
+                cpu.cpu.gpr[0] = 0
+                cpu.cpu.gpr[1] = initial_source | 3
+                cpu.cpu.gpr[3] = initial_destination | (if adjusted { 0 } else { 3 })
+                var jit = test.expect_ok(x86_jit.create(consume cpu,fallback: .error))
+                assert(jit.run(&ram,budget: boundary).kind == .timeslice)
+                assert(jit.run(&ram,budget: 5-boundary).kind == .timeslice)
+                assert(jit.machine.cpu.gpr[0] == 255 && jit.machine.cpu.gpr[3] == initial_destination | 3)
+                assert(jit.machine.cpu.gpr[2] == (if adjusted { 0x101 } else { 0x100 }) && jit.machine.cpu.gpr[7] == 1)
+                assert(jit.machine.cpu.flags.read() == 2 && jit.machine.cpu.retired == 5 && jit.machine.cpu.rip == 13)
+                assert(jit.statistics.native_instructions == 5 && jit.statistics.fallback_instructions == 0)
+            }
+        }
+    }
+}
+
+@test func arpl_word_and_flags_remain_committed_when_a_later_store_faults() {
+    for paging_mode in [x86.PagingMode.legacy32,.pae32,.long64] {
+        for native in [false,true] {
+            var ram = paged.ram()
+            var cpu = paged.engine(&ram,paging_mode)
+            cpu.cpu.mode = .protected32
+            cpu.cpu.gpr[0] = initial_destination
+            cpu.cpu.gpr[1] = initial_source | 3
+            cpu.cpu.flags.set(initial_flags)
+            let code: [u8;4] = [0x63,0xc8,0x89,0x03] // ARPL AX,CX; MOV [EBX],EAX.
+            test.expect_ok(ram.copy(code[0..<4],at: paged.code_physical))
+            test.expect_ok(ram.write(paged.data_physical,4,0x12345678))
+            paged.map(&ram,paging_mode,linear: paged.data_linear,physical: paged.data_physical,flags: 0)
+            var jit = test.expect_ok(x86_jit.create(x86.interpreter(mode: .protected32),fallback: .error))
+            jit.machine.cpu = cpu.cpu
+            let event = if native { jit.run(&ram,budget: 2) } else { cpu.run(&ram,budget: 2) }
+            let failed = if native { jit.machine.cpu } else { cpu.cpu }
+            assert(event.kind == .guest_trap && event.value == 14 && event.argument2 == 2)
+            assert(failed.retired == 1 && failed.rip == paged.code_linear+2)
+            assert(failed.gpr[0] == initial_destination | 3 && failed.flags.read() == initial_flags | zero_flag)
+            assert(test.expect_ok(ram.read(paged.data_physical,4)) == 0x12345678)
+            paged.map(&ram,paging_mode,linear: paged.data_linear,physical: paged.data_physical)
+            let retry = if native { jit.run(&ram,budget: 1) } else { cpu.run(&ram,budget: 1) }
+            let actual = if native { jit.machine.cpu } else { cpu.cpu }
+            assert(retry.kind == .timeslice && actual.retired == 2 && actual.rip == paged.code_linear+4)
+            assert(actual.gpr[0] == initial_destination | 3 && actual.flags.read() == initial_flags | zero_flag)
+            assert(test.expect_ok(ram.read(paged.data_physical,4)) == 0x7654fabf)
+            if native { assert(jit.statistics.fallback_instructions == 0) }
+        }
+    }
+}
+
+@test func arpl_accepts_address_zero_and_reads_exactly_one_word_at_a_page_tail() {
+    for native in [false,true] {
+        var ram = paged.ram()
+        let entry: u64 = 0x1000 // Keep code off the page containing the zero-address destination.
+        let code: [u8;2] = [0x63,0x0b]
+        test.expect_ok(ram.copy(code[0..<2],at: entry))
+        test.expect_ok(ram.write(0,4,0xa5a5fabc))
+        var cpu = machine(false)
+        cpu.cpu.rip = entry
+        cpu.cpu.gpr[1] = 3
+        cpu.cpu.gpr[3] = 0
+        var jit = test.expect_ok(x86_jit.create(x86.interpreter(mode: .protected32),fallback: .error))
+        jit.machine.cpu = cpu.cpu
+        let event = if native { jit.run(&ram,budget: 1) } else { cpu.run(&ram,budget: 1) }
+        assert(event.kind == .timeslice && test.expect_ok(ram.read(0,4)) == 0xa5a5fabf)
+    }
+    for paging_mode in [x86.PagingMode.legacy32,.pae32,.long64] {
+        for native in [false,true] {
+            var ram = paged.ram()
+            var cpu = paged.engine(&ram,paging_mode)
+            cpu.cpu.mode = .protected32
+            let tail = paged.page_bytes-2
+            let code: [u8;2] = [0x63,0x0b]
+            test.expect_ok(ram.copy(code[0..<2],at: paged.code_physical))
+            test.expect_ok(ram.write(paged.data_physical+tail,2,0xfabc))
+            // Warm architectural A/D state permits direct native RAM access;
+            // the separate PTE-alias test covers cold write translation.
+            paged.map(&ram,paging_mode,linear: paged.data_linear,physical: paged.data_physical,
+                flags: paged.user_rw | paged.accessed | paged.dirty)
+            paged.map(&ram,paging_mode,linear: paged.data_linear+paged.page_bytes,physical: paged.other_data,flags: 0)
+            cpu.cpu.gpr[3] = paged.data_linear+tail
+            cpu.cpu.gpr[1] = 3
+            var jit = test.expect_ok(x86_jit.create(x86.interpreter(mode: .protected32),fallback: .error))
+            jit.machine.cpu = cpu.cpu
+            let event = if native { jit.run(&ram,budget: 1) } else { cpu.run(&ram,budget: 1) }
+            let actual = if native { jit.machine.cpu } else { cpu.cpu }
+            assert(event.kind == .timeslice && actual.flags.read() == 2 | zero_flag)
+            assert(test.expect_ok(ram.read(paged.data_physical+tail,2)) == 0xfabf)
+            if native { assert(jit.statistics.native_instructions == 1 && jit.statistics.memory_helpers == 0) }
+        }
+    }
+}

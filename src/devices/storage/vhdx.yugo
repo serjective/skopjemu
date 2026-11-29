@@ -1,0 +1,350 @@
+import core
+import system
+import base.checkpoint
+import host.entropy as host_entropy
+
+// GUIDs use Microsoft's mixed-endian representation.
+const vhdx_sector: Int = 4096
+const vhdx_alignment: u64 = 1024 * 1024
+const vhdx_header_stride: u64 = 64 * 1024
+const vhdx_present: u64 = 6 // PAYLOAD_BLOCK_FULLY_PRESENT; bits2:0 of a BAT entry
+const vhdx_partial: u64 = 7 // PAYLOAD_BLOCK_PARTIALLY_PRESENT; sector bitmap selects owner
+const vhdx_logical_sector: u64 = 512 // supported guest addressing and bitmap bit units
+const vhdx_file_offset: u64 = 0xfffffffffff00000 // BAT FileOffsetMB in bits63:20
+const vhdx_max_log_bytes: u64 = 16 * 1024 * 1024 // bounded import/replay workspace
+// Reflected Castagnoli polynomial; checksum field bytes4..7 are treated as zero.
+const vhdx_crc_polynomial: u32 = 0x82f63b78
+func vhdx_checksum(_ bytes: ReadSpan<u8>) -> u32 {
+    var table: [u32; 256] = [0; 256]
+    for index in 0..<256 {
+        var entry = u32(index)
+        for _ in 0..<8 { entry = (entry >> 1) ^ (if entry & 1 != 0 { vhdx_crc_polynomial } else { 0 }) }
+        table[index] = entry
+    }
+    var crc: u32 = 0xffffffff
+    for index in 0..<bytes.count {
+        let byte = if index >= 4 && index < 8 { u8(0) } else { bytes[index] }
+        crc = (crc >> 8) ^ table[Int((crc ^ u32(byte)) & 255)]
+    }
+    return ~crc
+}
+func vhdx_set_checksum(_ bytes: inout core.Buffer<u8>) {
+    let checksum = vhdx_checksum(bytes.span())
+    image_put_le(&bytes, 4, 4, u64(checksum))
+}
+func vhdx_signature(_ bytes: ReadSpan<u8>, _ signature: StaticString) -> Bool {
+    let expected = core.string_bytes(signature)
+    return bytes.count >= expected.count && image_equal(bytes[0..<expected.count], expected)
+}
+func vhdx_zero_guid(_ bytes: ReadSpan<u8>, _ offset: Int) -> Bool {
+    return image_le(bytes, offset, 8) == 0 && image_le(bytes, offset + 8, 8) == 0
+}
+func vhdx_new_guid(_ bytes: inout core.Buffer<u8>, _ offset: Int) -> Result<(), system.Error> {
+    var entropy = host_entropy.source()
+    let destination = bytes.mutable_span()
+    entropy.pointee.fill(inout destination[offset..<offset + 16])?
+    bytes[offset + 7] = (bytes[offset + 7] & 15) | 0x40 // UUID v4; GUID Data3 is little endian
+    bytes[offset + 8] = (bytes[offset + 8] & 63) | 0x80 // UUID variant bits 10.
+    return .ok(())
+}
+struct VhdxHeader {
+    var bytes: core.Buffer<u8>
+    var active: u64
+    var touched: Bool = false
+    var journal_ready: Bool = false
+    var journal_guid: [u8; 16] = [0; 16]
+    var journal_sequence: u64 = 1 // sequence1 belongs to the empty recovery anchor
+    // Update the inactive copy first, sync it, then mirror to the former active
+    // copy. Never overwrite both copies before one valid successor is durable.
+    mutating func publish(_ file: inout system.File) -> Result<(), system.Error> {
+        var sequence = image_le(self.bytes.span(), 8, 8)
+        if sequence > 0xfffffffffffffffd { return .err(image_error(.invalid)) }
+        for _ in 0..<2 {
+            sequence += 1
+            image_put_le(&self.bytes, 8, 8, sequence)
+            vhdx_set_checksum(&self.bytes)
+            let next = if self.active == vhdx_header_stride { 2 * vhdx_header_stride } else { vhdx_header_stride }
+            image_write(&file, self.bytes.span(), next)?
+            image_sync(file)?
+            self.active = next
+        }
+        return .ok(())
+    }
+    mutating func begin_write(_ file: inout system.File) -> Result<(), system.Error> {
+        if self.touched { return .ok(()) }
+        vhdx_new_guid(&self.bytes, 16)? // FileWriteGuid, before every kind of mutation
+        vhdx_new_guid(&self.bytes, 32)? // DataWriteGuid, before visible changes/replay
+        self.publish(&file)?
+        self.touched = true
+        return .ok(())
+    }
+    mutating func clear_log(_ file: inout system.File) -> Result<(), system.Error> {
+        for index in 48..<64 { self.bytes[index] = 0 }
+        return self.publish(&file)
+    }
+}
+struct VhdxImage: Image {
+    var file: system.File
+    var header: VhdxHeader
+    let capacity: u64
+    let block_bytes: u64
+    let chunk_ratio: u64
+    let bat_offset: u64
+    var bat: core.Buffer<u8>
+    var file_bytes: u64
+    let writable: Bool
+    let has_parent: Bool
+    var bitmap_cache: core.Buffer<u8>
+    var bitmap_cache_offset: u64 = 0 // no bitmap can occupy the reserved header section
+    var backing: Optional<BackingImage> = .none
+    var failed: Bool = false
+    mutating func checkpoint(_ archive: inout checkpoint.Archive) -> Result<(), StaticString> {
+        return .err("suspend with VHDX disks is not implemented")
+    }
+    func slot(_ block: u64) -> Int { return Int(block + block / self.chunk_ratio) * 8 }
+    func bitmap_slot(_ block: u64) -> Int {
+        return Int((block / self.chunk_ratio + 1) * (self.chunk_ratio + 1) - 1) * 8
+    }
+    func valid_access(_ offset: Int, _ count: Int) -> Bool {
+        return offset >= 0 && count >= 0 && image_range(u64(offset), u64(count), self.capacity)
+    }
+    func sector_present(_ guest_offset: u64) -> Bool {
+        let chunk_bytes = self.block_bytes * self.chunk_ratio
+        let sector = (guest_offset % chunk_bytes) / vhdx_logical_sector
+        return u64(self.bitmap_cache[Int(sector / 8)]) & (u64(1) << (sector % 8)) != 0
+    }
+    mutating func load_bitmap(_ bitmap_offset: u64) -> Result<(), system.Error> {
+        if self.bitmap_cache_offset != bitmap_offset {
+            self.bitmap_cache = image_read(&self.file, bitmap_offset, Int(vhdx_alignment))?
+            self.bitmap_cache_offset = bitmap_offset
+        }
+        return .ok(())
+    }
+    mutating func read_parent(_ destination: WriteSpan<u8>, _ offset: u64) -> Result<(), system.Error> {
+        guard let parent = inout self.backing else { return .err(image_error(.invalid)) }
+        return parent.pointee.read_into(consume destination, offset)
+    }
+    mutating func read_block(_ entry: u64, _ destination: WriteSpan<u8>, _ offset: u64) -> Result<(), system.Error> {
+        if entry & 7 == vhdx_present {
+            image_read_into(&self.file, consume destination, (entry & vhdx_file_offset) + offset % self.block_bytes)?
+        } else if entry & 7 == vhdx_partial {
+            let bitmap_entry = image_le(self.bat.span(), self.bitmap_slot(offset / self.block_bytes), 8)
+            let bitmap_offset = bitmap_entry & vhdx_file_offset
+            self.load_bitmap(bitmap_offset)?
+            var done = 0
+            while done < destination.count {
+                let present = self.sector_present(offset + u64(done))
+                var run = 0
+                while done + run < destination.count {
+                    let current = offset + u64(done + run)
+                    if self.sector_present(current) != present { break }
+                    let sector_remaining = vhdx_logical_sector - current % vhdx_logical_sector
+                    run += core.min(Int(sector_remaining), destination.count - done - run)
+                }
+                if present {
+                    let file_offset = (entry & vhdx_file_offset) + (offset + u64(done)) % self.block_bytes
+                    image_read_into(&self.file, inout destination[done..<done + run], file_offset)?
+                } else {
+                    self.read_parent(inout destination[done..<done + run], offset + u64(done))?
+                }
+                done += run
+            }
+        } else if entry & 7 == 0 && self.has_parent {
+            self.read_parent(consume destination, offset)?
+        } else {
+            // Only NOT_PRESENT inherits the parent; ZERO, UNDEFINED and UNMAPPED hide it.
+            for index in 0..<destination.count { destination[index] = 0 }
+        }
+        return .ok(())
+    }
+    mutating func block_status(_ offset: u64, _ limit: u64) -> Result<BlockStatus, system.Error> {
+        if self.failed || limit == 0 || offset >= self.capacity { return .err(image_error(.invalid)) }
+        let end = core.min(offset + limit, self.capacity)
+        let block = offset / self.block_bytes
+        let entry = image_le(self.bat.span(), self.slot(block), 8)
+        let state = entry & 7
+        let block_end = core.min((block + 1) * self.block_bytes, end)
+        if state == vhdx_partial {
+            let bitmap_entry = image_le(self.bat.span(), self.bitmap_slot(block), 8)
+            self.load_bitmap(bitmap_entry & vhdx_file_offset)?
+            let present = self.sector_present(offset)
+            var run_end = (offset / vhdx_logical_sector + 1) * vhdx_logical_sector
+            while run_end < block_end && self.sector_present(run_end) == present { run_end += vhdx_logical_sector }
+            let bytes = core.min(run_end, block_end) - offset
+            if present {
+                let file_offset = (entry & vhdx_file_offset) + offset % self.block_bytes
+                return .ok(BlockStatus(bytes: bytes, present: true, zero: false, data: true, host_offset: .some(file_offset)))
+            }
+            guard let parent = inout self.backing else { return .err(image_error(.invalid)) }
+            return parent.pointee.block_status(offset, bytes)
+        }
+        // Consecutive blocks with the same state (and, for payload, adjacent
+        // storage) form one run.
+        var run_end = block_end
+        while run_end < end {
+            let next = image_le(self.bat.span(), self.slot(run_end / self.block_bytes), 8)
+            if next & 7 != state { break }
+            if state == vhdx_present && next & vhdx_file_offset != (entry & vhdx_file_offset) + (run_end / self.block_bytes - block) * self.block_bytes { break }
+            run_end = core.min(run_end + self.block_bytes, end)
+        }
+        let bytes = run_end - offset
+        if state == vhdx_present {
+            let file_offset = (entry & vhdx_file_offset) + offset % self.block_bytes
+            return .ok(BlockStatus(bytes: bytes, present: true, zero: false, data: true, host_offset: .some(file_offset)))
+        }
+        if state == 0 {
+            if let parent = inout self.backing { return parent.pointee.block_status(offset, bytes) }
+            return .ok(unallocated_status(bytes, 0))
+        }
+        return .ok(BlockStatus(bytes: bytes, present: true, zero: true, data: false))
+    }
+    mutating func read_at(_ destination: WriteSpan<u8>, offset: Int) -> Result<Int, system.Error> {
+        if self.failed || !self.valid_access(offset, destination.count) { return .err(image_error(.invalid)) }
+        if destination.count == 0 { return .ok(0) }
+        let within = u64(offset) % self.block_bytes
+        let count = core.min(destination.count, Int(self.block_bytes - within))
+        let entry = image_le(self.bat.span(), self.slot(u64(offset) / self.block_bytes), 8)
+        self.read_block(entry, inout destination[0..<count], u64(offset))?
+        return .ok(count)
+    }
+    // Only append to regular files. POSIX ftruncate (system.File.resize) makes
+    // the extension read as zeros; payload/bitmap/log ranges can remain sparse.
+    // Never use this rule for recycled extents or bytes below the previous EOF.
+    mutating func append_extent(_ bytes: u64) -> Result<u64, system.Error> {
+        let allocated = image_align(self.file_bytes, vhdx_alignment)?
+        if bytes > image_max_offset - allocated { return .err(image_error(.invalid)) }
+        let end = allocated + bytes
+        image_resize(&self.file, end)?
+        self.file_bytes = end
+        return .ok(allocated)
+    }
+    mutating func write_fragment(_ source: ReadSpan<u8>, _ offset: u64) -> Result<Int, system.Error> {
+        self.header.begin_write(&self.file)?
+        let slot = self.slot(offset / self.block_bytes)
+        let entry = image_le(self.bat.span(), slot, 8)
+        let within = offset % self.block_bytes
+        let count = core.min(source.count, Int(self.block_bytes - within))
+        if entry & 7 == vhdx_present {
+            image_write(&self.file, source[0..<count], (entry & vhdx_file_offset) + within)?
+        } else if self.has_parent && (entry & 7 == 0 || entry & 7 == vhdx_partial) {
+            return vhdx_write_inherited(&self, source[0..<count], offset, entry)
+        } else {
+            // Standalone holes and explicit zero/undefined/unmapped blocks
+            // retain their zero view, including padding beyond virtual capacity.
+            let allocated = self.append_extent(self.block_bytes)?
+            image_write(&self.file, source[0..<count], allocated + within)?
+            image_sync(self.file)?
+            let sector_offset = self.bat_offset + u64(slot / vhdx_sector * vhdx_sector)
+            var sector = image_read(&self.file, sector_offset, vhdx_sector)?
+            image_put_le(&sector, slot % vhdx_sector, 8, allocated | vhdx_present)
+            self.file_bytes = vhdx_commit_sector(&self.file, &self.header, consume sector, sector_offset, self.file_bytes)?
+            // The in-memory BAT follows the durable metadata commit, never an
+            // attempted write. Any uncertain outcome poisons this owner.
+            image_put_le(&self.bat, slot, 8, allocated | vhdx_present)
+        }
+        return .ok(count)
+    }
+    mutating func write_at(_ source: ReadSpan<u8>, offset: Int) -> Result<Int, system.Error> {
+        if self.failed || !self.writable || !self.valid_access(offset, source.count) { return .err(image_error(.invalid)) }
+        if source.count == 0 { return .ok(0) }
+        switch self.write_fragment(source, u64(offset)) {
+        case .ok(let count): return .ok(count)
+        case .err(let error): self.failed = true; return .err(error)
+        }
+    }
+    mutating func sync() -> Result<(), system.Error> {
+        if self.failed { return .err(image_error(.other)) }
+        switch image_sync(self.file) {
+        case .ok(_): return .ok(())
+        case .err(let error): self.failed = true; return .err(error)
+        }
+    }
+}
+// Prepare and flush an empty anchor outside the old log before publishing
+// its offset/GUID through the dual headers. Reusing the old ring would leave
+// a crash window without a valid entry. Retired rings remain allocated.
+func vhdx_prepare_journal(_ file: inout system.File, _ header: inout VhdxHeader,
+                          _ file_bytes: u64) -> Result<u64, system.Error> {
+    if header.journal_ready { return .ok(file_bytes) }
+    let offset = image_align(file_bytes, vhdx_alignment)?
+    if offset > image_max_offset - vhdx_alignment { return .err(image_error(.invalid)) }
+    let end = offset + vhdx_alignment
+    image_resize(&file, end)?
+    // Fresh extension beyond EOF is already zero-filled by ftruncate. Only the
+    // anchor is written; sync below makes both its contents and the extent durable.
+    var anchor = image_buffer(vhdx_sector)?
+    image_put_le(&anchor, 0, 4, 0x65676f6c) // "loge", no descriptors, Tail=0
+    image_put_le(&anchor, 8, 4, u64(vhdx_sector))
+    image_put_le(&anchor, 16, 8, 1)
+    vhdx_new_guid(&anchor, 32)?
+    image_put_le(&anchor, 48, 8, end)
+    image_put_le(&anchor, 56, 8, end)
+    vhdx_set_checksum(&anchor)
+    image_write(&file, anchor.span(), offset)?
+    image_sync(file)?
+    for index in 0..<16 {
+        header.journal_guid[index] = anchor[32 + index]
+        header.bytes[48 + index] = anchor[32 + index]
+    }
+    image_put_le(&header.bytes, 68, 4, vhdx_alignment)
+    image_put_le(&header.bytes, 72, 8, offset)
+    header.publish(&file)?
+    header.journal_ready = true
+    return .ok(end)
+}
+// Complete BAT/bitmap sectors form one transaction. The immutable empty anchor remains
+// valid while a later entry is overwritten. After a successful transaction the
+// GUID is cleared, allowing read-only opens; a subsequent transaction in this
+// same open republishes the GUID *before* modifying the ring. Any old valid
+// entry is already durable at its destination and can safely replay again.
+func vhdx_commit_sectors(_ file: inout system.File, _ header: inout VhdxHeader,
+                        _ updates: ReadSpan<VhdxSectorUpdate>, _ file_bytes: u64) -> Result<u64, system.Error> {
+    if updates.count == 0 || updates.count > vhdx_max_update_sectors { return .err(image_error(.invalid)) }
+    for index in 0..<updates.count {
+        if updates[index].bytes.count() != vhdx_sector || updates[index].offset % u64(vhdx_sector) != 0 ||
+           !image_range(updates[index].offset, u64(vhdx_sector), file_bytes) { return .err(image_error(.invalid)) }
+    }
+    let end = vhdx_prepare_journal(&file, &header, file_bytes)?
+    if vhdx_zero_guid(header.bytes.span(), 48) {
+        for index in 0..<16 { header.bytes[48 + index] = header.journal_guid[index] }
+        header.publish(&file)?
+    }
+    if header.journal_sequence == 0xffffffffffffffff { return .err(image_error(.invalid)) }
+    header.journal_sequence += 1
+    let sequence = header.journal_sequence
+    let log_offset = image_le(header.bytes.span(), 72, 8)
+    let entry_bytes = (1 + updates.count) * vhdx_sector // one descriptor sector plus the data sectors
+    var entry = image_buffer(entry_bytes)?
+    image_put_le(&entry, 0, 4, 0x65676f6c) // "loge"
+    image_put_le(&entry, 8, 4, u64(entry_bytes))
+    image_put_le(&entry, 12, 4, u64(vhdx_sector)) // tail is this complete entry at ring offset4KiB
+    image_put_le(&entry, 16, 8, sequence)
+    image_put_le(&entry, 24, 4, u64(updates.count))
+    for index in 0..<16 { entry[32 + index] = header.journal_guid[index] }
+    image_put_le(&entry, 48, 8, end)
+    image_put_le(&entry, 56, 8, end)
+    for index in 0..<updates.count {
+        let descriptor = 64 + index * 32
+        let data = (index + 1) * vhdx_sector
+        let sector = updates[index].bytes.span()
+        let trailing = vhdx_sector - 4 // the last four payload bytes live in the descriptor
+        image_put_le(&entry, descriptor, 4, 0x63736564) // "desc"
+        image_put_le(&entry, descriptor + 4, 4, image_le(sector, trailing, 4))
+        image_put_le(&entry, descriptor + 8, 8, image_le(sector, 0, 8))
+        image_put_le(&entry, descriptor + 16, 8, updates[index].offset)
+        image_put_le(&entry, descriptor + 24, 8, sequence)
+        image_put_le(&entry, data, 4, 0x61746164) // "data"
+        image_put_le(&entry, data + 4, 4, sequence >> 32)
+        for byte in 8..<trailing { entry[data + byte] = sector[byte] }
+        image_put_le(&entry, data + trailing, 4, sequence & 0xffffffff)
+    }
+    vhdx_set_checksum(&entry)
+    image_write(&file, entry.span(), log_offset + u64(vhdx_sector))?
+    image_sync(file)?
+    for index in 0..<updates.count {
+        image_write(&file, updates[index].bytes.span(), updates[index].offset)?
+    }
+    image_sync(file)?
+    header.clear_log(&file)?
+    return .ok(end)
+}

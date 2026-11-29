@@ -1,0 +1,175 @@
+import core
+import frontend.display
+import base.lifecycle
+import base.memory
+import devices.pci
+import machines.powermac
+import devices.vga
+import test
+import sync
+
+const vga_bdf: u16 = 2 << 3
+const vram_base: u64 = 0x82000000
+const registers_base: u64 = 0x81000000
+const interval_us: u64 = 16667
+func config(_ host: inout powermac.UniNorth, _ ram: borrowing memory.Ram, _ offset: u64, _ value: u64, width: Int = 4) {
+    test.expect_ok(host.bus.config_function(vga_bdf, offset, width, true, value, memory.dma(ram).pointee))
+}
+func write(_ host: inout powermac.UniNorth, _ ram: borrowing memory.Ram, _ address: u64, _ value: u64, width: Int = 4) {
+    test.expect_ok(host.access(address, width: width, write: true, value: value, ram: memory.dma(ram).pointee))
+}
+func setup(_ host: inout powermac.UniNorth, _ ram: borrowing memory.Ram) {
+    config(&host, ram, 0x10, vram_base)
+    config(&host, ram, 0x18, registers_base)
+    config(&host, ram, 4, 2, width: 2) // Memory decode only; no PCI bus mastering.
+    write(&host, ram, registers_base + 0x502, 640, width: 2)
+    write(&host, ram, registers_base + 0x504, 32 << 16 | 256)
+    write(&host, ram, registers_base + 0x508, 0x81, width: 2)
+    write(&host, ram, registers_base + 0x400, 0x20, width: 1) // PAS.
+}
+func poll(_ host: inout powermac.UniNorth, _ ram: inout memory.Ram) {
+    test.expect_ok(host.poll(&memory.dma_mut(&ram).pointee))
+}
+func complete(_ host: inout powermac.UniNorth, _ ram: inout memory.Ram) {
+    for _ in 0..<3 { poll(&host, &ram) } // Ten tiles need three four-tile batches.
+}
+
+@test func powermac_display_background_work_runs_without_bus_master_or_memory_decode_and_wakes_idle() {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    let output = display.port()
+    var host = powermac.uninorth()
+    host.bus.attach(test.expect_ok(vga.pci_endpoint(vga_bdf, framebuffer_order: .big, output: .some(output))))
+    assert(host.bus.next_poll_microseconds() == .none)
+    setup(&host, ram)
+    write(&host, ram, vram_base, 0x11223300)
+    host.tick(1000)
+    assert(powermac.idle_deadline(now_ticks: 25000, cpu_ticks: .none,
+        board_microseconds: host.bus.next_poll_microseconds()) == .some(25000)) // Immediate work at25 ticks/us.
+    for _ in 0..<2 { poll(&host, &ram); test.expect_none(output.snapshot().surface) }
+    poll(&host, &ram)
+    assert(test.expect_some(display.capture(output.snapshot())).pixels[0] == 0x11)
+    assert(host.bus.next_poll_microseconds() == .some(1000 + interval_us))
+    write(&host, ram, vram_base, 0x44556600)
+    config(&host, ram, 4, 0, width: 2) // Display sampling continues even when its guest BARs are not decoded.
+    host.tick(1000 + interval_us)
+    complete(&host, &ram)
+    assert(test.expect_some(display.capture(output.snapshot())).pixels[0] == 0x44)
+    assert(!host.bus.irq(0)) // No raster interrupt is synthesized by publication.
+}
+
+@test func pci_pause_resume_and_retirement_cancel_partial_publication_without_dma() {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    let output = display.port()
+    var host = powermac.uninorth()
+    host.bus.attach(test.expect_ok(vga.pci_endpoint(vga_bdf, output: .some(output))))
+    setup(&host, ram)
+    complete(&host, &ram)
+    let previous = output.snapshot()
+    write(&host, ram, vram_base, 0x00332211)
+    host.tick(interval_us)
+    poll(&host, &ram)
+    host.bus.pause(true)
+    assert(host.bus.next_poll_microseconds() == .none)
+    complete(&host, &ram)
+    assert(output.snapshot().revision == previous.revision)
+    host.bus.pause(false)
+    for _ in 0..<2 { poll(&host, &ram); assert(output.snapshot().revision == previous.revision) }
+    poll(&host, &ram)
+    assert(test.expect_some(display.capture(output.snapshot())).pixels[0] == 0x11)
+    host.bus.begin_retirement()
+    test.expect_none(output.snapshot().surface)
+    assert(host.bus.next_poll_microseconds() == .none)
+    assert(test.expect_ok(host.bus.poll_retirement()) == lifecycle.Retirement.retired)
+    complete(&host, &ram)
+    test.expect_none(output.snapshot().surface)
+    assert(test.expect_some(display.capture(previous)).pixels[0] == 0)
+}
+
+@test func transport_reset_clears_mailbox_and_preserves_host_pause_and_default_byte_order() {
+    let output = display.port()
+    var transport = test.expect_ok(vga.pci_display(framebuffer_order: .big, output: .some(output)))
+    for index in [u16(1), u16(2), u16(3), u16(4)] {
+        let value: u16 = if index == 1 { 8 } else if index == 2 { 1 } else if index == 3 { 32 } else { 0x81 }
+        let _ = transport.controller.vbe(index, write: true, value: value)
+    }
+    test.expect_ok(transport.controller.io(0x3c0, width: 1, write: true, value: 0x20))
+    test.expect_ok(transport.poll_background())
+    let old_identity = test.expect_some(output.snapshot().surface).identity
+    transport.pause(true)
+    transport.controller.set_framebuffer_byte_order(.little)
+    transport.reset()
+    test.expect_none(output.snapshot().surface)
+    assert(transport.next_tick_microseconds() == .none && transport.controller.framebuffer_byte_order() == .big)
+    let _ = transport.controller.vbe(4, write: true, value: 0x81) // Default8x1 mode normalizes on enable.
+    // Reset clears PAS. Unblank the newly programmed mode before expecting a
+    // surface; blanking alone preserves only an already completed frame size.
+    test.expect_ok(transport.controller.io(0x3c0, width: 1, write: true, value: 0x20))
+    test.expect_ok(transport.poll_background())
+    test.expect_none(output.snapshot().surface)
+    transport.pause(false)
+    test.expect_ok(transport.poll_background())
+    assert(test.expect_some(output.snapshot().surface).identity != old_identity)
+}
+
+struct BackgroundState { var dma_calls: Int = 0; var background_calls: Int = 0; var fail: Bool = false; var irq: Bool = false }
+struct BackgroundProbe: pci.Device {
+    let state: sync.Shared<Mutex<BackgroundState>>
+    func identity() -> pci.Identity { return pci.Identity(vendor: 0x1234, device: 0x5678, class_code: 0) } // Test-only identity.
+    func bar(_ index: Int) -> pci.BarDefinition { return pci.BarDefinition() }
+    func capabilities() -> core.Array<u8> { return core.freeze(core.buffer<u8>(capacity: 0)) }
+    func irq() -> Bool { return core.lock_mutex(self.state.pointee).pointee.irq }
+    mutating func poll(_ ram: inout any memory.Dma) { core.lock_mutex(self.state.pointee).pointee.dma_calls += 1 }
+    mutating func poll_background() -> Result<(), StaticString> {
+        let state = core.lock_mutex(self.state.pointee)
+        state.pointee.background_calls += 1
+        if state.pointee.fail {
+            state.pointee.irq = true // Effect preceding a later failure must still reach the board's PIC.
+            return .err("injected background failure")
+        }
+        return .ok(())
+    }
+    mutating func reset() {}
+    mutating func access(_ bar: Int, _ offset: u64, _ width: Int, _ write: Bool,
+                         _ value: u64, _ ram: borrowing any memory.Dma) -> Result<u64, StaticString> {
+        return .err("background probe has no BAR")
+    }
+}
+
+@test func shared_background_errors_propagate_without_weakening_dma_bus_master_gating() {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    let state = sync.shared(core.mutex(BackgroundState()))
+    var bus = pci.bus(pci.Window(base: 0, bytes: 1024 * 1024))
+    bus.attach(pci.endpoint(8, pin: 0, Unique<any pci.Device>(core.unique(BackgroundProbe(state: state)))))
+    bus.poll(&memory.dma_mut(&ram).pointee)
+    test.expect_ok(bus.poll_background())
+    assert(core.lock_mutex(state.pointee).pointee.dma_calls == 0)
+    assert(core.lock_mutex(state.pointee).pointee.background_calls == 1)
+    test.expect_ok(bus.config_function(8, 4, 2, true, 4, memory.dma(ram).pointee))
+    bus.poll(&memory.dma_mut(&ram).pointee)
+    assert(core.lock_mutex(state.pointee).pointee.dma_calls == 1)
+    core.lock_mutex(state.pointee).pointee.fail = true
+    test.expect_err(bus.poll_background())
+    assert(bus.irq(0) && core.lock_mutex(state.pointee).pointee.background_calls == 2)
+}
+
+@test func powermac_samples_irq_effects_before_returning_a_background_failure() {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    let state = sync.shared(core.mutex(BackgroundState(fail: true)))
+    let line = powermac.interrupt_line()
+    let interrupts = powermac.interrupt_controller(output: .some(line))
+    var host = powermac.uninorth(interrupts: .some(interrupts))
+    host.bus.attach(powermac.macio(powermac.serial_console(), interrupts: .some(interrupts)))
+    host.bus.attach(pci.endpoint(8, pin: 0, Unique<any pci.Device>(core.unique(BackgroundProbe(state: state)))))
+    let macio_base: u64 = 0x80000000
+    test.expect_ok(host.bus.config_function(12 << 3, 0x10, 4, true, macio_base, memory.dma(ram).pointee))
+    test.expect_ok(host.bus.config_function(12 << 3, 4, 2, true, 2, memory.dma(ram).pointee))
+    let pic_base = macio_base + 0x40000
+    let source_vpr = pic_base + 0x10000 + 27 * 32 // Root PCI route0 -> OpenPIC source27.
+    write(&host, ram, source_vpr, (u64(1) << 22) | (6 << 16) | 0x5b) // Level-sensitive, priority6, vector5b.
+    write(&host, ram, source_vpr + 16, 1) // Route to CPU0.
+    write(&host, ram, pic_base + 0x20080, 0) // CPU0 task-priority threshold.
+    assert(!line.asserted())
+    test.expect_err(host.poll(&memory.dma_mut(&ram).pointee))
+    assert(line.asserted())
+    assert(test.expect_ok(host.access(pic_base + 0x200a0, width: 4, write: false, ram: memory.dma(ram).pointee)) == 0x5b)
+}

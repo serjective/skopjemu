@@ -1,0 +1,380 @@
+import core
+import host.filelock as host_filelock
+import devices.ide
+import devices.ide_media
+import devices.optical_media
+import base.memory
+import devices.ohci
+import machines.powermac
+import devices.storage
+import devices.media as media_types
+import sync
+import system
+import test
+
+const sector_bytes: Int = 512
+const deadline_ns: Int = 5 * 1000 * 1000 * 1000 // Host I/O observation bound.
+const original_byte: u8 = 0x35
+const written_byte: u8 = 0xa7
+const command_read: u64 = 0x20 // ATA READ SECTORS.
+const command_write: u64 = 0x30 // ATA WRITE SECTORS.
+const status_busy: u64 = 1 << 7
+const status_error: u64 = 1
+const register_data: Int = 0
+const register_command: Int = 7
+const optical_block_bytes: Int = 2048 // MMC logical block size.
+const command_packet: u64 = 0xa0 // ATA PACKET command uses a 12-byte CDB.
+struct Fixture {
+    var owner: system.TemporaryDirectory
+    let path: core.Array<u8>
+    deinit {
+        let directory = self.owner.directory()
+        let _ = directory.pointee.remove(core.string_bytes("image"), allocator: core.allocator())
+        let _ = self.owner.cleanup()
+    }
+}
+func fixture(_ bytes: Int = sector_bytes, value: u8 = original_byte) -> Fixture {
+    unsafe {
+        let parent = test.expect_ok(system.os_files().directory(core.string_bytes("/tmp"), allocator: core.allocator()))
+        provide system.Entropy = system.os_entropy() {
+            let owner = test.expect_ok(system.temporary_directory(parent: parent, allocator: core.allocator()))
+            var path = core.buffer<u8>(capacity: 96)
+            for byte in core.string_bytes("/tmp/") { path.append(byte) }
+            for byte in owner.name() { path.append(byte) }
+            for byte in core.string_bytes("/image") { path.append(byte) }
+            let fixture = Fixture(owner: consume owner, path: core.freeze(consume path))
+            var file = test.expect_ok(host_filelock.create_new(fixture.path.span()))
+            let payload = core.buffer_repeating(value, count: bytes)
+            assert(test.expect_ok(file.write_at(payload.span(), offset: 0)) == bytes)
+            test.expect_ok(file.sync())
+            return consume fixture
+        }
+    }
+}
+func media(_ fixture: borrowing Fixture, _ mode: storage.Mode) -> ide_media.Media {
+    let disk = test.expect_ok(storage.open(.some(storage.Options(path: sync.share_array(fixture.path), mode: mode))))
+    return ide_media.media(primary_master: test.expect_ok(ide_media.disk(consume disk)), primary_slave: ide_media.absent(),
+        secondary_master: ide_media.empty_optical(), secondary_slave: ide_media.absent())
+}
+func write(_ channel: inout ide.Channel, _ register: Int, _ value: u64, width: Int = 1) {
+    test.expect_ok(channel.taskfile(register, width: width, write: true, value: value))
+}
+func command(_ channel: inout ide.Channel, _ operation: u64) {
+    write(&channel, 6, 0xe0) // Obsolete-one bits, LBA, master selected.
+    write(&channel, 2, 1) // One sector at LBA0.
+    for register in 3..<6 { write(&channel, register, 0) }
+    write(&channel, register_command, operation)
+}
+func ready(_ channel: inout ide.Channel) -> u64 {
+    var deadline: Int = 0
+    unsafe { deadline = sync.monotonic_nanoseconds() + deadline_ns }
+    while true {
+        channel.poll()
+        let status = test.expect_ok(channel.control(width: 1, write: false))
+        if status & status_busy == 0 { return status }
+        unsafe {
+            assert(sync.monotonic_nanoseconds() < deadline)
+            let _ = system.os_clock().sleep(seconds: 0, nanoseconds: 100000) // 100 us polling interval.
+        }
+    }
+}
+func expect_read(_ channel: inout ide.Channel, _ byte: u8) {
+    command(&channel, command_read)
+    assert(ready(&channel) == 0x58) // DRDY, DSC, DRQ.
+    for _ in 0..<(sector_bytes / 2) {
+        let word = test.expect_ok(channel.taskfile(register_data, width: 2, write: false))
+        assert(word == u64(byte) * 0x101) // Independent same-byte pattern in both physical lanes.
+    }
+}
+
+@test func image_mode_and_lock_survive_controller_reconstruction_until_final_owner_drop() {
+    for mode in [storage.Mode.read_only, storage.Mode.persistent, storage.Mode.ephemeral] {
+        let files = fixture()
+        {
+            var media = media(files, mode)
+            for epoch in 0..<2 {
+                test.expect_err(host_filelock.open(files.path.span(), writable: true))
+                var channels = test.expect_ok(media.channels())
+                if epoch == 0 {
+                    command(&channels.primary, command_write)
+                    if mode == .read_only { assert(ready(&channels.primary) & status_error != 0) }
+                    else {
+                        for _ in 0..<(sector_bytes / 2) {
+                            write(&channels.primary, register_data, u64(written_byte) * 0x101, width: 2)
+                        }
+                        assert(ready(&channels.primary) == 0x50) // Stable write complete; no DRQ or ERR.
+                    }
+                }
+                expect_read(&channels.primary, if mode == .read_only { original_byte } else { written_byte })
+            }
+            // No controller holds a port here; the session media owner still
+            // retains the same inode lock and ephemeral overlay.
+            test.expect_err(host_filelock.open(files.path.span(), writable: true))
+        }
+        var reopened = test.expect_ok(host_filelock.open(files.path.span(), writable: true))
+        var bytes: [u8; sector_bytes] = [0; sector_bytes]
+        assert(test.expect_ok(reopened.read_at(inout bytes[0..<sector_bytes], offset: 0)) == sector_bytes)
+        for byte in bytes { assert(byte == (if mode == .persistent { written_byte } else { original_byte })) }
+    }
+}
+
+@test func rejected_optical_images_release_their_file_lock() {
+    for writable in [false, true] {
+        let files = fixture(if writable { 2048 } else { sector_bytes }) // Writable CD or short optical block.
+        let mode: storage.Mode = if writable { .persistent } else { .read_only }
+        let disk = test.expect_ok(storage.open(.some(storage.Options(path: sync.share_array(files.path), mode: mode))))
+        test.expect_err(ide_media.optical(consume disk))
+        let _ = test.expect_ok(host_filelock.open(files.path.span(), writable: true))
+    }
+}
+
+@test func prepared_media_preserves_disk_geometry_and_checks_optical_block_alignment() {
+    let files = fixture()
+    {
+        let file = test.expect_ok(host_filelock.open(files.path.span(), writable: false))
+        let prepared = media_types.Prepared(image: storage.raw_image(consume file), capacity: sector_bytes,
+            profile: .hdd, geometry: storage.Geometry(logical_bytes: 512, physical_bytes: 4096))
+        let disk = test.expect_ok(media_types.start(consume prepared))
+        let port = test.expect_some(disk.port())
+        assert(port.read_only() && port.geometry().physical_bytes == 4096)
+    }
+    let file = test.expect_ok(host_filelock.open(files.path.span(), writable: false))
+    let partial_cd = media_types.Prepared(image: storage.raw_image(consume file), capacity: sector_bytes, profile: .cdrom)
+    test.expect_err(media_types.start(consume partial_cd))
+    let _ = test.expect_ok(host_filelock.open(files.path.span(), writable: true))
+}
+
+func packet(_ channel: inout ide.Channel, _ cdb: ReadSpan<u8>) {
+    write(&channel, 1, 0) // ATA Features.DMA clear selects PIO.
+    write(&channel, 4, 0) // Cylinder byte count is 2048 (0x0800).
+    write(&channel, 5, 8)
+    write(&channel, register_command, command_packet)
+    for word in 0..<6 {
+        let low = u64(cdb[word * 2])
+        let high = u64(cdb[word * 2 + 1]) << 8
+        write(&channel, register_data, low | high, width: 2)
+    }
+}
+func wait_media(_ channel: inout ide.Channel, _ media: optical_media.Channel) {
+    unsafe {
+        let deadline = sync.monotonic_nanoseconds() + deadline_ns
+        while media.status().phase != .idle {
+            assert(media.status().phase != .failed && sync.monotonic_nanoseconds() < deadline)
+            channel.poll()
+            channel.poll_media()
+            let _ = system.os_clock().sleep(seconds: 0, nanoseconds: 100000) // 100 us observer poll.
+        }
+    }
+}
+
+struct PreparationGate {
+    let entered: sync.Atomic<Bool>
+    let release: sync.Atomic<Bool>
+}
+struct GatedPreparation: media_types.Preparer {
+    let gate: sync.Shared<PreparationGate>
+    mutating func prepare(_ source: media_types.Source, profile: media_types.Profile,
+                          progress: media_types.Progress) -> Result<media_types.Prepared, StaticString> {
+        self.gate.pointee.entered.store(true, ordering: .releasing)
+        while !self.gate.pointee.release.load(ordering: .acquiring) {
+            progress.check()?
+            unsafe { let _ = system.os_clock().sleep(seconds: 0, nanoseconds: 100000) }
+        }
+        progress.check()?
+        let file = host_filelock.open(source.path.span(), writable: false)?
+        return .ok(media_types.Prepared(image: storage.raw_image(consume file), capacity: optical_block_bytes, profile: profile))
+    }
+}
+func wait_phase(_ control: optical_media.Channel, _ phase: optical_media.Phase) {
+    unsafe {
+        let deadline = sync.monotonic_nanoseconds() + deadline_ns
+        while control.status().phase != phase {
+            assert(sync.monotonic_nanoseconds() < deadline)
+            let _ = system.os_clock().sleep(seconds: 0, nanoseconds: 100000)
+        }
+    }
+}
+@test func prepared_replacement_preserves_old_disc_until_commit_and_supports_cancellation() {
+    let first = fixture(optical_block_bytes)
+    let second = fixture(optical_block_bytes, value: written_byte)
+    let gate = sync.shared(PreparationGate(entered: sync.atomic(false), release: sync.atomic(false)))
+    let provider = Unique<any media_types.Preparer & Send>(core.unique(GatedPreparation(gate: gate)))
+    let original = test.expect_ok(storage.open(.some(storage.Options(path: sync.share_array(first.path)))))
+    let disc = test.expect_ok(ide_media.ready_optical(media_types.Source(kind: .image, path: sync.share_array(first.path)), consume original, consume provider))
+    var owner = ide_media.media(primary_master: ide_media.absent(), primary_slave: ide_media.absent(),
+        secondary_master: consume disc, secondary_slave: ide_media.absent())
+    let control = test.expect_some(owner.optical_control())
+    var channels = test.expect_ok(owner.channels())
+    let selected = test.expect_some(control.port()).identifier()
+    let replacement = media_types.Source(kind: .folder, path: sync.share_array(second.path))
+    assert(!control.load(replacement, replace: false)) // Insert still requires an open/empty drive.
+    assert(control.load(replacement, replace: true))
+    assert(control.status().loaded && !control.status().tray_open)
+    assert(test.expect_some(control.port()).identifier() == selected)
+    assert(control.cancel())
+    wait_phase(control, .failed)
+    assert(!control.status().success && control.status().completed_operation == control.status().operation)
+    assert(test.expect_some(control.port()).identifier() == selected)
+    // Preparation failure also retains the old selected source and closed tray.
+    gate.pointee.release.store(true, ordering: .releasing)
+    assert(control.load(media_types.Source(kind: .image, path: sync.freeze(core.buffer<u8>(capacity: 0))), replace: true))
+    wait_phase(control, .failed)
+    assert(test.expect_some(control.port()).identifier() == selected)
+    // A lock acquired after the request must still reject the prepared image
+    // at the device commit boundary, without opening or changing the old disc.
+    gate.pointee.release.store(false, ordering: .releasing)
+    assert(control.load(replacement, replace: true))
+    let prevent: [u8; 12] = [0x1e, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0] // SPC PREVENT ALLOW MEDIUM REMOVAL.
+    packet(&channels.secondary, prevent[0..<12])
+    assert(ready(&channels.secondary) == 0x50) // DRDY | DSC, completed with no data.
+    channels.secondary.poll_media()
+    gate.pointee.release.store(true, ordering: .releasing)
+    wait_phase(control, .inserting)
+    channels.secondary.poll_media()
+    wait_phase(control, .failed)
+    assert(control.status().locked && !control.status().tray_open)
+    assert(test.expect_some(control.port()).identifier() == selected)
+    let allow: [u8; 12] = [0x1e, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    packet(&channels.secondary, allow[0..<12])
+    assert(ready(&channels.secondary) == 0x50)
+    channels.secondary.poll_media()
+    // Cancellation also wins after preparation if the device has not committed.
+    assert(control.load(replacement, replace: true))
+    wait_phase(control, .inserting)
+    assert(control.cancel())
+    wait_phase(control, .failed)
+    assert(test.expect_some(control.port()).identifier() == selected)
+    { let _ = test.expect_ok(host_filelock.open(second.path.span(), writable: true)) }
+    // READ(10) is active when the new medium becomes ready. It must finish on
+    // the old bytes, and only then may poll_media commit the replacement.
+    let read_block: [u8; 12] = [0x28, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]
+    packet(&channels.secondary, read_block[0..<12])
+    assert(ready(&channels.secondary) == 0x58)
+    assert(control.load(replacement, replace: true))
+    wait_phase(control, .inserting)
+    channels.secondary.poll_media()
+    assert(test.expect_some(control.port()).identifier() == selected)
+    for _ in 0..<(optical_block_bytes / 2) {
+        assert(test.expect_ok(channels.secondary.taskfile(register_data, width: 2, write: false)) == u64(original_byte) * 0x101)
+    }
+    wait_media(&channels.secondary, control)
+    assert(control.status().success && !control.status().tray_open)
+    assert(test.expect_some(control.port()).identifier() != selected)
+    assert(!control.cancel()) // Once committed, cancellation never restores the old image.
+    let _ = test.expect_ok(host_filelock.open(first.path.span(), writable: true))
+}
+@test func live_atapi_eject_waits_for_packet_and_replacement_survives_reset() {
+    let first = fixture(optical_block_bytes)
+    let second = fixture(optical_block_bytes, value: written_byte)
+    let disc = test.expect_ok(ide_media.live_optical(.some(storage.Options(path: sync.share_array(first.path), mode: .read_only))))
+    var media = ide_media.media(primary_master: ide_media.absent(), primary_slave: ide_media.absent(),
+        secondary_master: consume disc, secondary_slave: ide_media.absent())
+    let control = test.expect_some(media.optical_control())
+    // SCSI READ(10), big-endian LBA zero and one block, padded to ATAPI width.
+    let read_block: [u8; 12] = [0x28, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]
+    {
+        var channels = test.expect_ok(media.channels())
+        packet(&channels.secondary, read_block[0..<12])
+        assert(ready(&channels.secondary) == 0x58) // DRDY | DSC | DRQ, packet data phase.
+        assert(control.eject())
+        channels.secondary.poll_media()
+        assert(control.status().loaded && control.status().phase == .ejecting)
+        assert(control.cancel()) // The reset barrier uses the same cancellation.
+        assert(control.status().loaded && control.status().phase == .failed)
+        assert(!control.status().success)
+        assert(control.eject())
+        for _ in 0..<(optical_block_bytes / 2) {
+            assert(test.expect_ok(channels.secondary.taskfile(register_data, width: 2, write: false)) == u64(original_byte) * 0x101)
+        }
+        wait_media(&channels.secondary, control)
+        assert(!control.status().loaded && control.status().tray_open)
+        let _ = test.expect_ok(host_filelock.open(first.path.span(), writable: true))
+        assert(control.insert(second.path))
+        wait_media(&channels.secondary, control)
+        assert(control.status().loaded && !control.status().tray_open)
+    }
+    var next = test.expect_ok(media.channels())
+    packet(&next.secondary, read_block[0..<12])
+    assert(ready(&next.secondary) == 0x58)
+    for _ in 0..<(optical_block_bytes / 2) {
+        assert(test.expect_ok(next.secondary.taskfile(register_data, width: 2, write: false)) == u64(written_byte) * 0x101)
+    }
+}
+@test func medium_observations_publish_each_change_once_and_recheck_after_host_media_changes() {
+    let control = optical_media.channel()
+    let _owner = test.expect_ok(optical_media.start(control, enabled: true, image: .none))
+    let empty = control.status()
+    assert(!empty.present && !empty.tray_open && !empty.locked)
+    control.observe(false, tray_open: false, locked: false) // Matches Status: nothing to publish.
+    assert(control.status().revision == empty.revision)
+    control.observe(true, tray_open: false, locked: true)
+    let locked = control.status()
+    assert(locked.present && !locked.tray_open && locked.locked && locked.revision == empty.revision + 1)
+    for _ in 0..<3 { control.observe(true, tray_open: false, locked: true) } // Device polls without a change.
+    assert(control.status().revision == locked.revision)
+    control.observe(true, tray_open: false, locked: false)
+    assert(!control.status().locked && control.status().revision == locked.revision + 1)
+    // ejected() rewrites present/tray_open itself. Observing the bits that
+    // observe() last published must still restore the target's view.
+    assert(control.eject())
+    control.ejected()
+    assert(!control.status().present && control.status().tray_open)
+    control.observe(true, tray_open: false, locked: false)
+    assert(control.status().present && !control.status().tray_open)
+}
+
+const mib: u64 = 1024 * 1024
+const config_selector: u64 = 0xf2800000 // UniNorth main configuration address/data pair.
+const config_data: u64 = 0xf2c00000
+const macio_base: u64 = 0x80000000 // Fixture-assigned BAR0, memory decoding enabled separately.
+const ide_base: u64 = macio_base + 0x20000 // KeyLargo primary ATA task file.
+func bus(_ board: inout powermac.BoardBus, _ nvram: inout powermac.Nvram, _ ram: borrowing memory.Ram,
+         _ address: u64, width: Int = 4, write: Bool = false, value: u64 = 0) -> u64 {
+    return test.expect_some(test.expect_ok(board.access(&nvram, physical: address, width: width,
+        write: write, value: value, ram: memory.dma(ram).pointee)))
+}
+
+@test func media_outlives_retired_powermac_boards_and_also_attaches_to_pc_legacy_ports() {
+    let files = fixture()
+    var media = media(files, .read_only)
+    let ranges = [memory.Range(base: 0, bytes: mib)] // No CPU; only the board's DMA capability is needed.
+    var ram = test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+    var nvram = powermac.nvram()
+    let ports = powermac.BoardPorts(console: powermac.serial_console(), interrupt: powermac.interrupt_line())
+    for _ in 0..<2 {
+        let ide_media.Channels(primary: primary, secondary: secondary) = test.expect_ok(media.channels())
+        var board = test.expect_ok(powermac.construct_board(powermac.BoardOptions(), ports: ports,
+            primary: consume primary, secondary: consume secondary, usb: ohci.controller()))
+        let macio_selection: u64 = (u64(1) << 31) | (u64(12) << 11) // Bus0, device12, function0.
+        let _ = bus(&board, &nvram, ram, config_selector, write: true, value: macio_selection | 0x10) // BAR0.
+        let _ = bus(&board, &nvram, ram, config_data, write: true, value: macio_base)
+        let _ = bus(&board, &nvram, ram, config_selector, write: true, value: macio_selection | 4) // PCI Command.
+        let _ = bus(&board, &nvram, ram, config_data, write: true, value: 2) // Memory decode only, no DMA.
+        let task: [u64; 6] = [1, 0, 0, 0, 0xe0, command_read] // Count, LBA bytes, device, command.
+        for index in 0..<6 {
+            let _ = bus(&board, &nvram, ram, ide_base + u64(index + 2) * 16,
+                width: 1, write: true, value: task[index])
+        }
+        var deadline: Int = 0
+        unsafe { deadline = sync.monotonic_nanoseconds() + deadline_ns }
+        while bus(&board, &nvram, ram, ide_base + 0x160, width: 1) & status_busy != 0 {
+            test.expect_ok(board.poll(&memory.dma_mut(&ram).pointee))
+            unsafe {
+                assert(sync.monotonic_nanoseconds() < deadline)
+                let _ = system.os_clock().sleep(seconds: 0, nanoseconds: 100000)
+            }
+        }
+        for _ in 0..<(sector_bytes / 2) {
+            assert(bus(&board, &nvram, ram, ide_base, width: 2) == u64(original_byte) * 0x101)
+        }
+        board.begin_retirement()
+        assert(test.expect_ok(board.poll_retirement()) == .retired)
+        test.expect_err(host_filelock.open(files.path.span(), writable: true))
+    }
+    let ide_media.Channels(primary: primary, secondary: secondary) = test.expect_ok(media.channels())
+    var pc = ide.legacy_ports(consume primary, consume secondary)
+    let secondary_cylinder_low: u16 = 0x174 // Secondary legacy task file 0x170 + register4.
+    assert(test.expect_ok(pc.access(secondary_cylinder_low, width: 1, write: false)) == 0x14) // Empty ATAPI drive.
+    expect_read(&pc.primary, original_byte)
+    test.expect_err(host_filelock.open(files.path.span(), writable: true))
+}

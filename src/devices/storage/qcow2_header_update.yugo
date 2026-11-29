@@ -1,0 +1,236 @@
+import core
+import system
+
+// Sector-0 switches preserve an old or new header at every crash point.
+// A whole-cluster write could tear across sectors.
+
+const qcow_extension_feature_table: u64 = 0x6803f857 // QCOW2 header extension for the feature name table.
+const qcow_extension_bitmaps: u64 = 0x23852875
+const qcow_extension_encryption: u64 = 0x0537be77
+const qcow_extension_data_file: u64 = 0x44415441
+// Omit the feature name table for clusters of 4 KiB or smaller to
+// leave room for the backing filename, especially in 512-byte clusters.
+const qcow_feature_table_minimum_cluster: u64 = 8192
+const qcow_feature_entry_bytes: Int = 48 // Qcow2Feature: u8 type, u8 bit, char name[46]
+const qcow_feature_count: Int = 8 // Named feature entries: five incompatible, one compatible and two autoclear.
+const qcow_feature_name_bytes: Int = 46
+const qcow_feature_incompatible: u8 = 0
+const qcow_feature_compatible: u8 = 1
+const qcow_feature_autoclear: u8 = 2
+// Padded header struct including compression_type at byte 104.
+const qcow_header_v3_struct_bytes: Int = 112
+// Header switches rely on a sector write being atomic, as QcowImage.grow_refs does.
+const qcow_atomic_write_bytes: Int = 512
+
+// Header fields and extensions carried over from the existing image.
+struct QcowHeaderExtras {
+    var unknown_fields: core.Buffer<u8> // version 3 header bytes from 112 to header_length
+    var unknown_extensions: core.Buffer<u8> // encoded as stored: type, length, padded data
+    var backing_name: Optional<core.Array<u8>>
+    var backing_format: Optional<core.Array<u8>> // the stored format name
+    let referenced_end: Int // where the bytes the current header refers to end
+}
+
+func qcow_padded(_ bytes: Int) -> Int { return (bytes + qcow_extension_alignment - 1) / qcow_extension_alignment * qcow_extension_alignment }
+
+func qcow_copy_bytes(_ source: ReadSpan<u8>) -> core.Array<u8> {
+    var copy = core.buffer<u8>(capacity: source.count)
+    for byte in source { copy.append(byte) }
+    return core.freeze(consume copy)
+}
+
+// Parses the header area of an image the runtime opener has validated.
+func qcow_read_header_extras(_ image: inout QcowImage) -> Result<QcowHeaderExtras, system.Error> {
+    let cluster = Int(image.cluster)
+    let area = image_read(&image.file, 0, cluster)?
+    let bytes = area.span()
+    let header_bytes = image.header.count()
+    var unknown_fields = core.buffer<u8>(capacity: 0)
+    var unknown_extensions = core.buffer<u8>(capacity: 0)
+    var backing_name: Optional<core.Array<u8>> = .none
+    var backing_format: Optional<core.Array<u8>> = .none
+    for index in qcow_header_v3_struct_bytes..<header_bytes { unknown_fields.append(bytes[index]) }
+    var offset = header_bytes
+    while offset + qcow_extension_header_bytes <= cluster {
+        let kind = image_be(bytes, offset, 4)
+        let length = Int(image_be(bytes, offset + 4, 4))
+        let next = offset + qcow_extension_header_bytes + qcow_padded(length)
+        if kind == 0 {
+            offset = next
+            break
+        }
+        if next > cluster { return .err(image_error(.invalid)) }
+        let data = bytes[offset + qcow_extension_header_bytes..<offset + qcow_extension_header_bytes + length]
+        if kind == qcow_extension_backing_format {
+            backing_format = .some(qcow_copy_bytes(data))
+        } else if kind != qcow_extension_feature_table {
+            for index in offset..<next { unknown_extensions.append(bytes[index]) }
+        }
+        offset = next
+    }
+    var referenced_end = offset
+    let name_offset = Int(image_be(bytes, qcow_header_backing_name_offset, 8))
+    let name_bytes = Int(image_be(bytes, qcow_header_backing_name_bytes_offset, 4))
+    if name_offset != 0 {
+        backing_name = .some(qcow_copy_bytes(bytes[name_offset..<name_offset + name_bytes]))
+        referenced_end = core.max(referenced_end, name_offset + name_bytes)
+    }
+    return .ok(QcowHeaderExtras(unknown_fields: consume unknown_fields, unknown_extensions: consume unknown_extensions,
+                                backing_name: backing_name, backing_format: backing_format, referenced_end: referenced_end))
+}
+
+// Header field values taken from the image with
+// the requested changes applied.
+struct QcowHeaderValues {
+    var version: u64
+    var incompatible: u64
+    var compatible: u64
+    var compression: u8
+}
+func qcow_current_values(_ image: borrowing QcowImage) -> QcowHeaderValues {
+    if image.version == 2 { return QcowHeaderValues(version: 2, incompatible: 0, compatible: 0, compression: qcow_codec_zlib) }
+    let header = image.header.span()
+    var compression = qcow_codec_zlib
+    if image.header.count() > qcow_header_compression_type_offset { compression = header[qcow_header_compression_type_offset] }
+    return QcowHeaderValues(version: 3, incompatible: image_be(header, qcow_header_incompatible_offset, 8),
+                            compatible: image_be(header, qcow_header_compatible_offset, 8), compression: compression)
+}
+
+// Feature names in the order used when writing the feature table extension.
+func qcow_append_feature_table(_ area: inout core.Buffer<u8>) {
+    let features: [(u8, u8, StaticString); qcow_feature_count] = [
+        (qcow_feature_incompatible, 0, "dirty bit"),
+        (qcow_feature_incompatible, 1, "corrupt bit"),
+        (qcow_feature_incompatible, 2, "external data file"),
+        (qcow_feature_incompatible, 3, "compression type"),
+        (qcow_feature_incompatible, 4, "extended L2 entries"),
+        (qcow_feature_compatible, 0, "lazy refcounts"),
+        (qcow_feature_autoclear, 0, "bitmaps"),
+        (qcow_feature_autoclear, 1, "raw external data"),
+    ]
+    qcow_append_extension_header(&area, qcow_extension_feature_table, qcow_feature_count * qcow_feature_entry_bytes)
+    for feature in features {
+        area.append(feature.0)
+        area.append(feature.1)
+        let name = core.string_bytes(feature.2)
+        for index in 0..<qcow_feature_name_bytes { area.append(if index < name.count { name[index] } else { 0 }) }
+    }
+}
+func qcow_append_extension_header(_ area: inout core.Buffer<u8>, _ kind: u64, _ length: Int) {
+    let start = area.count()
+    for _ in 0..<qcow_extension_header_bytes { area.append(0) }
+    image_put_be(&area, start, 4, kind)
+    image_put_be(&area, start + 4, 4, u64(length))
+}
+func qcow_append_padded(_ area: inout core.Buffer<u8>, _ data: ReadSpan<u8>) {
+    for byte in data { area.append(byte) }
+    for _ in data.count..<qcow_padded(data.count) { area.append(0) }
+}
+
+public enum HeaderFailure {
+    case no_space // The header does not fit in its cluster (ENOSPC).
+    case unsupported(StaticString) // no crash-safe way to switch to it
+    case failed // an I/O error; the header is the old or the new one
+}
+
+// Builds the header area. With `interim_name_offset` it builds the transient
+// sector-0 header for qcow_write_header_area instead: the fixed header and
+// backing format only, naming a backing file stored at that offset.
+func qcow_updated_header_area(_ image: borrowing QcowImage, _ values: borrowing QcowHeaderValues, _ extras: borrowing QcowHeaderExtras,
+                      _ interim_name_offset: Optional<Int>) -> Result<core.Buffer<u8>, HeaderFailure> {
+    let interim = if let _ = interim_name_offset { true } else { false }
+    var area = core.buffer<u8>(capacity: qcow_atomic_write_bytes)
+    let fixed_bytes = if values.version == 2 { qcow_header_v2_bytes } else { qcow_header_v3_struct_bytes }
+    let current = image.header.span()
+    for index in 0..<fixed_bytes { area.append(if index < qcow_header_v2_bytes { current[index] } else { 0 }) }
+    image_put_be(&area, qcow_header_version_offset, 4, values.version)
+    image_put_be(&area, qcow_header_backing_name_offset, 8, 0)
+    image_put_be(&area, qcow_header_backing_name_bytes_offset, 4, 0)
+    if values.version == 3 {
+        image_put_be(&area, qcow_header_incompatible_offset, 8, values.incompatible)
+        image_put_be(&area, qcow_header_compatible_offset, 8, values.compatible)
+        image_put_be(&area, qcow_header_autoclear_offset, 8, 0)
+        image_put_be(&area, qcow_header_refcount_order_offset, 4, qcow_refcount_order_16_bit)
+        image_put_be(&area, qcow_header_length_offset, 4, u64(fixed_bytes + extras.unknown_fields.count()))
+        area[qcow_header_compression_type_offset] = values.compression
+        for byte in extras.unknown_fields.span() { area.append(byte) }
+    }
+    if let format = extras.backing_format {
+        qcow_append_extension_header(&area, qcow_extension_backing_format, format.count())
+        qcow_append_padded(&area, format.span())
+    }
+    if !interim && values.version == 3 && image.cluster >= qcow_feature_table_minimum_cluster { qcow_append_feature_table(&area) }
+    if !interim {
+        for byte in extras.unknown_extensions.span() { area.append(byte) }
+    }
+    for _ in 0..<qcow_extension_header_bytes { area.append(0) } // end of extensions
+    if let name = extras.backing_name {
+        let name_offset = interim_name_offset ?? area.count()
+        image_put_be(&area, qcow_header_backing_name_offset, 8, u64(name_offset))
+        image_put_be(&area, qcow_header_backing_name_bytes_offset, 4, u64(name.count()))
+        if !interim { for byte in name.span() { area.append(byte) } }
+    }
+    if area.count() > Int(image.cluster) { return .err(.no_space) }
+    return .ok(consume area)
+}
+
+func qcow_header_write(_ image: inout QcowImage, _ bytes: ReadSpan<u8>, _ offset: Int) -> Result<(), HeaderFailure> {
+    if case .err(_) = image_write(&image.file, bytes, u64(offset)) { return .err(.failed) }
+    if case .err(_) = image_sync(image.file) { return .err(.failed) }
+    return .ok(())
+}
+func qcow_header_zero(_ image: inout QcowImage, _ start: Int, _ end: Int) -> Result<(), HeaderFailure> {
+    if end <= start { return .ok(()) }
+    if case .err(_) = image_zero(&image.file, u64(start), u64(end - start)) { return .err(.failed) }
+    if case .err(_) = image_sync(image.file) { return .err(.failed) }
+    return .ok(())
+}
+// `bytes` padded with zeros to `length`.
+func qcow_zero_padded(_ bytes: ReadSpan<u8>, _ length: Int) -> core.Buffer<u8> {
+    var padded = core.buffer<u8>(capacity: length)
+    for index in 0..<length { padded.append(if index < bytes.count { bytes[index] } else { 0 }) }
+    return consume padded
+}
+
+// Write the complete header area from `values` and `extras`. The order
+// depends on which bytes the old and new headers reference beyond
+// sector 0 (S = qcow_atomic_write_bytes):
+// - New area within S: write sector 0 (the switch), then clear the rest.
+// - Old references within S: write the new tail first (the old header never
+//   reads it), then sector 0.
+// - Both beyond S: store the backing name at the end of the cluster (F),
+//   switch to an interim sector-0 header naming it there, write the final
+//   tail below F, switch to the final sector 0, then clear F.
+func qcow_write_header_area(_ image: inout QcowImage, _ values: borrowing QcowHeaderValues,
+                            _ extras: borrowing QcowHeaderExtras) -> Result<(), HeaderFailure> {
+    let sector = qcow_atomic_write_bytes
+    let cluster = Int(image.cluster)
+    let final_area = qcow_updated_header_area(image, values, extras, .none)?
+    let new_end = final_area.count()
+    let old_end = extras.referenced_end
+    let whole = qcow_zero_padded(final_area.span(), cluster)
+    let cluster_bytes = whole.span()
+    if new_end <= sector || old_end <= sector {
+        let first = core.min(sector, cluster)
+        if new_end <= sector {
+            qcow_header_write(&image, cluster_bytes[0..<first], 0)?
+            return qcow_header_zero(&image, first, cluster)
+        }
+        qcow_header_write(&image, cluster_bytes[first..<cluster], first)?
+        return qcow_header_write(&image, cluster_bytes[0..<first], 0)
+    }
+    var name_bytes = 0
+    if let name = extras.backing_name { name_bytes = name.count() }
+    let far = (cluster - name_bytes) / qcow_extension_alignment * qcow_extension_alignment
+    if far < core.max(old_end, new_end) {
+        return .err(.unsupported("the QCOW2 header cluster has no room for a crash-safe header update"))
+    }
+    let interim = qcow_updated_header_area(image, values, extras, .some(far))?
+    if interim.count() > sector { return .err(.unsupported("the QCOW2 header fields do not fit in one sector for a crash-safe update")) }
+    if let name = extras.backing_name { qcow_header_write(&image, name.span(), far)? }
+    let interim_sector = qcow_zero_padded(interim.span(), sector)
+    qcow_header_write(&image, interim_sector.span(), 0)?
+    qcow_header_write(&image, cluster_bytes[sector..<far], sector)?
+    qcow_header_write(&image, cluster_bytes[0..<sector], 0)?
+    return qcow_header_zero(&image, far, cluster)
+}

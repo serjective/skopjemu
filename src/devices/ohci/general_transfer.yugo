@@ -1,0 +1,147 @@
+import core
+import base.memory
+import devices.usb
+
+const endpoint_address_mask: u32 = 127 // ED.FA[6:0], USB function address.
+const endpoint_number_shift: u32 = 7 // ED.EN[10:7], endpoint number without direction.
+const endpoint_number_mask: u32 = 15 // Four-bit USB endpoint number.
+const endpoint_toggle_carry: u32 = 1 << 1 // ED.HeadP.C, retained data toggle.
+const transfer_rounding: u32 = 1 << 18 // TD.R accepts a short IN without halting the ED.
+const transfer_toggle_low: u32 = 1 << 24 // TD.T0, next data toggle after successful packet.
+const transfer_toggle_explicit: u32 = 1 << 25 // TD.T1 chooses TD toggle rather than ED carry.
+const transfer_error_count_mask: u32 = 3 << 26 // TD.EC, retry error counter.
+const condition_stall: u32 = 4
+const condition_data_underrun: u32 = 9 // CC=1001, short IN without TD.R permission.
+
+struct PacketBuffer {
+    let start: u32
+    let end: u32
+    let count: u32
+    func first_count(_ count: u32) -> u32 { return core.min(count, dma_page_bytes - (self.start & dma_page_offset)) }
+    func validate(_ count: u32, _ ram: borrowing any memory.Dma) -> Result<(), StaticString> {
+        if count == 0 { return .ok(()) }
+        let first = self.first_count(count)
+        if !ram.contains(u64(self.start), u64(first)) ||
+           (count > first && !ram.contains(u64(self.end & dma_page_mask), u64(count - first))) {
+            return .err("OHCI packet buffer outside guest RAM")
+        }
+        return .ok(())
+    }
+    func output(_ count: u32, _ ram: borrowing any memory.Dma) -> Result<core.Array<u8>, StaticString> {
+        var bytes = core.buffer<u8>(capacity: Int(count))
+        let first = self.first_count(count)
+        if first > 0 { ram.append_bytes(u64(self.start), count: Int(first), to: &bytes)? }
+        if count > first { ram.append_bytes(u64(self.end & dma_page_mask), count: Int(count - first), to: &bytes)? }
+        return .ok(core.freeze(consume bytes))
+    }
+    func input(_ bytes: ReadSpan<u8>, _ ram: inout any memory.Dma) -> Result<(), StaticString> {
+        let first = Int(self.first_count(u32(bytes.count)))
+        if first > 0 { ram.copy(bytes[0..<first], at: u64(self.start))? }
+        if bytes.count > first { ram.copy(bytes[first..<bytes.count], at: u64(self.end & dma_page_mask))? }
+        return .ok(())
+    }
+    func advanced(_ count: u32) -> u32 {
+        if count == self.count { return 0 } // CBP=0 marks the entire TD payload consumed.
+        let offset = (self.start & dma_page_offset) + count
+        if offset >= dma_page_bytes { return (self.end & dma_page_mask) | (offset & dma_page_offset) }
+        return self.start + count
+    }
+}
+func packet_buffer(_ transfer: TransferDescriptor) -> Result<PacketBuffer, StaticString> {
+    let start = transfer.buffer
+    let end = transfer.end
+    var count: u32 = 0
+    // CBP/BE zero are descriptor-defined zero-length encodings, unlike HCCA
+    // GPA zero. At most two independent 4-KiB pages are representable.
+    if start != 0 && end != 0 {
+        if start & dma_page_mask == end & dma_page_mask {
+            if start > end { return .err("OHCI transfer buffer ends before it starts") }
+            count = end - start + 1
+        } else { count = dma_page_bytes - (start & dma_page_offset) + (end & dma_page_offset) + 1 }
+    }
+    return .ok(PacketBuffer(start: start, end: end, count: count))
+}
+func complete_general(_ endpoint: inout EndpointDescriptor, at endpoint_physical: u32,
+                      transfer: TransferDescriptor, at physical: u32, buffer: PacketBuffer,
+                      token: usb.Token, actual: u32, condition: u32,
+                      done: inout DoneQueue, _ ram: inout any memory.Dma) -> Result<Bool, StaticString> {
+    var flags = transfer.flags & ~transfer_condition_mask
+    var current_buffer = transfer.buffer
+    var head = endpoint.head
+    if condition == 0 {
+        current_buffer = buffer.advanced(actual)
+        // Track the data toggle for completed packets. On-wire retries and
+        // PID validation are outside this owned synchronous packet model.
+        flags = ((flags | transfer_toggle_explicit) ^ transfer_toggle_low) & ~transfer_error_count_mask
+        if token != .input && actual != buffer.count {
+            ram.write(u64(physical), 4, u64(flags))?
+            ram.write(u64(physical) + 4, 4, u64(current_buffer))?
+            return .ok(true) // Partial OUT/SETUP packet; same TD continues within the bounded walk.
+        }
+        head &= ~endpoint_toggle_carry
+        if flags & transfer_toggle_low != 0 { head |= endpoint_toggle_carry }
+    } else {
+        flags |= condition << transfer_condition_shift
+        head |= endpoint_halted
+    }
+    head = (head & ~endpoint_pointer_mask) | (transfer.next & endpoint_pointer_mask)
+    // Descriptor and payload ranges were validated before USB side effects.
+    // Publish the reverse link before exposing the new ED head or done queue.
+    ram.write(u64(physical), 4, u64(flags))?
+    ram.write(u64(physical) + 4, 4, u64(current_buffer))?
+    ram.write(u64(physical) + 8, 4, u64(done.head))?
+    ram.write(u64(endpoint_physical) + 8, 4, u64(head))?
+    endpoint.head = head
+    done.head = physical
+    let delay = (flags >> transfer_delay_shift) & 7
+    // A negative USB result forces immediate notification. A short
+    // successful IN without R instead follows the TD's ordinary DI delay.
+    done.delay = if condition != 0 && condition != condition_data_underrun { 0 } else { core.min(done.delay, delay) }
+    return .ok(condition == 0)
+}
+func visit_general_transfer(_ endpoint: inout EndpointDescriptor, at endpoint_physical: u32,
+                            done: inout DoneQueue, ports: inout core.Buffer<Port>,
+                            _ ram: inout any memory.Dma) -> Result<Bool, StaticString> {
+    let physical = endpoint.head & endpoint_pointer_mask
+    if physical == 0 { return .err("OHCI active endpoint has a null transfer descriptor") }
+    let transfer = read_transfer(physical, ram)?
+    var direction = (endpoint.flags >> endpoint_direction_shift) & 3
+    if direction == 0 || direction == direction_reserved {
+        direction = (transfer.flags >> transfer_direction_shift) & 3
+    }
+    if direction == direction_reserved { return .ok(false) } // Leave a TD with a reserved direction pending.
+    let token: usb.Token = if direction == direction_in { .input } else if direction == direction_out { .output } else { .setup }
+    let buffer = packet_buffer(transfer)?
+    let maximum_packet = (endpoint.flags >> endpoint_packet_shift) & endpoint_packet_mask
+    // IN may aggregate the whole TD. OUT and SETUP advance by the endpoint's maximum packet size.
+    let packet_bytes = if token == .input { buffer.count } else { core.min(buffer.count, maximum_packet) }
+    let output = buffer.output(if token == .input { 0 } else { packet_bytes }, ram)?
+    guard let port = addressed_port(ports, u8(endpoint.flags & endpoint_address_mask)) else {
+        return .ok(false) // Retain TD/ED/done state, but OUT DMA above still occurs.
+    }
+    if buffer.count != 0 && maximum_packet == 0 {
+        return .err("OHCI nonempty transfer has zero maximum packet size") // Avoid a zero-progress OUT loop.
+    }
+    buffer.validate(packet_bytes, ram)? // IN destination checked before consuming device input.
+    let number = u8((endpoint.flags >> endpoint_number_shift) & endpoint_number_mask)
+    let reply = ports[port].device.packet(token, endpoint: number, output.span(), maximum: Int(packet_bytes))?
+    var actual: u32 = 0
+    var condition: u32 = 0
+    switch reply {
+    case .nak: return .ok(false)
+    case .stall: condition = condition_stall
+    case .ack: actual = if token == .input { 0 } else { packet_bytes }
+    case .data(let bytes):
+        if token != .input { return .err("USB OUT packet returned input data") }
+        if bytes.count() > Int(packet_bytes) { condition = condition_data_overrun }
+        else {
+            buffer.input(bytes.span(), &ram)?
+            actual = u32(bytes.count())
+        }
+    }
+    if condition == 0 && actual != packet_bytes && transfer.flags & transfer_rounding == 0 {
+        condition = condition_data_underrun
+    }
+    return complete_general(&endpoint, at: endpoint_physical, transfer: transfer, at: physical,
+        buffer: buffer, token: token, actual: actual, condition: condition, done: &done, &ram)
+}

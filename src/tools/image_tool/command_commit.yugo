@@ -1,0 +1,256 @@
+import core
+import devices.storage
+import host.filelock as host_filelock
+
+enum CommitOption: core.Equatable {
+    case help
+    case format
+    case base
+    case drop
+    case progress
+    case quiet
+    case rejected(StaticString)
+}
+func commit_option_table() -> [OptionSpec<CommitOption>; 10] {
+    return [
+        OptionSpec<CommitOption>(short: b'h', long: "help", takes_value: false, id: .help),
+        OptionSpec<CommitOption>(short: b'f', long: "", takes_value: true, id: .format),
+        OptionSpec<CommitOption>(short: b'b', long: "", takes_value: true, id: .base),
+        OptionSpec<CommitOption>(short: b'd', long: "", takes_value: false, id: .drop),
+        OptionSpec<CommitOption>(short: b'p', long: "", takes_value: false, id: .progress),
+        OptionSpec<CommitOption>(short: b'q', long: "", takes_value: false, id: .quiet),
+        OptionSpec<CommitOption>(short: b't', long: "", takes_value: true, id: .rejected("option '-t' (QEMU cache modes)")),
+        OptionSpec<CommitOption>(short: b'r', long: "", takes_value: true, id: .rejected("option '-r' (block job rate limits)")),
+        OptionSpec<CommitOption>(short: 0, long: "image-opts", takes_value: false, id: .rejected("option '--image-opts' (block-driver option strings)")),
+        OptionSpec<CommitOption>(short: 0, long: "object", takes_value: true, id: .rejected("option '--object' (QEMU user-creatable objects)")),
+    ]
+}
+
+struct CommitRequest {
+    var filename: Int = -1
+    var positionals: Int = 0
+    var format_name: Optional<OptionValue> = .none
+    var base: Optional<OptionValue> = .none
+    var drop: Bool = false
+    var progress: Bool = false
+    var quiet: Bool = false
+}
+
+func parse_commit(_ args: borrowing core.Array<core.Array<u8>>, _ first: Int) -> Result<Optional<CommitRequest>, Failure> {
+    let table = commit_option_table()
+    var scanner = scanner(first: first)
+    var request = CommitRequest()
+    while let token = scanner.next(args, table[0..<10])? {
+        switch token {
+        case .positional(let index):
+            request.filename = index
+            request.positionals += 1
+        case .option(let option, let value):
+            switch option {
+            case .help: return .ok(.none)
+            case .format: request.format_name = value
+            case .base:
+                request.base = value
+                request.drop = true // -b implies -d, which retains the contents of the top image.
+            case .drop: request.drop = true
+            case .progress: request.progress = true
+            case .quiet: request.quiet = true
+            case .rejected(let message): return .err(unsupported_message(message))
+            }
+        }
+    }
+    if request.positionals != 1 { return .err(usage_message("Expecting one image file name")) }
+    return .ok(.some(request))
+}
+
+// One layer of the image's chain, from its header.
+struct ChainLayer {
+    let path: core.Array<u8>
+    let format: storage.Format
+    let capacity: u64
+    let identity: host_filelock.Identity
+}
+// Open the chain from the image down before copying. A layer that cannot
+// be opened stops the operation.
+func chain_layers(_ top: core.Array<u8>, _ format: storage.Format) -> Result<core.Buffer<ChainLayer>, Failure> {
+    var layers = core.buffer<ChainLayer>(capacity: 4)
+    var identities = core.buffer<host_filelock.Identity>(capacity: storage.maximum_chain_images())
+    var path = top
+    var next_format = format
+    while true {
+        let record = describe_one(path, next_format, &identities)?
+        layers.append(ChainLayer(path: path, format: record.description.format, capacity: record.description.virtual_bytes,
+                                 identity: identities[identities.count() - 1]))
+        guard let backing = record.description.backing else { break }
+        guard let resolved = record.full_backing else {
+            var message = text_of("Could not determine the backing file path of ")
+            message.quoted(path.span())
+            return .err(operation_failure(consume message))
+        }
+        if layers.count() >= storage.maximum_chain_images() {
+            return .err(operation_message("backing chain exceeds the runtime limit of 16 images"))
+        }
+        path = resolved
+        // The runtime opens a parent with no recorded format as raw bytes.
+        next_format = backing.format ?? .raw
+    }
+    return .ok(consume layers)
+}
+
+// The base's depth in the chain: the image's backing file, or the layer -b
+// names, matched by file identity so aliases resolve to the same layer.
+func commit_base_depth(_ args: borrowing core.Array<core.Array<u8>>, _ request: borrowing CommitRequest,
+                       _ layers: ReadSpan<ChainLayer>) -> Result<Int, Failure> {
+    guard let value = request.base else {
+        if layers.count < 2 { return .err(operation_message("Image does not have a backing file")) }
+        return .ok(1)
+    }
+    let name = value_bytes(args, value)
+    if case .ok(let opened) = host_filelock.open_identified(name, writable: false) {
+        for depth in 1..<layers.count {
+            if layers[depth].identity == opened.identity { return .ok(depth) }
+        }
+    }
+    var message = text_of("Did not find ")
+    message.quoted(name)
+    message.literal(" in the backing chain of ")
+    message.quoted(args[request.filename].span())
+    return .err(operation_failure(consume message))
+}
+
+// Report copy progress as a floating-point percentage.
+struct CommitMeter: storage.CommitProgress {
+    var percent: PercentProgress
+    mutating func commit_progress(_ done: u64, _ total: u64) {
+        let scale: f32 = 100.0
+        self.percent.print(f32(done) / f32(total) * scale)
+    }
+}
+
+public func commit_command(_ args: borrowing core.Array<core.Array<u8>>, _ first: Int) -> Result<Completion, Failure> {
+    guard let request = parse_commit(args, first)? else { return .ok(.help_requested) }
+    let filename = args[request.filename]
+    var format = storage.Format.auto
+    if let name = request.format_name { format = requested_format(value_bytes(args, name), image: filename.span())? }
+    let layers = chain_layers(filename, format)?
+    var meter = CommitMeter(percent: percent_progress(request.progress && !request.quiet))
+    meter.percent.print(0)
+    let result = commit_chain(args, request, layers.span(), format, &meter)
+    if case .ok(_) = result { meter.percent.print(progress_complete) }
+    meter.percent.end()
+    result?
+    if !request.quiet {
+        if !emit(.standard_output, core.string_bytes("Image committed.\n")) { return .err(operation_message("could not write to standard output")) }
+    }
+    return .ok(.success)
+}
+
+func commit_chain(_ args: borrowing core.Array<core.Array<u8>>, _ request: borrowing CommitRequest, _ layers: ReadSpan<ChainLayer>,
+                  _ format: storage.Format, _ meter: inout CommitMeter) -> Result<(), Failure> {
+    let depth = commit_base_depth(args, request, layers)?
+    let filename = args[request.filename]
+    if request.drop {
+        let top = open_editable_image(filename, format, .layers(depth - 1))?
+        let committed = commit_layers(consume top, layers[depth], depth, &meter)?
+        let _ = consume committed
+        return .ok(())
+    }
+    // Lock the image for its replacement first, then decode it through the
+    // same locked descriptor.
+    var replacement: host_filelock.Replacement
+    switch host_filelock.prepare_replacement(filename.span()) {
+    case .err(let reason): return .err(open_failure(filename.span(), reason))
+    case .ok(let prepared): replacement = consume prepared
+    }
+    let result = commit_and_empty(filename, format, layers[depth], depth, &replacement, &meter)
+    if case .err(_) = result { let _ = host_filelock.abandon_replacement(&replacement) }
+    return result
+}
+
+func commit_and_empty(_ filename: core.Array<u8>, _ format: storage.Format, _ base: borrowing ChainLayer, _ depth: Int,
+                      _ replacement: inout host_filelock.Replacement, _ meter: inout CommitMeter) -> Result<(), Failure> {
+    let opened: host_filelock.Opened
+    switch host_filelock.replaced_image(replacement) {
+    case .err(let reason): return .err(open_failure(filename.span(), reason))
+    case .ok(let found): opened = consume found
+    }
+    let host_filelock.Opened(file: file, identity: identity) = consume opened
+    let top: storage.EditableImage
+    switch storage.open_editable(consume file, format: format, path: .some(filename), identity: .some(identity),
+                                 parents: .layers(depth - 1)) {
+    case .err(let reason): return .err(open_failure(filename.span(), reason))
+    case .ok(let found): top = consume found
+    }
+    let committed = commit_layers(consume top, base, depth, &meter)?
+    switch storage.empty_top(consume committed) {
+    case .err(let failure): return .err(edit_failure(failure))
+    case .ok(let emptied):
+        switch consume emptied {
+        case .emptied_in_place:
+            let _ = host_filelock.abandon_replacement(&replacement)
+            return .ok(())
+        case .replacement(let bytes):
+            write_replacement(&replacement, bytes.span())?
+            if case .err(let reason) = host_filelock.publish_replacement(&replacement) { return .err(prefixed_failure(filename, reason)) }
+            return .ok(())
+        }
+    }
+}
+
+func write_replacement(_ replacement: inout host_filelock.Replacement, _ bytes: ReadSpan<u8>) -> Result<(), Failure> {
+    var done = 0
+    while done < bytes.count {
+        switch replacement.file.write_at(bytes[done..<bytes.count], offset: done) {
+        case .err(let error):
+            if error.kind == .interrupted { continue }
+            return .err(operation_message("could not write the emptied image"))
+        case .ok(let count):
+            if count <= 0 { return .err(operation_message("could not write the emptied image")) }
+            done += count
+        }
+    }
+    if case .err(_) = replacement.file.sync() { return .err(operation_message("could not sync the emptied image")) }
+    return .ok(())
+}
+
+func prefixed_failure(_ path: core.Array<u8>, _ reason: StaticString) -> Failure {
+    return operation_failure(prefixed(path.span(), reason))
+}
+func edit_failure(_ failure: storage.EditFailure) -> Failure {
+    switch failure {
+    case .error(let message): return operation_message(message)
+    case .unsupported(let message): return unsupported_message(message)
+    }
+}
+
+// Grow a smaller base before copying so it can hold the top's mapped ranges.
+func commit_layers(_ top: storage.EditableImage, _ base: borrowing ChainLayer, _ depth: Int,
+                   _ meter: inout CommitMeter) -> Result<storage.EditableImage, Failure> {
+    if top.capacity > base.capacity {
+        let resizable = open_editable_image(base.path, base.format, .chain)?
+        switch storage.resize_image(consume resizable, virtual_bytes: top.capacity) {
+        case .err(let failure): return .err(edit_failure(failure))
+        case .ok(_): {}
+        }
+    }
+    let locked: host_filelock.Opened
+    switch host_filelock.open_identified(base.path.span(), writable: true) {
+    case .err(let reason): return .err(open_failure(base.path.span(), reason))
+    case .ok(let found): locked = consume found
+    }
+    let host_filelock.Opened(file: file, identity: identity) = consume locked
+    var opened: storage.OpenedImage
+    switch storage.decode_image(consume file, format: base.format, mode: .persistent, path: .some(base.path), identity: .some(identity)) {
+    case .err(let reason): return .err(open_failure(base.path.span(), reason))
+    case .ok(let found): opened = consume found
+    }
+    switch storage.commit_into(consume top, &opened, base_depth: u32(depth), &meter) {
+    case .ok(let committed): return .ok(consume committed)
+    case .err(let failure):
+        switch failure {
+        case .read_top: return .err(operation_message("Could not read the image being committed"))
+        case .write_base: return .err(operation_message("Could not write to the base image"))
+        case .flush_base: return .err(operation_message("Could not flush the base image"))
+        }
+    }
+}

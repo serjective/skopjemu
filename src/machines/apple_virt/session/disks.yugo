@@ -1,0 +1,234 @@
+// VZ reads raw images directly; other formats and ephemeral disks use NBD.
+import core
+import system
+import devices.storage
+import host.filelock
+import host.vz
+import services.nbd
+import machines.apple_virt
+import services.monitor.wire as monitor_wire
+import services.monitor.reply as monitor_reply
+import sync
+
+// Each disk's NBD export name and socket file within the run directory.
+const disk_export_name: StaticString = "disk0"
+const disk_socket_name: StaticString = "disk0.sock"
+// VZ reconnects when its NBD connection is idle this long or fails
+// (VZNetworkBlockDeviceStorageDeviceAttachment timeout, seconds). Matches the
+// storage worker's 30-second checkpoint bound.
+const nbd_timeout_seconds: Int = 30
+
+// A private 0700 directory for the launcher's sockets, removed at exit.
+struct RunDirectory {
+    var temporary: system.TemporaryDirectory
+    let path: core.Array<u8>
+    var sockets: core.Buffer<core.Array<u8>>
+    deinit {
+        let allocator = core.allocator()
+        for name in self.sockets.span() {
+            let _ = self.temporary.directory().pointee.remove(name.span(), allocator: allocator)
+        }
+    }
+    mutating func socket(_ name: StaticString) -> core.Array<u8> {
+        var bytes = core.buffer<u8>(capacity: core.string_bytes(name).count)
+        for byte in core.string_bytes(name) { bytes.append(byte) }
+        let stored = core.freeze(consume bytes)
+        self.sockets.append(stored)
+        return join(self.path.span(), stored.span())
+    }
+}
+func join(_ directory: ReadSpan<u8>, _ name: ReadSpan<u8>) -> core.Array<u8> {
+    var path = core.buffer<u8>(capacity: directory.count + 1 + name.count)
+    for byte in directory { path.append(byte) }
+    if directory.count == 0 || directory[directory.count - 1] != b'/' { path.append(b'/') }
+    for byte in name { path.append(byte) }
+    return core.freeze(consume path)
+}
+func temporary_root() -> core.Array<u8> {
+    let prefix = core.string_bytes("TMPDIR=")
+    unsafe {
+        if case .ok(let entries) = system.os_environment().variables(allocator: core.allocator()) {
+            for entry in entries.span() {
+                let bytes = entry.span()
+                if bytes.count <= prefix.count { continue }
+                var matches = true
+                for index in 0..<prefix.count { if bytes[index] != prefix[index] { matches = false } }
+                if matches {
+                    var path = core.buffer<u8>(capacity: bytes.count - prefix.count)
+                    for index in prefix.count..<bytes.count { path.append(bytes[index]) }
+                    return core.freeze(consume path)
+                }
+            }
+        }
+    }
+    var fallback = core.buffer<u8>(capacity: 4)
+    for byte in core.string_bytes("/tmp") { fallback.append(byte) }
+    return core.freeze(consume fallback)
+}
+func run_directory() -> Result<RunDirectory, StaticString> {
+    let root = temporary_root()
+    unsafe {
+        let allocator = core.allocator()
+        guard case .ok(let parent) = system.os_files().directory(root.span(), allocator: allocator) else {
+            return .err("could not open the temporary directory (TMPDIR)")
+        }
+        provide system.Entropy = system.os_entropy() {
+            guard case .ok(let temporary) = system.temporary_directory(parent: parent, allocator: allocator) else {
+                return .err("could not create a private run directory")
+            }
+            let path = join(root.span(), temporary.name())
+            return .ok(RunDirectory(temporary: consume temporary, path: path,
+                sockets: core.buffer<core.Array<u8>>(capacity: 2)))
+        }
+    }
+}
+
+// Leave unreserved characters and slashes literal; percent-encode other socket-path bytes in the query.
+func unreserved(_ byte: u8) -> Bool {
+    if byte >= b'a' && byte <= b'z' { return true }
+    if byte >= b'A' && byte <= b'Z' { return true }
+    if byte >= b'0' && byte <= b'9' { return true }
+    return byte == b'-' || byte == b'.' || byte == b'_' || byte == b'~' || byte == b'/'
+}
+public func nbd_unix_url(export: ReadSpan<u8>, socket: ReadSpan<u8>) -> core.Array<u8> {
+    let digits = core.string_bytes("0123456789ABCDEF")
+    var url = core.buffer<u8>(capacity: 32 + export.count + socket.count * 3)
+    for byte in core.string_bytes("nbd+unix:///") { url.append(byte) }
+    for byte in export { url.append(byte) }
+    for byte in core.string_bytes("?socket=") { url.append(byte) }
+    for byte in socket {
+        if unreserved(byte) {
+            url.append(byte)
+        } else {
+            url.append(b'%')
+            url.append(digits[Int(byte >> 4)])
+            url.append(digits[Int(byte & 15)])
+        }
+    }
+    return core.freeze(consume url)
+}
+
+// VZ takes its own exclusive flock(2) on a writable image while a machine
+// instance exists, and refuses to start if any other lock is held (observed on
+// macOS 26.3). Skopjemu therefore checks that the image is free, for a clear
+// "in use" error, and leaves holding the lock to VZ. During a cold restart
+// there is a short interval between instances in which no lock is held.
+// Read-only images keep Skopjemu's shared lock, which VZ's shared lock accepts.
+public func probe_exclusive(_ path: ReadSpan<u8>) -> Result<(), StaticString> {
+    let probe = filelock.open(path, writable: true)?
+    let _ = consume probe
+    return .ok(())
+}
+// Reads the image header without a lock: the format decides the transport,
+// which then takes the one lock it needs.
+func detect_format(_ path: ReadSpan<u8>, _ requested: storage.Format) -> Result<storage.Format, StaticString> {
+    if requested != .auto { return .ok(requested) }
+    unsafe {
+        guard case .ok(var file) = system.os_files().open(path, mode: .read, allocator: core.allocator()) else {
+            return .err("could not open the disk image")
+        }
+        let description = storage.describe_image(&file, format: .auto)?
+        return .ok(description.format)
+    }
+}
+public func choose_transport(_ disk: apple_virt.Disk, format: storage.Format) -> apple_virt.Transport {
+    if disk.transport != .automatic { return disk.transport }
+    if format == .raw && disk.mode != .ephemeral { return .image }
+    return .nbd
+}
+
+// What the configuration builder needs for each instance; the owners below
+// stay alive for the session.
+struct DiskPlan {
+    let transport: apple_virt.Transport
+    let path: core.Array<u8>     // image transport: the raw file
+    let url: core.Array<u8>      // nbd transport: the export URI
+    let read_only: Bool
+    let format: storage.Format
+}
+struct Disks {
+    var directory: Optional<RunDirectory> = .none
+    var server: Optional<nbd.Server> = .none
+    var image_lock: Optional<system.File> = .none
+    var optical_lock: Optional<system.File> = .none
+    var plan: Optional<DiskPlan> = .none
+    var optical: Optional<core.Array<u8>> = .none
+    var optical_configured: Bool = false
+    // Stop the NBD export (joining its thread, then the storage worker)
+    // before the run directory disappears.
+    deinit { self.server = .none }
+}
+func open_disks(_ options: apple_virt.Options) -> Result<Disks, StaticString> {
+    var disks = Disks()
+    disks.optical_configured = options.cdrom_empty || core.is_some(options.cdrom)
+    if let cdrom = options.cdrom {
+        // ISO images are raw; a shared lock lets several read-only users coexist.
+        disks.optical_lock = .some(filelock.open(cdrom.span(), writable: false)?)
+        disks.optical = .some(cdrom)
+    }
+    guard let disk = options.disk else { return .ok(consume disks) }
+    let format = detect_format(disk.path.span(), disk.format)?
+    let transport = choose_transport(disk, format: format)
+    let read_only = disk.mode == .read_only
+    if transport == .image {
+        if format != .raw { return .err("--disk-transport image requires a raw image; use nbd for QCOW2 or VHDX") }
+        if disk.mode == .persistent { probe_exclusive(disk.path.span())? }
+        else { disks.image_lock = .some(filelock.open(disk.path.span(), writable: false)?) }
+        disks.plan = .some(DiskPlan(transport: .image, path: disk.path, url: empty(), read_only: read_only, format: format))
+        return .ok(consume disks)
+    }
+    let opened = storage.open(.some(storage.Options(path: sync.share_array(disk.path), mode: disk.mode, format: disk.format)))?
+    var directory = run_directory()?
+    let socket = directory.socket(disk_socket_name)
+    let listener = nbd.listen(socket.span())?
+    let name = text_static(disk_export_name)
+    disks.server = .some(nbd.start(consume listener, disk: consume opened, name: name)?)
+    disks.plan = .some(DiskPlan(transport: .nbd, path: disk.path, url: nbd_unix_url(export: name.span(), socket: socket.span()),
+        read_only: read_only, format: format))
+    disks.directory = .some(consume directory)
+    return .ok(consume disks)
+}
+func empty() -> core.Array<u8> { return core.freeze(core.buffer<u8>(capacity: 0)) }
+func attach_disks(_ disks: borrowing Disks, _ configuration: borrowing vz.Configuration) -> Result<(), vz.Failure> {
+    if let plan = disks.plan {
+        if plan.transport == .image {
+            configuration.add_disk_image(path: plan.path.span(), read_only: plan.read_only, bus: .virtio)?
+        } else {
+            configuration.add_disk_nbd(url: plan.url.span(), read_only: plan.read_only, bus: .virtio,
+                timeout_seconds: nbd_timeout_seconds, device: 0)?
+        }
+    }
+    if let optical = disks.optical {
+        configuration.add_disk_image(path: optical.span(), read_only: true, bus: .usb)?
+    } else if disks.optical_configured {
+        configuration.empty_optical()?
+    }
+    return .ok(())
+}
+// "disks":[{"id":"disk0","transport":...,"format":...,"read_only":...,
+// "connected":...,"connections":N,"requests":N,"failures":N}]
+func disk_status(_ disks: borrowing Disks, _ bytes: inout core.Buffer<u8>) {
+    monitor_wire.text(&bytes, ",\"disks\":[")
+    if let plan = disks.plan {
+        monitor_wire.text(&bytes, "{\"id\":\"disk0\",\"transport\":")
+        monitor_reply.string(&bytes, if plan.transport == .image { "image" } else { "nbd" })
+        monitor_wire.text(&bytes, ",\"format\":")
+        monitor_reply.string(&bytes, storage.format_name(plan.format))
+        monitor_wire.text(&bytes, ",\"read_only\":")
+        monitor_reply.boolean(&bytes, plan.read_only)
+        if let server = borrow disks.server {
+            let status = server.pointee.status()
+            monitor_wire.text(&bytes, ",\"connected\":")
+            monitor_reply.boolean(&bytes, status.connected)
+            monitor_reply.number_field(&bytes, "connections", status.connections)
+            monitor_reply.number_field(&bytes, "requests", status.requests)
+            monitor_reply.number_field(&bytes, "failures", status.failures)
+        }
+        bytes.append(b'}')
+    }
+    if let _ = disks.optical {
+        if core.is_some(disks.plan) { bytes.append(b',') }
+        monitor_wire.text(&bytes, "{\"id\":\"cdrom0\",\"transport\":\"image\",\"format\":\"raw\",\"read_only\":true}")
+    }
+    bytes.append(b']')
+}

@@ -1,0 +1,237 @@
+import core
+import base.diagnostics
+import sync
+import base.lifecycle
+import base.wake_signal
+
+// The link between a filesystem device and its export's worker thread. Request
+// and reply bytes cross threads, so they are thread-safe arrays end to end:
+// the device freezes its snapshot into one and reads the reply through a span.
+public protocol Connection {
+    func profiler() -> Optional<Profile> { return .none }
+    func capture_state(_ report: inout diagnostics.Report) {}
+    func submit(_ bytes: sync.Array<u8>, capacity: Int) -> Bool
+    func take() -> Optional<Result<sync.Array<u8>, StaticString>>
+    func forget(_ value: Forget) -> Result<(), StaticString>
+    func reset()
+    func idle() -> Bool
+}
+struct Work {
+    let generation: u64
+    let opcode: u32
+    let submitted_ns: Int
+    let bytes: sync.Array<u8>
+    let capacity: Int
+}
+struct Completion {
+    let result: Result<sync.Array<u8>, StaticString>
+    let opcode: u32
+    let published_ns: Int
+}
+struct Mailbox {
+    var accepted: u64 = 0
+    var completed: u64 = 0
+    var request_bytes: u64 = 0
+    var reply_bytes: u64 = 0
+    var last_opcode: u64 = 0
+    var last_errno: u64 = 0
+    var generation: u64 = 0
+    var stopping: Bool = false
+    var busy: Bool = false
+    var resetting: Bool = false
+    var request: Optional<Work> = .none
+    var completion: Optional<Completion> = .none
+    var forgets: core.Buffer<Forget>
+    var wakeup: Optional<wake_signal.Signal> = .none
+}
+struct Control {
+    let state: Mutex<Mailbox>
+    let requested: sync.Condvar
+}
+public struct Port: Connection {
+    private let control: sync.Shared<Control>
+    private let profile: Optional<Profile>
+    public func profiler() -> Optional<Profile> { return self.profile }
+    public func capture_state(_ report: inout diagnostics.Report) {
+        let state = core.lock_mutex(self.control.pointee.state)
+        report.value("fs_generation", state.pointee.generation)
+        report.flag("fs_busy", state.pointee.busy)
+        report.flag("fs_resetting", state.pointee.resetting)
+        report.value("fs_accepted", state.pointee.accepted)
+        report.value("fs_completed", state.pointee.completed)
+        report.value("fs_request_bytes", state.pointee.request_bytes)
+        report.value("fs_reply_bytes", state.pointee.reply_bytes)
+        report.value("fs_last_opcode", state.pointee.last_opcode)
+        report.value("fs_last_errno", state.pointee.last_errno)
+        report.value("fs_pending_forgets", u64(state.pointee.forgets.count()))
+    }
+    public func submit(_ bytes: sync.Array<u8>, capacity: Int) -> Bool {
+        let state = core.lock_mutex(self.control.pointee.state)
+        if state.pointee.stopping || state.pointee.busy || state.pointee.resetting { return false }
+        if let _ = state.pointee.completion { return false }
+        state.pointee.accepted &+= 1
+        state.pointee.request_bytes &+= u64(bytes.count())
+        if bytes.count() >= 8 { state.pointee.last_opcode = little(bytes.span(), 4, 4) }
+        state.pointee.busy = true
+        let opcode = if bytes.count() >= 8 { u32(little(bytes.span(), 4, 4)) } else { u32(0) }
+        if let profile = self.profile { profile.submitted(opcode, bytes: bytes.count()) }
+        state.pointee.request = .some(Work(generation: state.pointee.generation, opcode: opcode,
+            submitted_ns: profile_now(self.profile), bytes: bytes, capacity: capacity))
+        self.control.pointee.requested.notify_one()
+        return true
+    }
+    public func take() -> Optional<Result<sync.Array<u8>, StaticString>> {
+        let state = core.lock_mutex(self.control.pointee.state)
+        guard let value = state.pointee.completion else { return .none }
+        state.pointee.completion = .none
+        if let profile = self.profile {
+            profile.time(value.opcode, stage: .delivery, nanoseconds: profile_elapsed(value.published_ns, profile_now(self.profile)))
+            profile.delivered(value.opcode)
+        }
+        return .some(value.result)
+    }
+    public func forget(_ value: Forget) -> Result<(), StaticString> {
+        let state = core.lock_mutex(self.control.pointee.state)
+        if state.pointee.stopping || state.pointee.resetting { return .ok(()) }
+        // Coalesce lookup releases without touching host descriptors. This queue
+        // cannot depend on the normal request's completion, even during fsync.
+        for index in 0..<state.pointee.forgets.count() {
+            let previous = state.pointee.forgets[index]
+            if previous.node != value.node { continue }
+            if value.count > maximum_lookup_count - previous.count { return .err("FUSE forget count overflows") }
+            state.pointee.forgets[index] = Forget(node: value.node, count: previous.count + value.count)
+            return .ok(())
+        }
+        if state.pointee.forgets.count() == node_limit { return .err("FUSE forget backlog exceeds inode bound") }
+        state.pointee.forgets.append(value)
+        self.control.pointee.requested.notify_one()
+        return .ok(())
+    }
+    public func reset() {
+        let state = core.lock_mutex(self.control.pointee.state)
+        state.pointee.generation &+= 1
+        if let profile = self.profile {
+            profile.reset()
+            if let completed = state.pointee.completion { profile.abandoned(completed.opcode) }
+        }
+        state.pointee.completion = .none
+        state.pointee.forgets.clear()
+        state.pointee.resetting = true
+        // An accepted syscall is never replayed or rolled back. The worker
+        // destroys old handles only after that operation has returned.
+        self.control.pointee.requested.notify_one()
+    }
+    public func idle() -> Bool {
+        let state = core.lock_mutex(self.control.pointee.state)
+        return !state.pointee.busy && !state.pointee.resetting && state.pointee.forgets.count() == 0
+    }
+    public func set_wakeup(_ signal: Optional<wake_signal.Signal>) {
+        {
+            let state = core.lock_mutex(self.control.pointee.state)
+            state.pointee.wakeup = signal
+        }
+        if let value = signal { value.wake() }
+    }
+}
+public struct Owner {
+    private let connection: Port
+    private var threads: core.Buffer<Thread<Int>>
+    public func port() -> Port { return self.connection }
+    deinit {
+        {
+            let state = core.lock_mutex(self.connection.control.pointee.state)
+            state.pointee.stopping = true
+            self.connection.control.pointee.requested.notify_one()
+        }
+        // Final close, unlike pause/reset, can wait for a host filesystem call.
+        // No detached worker may retain authority after the session is gone.
+        while let thread = self.threads.pop() { let _ = core.join(consume thread) }
+    }
+}
+struct Job {
+    var service: Service
+    let port: Port
+}
+func worker(_ input: Job) -> Int {
+    var job = consume input
+    while true {
+        var work: Optional<Work> = .none
+        var resetting = false
+        var generation: u64 = 0
+        var forgets = core.buffer<Forget>(capacity: 0)
+        {
+            let locked = core.lock_mutex(job.port.control.pointee.state)
+            var waiting = { [] (state: borrowing Mailbox) -> Bool in
+                if let _ = state.request { return false }
+                return !state.stopping && !state.resetting && state.forgets.count() == 0
+            }
+            let state = job.port.control.pointee.requested.wait_while(consume locked, job.port.control.pointee.state, &waiting)
+            work = state.pointee.request
+            state.pointee.request = .none
+            // A queued operation accepted before reset still precedes reset.
+            if let _ = work {} else {
+                if state.pointee.stopping { return 0 }
+                resetting = state.pointee.resetting
+            }
+            generation = state.pointee.generation
+            forgets = core.replace(&state.pointee.forgets, consume forgets)
+        }
+        if let item = work {
+            let started = profile_now(job.port.profile)
+            let result = job.service.process(item.bytes.span(), capacity: item.capacity)
+            let finished = profile_now(job.port.profile)
+            let state = core.lock_mutex(job.port.control.pointee.state)
+            state.pointee.completed &+= 1
+            var reply_bytes = 0
+            var failed = true
+            if case .ok(let bytes) = result {
+                state.pointee.reply_bytes &+= u64(bytes.count())
+                let code = u32(little(bytes.span(), 4, 4))
+                state.pointee.last_errno = u64(u32(0) &- code)
+                reply_bytes = bytes.count()
+                failed = code != 0
+            }
+            if let profile = job.port.profile {
+                profile.time(item.opcode, stage: .queue, nanoseconds: profile_elapsed(item.submitted_ns, started))
+                profile.time(item.opcode, stage: .service, nanoseconds: profile_elapsed(started, finished))
+                profile.completed(item.opcode, bytes: reply_bytes, failed: failed)
+                if item.generation != state.pointee.generation { profile.abandoned(item.opcode) }
+            }
+            // The service built the reply on this thread and holds no other
+            // handle, so it moves to the thread-safe family in place; file
+            // data is not copied.
+            let reply: Result<sync.Array<u8>, StaticString> = switch consume result {
+            case .ok(let bytes): .ok(sync.share_array(consume bytes))
+            case .err(let reason): .err(reason)
+            }
+            if item.generation == state.pointee.generation {
+                state.pointee.completion = .some(Completion(result: consume reply, opcode: item.opcode,
+                    published_ns: profile_now(job.port.profile)))
+            }
+            state.pointee.busy = false
+        }
+        // Releases follow the accepted operation so its arguments remain alive.
+        for value in forgets.span() { job.service.forget(value) }
+        if resetting {
+            job.service.reset()
+            let state = core.lock_mutex(job.port.control.pointee.state)
+            if generation == state.pointee.generation { state.pointee.resetting = false }
+        }
+        var wakeup: Optional<wake_signal.Signal> = .none
+        {
+            let state = core.lock_mutex(job.port.control.pointee.state)
+            wakeup = state.pointee.wakeup
+        }
+        if let signal = wakeup { signal.wake() }
+    }
+}
+public func start(_ backend: Unique<any Backend & Send>, _ options: Options) -> Result<Owner, StaticString> {
+    let control = sync.shared(Control(state: core.mutex(Mailbox(forgets: core.buffer<Forget>(capacity: 0))), requested: sync.condvar()))
+    let port = Port(control: control, profile: options.profile)
+    var threads = core.buffer<Thread<Int>>(capacity: 1)
+    switch core.try_spawn(worker, Job(service: service(consume backend, options), port: port)) {
+    case .err(_): return .err("could not start shared-folder worker")
+    case .ok(let thread): threads.append(consume thread)
+    }
+    return .ok(Owner(connection: port, threads: consume threads))
+}

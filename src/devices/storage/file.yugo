@@ -1,0 +1,354 @@
+import base.diagnostics
+import base.checkpoint
+import core
+import system
+import sync
+import host.filelock as host_filelock
+import host.temporary as host_temporary
+import host.entropy as host_entropy
+import base.wake_signal
+
+// File I/O may sleep in the host kernel. Only this worker touches the file;
+// the CPU worker polls a bounded mailbox and remains free to pause/reset.
+const io_chunk_bytes: Int = 64 * 1024 // bounded heap scratch per positional I/O call
+public const maximum_request_bytes: Int = 1024 * 1024 // owned payload bound for all storage clients
+const raw_sector_bytes: Int = 512 // raw block attachments expose whole protocol sectors
+struct Work { let generation: u64; let request: Request }
+enum CheckpointRequest { case save; case restore(sync.Array<u8>) }
+struct Mailbox {
+    var checkpoint_active: Bool = false
+    var checkpoint_request: Optional<CheckpointRequest> = .none
+    var checkpoint_reply: Optional<Result<sync.Array<u8>, StaticString>> = .none
+    var generation: u64 = 0
+    var stop: Bool = false
+    var busy: Bool = false
+    var request: Optional<Work>
+    var completion: Optional<Completion>
+    var wakeup: Optional<wake_signal.Signal>
+}
+struct Control {
+    let state: Mutex<Mailbox>
+    // Submission and shutdown share the mailbox mutex with the wait predicate.
+    // A request arriving before the worker sleeps is therefore not a lost wake.
+    let requested: sync.Condvar
+}
+public struct Port: Backend {
+    public mutating func checkpoint(_ archive: inout checkpoint.Archive) -> Result<(), StaticString> {
+        if self.image_format != .raw { return .err("suspend with QCOW2/VHDX disks is not implemented") }
+        archive.expect(self.capacity)?
+        archive.expect(self.writable)?
+        var request: CheckpointRequest = .save
+        if archive.restoring() {
+            var saved = empty_payload()
+            archive.field(&saved)?
+            request = .restore(consume saved)
+        }
+        {
+            let state = core.lock_mutex(self.control.pointee.state)
+            if state.pointee.stop { return .err("storage is stopping") }
+            if state.pointee.checkpoint_active { return .err("storage checkpoint is already pending") }
+            state.pointee.checkpoint_active = true
+            state.pointee.checkpoint_reply = .none
+            state.pointee.checkpoint_request = .some(consume request)
+            self.control.pointee.requested.notify_one()
+        }
+        // The disk owner drains accepted I/O and flushes without consuming the
+        // guest completion. No guest request is replayed after restoration.
+        let timeout_ns: Int = 30 * 1000 * 1000 * 1000
+        var started: Int = 0
+        unsafe { started = sync.monotonic_nanoseconds() }
+        // The image's state is a thread-safe array from the disk worker; the
+        // archive encodes both families alike, so it is never copied here.
+        var bytes = empty_payload()
+        while true {
+            var ready: Optional<Result<sync.Array<u8>, StaticString>> = .none
+            {
+                let state = core.lock_mutex(self.control.pointee.state)
+                ready = state.pointee.checkpoint_reply
+                state.pointee.checkpoint_reply = .none
+            }
+            if let result = ready { bytes = result?; break }
+            unsafe {
+                if sync.monotonic_nanoseconds() - started >= timeout_ns { return .err("storage checkpoint timed out; VM remains paused") }
+                let _ = system.os_clock().sleep(seconds: 0, nanoseconds: 1000000) // one millisecond poll
+            }
+        }
+        if !archive.restoring() { archive.field(&bytes)? }
+        let state = core.lock_mutex(self.control.pointee.state)
+        archive.field(&state.pointee.generation)?
+        archive.field(&state.pointee.completion)?
+        if let completion = state.pointee.completion {
+            if completion.bytes.count() > maximum_request_bytes { return .err("invalid saved storage completion") }
+        }
+        return .ok(())
+    }
+    private let control: sync.Shared<Control>
+    private let capacity: u64
+    private let writable: Bool
+    private let image_format: Format
+    private let disk_geometry: Geometry
+    private let attachment_id: [u8; 16]
+    public func identifier() -> [u8; 16] { return self.attachment_id }
+    // Host scheduling only: the mailbox remains authoritative. Attach before
+    // observing the signal/checking predicates/waiting. Rebinding prompts the
+    // new waiter even if a reply was published before attachment. A previously
+    // captured signal may still receive a harmless late wake after detachment.
+    public func set_wakeup(_ wakeup: Optional<wake_signal.Signal>) {
+        {
+            let state = core.lock_mutex(self.control.pointee.state)
+            state.pointee.wakeup = wakeup
+        }
+        if let signal = wakeup { signal.wake() }
+    }
+    // `instance` distinguishes several attachments of one kind, such as disks
+    // numbered by their slot; single attachments keep instance 0.
+    public func capture_state(_ report: inout diagnostics.Report, _ section: StaticString, instance: u64 = 0) {
+        // Observe the bounded mailbox without consuming a completion or waiting
+        // for host I/O. The file worker can still finish after this observation;
+        // it has no guest RAM alias and cannot publish DMA while CPUs are paused.
+        let state = core.lock_mutex(self.control.pointee.state)
+        report.group(section, instance)
+        report.value("generation", state.pointee.generation)
+        report.flag("busy", state.pointee.busy)
+        report.flag("stopping", state.pointee.stop)
+        report.flag("image_qcow2", self.image_format == .qcow2)
+        report.flag("image_vhdx", self.image_format == .vhdx)
+        report.value("capacity_bytes", self.capacity)
+        report.value("logical_sector_bytes", u64(self.disk_geometry.logical_bytes))
+        report.value("physical_sector_bytes", u64(self.disk_geometry.physical_bytes))
+        report.flag("request_queued", if let _ = state.pointee.request { true } else { false })
+        report.flag("completion_ready", if let _ = state.pointee.completion { true } else { false })
+        if let completion = state.pointee.completion {
+            report.flag("completion_success", completion.success)
+            report.value("completion_bytes", u64(completion.bytes.count()))
+        }
+    }
+    public func capacity_bytes() -> u64 { return self.capacity }
+    public func geometry() -> Geometry { return self.disk_geometry }
+    public func read_only() -> Bool { return !self.writable }
+    public mutating func submit(_ request: Request) -> Bool {
+        let state = core.lock_mutex(self.control.pointee.state)
+        if state.pointee.busy || state.pointee.stop { return false }
+        if let _ = state.pointee.checkpoint_request { return false }
+        state.pointee.busy = true
+        state.pointee.completion = .none
+        state.pointee.request = .some(Work(generation: state.pointee.generation, request: request))
+        self.control.pointee.requested.notify_one()
+        return true
+    }
+    public mutating func poll() -> Optional<Completion> {
+        let state = core.lock_mutex(self.control.pointee.state)
+        let result = state.pointee.completion
+        state.pointee.completion = .none
+        return result
+    }
+    public mutating func reset() {
+        let state = core.lock_mutex(self.control.pointee.state)
+        state.pointee.generation &+= 1
+        state.pointee.completion = .none
+        // Do not clear busy: an already-submitted write is allowed to finish,
+        // and subsequent requests must remain ordered after it across resets.
+    }
+}
+public struct Disk {
+    private let connection: Optional<Port>
+    private var threads: core.Buffer<Thread<Int>>
+    public func port() -> Optional<Port> { return self.connection }
+    deinit {
+        if let port = self.connection {
+            let state = core.lock_mutex(port.control.pointee.state)
+            state.pointee.stop = true
+            port.control.pointee.requested.notify_one()
+        }
+        // No detached I/O may outlive the file. Joining can wait for an in-flight
+        // host syscall; unlike pause/reset, final shutdown cannot cancel fsync.
+        while let thread = self.threads.pop() { let _ = core.join(consume thread) }
+    }
+}
+// The image owns its base lock and optional temporary overlay until every
+// accepted request finishes, including writes that outlive a guest reset.
+struct Job { var image: Unique<any Image & Send>; let port: Port }
+func preflight_path(_ path: ReadSpan<u8>) -> Result<(), StaticString> {
+    // Reject an ordinary FIFO/device path before open could wait for its peer.
+    // fstat after open remains authoritative. Concurrent external replacement
+    // of the image path remains outside the raw-file contract; advisory locks
+    // exclude cooperating openers, not arbitrary rename/truncate operations.
+    unsafe {
+        let allocator = core.allocator()
+        switch system.os_files().directory(core.string_bytes("."), allocator: allocator) {
+        case .err(_): return .err("could not inspect disk directory")
+        case .ok(let directory):
+            switch directory.info(path, follow_links: true, allocator: allocator) {
+            case .err(_): return .err("could not inspect existing disk image")
+            case .ok(let info):
+                if info.kind != .regular { return .err("disk image must be a regular file") }
+            }
+        }
+    }
+    return .ok(())
+}
+// The result is a completion's payload, so read data is frozen directly into a
+// thread-safe array.
+public func transfer(_ image: inout any Image & Send, _ request: Request, _ capacity: u64, _ writable: Bool) -> Result<sync.Array<u8>, StaticString> {
+    if request.operation == .flush {
+        switch image.sync() { case .err(_): return .err("disk flush failed"); case .ok(_): return .ok(empty_payload()) }
+    }
+    if request.count < 0 || request.count > maximum_request_bytes { return .err("disk request exceeds host bound") }
+    if u64(request.count) > capacity || request.offset > capacity - u64(request.count) { return .err("disk request outside image") }
+    if request.operation == .write && (!writable || request.bytes.count() != request.count) { return .err("invalid disk write") }
+    var bytes = core.buffer<u8>(capacity: request.count)
+    // Heap scratch avoids large O0 fixed-array temporaries on the native worker stack.
+    var chunk = core.buffer_repeating<u8>(0, count: io_chunk_bytes)
+    var done = 0
+    while done < request.count {
+        let count = if request.count - done < io_chunk_bytes { request.count - done } else { io_chunk_bytes }
+        var transferred = 0
+        if request.operation == .read {
+            let destination = chunk.mutable_span()
+            switch image.read_at(inout destination[0..<count], offset: Int(request.offset) + done) {
+            case .err(let error): if error.kind == .interrupted { continue }; return .err("disk read failed")
+            case .ok(let amount): transferred = amount
+            }
+            if transferred < 0 || transferred > count { return .err("invalid disk read count") }
+            let source = chunk.span()
+            if !core.try_append_bytes(&bytes, source[0..<transferred]) { return .err("disk read allocation failed") }
+        } else {
+            let source = request.bytes.span()
+            switch image.write_at(source[done..<done + count], offset: Int(request.offset) + done) {
+            case .err(let error): if error.kind == .interrupted { continue }; return .err("disk write failed")
+            case .ok(let amount): transferred = amount
+            }
+        }
+        if transferred <= 0 || transferred > count { return .err("short disk I/O") }
+        done += transferred
+    }
+    if request.operation == .write && request.stable {
+        switch image.sync() { case .err(_): return .err("disk sync failed"); case .ok(_): {} }
+    }
+    return .ok(sync.freeze(consume bytes))
+}
+func worker(_ input: Job) -> Int {
+    var job = consume input
+    while true {
+        var work: Optional<Work> = .none
+        var saving: Optional<CheckpointRequest> = .none
+        {
+            let locked = core.lock_mutex(job.port.control.pointee.state)
+            var waiting = { [] (state: borrowing Mailbox) -> Bool in
+                if let _ = state.request { return false }
+                if let _ = state.checkpoint_request { return false }
+                return !state.stop
+            }
+            // Sleep only while idle. Recheck under the same lock after every
+            // wake, including spurious wakes; no timer delays accepted I/O.
+            let state = job.port.control.pointee.requested.wait_while(
+                consume locked, job.port.control.pointee.state, &waiting)
+            // Finish accepted work before stop, but do not start any new work.
+            work = state.pointee.request
+            state.pointee.request = .none
+            if !state.pointee.busy {
+                saving = state.pointee.checkpoint_request
+                state.pointee.checkpoint_request = .none
+            }
+            if !state.pointee.busy && state.pointee.stop { return 0 }
+        }
+        var wakeup: Optional<wake_signal.Signal> = .none
+        if let request = consume saving {
+            // The archive's bytes have no other handle, so they move to the
+            // thread-safe family in place.
+            let result: Result<sync.Array<u8>, StaticString> = switch checkpoint_image(&job.image.pointee, consume request) {
+            case .ok(let bytes): .ok(sync.share_array(consume bytes))
+            case .err(let reason): .err(reason)
+            }
+            let state = core.lock_mutex(job.port.control.pointee.state)
+            state.pointee.checkpoint_reply = .some(consume result)
+            state.pointee.checkpoint_active = false
+            wakeup = state.pointee.wakeup
+        }
+        if let item = work {
+            var completion = Completion(success: false, bytes: empty_payload())
+            switch transfer(&job.image.pointee, item.request, job.port.capacity, job.port.writable) {
+            case .err(_): {}
+            case .ok(let bytes): completion = Completion(success: true, bytes: consume bytes)
+            }
+            let state = core.lock_mutex(job.port.control.pointee.state)
+            if item.generation == state.pointee.generation { state.pointee.completion = .some(consume completion) }
+            state.pointee.busy = false
+            // Even a discarded old-generation reply frees the slot for a new
+            // epoch. Notify that progress, including failure, after publication.
+            wakeup = state.pointee.wakeup
+        }
+        // Release the mailbox before acquiring the shared signal's mutex.
+        // Device consumers can therefore observe/check/wait without a lock
+        // inversion, and notification never consumes the owned reply.
+        if let signal = wakeup { signal.wake() }
+    }
+}
+public func empty_disk() -> Disk {
+    return Disk(connection: .none, threads: core.buffer<Thread<Int>>(capacity: 0))
+}
+public func open(_ options: Optional<Options>) -> Result<Disk, StaticString> {
+    guard case .some(let settings) = options else {
+        return .ok(empty_disk())
+    }
+    preflight_path(settings.path.span())?
+    switch host_filelock.open_identified(settings.path.span(), writable: settings.mode == .persistent) {
+    case .err(let message): return .err(message)
+    case .ok(let locked):
+        let host_filelock.Opened(file: file, identity: identity) = consume locked
+        let opened = decode_image(consume file, format: settings.format, mode: settings.mode,
+            path: .some(sync.local_array(settings.path)), identity: .some(identity))?
+        let OpenedImage(image: base, capacity: capacity, format: format, geometry: geometry, data_write_guid: _guid) = consume opened
+        let image = apply_image_mode(consume base, settings.mode, capacity)?
+        return start_image(consume image, capacity: capacity, writable: settings.mode != .read_only,
+            format: format, geometry: geometry)
+    }
+}
+
+// Transfer an already-open image to its sole worker. File policy/locking stays
+// in open(); other image implementations use the same ordered mailbox and join
+// lifetime. Capacity is a fixed byte extent, with whole 512-byte block sectors.
+public func start_image(_ image: Unique<any Image & Send>, capacity: Int, writable: Bool,
+                        format: Format = .raw, geometry: Geometry = Geometry()) -> Result<Disk, StaticString> {
+    if capacity <= 0 || capacity % raw_sector_bytes != 0 { return .err("disk capacity must contain whole 512-byte sectors") }
+    if geometry.logical_bytes != 512 || (geometry.physical_bytes != 512 && geometry.physical_bytes != 4096) {
+        return .err("unsupported disk sector geometry")
+    }
+    var identifier: [u8; 16] = [0; 16]
+    var entropy = host_entropy.source()
+    guard case .ok(_) = entropy.pointee.fill(inout identifier[0..<16]) else { return .err("could not generate disk attachment identity") }
+    identifier[6] = (identifier[6] & 15) | 0x40
+    identifier[8] = (identifier[8] & 63) | 0x80
+    let control = sync.shared(Control(state: core.mutex(Mailbox(request: .none, completion: .none, wakeup: .none)),
+        requested: sync.condvar()))
+    let port = Port(control: control, capacity: u64(capacity), writable: writable,
+        image_format: format, disk_geometry: geometry, attachment_id: identifier)
+    var threads = core.buffer<Thread<Int>>(capacity: 1)
+    switch core.try_spawn(worker, Job(image: consume image, port: port)) {
+    case .err(_): return .err("could not start disk worker")
+    case .ok(let thread): threads.append(consume thread)
+    }
+    return .ok(Disk(connection: .some(port), threads: consume threads))
+}
+
+func apply_image_mode(_ base: Unique<any Image & Send>, _ mode: Mode, _ capacity: Int) -> Result<Unique<any Image & Send>, StaticString> {
+    if mode != .ephemeral { return .ok(consume base) }
+    if capacity > maximum_overlay_bytes { return .err("ephemeral disks support images up to 1 TiB") }
+    let temporary = host_temporary.open()?
+    let changes = Unique<any Image & Send>(core.unique(TemporaryImage(temporary: consume temporary)))
+    let image = overlay(consume base, consume changes, capacity: capacity)?
+    return .ok(Unique<any Image & Send>(core.unique(consume image)))
+}
+
+func checkpoint_image(_ image: inout any Image & Send, _ request: CheckpointRequest) -> Result<core.Array<u8>, StaticString> {
+    var archive = checkpoint.saving()
+    // The request arrives with its only handle (the mailbox slot was cleared
+    // and each hand-off consumed it), so the saved state becomes this thread's
+    // array in place.
+    switch consume request {
+    case .restore(let bytes): archive = checkpoint.restoring(sync.local_array(consume bytes))?
+    case .save: {}
+    }
+    image.checkpoint(&archive)?
+    return archive.finish()
+}

@@ -1,0 +1,170 @@
+import core
+import base.memory
+import devices.dma_stream
+
+const command_start: u8 = 1
+const command_read: u8 = 1 << 3 // PCI memory write: device -> RAM.
+const status_active: u8 = 1
+const status_error: u8 = 1 << 1 // PCI target/master abort, W1C.
+const status_interrupt: u8 = 1 << 2 // IDE INTRQ rising-edge latch, W1C.
+const status_capable: u8 = 3 << 5 // Software-owned drive DMA capability bits.
+const descriptor_bytes: u64 = 8
+const table_page_bytes: u64 = 4096 // PIIX PRD table must stay within one 4-KiB page.
+const region_bytes: u64 = 65536 // A PRD buffer cannot cross a 64-KiB boundary.
+const descriptor_end: u64 = 1 << 31
+const chunk_bytes: Int = 4096 // Bound worker latency and owned temporary copies.
+
+struct Region {
+    let physical: u64
+    let count: Int
+    let last: Bool
+    var transferred: Int = 0
+}
+public struct Engine {
+    private var command: u8 = 0
+    private var status: u8 = 0
+    private var table: u32 = 0
+    private var cursor: u64 = 0
+    private var table_end: u64 = 0
+    private var current: Optional<Region> = .none
+    private var device_ended: Bool = false
+    private var previous_irq: Bool = false
+    public mutating func reset() { self = Engine() }
+    public func active() -> Bool { return self.status & status_active != 0 }
+    public mutating func observe_irq(_ asserted: Bool) {
+        if asserted && !self.previous_irq { self.status |= status_interrupt }
+        self.previous_irq = asserted
+    }
+    func direction() -> dma_stream.Direction {
+        return if self.command & command_read != 0 { .device_to_memory } else { .memory_to_device }
+    }
+    public func ready(_ endpoint: borrowing any dma_stream.Endpoint) -> Bool {
+        return self.status & status_active != 0 && !self.device_ended && endpoint.ready(self.direction())
+    }
+    mutating func bus_error() {
+        // A PCI abort is not an ATA completion and does not fabricate INTRQ.
+        self.status = (self.status | status_error) & ~status_active
+        self.current = .none
+    }
+    public mutating func access(_ offset: u64, width: Int, write: Bool, value: u64 = 0) -> Result<u64, StaticString> {
+        if (width != 1 && width != 2 && width != 4) || offset >= 8 ||
+            u64(width) > 8 - offset || offset % u64(width) != 0 {
+            return .err("invalid bus-master IDE register access")
+        }
+        // A stop write may also choose the next direction: no transfer runs
+        // with that new value. A direction change which keeps START set is invalid.
+        if write && offset == 0 && value & u64(command_start) != 0 && self.status & status_active != 0 &&
+            (u8(truncating: value) ^ self.command) & command_read != 0 {
+            return .err("changing active IDE DMA direction is unsupported")
+        }
+        var result: u64 = 0
+        for lane in 0..<width {
+            let selected = offset + u64(lane)
+            let byte = u8(truncating: value >> u64(lane * 8))
+            var reply: u8 = 0
+            if selected == 0 {
+                reply = self.command
+                if write {
+                    let starting = byte & command_start != 0 && self.command & command_start == 0
+                    self.command = byte & (command_start | command_read)
+                    if self.command & command_start == 0 {
+                        self.status &= ~status_active
+                        self.current = .none
+                    } else if starting {
+                        self.cursor = u64(self.table)
+                        self.table_end = (self.cursor & ~(table_page_bytes - 1)) + table_page_bytes
+                        self.current = .none
+                        self.device_ended = false
+                        self.status |= status_active
+                    }
+                }
+            } else if selected == 2 {
+                reply = self.status
+                if write {
+                    self.status &= ~(byte & (status_error | status_interrupt))
+                    self.status = (self.status & ~status_capable) | (byte & status_capable)
+                }
+            } else if selected >= 4 {
+                let shift = (selected - 4) * 8
+                reply = u8(truncating: u64(self.table) >> shift)
+                // Programming the pointer while running is undefined by the
+                // interface. Preserve the captured list and ignore such writes.
+                if write && self.status & status_active == 0 {
+                    let mask = u32(255) << u32(shift)
+                    self.table = ((self.table & ~mask) | (u32(byte) << u32(shift))) & ~u32(3)
+                }
+            }
+            result |= u64(reply) << u64(lane * 8)
+        }
+        return .ok(if write { 0 } else { result })
+    }
+    mutating func fetch(_ ram: borrowing any memory.Dma) -> Bool {
+        if self.cursor > self.table_end || descriptor_bytes > self.table_end - self.cursor ||
+            !ram.contains(self.cursor, descriptor_bytes) { return false }
+        let address: u64
+        let control: u64
+        switch ram.read(self.cursor, 4) { case .ok(let value): address = value & ~u64(1); case .err(_): return false }
+        switch ram.read(self.cursor + 4, 4) { case .ok(let value): control = value; case .err(_): return false }
+        // PRD address/count bit0 and control[30:16] are reserved. Mask them
+        // like the physical interface; a zero count denotes a full 64 KiB.
+        let encoded = control & 0xfffe
+        let count = if encoded == 0 { region_bytes } else { encoded }
+        if count > region_bytes - (address & (region_bytes - 1)) || !ram.contains(address, count) { return false }
+        self.current = .some(Region(physical: address, count: Int(count), last: control & descriptor_end != 0))
+        return true
+    }
+    public mutating func poll(_ ram: inout any memory.Dma, _ endpoint: inout any dma_stream.Endpoint) -> Result<(), StaticString> {
+        if self.status & status_active == 0 || self.device_ended { return .ok(()) }
+        if case .none = self.current {
+            if !self.fetch(ram) { self.bus_error(); return .ok(()) }
+        }
+        if !endpoint.ready(self.direction()) { return .ok(()) }
+        guard var region = self.current else { return .err("IDE DMA descriptor was not captured") }
+        let count = core.min(chunk_bytes, region.count - region.transferred)
+        let physical = region.physical + u64(region.transferred)
+        let last = region.last && count == region.count - region.transferred
+        var transferred = 0
+        var ended = false
+        if self.direction() == .device_to_memory {
+            switch endpoint.input(maximum_bytes: count, last: last)? {
+            case .pending: return .ok(())
+            case .failed: self.device_ended = true; return .ok(())
+            case .data(let chunk):
+                transferred = chunk.bytes.count()
+                ended = chunk.record_ended
+                if transferred > count || (transferred == 0 && !ended) { return .err("invalid IDE DMA input count") }
+                if transferred != 0 {
+                    if case .err(_) = ram.copy(chunk.bytes.span(), at: physical) { self.bus_error(); return .ok(()) }
+                }
+            }
+        } else {
+            let captured: memory.Snapshot
+            switch ram.snapshot(physical, count: count) {
+            case .ok(let bytes): captured = bytes
+            case .err(_): self.bus_error(); return .ok(())
+            }
+            switch endpoint.output(captured.bytes(), last: last)? {
+            case .pending: return .ok(())
+            case .failed: self.device_ended = true; return .ok(())
+            case .accepted(let progress):
+                transferred = progress.bytes
+                ended = progress.record_ended
+                if transferred < 0 || transferred > count || (transferred == 0 && !ended) {
+                    return .err("invalid IDE DMA output count")
+                }
+            }
+        }
+        region.transferred += transferred
+        self.device_ended = ended
+        if region.transferred == region.count {
+            if region.last { self.status &= ~status_active }
+            self.cursor += descriptor_bytes
+            self.current = .none
+        } else { self.current = .some(region) }
+        // A shorter ATA command leaves ACTIVE set until software clears START;
+        // exhausting EOT clears ACTIVE even if the drive still expects bytes.
+        // Neither event invents an IDE interrupt or stable-storage completion.
+        return .ok(())
+    }
+}
+public func engine() -> Engine { return Engine() }

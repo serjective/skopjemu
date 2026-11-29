@@ -1,0 +1,149 @@
+import core
+import devices.ide
+import ide_fixture
+import devices.dbdma
+import devices.dma_stream
+import base.memory
+import test
+import sync
+
+const ram_bytes: u64 = 1024 * 1024
+const payload: u64 = 4096
+struct Fixture {
+    var ram: memory.Ram
+    var engine: dbdma.Controller
+    var channel: ide.Channel
+    let storage: sync.Shared<Mutex<ide_fixture.State>>
+}
+func fixture() -> Fixture {
+    let regions = [memory.Range(base: 0, bytes: ram_bytes)]
+    let ram = test.expect_ok(memory.allocate_ranges(regions[0..<1]))
+    let storage = ide_fixture.state(4096)
+    var channel = ide.channel(test.expect_ok(ide.disk(ide_fixture.backend(storage))), ide.absent_drive())
+    channel.enable_dma()
+    return Fixture(ram: consume ram, engine: dbdma.controller(channels: 1), channel: consume channel, storage: storage)
+}
+func task(_ fixture: inout Fixture, _ register: Int, _ value: u64) {
+    test.expect_ok(fixture.channel.taskfile(register, width: 1, write: true, value: value))
+}
+func dma_status(_ fixture: inout Fixture) -> u64 { return test.expect_ok(fixture.engine.access(4, width: 4, write: false)) }
+func descriptor(_ fixture: inout Fixture, at address: u64, command: u64, count: u64 = 0, data: u64 = 0) {
+    test.expect_ok(fixture.ram.write(address, 4, count | (command << 16)))
+    test.expect_ok(fixture.ram.write(address + 4, 4, data))
+}
+func begin(_ fixture: inout Fixture, _ command: u64, sectors: u64 = 2) {
+    task(&fixture, 6, 0xe0)
+    task(&fixture, 2, sectors)
+    task(&fixture, 3, 1)
+    task(&fixture, 4, 0)
+    task(&fixture, 5, 0)
+    task(&fixture, 7, command)
+    test.expect_ok(fixture.engine.access(0, width: 4, write: true, value: 0x80008000))
+}
+func poll(_ fixture: inout Fixture) {
+    fixture.channel.poll()
+    test.expect_ok(fixture.engine.poll_channel(0, &memory.dma_mut(&fixture.ram).pointee,
+        &dma_stream.port(&fixture.channel).pointee))
+}
+func drain(_ fixture: inout Fixture) {
+    for _ in 0..<64 {
+        poll(&fixture)
+        if dma_status(&fixture) & 0x400 == 0 { return }
+    }
+    test.fail("composed IDE/DBDMA list did not stop")
+}
+
+@test func scatter_dma_read_preserves_byte_lanes_and_separates_ata_and_dma_acknowledgments() {
+    var fixture = fixture()
+    descriptor(&fixture, at: 0, command: 0x2000, count: 1, data: payload + 1)
+    descriptor(&fixture, at: 16, command: 0x2000, count: 511, data: payload + 100)
+    descriptor(&fixture, at: 32, command: 0x3030, count: 512, data: payload + 1024)
+    descriptor(&fixture, at: 48, command: 0x7000)
+    begin(&fixture, 0xc8)
+    drain(&fixture)
+    assert(dma_status(&fixture) == 0x8000 && fixture.channel.irq())
+    let _ = test.expect_ok(fixture.channel.taskfile(7, width: 1, write: false))
+    assert(!fixture.channel.irq() && fixture.engine.take_interrupt(0)) // ATA acknowledgment does not clear DMA completion.
+    let expected = core.lock_mutex(fixture.storage.pointee)
+    assert(test.expect_ok(fixture.ram.read(payload + 1, 1)) == u64(expected.pointee.bytes[512]))
+    for index in 0..<511 { assert(test.expect_ok(fixture.ram.read(payload + 100 + u64(index), 1)) == u64(expected.pointee.bytes[513 + index])) }
+    for index in 0..<512 { assert(test.expect_ok(fixture.ram.read(payload + 1024 + u64(index), 1)) == u64(expected.pointee.bytes[1024 + index])) }
+    for command in 0..<3 { assert(test.expect_ok(fixture.ram.read(u64(command * 16 + 12), 4)) == 0x84000000) }
+}
+
+@test func rearming_dma_before_the_next_ata_command_waits_for_new_data() {
+    var fixture = fixture()
+    // Distinct sector payloads catch reuse of the first command's data too.
+    for index in 0..<512 {
+        core.lock_mutex(fixture.storage.pointee).pointee.bytes[512 + index] = 0x11
+        core.lock_mutex(fixture.storage.pointee).pointee.bytes[1024 + index] = 0x22
+    }
+    // INPUT_LAST with unconditional completion IRQ, followed by STOP.
+    descriptor(&fixture, at: 0, command: 0x3030, count: 512, data: payload)
+    descriptor(&fixture, at: 16, command: 0x7000)
+    begin(&fixture, 0xc8, sectors: 1) // READ DMA from LBA1.
+    drain(&fixture)
+    assert(fixture.engine.take_interrupt(0) && fixture.channel.irq())
+    let _ = test.expect_ok(fixture.channel.taskfile(7, width: 1, write: false))
+    // The Mac ATA manager clears RUN, prepares descriptors, then sets RUN/WAKE
+    // before writing the next ATA command. Poll between these guest writes.
+    test.expect_ok(fixture.engine.access(0, width: 4, write: true, value: 0x80000000))
+    test.expect_ok(fixture.ram.clear(12, count: 4)) // Fresh resCount/xferStatus, not the previous completion.
+    test.expect_ok(fixture.ram.write(payload, 4, 0xdecafbad)) // Must survive the armed-but-idle interval.
+    test.expect_ok(fixture.engine.access(12, width: 4, write: true, value: 0))
+    test.expect_ok(fixture.engine.access(0, width: 4, write: true, value: 0x90009000))
+    for _ in 0..<3 { poll(&fixture) }
+    assert(dma_status(&fixture) & 0x400 != 0) // ACTIVE, waiting for the new device request.
+    assert(!fixture.engine.take_interrupt(0) && !fixture.channel.irq())
+    assert(test.expect_ok(fixture.ram.read(12, 4)) == 0)
+    assert(test.expect_ok(fixture.ram.read(payload, 4)) == 0xdecafbad)
+    task(&fixture, 2, 1)
+    task(&fixture, 3, 2)
+    task(&fixture, 7, 0xc8) // READ DMA from LBA2; the engine is already armed.
+    drain(&fixture)
+    assert(fixture.engine.take_interrupt(0) && fixture.channel.irq())
+    assert(test.expect_ok(fixture.ram.read(12, 4)) == 0x84000000) // ACTIVE|RUN, no residual.
+    let expected = core.lock_mutex(fixture.storage.pointee)
+    for index in 0..<512 {
+        assert(test.expect_ok(fixture.ram.read(payload + u64(index), 1)) == u64(expected.pointee.bytes[1024 + index]))
+    }
+}
+
+@test func dma_write_completion_precedes_durable_ata_completion_without_losing_owned_data() {
+    var fixture = fixture()
+    test.expect_ok(fixture.ram.clear(payload, count: 1024))
+    for index in 0..<1024 { test.expect_ok(fixture.ram.write(payload + u64(index), 1, u64(index & 255))) }
+    descriptor(&fixture, at: 0, command: 0x0000, count: 511, data: payload)
+    descriptor(&fixture, at: 16, command: 0x0000, count: 1, data: payload + 511)
+    descriptor(&fixture, at: 32, command: 0x1030, count: 512, data: payload + 512)
+    descriptor(&fixture, at: 48, command: 0x7000)
+    begin(&fixture, 0xca)
+    drain(&fixture)
+    assert(fixture.engine.take_interrupt(0) && !fixture.channel.irq())
+    core.lock_mutex(fixture.storage.pointee).pointee.hold = true
+    poll(&fixture) // The final media write is now accepted, but its completion is held.
+    test.expect_ok(fixture.ram.clear(payload, count: 1024)) // Guest reuse cannot change the device-owned write.
+    for _ in 0..<3 { poll(&fixture) }
+    assert(!fixture.channel.irq())
+    core.lock_mutex(fixture.storage.pointee).pointee.hold = false
+    poll(&fixture)
+    assert(fixture.channel.irq() && !fixture.engine.take_interrupt(0))
+    let stored = core.lock_mutex(fixture.storage.pointee)
+    assert(stored.pointee.stable_writes == 2)
+    for index in 0..<1024 { assert(stored.pointee.bytes[512 + index] == u8(truncating: index)) }
+}
+
+@test func dma_buffer_failure_does_not_consume_ready_ata_input_or_report_command_success() {
+    var fixture = fixture()
+    descriptor(&fixture, at: 0, command: 0x3000, count: 512, data: ram_bytes - 4)
+    begin(&fixture, 0xc8, sectors: 1)
+    // Make storage data ready before trying the invalid guest buffer.
+    fixture.channel.poll()
+    fixture.channel.poll()
+    assert(fixture.channel.ready(.device_to_memory) && !fixture.channel.irq())
+    drain(&fixture)
+    assert(dma_status(&fixture) == 0x8800 && fixture.engine.take_interrupt(0) && !fixture.channel.irq())
+    assert(test.expect_ok(fixture.ram.read(12, 4)) == 0x8c000200) // All 512 bytes remain uncommitted.
+    guard case .data(let chunk) = test.expect_ok(fixture.channel.input(maximum_bytes: 512, last: true)) else { test.fail("ATA bytes were consumed by failed DMA") }
+    assert(chunk.bytes.count() == 512 && chunk.record_ended && fixture.channel.irq())
+}

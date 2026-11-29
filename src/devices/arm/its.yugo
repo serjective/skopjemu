@@ -1,0 +1,185 @@
+import base.diagnostics
+import base.memory
+import base.checkpoint
+
+const its_identification: u64 = 0x04 // GITS_IIDR, 32-bit read-only
+public const its_translater: u64 = 0x10040 // second 64-KiB frame, offset 0x40
+const its_commands_per_poll: Int = 32 // bounded work before checking session controls
+const its_target_mask: u64 = 0x7ffffffff // RDbase field[50:16], PTA=0 processor number
+const its_collection_field: u64 = 0xffff // ICID[15:0] in command DW2 and our ITE[47:32]
+const its_movi: u64 = 0x01
+const its_int: u64 = 0x03
+const its_clear: u64 = 0x04
+const its_sync: u64 = 0x05
+const its_mapd: u64 = 0x08
+const its_mapc: u64 = 0x09
+const its_mapti: u64 = 0x0a
+const its_mapi: u64 = 0x0b
+const its_inv: u64 = 0x0c
+const its_invall: u64 = 0x0d
+const its_movall: u64 = 0x0e
+const its_discard: u64 = 0x0f
+struct Translation {
+    let entry_address: u64
+    let intid: Int
+    let collection: u64
+    let cpu: Int
+}
+public struct Its {
+    public mutating func checkpoint(_ archive: inout checkpoint.Archive) -> Result<(), StaticString> {
+        if let _ = self.failure { return .err("recover the stalled ITS before suspending") }
+        // ItsState is a checkpoint.Record whose fields keep the earlier format.
+        // Restoration rejects states the register file cannot reach.
+        archive.field(&self.state)?
+        // Saving refuses a stalled queue (above), so a restored stall would
+        // have no diagnostic; no saved ITS has one.
+        if self.state.stalled { return .err("checkpoint records a stalled ITS command queue") }
+        return .ok(())
+    }
+    private var state: ItsState = ItsState()
+    // Why the queue stalled. It is present exactly when state.stalled is set:
+    // a stall records it, and the register writes that clear a stall clear it.
+    private var failure: Optional<StaticString> = .none
+    public func capture_state(_ report: inout diagnostics.Report) {
+        report.group("gic.its")
+        report.flag("enabled", self.state.enabled)
+        report.flag("stalled", self.state.stalled)
+        report.value("CBASER", self.state.queue)
+        report.value("CREADR", self.state.reader)
+        report.value("CWRITER", self.state.writer)
+        for index in 0..<its_implemented_tables { report.value("BASER", self.state.descriptor(index), index: u64(index)) }
+    }
+
+    public func command_error() -> Optional<StaticString> { return self.failure }
+    public mutating func access(_ offset: u64, _ width: Int, _ write: Bool, _ value: u64) -> Result<u64, StaticString> {
+        if offset == its_identification && width == 4 && !write { return .ok(gic_iidr) }
+        if offset == gic_pidr2_offset && width == 4 && !write { return .ok(gic_pidr2_v3) }
+        let result = self.state.access(offset, width, write, value)
+        // A CBASER write or CWRITER.Retry clears a stall, and its diagnostic with it.
+        if !self.state.stalled { self.failure = .none }
+        return result
+    }
+    func table_entry(_ table: Int, _ index: u64, _ ram: borrowing any memory.Dma) -> Result<u64, StaticString> {
+        let limit = if table == 0 { its_device_limit } else { its_collection_limit }
+        guard case .some(let address) = its_table_entry(self.state.tables[table], index, limit) else {
+            return .err("ITS table absent, identifier out of range or entry beyond the table")
+        }
+        if !ram.contains(address, its_table_entry_bytes) { return .err("ITS table entry outside allocated RAM") }
+        return .ok(address)
+    }
+    func event_entry(_ device: u64, _ event: u64, _ ram: borrowing any memory.Dma) -> Result<u64, StaticString> {
+        // Our opaque DTE layout: valid[63], ITT PA[51:8], MAPD.Size[4:0].
+        let dte = ram.read(self.table_entry(0, device, ram)?, 8)?
+        if dte & its_valid == 0 { return .err("ITS unmapped device") }
+        guard case .some(let address) = its_event_entry(dte, event) else { return .err("ITS event outside device ITT") }
+        if !ram.contains(address, its_table_entry_bytes) { return .err("ITS interrupt table outside RAM") }
+        return .ok(address)
+    }
+    func collection_cpu(_ collection: u64, _ gic: borrowing Gic, _ ram: borrowing any memory.Dma) -> Result<Int, StaticString> {
+        // Opaque CTE layout: valid[63], processor number[31:0].
+        let entry = ram.read(self.table_entry(1, collection, ram)?, 8)?
+        let cpu = entry & its_dword_mask
+        if entry & its_valid == 0 || cpu >= u64(gic.cpu_count()) { return .err("ITS unmapped collection") }
+        return .ok(Int(cpu))
+    }
+    func translation(_ device: u64, _ event: u64, _ gic: borrowing Gic, _ ram: borrowing any memory.Dma) -> Result<Translation, StaticString> {
+        // Opaque ITE layout: valid[63], collection[47:32], physical INTID[31:0].
+        let address = self.event_entry(device, event, ram)?
+        let entry = ram.read(address, 8)?
+        let intid = entry & its_dword_mask
+        if entry & its_valid == 0 || intid < u64(gic_lpi_first) || intid >= u64(gic_lpi_limit) { return .err("ITS unmapped interrupt") }
+        let collection = (entry >> 32) & its_collection_field
+        let cpu = self.collection_cpu(collection, gic, ram)?
+        return .ok(Translation(entry_address: address, intid: Int(intid), collection: collection, cpu: cpu))
+    }
+    public mutating func translate(_ device: u16, _ event: u32, _ gic: inout Gic, _ ram: inout any memory.Dma) -> Result<(), StaticString> {
+        if !self.state.enabled { return .ok(()) }
+        // Invalid device/event translations are architecturally discarded. A
+        // command using the same invalid mapping instead stalls the queue.
+        switch self.translation(u64(device), u64(event), gic, ram) {
+        case .err(_): return .ok(())
+        case .ok(let target): return gic.lpi_pending(target.intid, true, cpu: target.cpu, &ram)
+        }
+    }
+    public mutating func poll(_ gic: inout Gic, _ ram: inout any memory.Dma) {
+        for _ in 0..<its_commands_per_poll {
+            switch self.state.next_command() {
+            case .idle: return
+            case .outside_queue: return self.stall("ITS command pointer outside queue")
+            case .command(let address):
+                switch self.command(address, &gic, &ram) {
+                case .ok(()): self.state.complete_command()
+                case .err(let message): return self.stall(message)
+                }
+            }
+        }
+    }
+    // Stall on the failing command without advancing; Retry reexecutes after guest repair.
+    mutating func stall(_ message: StaticString) {
+        self.state.stalled = true
+        self.failure = .some(message)
+    }
+    mutating func command(_ address: u64, _ gic: inout Gic, _ ram: inout any memory.Dma) -> Result<(), StaticString> {
+        if !ram.contains(address, its_command_bytes) { return .err("ITS command outside RAM") }
+        let captured = ram.snapshot(address, count: Int(its_command_bytes))?
+        let first = captured.read(0, 8)?
+        let second = captured.read(8, 8)?
+        let third = captured.read(16, 8)?
+        let fourth = captured.read(24, 8)?
+        let opcode = first & 255
+        let device = first >> 32
+        let event = second & its_dword_mask
+        let collection = third & its_collection_field
+        let valid = third & its_valid != 0
+        switch opcode {
+        case its_mapd:
+            let entry = self.table_entry(0, device, ram)?
+            let size = second & its_event_size_mask // MAPD.Size[4:0] = EventID bits minus one
+            let itt = third & its_mapd_address
+            if valid && (size >= its_event_bits || !ram.contains(itt, its_interrupt_table_bytes(size))) {
+                return .err("ITS MAPD invalid interrupt table")
+            }
+            ram.write(entry, 8, if valid { its_valid | itt | size } else { 0 })?
+        case its_mapc:
+            let entry = self.table_entry(1, collection, ram)?
+            let target = (third >> 16) & its_target_mask
+            if valid && target >= u64(gic.cpu_count()) { return .err("ITS MAPC invalid processor") }
+            ram.write(entry, 8, if valid { its_valid | target } else { 0 })?
+        case its_mapti, its_mapi:
+            let intid = if opcode == its_mapi { event } else { second >> 32 }
+            let entry = self.event_entry(device, event, ram)?
+            if collection >= its_collection_limit || intid < u64(gic_lpi_first) || intid >= u64(gic_lpi_limit) {
+                return .err("ITS MAPTI invalid interrupt or collection")
+            }
+            ram.write(entry, 8, its_valid | (collection << 32) | intid)?
+        case its_int, its_clear, its_discard, its_inv, its_movi:
+            let target = self.translation(device, event, gic, ram)?
+            if opcode == its_int { gic.lpi_pending(target.intid, true, cpu: target.cpu, &ram)? }
+            else if opcode == its_clear || opcode == its_discard {
+                gic.lpi_pending(target.intid, false, cpu: target.cpu, &ram)?
+                if opcode == its_discard { ram.write(target.entry_address, 8, 0)? }
+            } else if opcode == its_inv { gic.invalidate_lpis(ram)? }
+            else {
+                let cpu = self.collection_cpu(collection, gic, ram)?
+                gic.move_lpi(target.intid, from: target.cpu, to: cpu, &ram)?
+                ram.write(target.entry_address, 8, its_valid | (collection << 32) | u64(target.intid))?
+            }
+        case its_invall:
+            let _ = self.collection_cpu(collection, gic, ram)?
+            gic.invalidate_lpis(ram)?
+        case its_movall:
+            let source = (third >> 16) & its_target_mask
+            let target = (fourth >> 16) & its_target_mask
+            if source >= u64(gic.cpu_count()) || target >= u64(gic.cpu_count()) { return .err("ITS MOVALL invalid processor") }
+            gic.move_all_lpis(from: Int(source), to: Int(target), &ram)?
+        case its_sync:
+            if (third >> 16) & its_target_mask >= u64(gic.cpu_count()) { return .err("ITS SYNC invalid processor") }
+            // All earlier table writes, invalidations and pending moves commit
+            // synchronously on this worker before CREADR advances past SYNC.
+        default: return .err("unsupported ITS command")
+        }
+        ram.publication_barrier() // table effects precede observable CREADR progress
+        return .ok(())
+    }
+}
+public func its() -> Its { return Its() }

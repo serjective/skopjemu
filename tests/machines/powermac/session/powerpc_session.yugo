@@ -1,0 +1,347 @@
+import core
+import devices.ide_media
+import frontend.input
+import machines.powermac.boot as powerpc_boot
+import machines.powermac.session as driver
+import machines.powermac
+import ppc_boot_fixture as elf
+import system
+import test
+import writeback_fixture as image_fixture
+import sync
+
+const reset_vector: u32 = 0xfff00100
+const ram_bytes: u64 = 128 * 1024 * 1024 // Minimum v1 board RAM.
+const deadline_ns: Int = 10 * 1000 * 1000 * 1000 // Host observer limit, never a guest deadline or speed assertion.
+func pause_observer() { unsafe { let _ = system.os_clock().sleep(seconds: 0, nanoseconds: 100000) } }
+func empty_media() -> ide_media.Media {
+    return ide_media.media(primary_master: ide_media.absent(), primary_slave: ide_media.absent(),
+        secondary_master: ide_media.absent(), secondary_slave: ide_media.absent())
+}
+func configuration(_ words: ReadSpan<u32>, paused: Bool = false) -> driver.Configuration {
+    let image = elf.executable(words, virtual: reset_vector, physical: reset_vector, entry: reset_vector)
+    return driver.Configuration(firmware: sync.freeze(consume image),
+        options: powerpc_boot.Options(ram_bytes: ram_bytes), kernel: .none, clock: .fixed(0), initially_paused: paused)
+}
+func state(_ session: borrowing driver.Session, _ expected: driver.State, epoch: u64 = 1) -> driver.Snapshot {
+    let deadline = image_fixture.now() + deadline_ns
+    while true {
+        let snapshot = session.snapshot()
+        if snapshot.state == expected && snapshot.epoch >= epoch { return snapshot }
+        assert(image_fixture.now() < deadline)
+        pause_observer()
+    }
+}
+func waiting(_ session: borrowing driver.Session, epoch: u64 = 1) -> driver.Snapshot {
+    let deadline = image_fixture.now() + deadline_ns
+    while true {
+        let snapshot = session.snapshot()
+        if snapshot.state == .running && snapshot.waiting && snapshot.epoch >= epoch { return snapshot }
+        assert(snapshot.state != .failed && image_fixture.now() < deadline)
+        pause_observer()
+    }
+}
+func finished(_ session: borrowing driver.Session) -> driver.Snapshot {
+    let deadline = image_fixture.now() + deadline_ns
+    while true {
+        let snapshot = session.snapshot()
+        if snapshot.finished { return snapshot }
+        assert(image_fixture.now() < deadline)
+        pause_observer()
+    }
+}
+func same_paused_state(_ session: borrowing driver.Session, _ expected: driver.Snapshot) {
+    for _ in 0..<8 {
+        pause_observer()
+        let snapshot = session.snapshot()
+        assert(snapshot.state == .paused && snapshot.pc == expected.pc && snapshot.ticks == expected.ticks)
+        assert(snapshot.instructions == expected.instructions && snapshot.epoch == expected.epoch)
+    }
+}
+
+@test func pause_resume_reset_and_stop_gate_execution_and_stale_input_generations() {
+    let words: [u32; 2] = [0x38630001, 0x4bfffffc] // addi r3,r3,1; b -4.
+    var session = test.expect_ok(driver.start(configuration(words[0..<2], paused: true), media: empty_media(), nvram: powermac.nvram()))
+    let initial = state(session, .paused)
+    assert(initial.pc == u64(reset_vector) && initial.instructions == 0 && initial.ticks == 0)
+    let inactive = session.input_state()
+    assert(!inactive.enabled && inactive.mode == .relative)
+    assert(session.submit(.key(.a, true), generation: inactive.generation) == .inactive)
+    session.pause(false)
+    let _ = state(session, .running)
+    let active = session.input_state()
+    assert(active.enabled && active.generation != inactive.generation)
+    assert(session.submit(.key(.a, true), generation: inactive.generation) == .inactive)
+    assert(session.submit(.key(.a, true), generation: active.generation) == .accepted)
+    assert(session.serial_input(core.static_bytes(b"\0\xff"), generation: active.generation) == .accepted)
+    assert(session.submit(.absolute(1, 2), generation: active.generation) == .inactive)
+    session.pause(true)
+    assert(!session.input_state().enabled) // Producer gate closes before worker acknowledgment.
+    let paused = state(session, .paused)
+    same_paused_state(session, paused)
+    assert(session.serial_input(core.static_bytes(b"stale"), generation: active.generation) == .inactive)
+    assert(session.reset())
+    let reset = state(session, .paused, epoch: 2)
+    assert(reset.pc == u64(reset_vector) && reset.instructions == 0 && reset.ticks == 0)
+    same_paused_state(session, reset)
+    session.pause(false)
+    let _ = state(session, .running, epoch: 2)
+    let current = session.input_state()
+    assert(current.enabled && current.generation != active.generation)
+    assert(session.submit(.key(.a, false), generation: active.generation) == .inactive)
+    assert(session.submit(.release_all, generation: current.generation) == .accepted)
+    // A producer-originated release clears device holds but keeps that live
+    // producer valid. Native capture acquisition emits this exact sequence.
+    assert(session.input_state().generation == current.generation)
+    assert(session.submit(.key(.b, true), generation: current.generation) == .accepted)
+    assert(session.serial_input(core.static_bytes(b"after-focus"), generation: current.generation) == .accepted)
+    session.stop()
+    let final = session.snapshot()
+    assert(final.finished && final.state == .stopped && !session.input_state().enabled)
+    assert(!session.reset())
+    session.stop() // Joining an already-finished worker is idempotent.
+}
+
+@test func backend_failure_stays_stopped_until_explicit_reset_and_releases_on_final_stop() {
+    let words = [elf.stop_instruction]
+    var session = test.expect_ok(driver.start(configuration(words[0..<1]), media: empty_media(), nvram: powermac.nvram()))
+    let first = state(session, .failed)
+    assert(!first.finished && first.instructions == 1 && first.pc == u64(reset_vector))
+    assert(test.expect_some(first.failure).event.instruction == elf.stop_instruction)
+    assert(!session.input_state().enabled)
+    assert(session.reset())
+    let second = state(session, .failed, epoch: 2)
+    assert(second.instructions == 1 && second.pc == u64(reset_vector))
+    session.stop()
+    assert(session.snapshot().finished)
+}
+
+@test func controls_wake_doze_without_a_guest_deadline_or_fabricated_clock_progress() {
+    let words: [u32; 5] = [
+        0x3c800080, 0x7c90fba6, // lis r4,0x80; mtspr HID0,r4: DOZE bit23.
+        0x3ca00004, 0x60a50040, 0x7ca00124, // MSR POW|IP with EE clear; no supported DEC deadline.
+    ]
+    var session = test.expect_ok(driver.start(configuration(words[0..<5]), media: empty_media(), nvram: powermac.nvram()))
+    let running = state(session, .running)
+    assert(running.instructions == 5 && running.pc == u64(reset_vector) + 20 && running.ticks == 5)
+    session.pause(true)
+    let paused = state(session, .paused)
+    same_paused_state(session, paused)
+    session.pause(false)
+    let resumed = state(session, .running)
+    assert(resumed.instructions == 5 && resumed.ticks == 5)
+    session.request_stop()
+    assert(finished(session).state == .stopped)
+    session.stop()
+}
+
+@test func host_idle_wait_reaches_decrementer_deadline_before_executing_handler() {
+    let reset_offset: Int = 0x100 // High-prefix reset and decrementer exception vector offsets.
+    let decrementer_offset: Int = 0x900
+    let handler = (decrementer_offset - reset_offset) / 4
+    var words = core.buffer_repeating<u32>(0, count: handler + 2)
+    let setup: [u32; 7] = [
+        0x3c800080, 0x7c90fba6, // HID0.DOZE.
+        0x38a00064, 0x7cb603a6, // li r5,100; mtdec r5.
+        0x3cc00004, 0x60c68040, 0x7cc00124, // MSR POW|EE|IP.
+    ]
+    for index in 0..<7 { words[index] = setup[index] }
+    words[handler] = 0x3860002a // li r3,42 at high DEC vector.
+    words[handler + 1] = elf.stop_instruction
+    var session = test.expect_ok(driver.start(configuration(words.span()), media: empty_media(), nvram: powermac.nvram()))
+    let stopped = state(session, .failed)
+    assert(stopped.instructions == 9 && stopped.ticks == 107) // Seven setup attempts, idle to tick105, two handler attempts.
+    assert(stopped.pc == 0xfff00904 && test.expect_some(stopped.failure).event.instruction == elf.stop_instruction)
+    session.stop()
+}
+
+func nvram_configuration() -> driver.Configuration {
+    let words: [u32; 5] = [
+        0x3c80ffe0, 0x3860005a, 0x9c640004, // lis r4,0xffe0; li r3,0x5a; stbu r3,4(r4).
+        0x38a50001, elf.stop_instruction, // addi r5,r5,1; stop.
+    ]
+    return configuration(words[0..<5])
+}
+func nvram(_ control: sync.Shared<image_fixture.Control>) -> powermac.Nvram {
+    return test.expect_ok(powermac.backed_nvram(image_fixture.image(control)))
+}
+
+@test func pause_and_reset_remain_serviceable_while_nvram_sync_is_blocked() {
+    let control = image_fixture.control(8192)
+    var session = test.expect_ok(driver.start(nvram_configuration(), media: empty_media(), nvram: nvram(control)))
+    let pending = waiting(session)
+    assert(pending.instructions == 3 && pending.ticks == 3 && pending.pc == u64(reset_vector) + 8)
+    image_fixture.wait_calls(control, 1)
+    session.pause(true)
+    let paused = state(session, .paused)
+    assert(paused.waiting && paused.instructions == 3)
+    image_fixture.allow(control, 1)
+    image_fixture.wait_calls(control, 2) // Actual sync is now blocked.
+    same_paused_state(session, paused)
+    assert(session.reset())
+    let restarted = state(session, .paused, epoch: 2)
+    assert(restarted.instructions == 0 && restarted.pc == u64(reset_vector))
+    assert(!core.lock_mutex(control.pointee.state).pointee.destroyed)
+    session.pause(false)
+    assert(waiting(session, epoch: 2).instructions == 3)
+    assert(core.lock_mutex(control.pointee.state).pointee.calls.count() == 2)
+    image_fixture.allow(control, 2)
+    image_fixture.wait_calls(control, 3) // Same store in new epoch owns a new write+sync.
+    assert(waiting(session, epoch: 2).instructions == 3)
+    image_fixture.allow(control, 4)
+    let stopped = state(session, .failed, epoch: 2)
+    assert(stopped.instructions == 5 && test.expect_some(stopped.failure).event.instruction == elf.stop_instruction)
+    session.stop()
+    let state = core.lock_mutex(control.pointee.state)
+    assert(state.pointee.destroyed && state.pointee.calls.count() == 4 && state.pointee.bytes[2] == 0x5a)
+}
+
+@test func nonblocking_stop_gates_cpu_but_final_join_retains_pending_durable_work() {
+    let control = image_fixture.control(8192)
+    var session = test.expect_ok(driver.start(nvram_configuration(), media: empty_media(), nvram: nvram(control)))
+    let pending = waiting(session)
+    image_fixture.wait_calls(control, 1)
+    session.request_stop()
+    let stopped = state(session, .stopped)
+    assert(!stopped.finished && stopped.instructions == pending.instructions && !session.input_state().enabled)
+    assert(!core.lock_mutex(control.pointee.state).pointee.destroyed)
+    image_fixture.allow(control, 2)
+    assert(finished(session).state == .stopped)
+    session.stop()
+    let state = core.lock_mutex(control.pointee.state)
+    assert(state.pointee.destroyed && state.pointee.calls.count() == 2 && state.pointee.bytes[2] == 0x5a)
+}
+
+@test func persistence_failure_while_paused_retains_exit_context_and_requires_reopen() {
+    let control = image_fixture.control(8192)
+    core.lock_mutex(control.pointee.state).pointee.fail_sync = true
+    var session = test.expect_ok(driver.start(nvram_configuration(), media: empty_media(), nvram: nvram(control)))
+    let _ = waiting(session)
+    image_fixture.wait_calls(control, 1)
+    session.pause(true)
+    let _ = state(session, .paused)
+    image_fixture.allow(control, 2)
+    let failed = state(session, .failed)
+    let failure = test.expect_some(failed.failure)
+    assert(failure.stage == .memory && failure.event.address == 0xffe00004 && failure.event.virtual_address == .some(0xffe00004))
+    assert(failed.instructions == 3 && failed.pc == u64(reset_vector) + 8 && !session.reset())
+    session.stop()
+    assert(session.snapshot().finished && core.lock_mutex(control.pointee.state).pointee.destroyed)
+}
+
+@test func malformed_startup_finishes_worker_without_accepting_input() {
+    let invalid = core.freeze(core.buffer_repeating<u8>(0, count: 64))
+    let options = driver.Configuration(firmware: sync.share_array(invalid), options: powerpc_boot.Options(ram_bytes: ram_bytes),
+        kernel: .none, clock: .fixed(0))
+    var session = test.expect_ok(driver.start(options, media: empty_media(), nvram: powermac.nvram()))
+    let failed = finished(session)
+    assert(failed.state == .failed && failed.instructions == 0 && failed.epoch == 0)
+    assert(!session.reset() && !session.input_state().enabled)
+    session.stop()
+}
+
+func write_mmio(_ words: inout core.Buffer<u32>, _ address: u32, _ value: u32, byte: Bool = false) {
+    let wire = if byte { value } else {
+        ((value & 255) << 24) | ((value & 0xff00) << 8) | ((value >> 8) & 0xff00) | (value >> 24)
+    }
+    words.append(0x3c800000 | (address >> 16)) // lis r4,address[31:16].
+    words.append(0x60840000 | (address & 0xffff)) // ori r4,r4,address[15:0].
+    words.append(0x3ca00000 | (wire >> 16)) // lis r5,wire[31:16].
+    words.append(0x60a50000 | (wire & 0xffff)) // ori r5,r5,wire[15:0].
+    words.append(if byte { 0x98a40000 } else { 0x90a40000 }) // stb/stw r5,0(r4).
+}
+@test func cuda_power_off_and_reset_drive_worker_lifecycle_before_following_instruction() {
+    for reset in [false, true] {
+        var words = core.buffer<u32>(capacity: 80)
+        let selector: u32 = 0xf2800000 // Main UniNorth PCI selector.
+        let data: u32 = 0xf2c00000
+        let macio: u32 = 0x80006000 // Enable, device12/function0.
+        let macio_base: u32 = 0x80000000
+        write_mmio(&words, selector, macio + 0x10) // BAR0.
+        write_mmio(&words, data, macio_base)
+        write_mmio(&words, selector, macio + 4) // PCI Command.
+        write_mmio(&words, data, 2) // Memory decode enabled.
+        let cuda_base = macio_base + 0x16000
+        let offsets: [u32; 8] = [0, 0x1600, 0x1400, 0, 0x1400, 0, 0x1600, 0]
+        // VIA /TIP and /TACK frame type1 and CUDA reset0x11/power-off0x0a.
+        let values: [u32; 8] = [0x28, 0x10, 1, 8, if reset { 0x11 } else { 0x0a }, 0x18, 0, 0x38]
+        for index in 0..<8 { write_mmio(&words, cuda_base + offsets[index], values[index], byte: true) }
+        let attempts = u64(words.count())
+        words.append(elf.stop_instruction) // Must never execute after the guest transition.
+        var session = test.expect_ok(driver.start(configuration(words.span()), media: empty_media(), nvram: powermac.nvram()))
+        if reset {
+            let deadline = image_fixture.now() + deadline_ns
+            while session.snapshot().epoch < 2 {
+                assert(session.snapshot().state != .failed && image_fixture.now() < deadline)
+                pause_observer()
+            }
+        } else {
+            let halted = state(session, .stopped)
+            assert(!halted.finished && halted.instructions == attempts && halted.pc == u64(reset_vector) + attempts * 4)
+            test.expect_none(halted.failure)
+            assert(session.reset())
+            assert(state(session, .stopped, epoch: 2).instructions == attempts)
+        }
+        session.stop()
+        assert(session.snapshot().finished && session.snapshot().state == .stopped)
+    }
+}
+
+func output(_ session: borrowing driver.Session, _ expected: ReadSpan<u8>) {
+    var count = 0
+    let deadline = image_fixture.now() + deadline_ns
+    while count < expected.count {
+        let bytes = session.output()
+        for byte in bytes.span() {
+            assert(byte.channel == .a && count < expected.count && byte.value == expected[count])
+            count += 1
+        }
+        assert(image_fixture.now() < deadline)
+        pause_observer()
+    }
+}
+@test func serial_bytes_reach_worker_owned_scc_and_reset_discards_old_queue_and_fifo() {
+    var words = core.buffer<u32>(capacity: 100)
+    let selector: u32 = 0xf2800000
+    let data: u32 = 0xf2c00000
+    let macio: u32 = 0x80006000 // Main bus/device12/function0 selector.
+    let macio_base: u32 = 0x80000000
+    write_mmio(&words, selector, macio + 0x10)
+    write_mmio(&words, data, macio_base)
+    write_mmio(&words, selector, macio + 4)
+    write_mmio(&words, data, 2) // PCI memory decoding.
+    let control_a = macio_base + 0x13020 // KeyLargo SCC A control; data at +16.
+    for value in [u32(4), u32(0x44), u32(3), u32(0xc1), u32(5), u32(0xea)] {
+        // WR4 async/x16/one stop, WR3 eight-bit RX enabled, WR5 eight-bit TX+RTS/DTR.
+        write_mmio(&words, control_a, value, byte: true)
+    }
+    let body: [u32; 14] = [
+        0x3c808001, 0x60843020, // r4 = SCC A control, data at +16.
+        0x38e00010, // li r7,16: receive exactly sixteen bytes before ceasing reads.
+        0x38a00052, 0x98a40010, // li r5,'R'; stb r5,16(r4): ready marker.
+        0x88a40000, 0x70a50001, 0x4182fff8, // lbz RR0; andi. RX-available bit0; beq to status read.
+        0x88a40010, 0x98a40010, // Read and echo one byte with no text conversion.
+        0x38e7ffff, 0x2c070000, 0x4082ffe4, // decrement count; cmpwi r7,0; bne to status read.
+        0x48000000, // b .: leave later input permanently queued until reset.
+    ]
+    for word in body { words.append(word) }
+    var session = test.expect_ok(driver.start(configuration(words.span()), media: empty_media(), nvram: powermac.nvram()))
+    output(session, core.static_bytes(b"R"))
+    let first = session.input_state()
+    let bytes = core.static_bytes(b"\0\x80\xff\r\nabcdefghijk") // Sixteen bytes, beyond ESCC's eight-byte RX FIFO.
+    assert(session.serial_input(bytes, generation: first.generation) == .accepted)
+    output(session, bytes)
+    let stale = core.buffer_repeating<u8>(b'Z', count: 32) // At least 24 cannot fit in the now-unread FIFO.
+    assert(session.serial_input(stale.span(), generation: first.generation) == .accepted)
+    session.pause(true)
+    let _ = state(session, .paused)
+    assert(session.reset())
+    let _ = state(session, .paused, epoch: 2)
+    session.pause(false)
+    output(session, core.static_bytes(b"R"))
+    assert(session.serial_input(bytes, generation: first.generation) == .inactive)
+    assert(session.serial_input(bytes, generation: session.input_state().generation) == .accepted)
+    output(session, bytes) // No 'Z' from either the old FIFO or old frontend queue.
+    session.stop()
+    assert(session.snapshot().finished && session.snapshot().state == .stopped)
+}

@@ -1,0 +1,238 @@
+import core
+import machines.pc.board as pc_board
+import machines.pc.pci as pc_pci
+import base.memory
+import devices.vga
+import devices.ide
+import test
+import devices.pci
+import devices.xapic
+
+// An independent endpoint supplies interrupt causes without depending on a
+// virtqueue or the production MSI-X table implementation. Config byte 80h is
+// a fixture-only INTx control; the message queue holds one owned transaction.
+struct InterruptDevice: pci.Device {
+    var asserted: Bool = false
+    var message: Optional<pci.Message> = .none
+    func identity() -> pci.Identity { return pci.Identity(vendor: 0x1234, device: 0x5678, class_code: 0xff0000) }
+    func bar(_ index: Int) -> pci.BarDefinition { return pci.BarDefinition() }
+    func capabilities() -> core.Array<u8> { return core.freeze(core.buffer<u8>(capacity: 0)) }
+    func irq() -> Bool { return self.asserted }
+    mutating func poll(_ ram: inout any memory.Dma) {}
+    mutating func reset() {
+        self.asserted = false
+        self.message = .none
+    }
+    mutating func next_message() -> Optional<pci.Message> {
+        let result = self.message
+        self.message = .none
+        return result
+    }
+    mutating func config_access(_ offset: u64, _ width: Int, _ write: Bool, _ value: u64,
+                                _ ram: borrowing any memory.Dma) -> Result<Optional<u64>, StaticString> {
+        if offset != 0x80 || width != 1 { return .ok(.none) }
+        if write { self.asserted = value != 0 }
+        return .ok(.some(if self.asserted { 1 } else { 0 }))
+    }
+    mutating func access(_ bar: Int, _ offset: u64, _ width: Int, _ write: Bool, _ value: u64,
+                         _ ram: borrowing any memory.Dma) -> Result<u64, StaticString> {
+        return .err("interrupt fixture has no BAR")
+    }
+}
+
+@test func pc_msi_uses_local_destination_and_bus_master_gate_once() {
+    let backing = ram()
+    let view = memory.dma(backing)
+    var board = pc_board.board()
+    let bdf: u16 = 3 << 3
+    // FEE00000h: physical destination APIC 0. 4061h: edge, asserted, vector 61h.
+    board.pci.bus.attach(pci.endpoint(bdf, pin: 3, Unique<any pci.Device>(core.unique(
+        InterruptDevice(message: .some(pci.Message(address: 0xfee00000, data: 0x4061)))))))
+    var local = xapic.local(virtual_wire: true)
+    test.expect_ok(board.deliver_interrupts(&local))
+    assert(!local.pending())
+    test.expect_ok(board.pci.bus.config_function(bdf, 4, 2, true, 4, view.pointee)) // Command.BusMaster.
+    test.expect_ok(board.deliver_interrupts(&local))
+    assert(local.acknowledge() == 0x61)
+    test.expect_ok(local.access(0xb0, width: 4, write: true)) // Local EOI.
+    test.expect_ok(board.deliver_interrupts(&local))
+    assert(!local.pending())
+    board.begin_retirement()
+    test.expect_err(board.deliver_interrupts(&local))
+}
+
+@test func pc_shared_pci_and_sci_causes_do_not_deassert_each_other() {
+    let backing = ram()
+    let view = memory.dma(backing)
+    var board = pc_board.board()
+    let first: u16 = 2 << 3
+    let second: u16 = 6 << 3
+    for bdf in [first, second] {
+        board.pci.bus.attach(pci.endpoint(bdf, pin: 2,
+            Unique<any pci.Device>(core.unique(InterruptDevice(asserted: true)))))
+    }
+    // Cascaded 8086 PICs at vectors 20h/28h; only IRQ9 is unmasked, level
+    // sensitive through slave ELCR bit 1. Root PCI route 2 shares it with SCI.
+    for port in [u16(0x20), u16(0xa0)] {
+        test.expect_ok(board.port(port, width: 1, write: true, value: 0x11, view.pointee))
+    }
+    for programming in [[u64(0x21), 0x20, 4, 1, 0xfb], [u64(0xa1), 0x28, 2, 1, 0xfd]] {
+        for index in 1..<5 {
+            test.expect_ok(board.port(u16(programming[0]), width: 1, write: true, value: programming[index], view.pointee))
+        }
+    }
+    test.expect_ok(board.port(0x4d1, width: 1, write: true, value: 2, view.pointee))
+    let _ = test.expect_ok(board.tick(0)) // Publish attached endpoint causes at an owner service boundary.
+    assert(board.legacy.irq() && board.legacy.acknowledge() == 0x29)
+    test.expect_ok(board.pci.bus.config_function(first, 0x80, 1, true, 0, view.pointee))
+    let _ = test.expect_ok(board.tick(0))
+    for port in [u16(0xa0), u16(0x20)] {
+        test.expect_ok(board.port(port, width: 1, write: true, value: 0x20, view.pointee)) // Non-specific EOI.
+    }
+    assert(board.legacy.irq() && board.legacy.acknowledge() == 0x29)
+    test.expect_ok(board.pci.bus.config_function(second, 0x80, 1, true, 0, view.pointee))
+    test.expect_ok(board.port(0x402, width: 2, write: true, value: 1, view.pointee)) // PM1_EN.TMR_EN.
+    let _ = test.expect_ok(board.tick(3000000000)) // PM timer bit23 has changed, setting TMR_STS.
+    for port in [u16(0xa0), u16(0x20)] {
+        test.expect_ok(board.port(port, width: 1, write: true, value: 0x20, view.pointee))
+    }
+    assert(board.legacy.irq() && board.legacy.acknowledge() == 0x29)
+    test.expect_ok(board.port(0x400, width: 2, write: true, value: 1, view.pointee)) // W1C TMR_STS.
+    for port in [u16(0xa0), u16(0x20)] {
+        test.expect_ok(board.port(port, width: 1, write: true, value: 0x20, view.pointee))
+    }
+    assert(!board.legacy.irq())
+}
+
+const display_bdf: u16 = 2 << 3 // Bus0, device2, function0.
+func ram() -> memory.Ram {
+    let regions = [memory.Range(base: 0, bytes: 65536)]
+    return test.expect_ok(memory.allocate_ranges(regions[0..<1]))
+}
+@test func pc_empty_firmware_aperture_has_no_writable_shadow() {
+    let backing = ram()
+    let view = memory.dma(backing)
+    var board = pc_board.board()
+    // Independent PC map expectations: option ROMs start at C0000h, BIOS
+    // discovery scans F0000h, and extended RAM starts at 100000h.
+    let expected: [u64; 4] = [0xff, 0xffff, 0xffffffff, 0xffffffffffffffff]
+    let widths: [Int; 4] = [1, 2, 4, 8]
+    for index in 0..<4 {
+        let width = widths[index]
+        for physical in [u64(0xc0000), u64(0xf0000), u64(0xf0001), u64(0x100000) - u64(width)] {
+            assert(test.expect_ok(board.memory(physical, width: width, write: false, value: 0, view.pointee)) == expected[index])
+            test.expect_ok(board.memory(physical, width: width, write: true, value: 0, view.pointee))
+            assert(test.expect_ok(board.memory(physical, width: width, write: false, value: 0, view.pointee)) == expected[index])
+        }
+    }
+    for write in [false, true] {
+        for width in [-1, 0, 3, 16] {
+            test.expect_err(board.memory(0xf0000, width: width, write: write, value: 0, view.pointee))
+        }
+        for width in [2, 4, 8] {
+            test.expect_err(board.memory(0xfffff, width: width, write: write, value: 0, view.pointee))
+            test.expect_err(board.memory(0xbffff, width: width, write: write, value: 0, view.pointee))
+        }
+        // RAM and unrelated holes are not swallowed by an open-bus fallback.
+        for physical in [u64(0x9ffff), u64(0x100000), u64(0x70000000), ~u64(0)] {
+            test.expect_err(board.memory(physical, width: 1, write: write, value: 0, view.pointee))
+        }
+    }
+    board.begin_retirement()
+    test.expect_err(board.memory(0xf0000, width: 1, write: false, value: 0, view.pointee))
+    test.expect_err(board.memory(0xf0000, width: 1, write: true, value: 0, view.pointee))
+}
+func cfg(_ board: inout pc_board.Board, _ ram: borrowing any memory.Dma, _ offset: u64,
+         write: Bool = false, value: u64 = 0, width: Int = 4) -> u64 {
+    test.expect_ok(board.port(0xcf8, width: 4, write: true,
+        value: 0x80000000 | (u64(display_bdf) << 8) | (offset & ~u64(3)), ram))
+    return test.expect_ok(board.port(0xcfc + u16(offset & 3), width: width, write: write, value: value, ram))
+}
+@test func firmware_pci_window_accepts_seabios_vga_bars_below_ioapic() {
+    let backing = ram()
+    let view = memory.dma(backing)
+    for firmware in [false, true] {
+        var board = pc_board.board(firmware_boot: firmware)
+        board.pci.bus.attach(test.expect_ok(vga.pci_endpoint(display_bdf, kind: .primary)))
+        // SeaBIOS allocates the 4-KiB VGA register BAR immediately below
+        // IOAPIC FEC00000h. The direct-Linux ACPI aperture ends at F0000000h.
+        let _ = cfg(&board, view.pointee, 0x18, write: true, value: 0xfebff000)
+        let _ = cfg(&board, view.pointee, 4, write: true, value: 2, width: 2) // Command.Memory.
+        if firmware {
+            assert(test.expect_ok(board.memory(0xfebff000, width: 4, write: false, value: 0, view.pointee)) == 0xffffff00)
+            test.expect_err(board.pci.bus.access(0xfec00000, 4, false, 0, view.pointee))
+            test.expect_err(board.pci.bus.access(0xfee00000, 4, false, 0, view.pointee))
+        } else {
+            test.expect_err(board.memory(0xfebff000, width: 4, write: false, value: 0, view.pointee))
+        }
+    }
+}
+@test func pc_configuration_transport_and_primary_vga_share_one_device() {
+    let backing = ram()
+    let view = memory.dma(backing)
+    var board = pc_board.board()
+    board.pci.bus.attach(test.expect_ok(vga.pci_endpoint(display_bdf, kind: .primary)))
+    assert(cfg(&board, view.pointee, 0) == 0x11111234) // Standard VGA PCI vendor and device IDs.
+    assert(cfg(&board, view.pointee, 0, width: 2) == 0x1234)
+    let _ = cfg(&board, view.pointee, 0x10, write: true, value: 0xffffffff)
+    assert(cfg(&board, view.pointee, 0x10) == 0xff000008) // 16-MiB prefetchable VRAM BAR.
+    let _ = cfg(&board, view.pointee, 0x10, write: true, value: 0x80000000)
+    let _ = cfg(&board, view.pointee, 4, write: true, value: 3, width: 2) // Enable both I/O and memory.
+    // VBE index/data through PC ports, then read the same state through BAR2.
+    let _ = cfg(&board, view.pointee, 0x18, write: true, value: 0x81000000)
+    test.expect_ok(board.port(0x1ce, width: 2, write: true, value: 1, view.pointee))
+    test.expect_ok(board.port(0x1cf, width: 2, write: true, value: 640, view.pointee))
+    assert(test.expect_ok(board.memory(0x81000502, width: 2, write: false, value: 0, view.pointee)) == 640)
+    test.expect_ok(board.memory(0x80000000, width: 4, write: true, value: 0x12345678, view.pointee))
+    assert(test.expect_ok(board.memory(0x80000000, width: 4, write: false, value: 0, view.pointee)) == 0x12345678)
+    // Disabled configuration and absent functions are enumeration values.
+    test.expect_ok(board.port(0xcf8, width: 4, write: true, value: 0, view.pointee))
+    assert(test.expect_ok(board.port(0xcfc, width: 4, write: false, value: 0, view.pointee)) == 0xffffffff)
+    test.expect_err(board.port(0xcfd, width: 2, write: true, value: 0, view.pointee))
+    board.begin_retirement()
+    test.expect_err(board.port(0xcf8, width: 4, write: true, value: 0, view.pointee))
+    assert(test.expect_ok(board.poll_retirement()) == .retired)
+}
+func vga_indexed(_ board: inout pc_board.Board, _ ram: borrowing any memory.Dma, port: u16, index: u8, value: u8) {
+    test.expect_ok(board.port(port, width: 2, write: true, value: u64(index) | (u64(value) << 8), ram))
+}
+@test func atomic_vga_exchange_loads_plane_latches_before_the_masked_write() {
+    let backing = ram()
+    let view = memory.dma(backing)
+    var board = pc_board.board()
+    board.pci.bus.attach(test.expect_ok(vga.pci_endpoint(display_bdf, kind: .primary)))
+    let _ = cfg(&board, view.pointee, 4, write: true, value: 3, width: 2) // Command.IO|Memory.
+    vga_indexed(&board, view.pointee, port: 0x3ce, index: 6, value: 5) // GR6: graphics, A0000h 64-KiB aperture.
+    vga_indexed(&board, view.pointee, port: 0x3c4, index: 4, value: 4) // SR4: planar addressing, odd/even disabled.
+    vga_indexed(&board, view.pointee, port: 0x3ce, index: 8, value: 255) // All eight pixels writable initially.
+    let planes: [u8; 4] = [0xaa, 0xcc, 0x55, 0xf0]
+    for plane in 0..<4 {
+        vga_indexed(&board, view.pointee, port: 0x3c4, index: 2, value: u8(1 << plane)) // SR2 map mask.
+        test.expect_ok(board.memory(0xa0000, width: 1, write: true, value: u64(planes[plane]), view.pointee))
+    }
+    vga_indexed(&board, view.pointee, port: 0x3c4, index: 2, value: 15) // All four planes.
+    vga_indexed(&board, view.pointee, port: 0x3ce, index: 8, value: 15) // Only low four pixels change.
+    assert(test.expect_ok(board.exchange_memory(0xa0000, width: 1, value: 0, view.pointee)) == 0xaa)
+    for plane in 0..<4 {
+        vga_indexed(&board, view.pointee, port: 0x3ce, index: 4, value: u8(plane)) // GR4 read plane.
+        assert(test.expect_ok(board.memory(0xa0000, width: 1, write: false, value: 0, view.pointee)) == u64(planes[plane] & 0xf0))
+    }
+    test.expect_err(board.exchange_memory(0xfee00000, width: 4, value: 0, view.pointee))
+    test.expect_err(board.exchange_memory(0xbffff, width: 2, value: 0, view.pointee))
+    test.expect_err(board.exchange_memory(0xa0000, width: 8, value: 0, view.pointee))
+    board.begin_retirement()
+    test.expect_err(board.exchange_memory(0xa0000, width: 1, value: 0, view.pointee))
+}
+@test func pc_ide_adapter_retains_atapi_signature_and_wide_data_policy() {
+    let backing = ram()
+    let view = memory.dma(backing)
+    var board = pc_board.board()
+    let primary = ide.channel(ide.empty_optical_drive(), ide.absent_drive())
+    test.expect_ok(board.attach_ide(ide.legacy_ports(consume primary, ide.empty_channel())))
+    assert(test.expect_ok(board.port(0x1f4, width: 1, write: false, value: 0, view.pointee)) == 0x14)
+    assert(test.expect_ok(board.port(0x1f5, width: 1, write: false, value: 0, view.pointee)) == 0xeb)
+    test.expect_err(board.port(0x1f7, width: 2, write: false, value: 0, view.pointee))
+    test.expect_err(board.attach_ide(ide.legacy_ports(ide.empty_channel(), ide.empty_channel())))
+    board.begin_retirement()
+    test.expect_err(board.port(0x1f4, width: 1, write: false, value: 0, view.pointee))
+}

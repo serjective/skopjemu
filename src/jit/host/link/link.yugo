@@ -1,0 +1,125 @@
+import core
+import raw
+import jit.dispatch as jit_dispatch
+import jit.host.scalar as host_jit_scalar
+
+// Host A64 dispatch ABI: X0=context, X1=Frame; X9..X12 and X16 are scratch.
+// A block may link only after committing its context and releasing its spills.
+// The entry trampoline saves/restores these Darwin callee-saved registers once
+// per native invocation. Frame counters are synchronized when it returns.
+const remaining_register: u32 = 19
+const executed_register: u32 = 20
+const blocks_register: u32 = 21
+const epoch_register: u32 = 22
+const entries_register: u32 = 23
+// X24 = Frame.ram_fast and X25 = Frame.ram_tag, loaded once per native entry
+// (host_jit_memory.fast_guard). Never allocated to values.
+const conditional_branch: u32 = 0x54000000 // B.cond, signed imm19[23:5]
+const condition_ne: u32 = 1
+const condition_lo: u32 = 3 // unsigned less, C clear
+public func access(_ words: inout core.Buffer<u32>, _ load: Bool, _ register: u32, _ base: u32, _ offset: Int) {
+    let encoding: u32 = if load { 0xf9400000 } else { 0xf9000000 } // LDR/STR X, imm12*8
+    words.append(encoding | (u32(offset / 8) << 10) | (base << 5) | register)
+}
+public func forward(_ words: inout core.Buffer<u32>, _ at: Int, _ target: Int, _ condition: u32) {
+    assert(target > at && target - at < (1 << 18))
+    words[at] = conditional_branch | (u32(target - at) << 5) | condition
+}
+public func begin(_ words: inout core.Buffer<u32>, _ block: jit_dispatch.Block, state_bytes: Int) -> Result<Int, StaticString> {
+    let width = block.key_bytes
+    if (width != 4 && width != 8) || (block.index_shift != 0 && block.index_shift != 2) ||
+       block.instructions <= 0 || block.instructions > jit_dispatch.maximum_instructions ||
+       block.key_offset < 0 || block.key_offset % width != 0 || state_bytes < width ||
+       block.key_offset > state_bytes - width || block.key_offset / width >= 4096 {
+        return .err("invalid linked JIT block descriptor")
+    }
+    if let key = block.self_key {
+        if width == 4 && key > u64(0xffffffff) { return .err("JIT self-link key exceeds architectural PC width") }
+    }
+    if block.self_only {
+        guard let _ = block.self_key else { return .err("JIT self-only dispatch requires an entry key") }
+    }
+    // The trampoline uses these byte offsets directly. Reject a changed layout
+    // before publishing code, rather than silently corrupting the chain ABI.
+    if raw.offset_of<jit_dispatch.Frame>("entries") != 0 || raw.offset_of<jit_dispatch.Frame>("epoch") != 24 ||
+       raw.offset_of<jit_dispatch.Frame>("remaining") != 32 || raw.offset_of<jit_dispatch.Frame>("executed") != 48 ||
+       raw.offset_of<jit_dispatch.Frame>("blocks") != 56 || raw.offset_of<jit_dispatch.Frame>("ram_fast") != 200 ||
+       raw.offset_of<jit_dispatch.Frame>("ram_tag") != 208 {
+        return .err("JIT chain-frame layout changed")
+    }
+    // Entry stride is 2^5 bytes. Fail at compilation if ABI layout changes.
+    if raw.size_of<jit_dispatch.Entry>() != 32 { return .err("JIT link-entry layout changed") }
+    words.append(0xf100001f | (u32(block.instructions) << 10) | (remaining_register << 5)) // CMP remaining,#count
+    let branch = words.count()
+    words.append(0) // patched to the final RET, before any spill allocation
+    return .ok(branch)
+}
+public func account(_ words: inout core.Buffer<u32>, _ instructions: Int) {
+    if instructions == 0 { return }
+    // A64 ADD/SUB immediate: imm12[21:10], Rn[9:5], Rd[4:0]. No frame
+    // loads/stores occur between blocks or on a partial-instruction side exit.
+    words.append(0xd1000000 | (u32(instructions) << 10) | (remaining_register << 5) | remaining_register)
+    words.append(0x91000000 | (u32(instructions) << 10) | (executed_register << 5) | executed_register)
+    words.append(0x91000400 | (blocks_register << 5) | blocks_register) // ADD blocks,blocks,#1
+}
+public func completed_work(_ words: inout core.Buffer<u32>, destination: u32) {
+    // ORR Xd,XZR,X20 (MOV register). The trampoline keeps completed work in
+    // X20 until return; Frame.executed is stale during a linked invocation.
+    words.append(0xaa0003e0 | (executed_register << 16) | destination)
+}
+public func finish(_ words: inout core.Buffer<u32>, _ block: jit_dispatch.Block, budget_branch: Int) {
+    account(&words, block.instructions)
+    if block.key_bytes == 4 {
+        // LDR W9,[X0,#imm12*4]: a word PC must not include its neighbor in
+        // the lookup key. W-register writes zero-extend to the shared u64 ABI.
+        words.append(0xb9400009 | (u32(block.key_offset / 4) << 10))
+    } else { access(&words, true, 9, 0, block.key_offset) }
+    if let key = block.self_key {
+        // PC X9 is the complete committed destination, not a folded table
+        // index. X11 receives the entry's constant PC with MOVZ/MOVK halfwords.
+        for half in 0..<4 {
+            let part = u32((key >> u64(half * 16)) & 0xffff)
+            if half != 0 && part == 0 { continue }
+            let encoding: u32 = if half == 0 { 0xd2800000 } else { 0xf2800000 }
+            words.append(encoding | (u32(half) << 21) | (part << 5) | 11)
+        }
+        words.append(0xeb0b013f) // CMP X9,X11.
+        // B.EQ signed imm19[23:5], in instruction words, returns to word zero:
+        // the budget guard before spill allocation, never inside the body.
+        let branch = words.count()
+        assert(branch > 0 && branch < (1 << 18))
+        let backward_words = u32(truncating: -branch) & 0x7ffff
+        words.append(conditional_branch | (backward_words << 5)) // Condition EQ=0.
+    }
+    if block.self_only {
+        // The frontend owns a distinct work/retirement boundary here. Never
+        // escape into a cached successor with ordinary instruction accounting.
+        let finish = words.count()
+        host_jit_scalar.return_to_runtime(&words)
+        forward(&words, budget_branch, finish, condition_lo)
+        return
+    }
+    if block.index_shift == 0 {
+        words.append(0xaa0903ea) // MOV X10,X9: byte-addressed guest PC.
+    } else {
+        words.append(0xd342fd2a) // LSR X10,X9,#2: instruction-aligned dispatch key.
+    }
+    words.append(0xd280000b | (u32(jit_dispatch.slots - 1) << 5)) // MOVZ X11,#slot mask
+    words.append(0x8a0b014a) // AND X10,X10,X11
+    words.append(0x8b000000 | (10 << 16) | (5 << 10) | (entries_register << 5) | 10) // ADD X10,entries,X10,LSL #5: 32-byte entry
+    access(&words, true, 11, 10, raw.offset_of<jit_dispatch.Entry>("key"))
+    words.append(0xeb0b013f) // CMP X9,X11
+    let key_branch = words.count()
+    words.append(0)
+    access(&words, true, 11, 10, raw.offset_of<jit_dispatch.Entry>("epoch"))
+    words.append(0xeb00017f | (epoch_register << 16)) // CMP X11,epoch
+    let epoch_branch = words.count()
+    words.append(0)
+    access(&words, true, 16, 10, raw.offset_of<jit_dispatch.Entry>("host_entry"))
+    words.append(0xd61f0200) // BR X16; target checks remaining budget before work
+    let finish = words.count()
+    host_jit_scalar.return_to_runtime(&words)
+    forward(&words, budget_branch, finish, condition_lo)
+    forward(&words, key_branch, finish, condition_ne)
+    forward(&words, epoch_branch, finish, condition_ne)
+}

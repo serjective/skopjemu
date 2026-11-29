@@ -1,0 +1,456 @@
+import core
+import system
+import host.codec as host_codec
+import host.filelock as host_filelock
+import base.checkpoint
+
+// QCOW2 integer fields are big endian. Standard L2
+// entries use bit63=copied (refcount one), bit62=compressed, bit0=zero (v3).
+const qcow_copied: u64 = u64(1) << 63
+const qcow_compressed: u64 = u64(1) << 62
+const qcow_zero: u64 = 1
+const qcow_offset_mask: u64 = 0x00fffffffffffe00 // descriptor offset bits55:9
+const qcow_dirty: u64 = 1 // incompatible_features bit0; requires external refcount repair
+const qcow_compression_type: u64 = 1 << 3 // compression_type byte is present and nonzero
+const qcow_max_table_bytes: Int = 8 * 1024 * 1024 // Refcount table limit and local bound on L1 table memory.
+// Cache one L2 page, not an entire table: a random miss reads at most 4 KiB
+// even for 2 MiB clusters. Smaller tables use their cluster size instead.
+const qcow_l2_cache_bytes: Int = 4096
+
+// Kinds of L2 entry, as block status distinguishes them.
+enum QcowMapping: core.Equatable { case unallocated; case zero; case compressed; case data }
+
+struct QcowImage: Image {
+    var file: system.File
+    let version: u64
+    let capacity: u64
+    let cluster: u64
+    let cluster_bits: u64
+    let codec: u8
+    let writable: Bool
+    var file_bytes: u64
+    var header: core.Buffer<u8>
+    var l1: core.Buffer<u8>
+    let l1_offset: u64
+    var refs: core.Buffer<u8>
+    var refs_offset: u64
+    var metadata: core.Buffer<ImageExtent>
+    var backing: Optional<BackingImage> = .none
+    var l2_cache: core.Buffer<u8>
+    var l2_cache_offset: Optional<u64> = .none
+    // One decoded cluster per image, allocated lazily (at most 2 MiB). The
+    // descriptor is its identity: compressed payload is immutable, writes COW
+    // to uncompressed storage, and the append-only allocator never reuses it.
+    var decoded_cache: core.Buffer<u8>
+    var decoded_cache_entry: Optional<u64> = .none
+    var decoder: Optional<host_codec.Decoder> = .none
+    var failed: Bool = false
+    // Inspection only (skopjemu-img map, compare, measure): host allocation
+    // queries and detection of metadata preallocation.
+    var probe: Optional<host_filelock.AllocationProbe> = .none
+    var metadata_preallocated: Bool = false
+
+    mutating func checkpoint(_ archive: inout checkpoint.Archive) -> Result<(), StaticString> {
+        return .err("suspend with QCOW2 disks is not implemented")
+    }
+    func valid_access(_ offset: Int, _ count: Int) -> Bool {
+        return offset >= 0 && count >= 0 && image_range(u64(offset), u64(count), self.capacity)
+    }
+    func data_offset(_ entry: u64) -> u64 { return entry & qcow_offset_mask }
+    func compressed_offset(_ entry: u64) -> u64 {
+        // Compressed descriptors devote cluster_bits-8 bits to a sector count;
+        // the remaining low bits are an unaligned host byte offset.
+        let size_shift = 62 - (self.cluster_bits - 8)
+        return entry & ((u64(1) << size_shift) - 1)
+    }
+    func compressed_bytes(_ entry: u64) -> u64 {
+        let size_bits = self.cluster_bits - 8
+        let sectors = ((entry >> (62 - size_bits)) & ((u64(1) << size_bits) - 1)) + 1
+        return sectors * 512 - self.compressed_offset(entry) % 512
+    }
+    mutating func entry(_ guest_offset: u64) -> Result<u64, system.Error> {
+        let entries = self.cluster / 8
+        let guest_cluster = guest_offset / self.cluster
+        let l1_entry = image_be(self.l1.span(), Int(guest_cluster / entries) * 8, 8)
+        if l1_entry == 0 { return .ok(0) }
+        let entry_offset = self.data_offset(l1_entry) + guest_cluster % entries * 8
+        let page_bytes = core.min(self.cluster, u64(qcow_l2_cache_bytes))
+        let page_offset = entry_offset - entry_offset % page_bytes
+        if self.l2_cache_offset != .some(page_offset) {
+            self.l2_cache = image_read(&self.file, page_offset, Int(page_bytes))?
+            self.l2_cache_offset = .some(page_offset)
+        }
+        return .ok(image_be(self.l2_cache.span(), Int(entry_offset - page_offset), 8))
+    }
+    func valid_entry(_ entry: u64) -> Bool {
+        if entry & qcow_compressed != 0 {
+            if entry & qcow_copied != 0 { return false }
+            let offset = self.compressed_offset(entry)
+            let count = self.compressed_bytes(entry)
+            return image_range(offset, count, self.file_bytes) && !image_hits_metadata(self.metadata.span(), offset, count)
+        }
+        let allowed = qcow_copied | qcow_offset_mask | (if self.version == 3 { qcow_zero } else { 0 })
+        if entry & ~allowed != 0 { return false }
+        let offset = self.data_offset(entry)
+        if offset == 0 { return entry & qcow_copied == 0 }
+        return offset % self.cluster == 0 && image_range(offset, self.cluster, self.file_bytes) &&
+            !image_hits_metadata(self.metadata.span(), offset, self.cluster)
+    }
+    mutating func read_entry(_ entry: u64, _ destination: WriteSpan<u8>, _ within: Int,
+                             _ guest_cluster_offset: u64) -> Result<(), system.Error> {
+        if !self.valid_entry(entry) { return .err(image_error(.invalid)) }
+        if entry & qcow_compressed != 0 {
+            if self.decoded_cache_entry != .some(entry) {
+                let encoded = image_read(&self.file, self.compressed_offset(entry), Int(self.compressed_bytes(entry)))?
+                if case .none = self.decoder { self.decoder = host_codec.decoder(self.codec) }
+                guard let decoder = self.decoder else { return .err(image_error(.unsupported)) }
+                // Invalidate before reusing scratch: failed/partial decoding must
+                // never make partially replaced bytes visible as a previous hit.
+                self.decoded_cache_entry = .none
+                if self.decoded_cache.count() == 0 { self.decoded_cache = image_buffer(Int(self.cluster))? }
+                if !decoder.decode(encoded.span(), self.decoded_cache.mutable_span()) { return .err(image_error(.invalid)) }
+                self.decoded_cache_entry = .some(entry)
+            }
+            // Borrow the byte span once, so the copy loop need not repeatedly
+            // resolve the owner's Buffer storage for each byte.
+            let decoded = self.decoded_cache.span()
+            for index in 0..<destination.count { destination[index] = decoded[within + index] }
+        } else if entry & qcow_zero != 0 {
+            // An explicit v3 zero cluster hides the parent, even if storage
+            // has already been allocated for this zero mapping.
+            for index in 0..<destination.count { destination[index] = 0 }
+        } else if self.data_offset(entry) == 0 {
+            if let backing = inout self.backing {
+                backing.pointee.read_into(consume destination, guest_cluster_offset + u64(within))?
+            } else {
+                for index in 0..<destination.count { destination[index] = 0 }
+            }
+        } else {
+            image_read_into(&self.file, consume destination, self.data_offset(entry) + u64(within))?
+        }
+        return .ok(())
+    }
+    mutating func read_at(_ destination: WriteSpan<u8>, offset: Int) -> Result<Int, system.Error> {
+        if self.failed || !self.valid_access(offset, destination.count) { return .err(image_error(.invalid)) }
+        if destination.count == 0 { return .ok(0) }
+        let within = offset % Int(self.cluster)
+        let count = core.min(destination.count, Int(self.cluster) - within)
+        let entry = self.entry(u64(offset))?
+        self.read_entry(entry, inout destination[0..<count], within, u64(offset - within))?
+        return .ok(count)
+    }
+    mutating func refcount(_ host_cluster: u64) -> Result<u64, system.Error> {
+        let entries = self.cluster / 2 // supported 16-bit reference counts
+        let index = host_cluster / entries
+        if index >= u64(self.refs.count() / 8) { return .ok(0) }
+        let block = image_be(self.refs.span(), Int(index) * 8, 8)
+        if block == 0 { return .ok(0) }
+        let bytes = image_read(&self.file, block + host_cluster % entries * 2, 2)?
+        return .ok(image_be(bytes.span(), 0, 2))
+    }
+    mutating func change_ref(_ host_cluster: u64, _ increase: Bool) -> Result<(), system.Error> {
+        let entries = self.cluster / 2
+        let index = host_cluster / entries
+        if index >= u64(self.refs.count() / 8) { return .err(image_error(.invalid)) }
+        let block = image_be(self.refs.span(), Int(index) * 8, 8)
+        if block == 0 { return .err(image_error(.invalid)) }
+        let old = self.refcount(host_cluster)?
+        if (increase && old == 65535) || (!increase && old == 0) { return .err(image_error(.invalid)) }
+        var bytes = image_buffer(2)?
+        image_put_be(&bytes, 0, 2, if increase { old + 1 } else { old - 1 })
+        return image_write(&self.file, bytes.span(), block + host_cluster % entries * 2)
+    }
+    mutating func retire_data_ref(_ host_cluster: u64) -> Result<(), system.Error> {
+        let previous_count = self.refcount(host_cluster)?
+        self.change_ref(host_cluster, false)?
+        if previous_count != 2 { return .ok(()) }
+        // When COW leaves one active standard mapping, its COPIED bit must
+        // reflect refcount one (bit 63 of the L2 entry). No reverse map is
+        // retained, so scan the bounded imported table graph on this uncommon
+        // transition. Compressed mappings must always keep COPIED clear.
+        let remaining_offset = host_cluster * self.cluster
+        for index in 0..<self.l1.count() / 8 {
+            let table_offset = self.data_offset(image_be(self.l1.span(), index * 8, 8))
+            if table_offset == 0 { continue }
+            let table = image_read(&self.file, table_offset, Int(self.cluster))?
+            for slot in 0..<table.count() / 8 {
+                let entry = image_be(table.span(), slot * 8, 8)
+                if entry & qcow_compressed != 0 || self.data_offset(entry) != remaining_offset { continue }
+                var descriptor = image_buffer(8)?
+                image_put_be(&descriptor, 0, 8, entry | qcow_copied)
+                return image_write(&self.file, descriptor.span(), table_offset + u64(slot * 8))
+            }
+        }
+        return .ok(())
+    }
+    mutating func append_space(_ clusters: u64) -> Result<u64, system.Error> {
+        let offset = image_align(self.file_bytes, self.cluster)?
+        if clusters > (image_max_offset - offset) / self.cluster { return .err(image_error(.invalid)) }
+        let end = offset + clusters * self.cluster
+        // Never create an image this implementation cannot validate on reopen.
+        // The import graph uses one 16-bit count per host cluster.
+        if end / self.cluster > u64(image_metadata_budget / 2) { return .err(image_error(.resource_exhausted)) }
+        image_resize(&self.file, end)?
+        self.file_bytes = end
+        return .ok(offset)
+    }
+    mutating func protect(_ offset: u64, _ count: u64) -> Result<(), system.Error> {
+        if self.metadata.count() >= image_metadata_budget / 32 { return .err(image_error(.resource_exhausted)) }
+        guard case .ok(_) = self.metadata.try_append(ImageExtent(offset: offset, bytes: count)) else { return .err(image_error(.allocation)) }
+        image_sort_extents(&self.metadata)
+        return .ok(())
+    }
+    // Grow the refcount root with enough coverage for its own blocks. New
+    // metadata receives references before the header points to the new root;
+    // old root references are retired only after that pointer is durable.
+    mutating func grow_refs() -> Result<(), system.Error> {
+        let old_offset = self.refs_offset
+        let old_bytes = self.refs.count()
+        var bytes = old_bytes * 2
+        let entries_per_block = self.cluster / 2
+        while true {
+            if bytes > qcow_max_table_bytes { return .err(image_error(.resource_exhausted)) }
+            let prospective_clusters = (self.file_bytes + self.cluster - 1) / self.cluster + u64(bytes) / self.cluster + u64(bytes / 8) + 2
+            if prospective_clusters / entries_per_block < u64(bytes / 8) { break }
+            bytes *= 2
+        }
+        var expanded = image_buffer(bytes)?
+        for index in 0..<old_bytes { expanded[index] = self.refs[index] }
+        self.refs = consume expanded
+        let root = self.append_space(u64(bytes) / self.cluster)?
+        self.refs_offset = root
+        self.protect(root, u64(bytes))?
+        // The upper bound includes a refcount block per new table entry. In
+        // practice only the ranges containing the appended metadata are needed.
+        var cluster = root / self.cluster
+        while cluster < self.file_bytes / self.cluster {
+            let index = cluster / entries_per_block
+            if image_be(self.refs.span(), Int(index) * 8, 8) == 0 {
+                let block = self.append_space(1)?
+                image_zero(&self.file, block, self.cluster)?
+                image_put_be(&self.refs, Int(index) * 8, 8, block)
+                self.protect(block, self.cluster)?
+            }
+            cluster += 1
+        }
+        for allocated in root / self.cluster..<self.file_bytes / self.cluster { self.change_ref(allocated, true)? }
+        image_write(&self.file, self.refs.span(), root)?
+        image_sync(self.file)?
+        image_put_be(&self.header, 48, 8, root)
+        image_put_be(&self.header, 56, 4, u64(bytes) / self.cluster)
+        let header_span = self.header.span()
+        image_write(&self.file, header_span[48..<60], 48)?
+        image_sync(self.file)?
+        for old in old_offset / self.cluster..<old_offset / self.cluster + u64(old_bytes) / self.cluster { self.change_ref(old, false)? }
+        return .ok(())
+    }
+    // Adds the refcount block for table entry `index` as the next cluster at
+    // the end of the file. Its own count goes into the block that covers that
+    // cluster: the new block itself, or an existing one. The table entry is
+    // written only once the zeroed block and its count are durable.
+    mutating func add_refcount_block(_ index: u64) -> Result<(), system.Error> {
+        let block = self.append_space(1)?
+        image_zero(&self.file, block, self.cluster)?
+        image_put_be(&self.refs, Int(index) * 8, 8, block)
+        self.change_ref(block / self.cluster, true)?
+        image_sync(self.file)?
+        let refs_span = self.refs.span()
+        image_write(&self.file, refs_span[Int(index) * 8..<Int(index) * 8 + 8], self.refs_offset + index * 8)?
+        image_sync(self.file)?
+        return self.protect(block, self.cluster)
+    }
+    mutating func allocate_cluster() -> Result<u64, system.Error> {
+        let entries = self.cluster / 2
+        while true {
+            let next = (self.file_bytes + self.cluster - 1) / self.cluster
+            let index = next / entries
+            if index >= u64(self.refs.count() / 8) { self.grow_refs()?; continue }
+            if image_be(self.refs.span(), Int(index) * 8, 8) == 0 {
+                self.add_refcount_block(index)?
+                continue
+            }
+            let offset = self.append_space(1)?
+            self.change_ref(offset / self.cluster, true)?
+            return .ok(offset)
+        }
+    }
+    mutating func dirty(_ enabled: Bool) -> Result<(), system.Error> {
+        if self.version == 2 { return .ok(()) }
+        var flags = image_be(self.header.span(), 72, 8)
+        flags = if enabled { flags | qcow_dirty } else { flags & ~qcow_dirty }
+        image_put_be(&self.header, 72, 8, flags)
+        // Unknown autoclear features cannot remain marked valid after writes.
+        image_put_be(&self.header, 88, 8, 0)
+        let header_span = self.header.span()
+        image_write(&self.file, header_span[72..<96], 72)?
+        return image_sync(self.file)
+    }
+    mutating func writable_l2(_ guest_offset: u64) -> Result<u64, system.Error> {
+        let index = guest_offset / self.cluster / (self.cluster / 8)
+        let previous = self.data_offset(image_be(self.l1.span(), Int(index) * 8, 8))
+        if previous != 0 && self.refcount(previous / self.cluster)? == 1 { return .ok(previous) }
+        let table = if previous == 0 { image_buffer(Int(self.cluster))? } else { image_read(&self.file, previous, Int(self.cluster))? }
+        let offset = self.allocate_cluster()?
+        image_write(&self.file, table.span(), offset)?
+        image_sync(self.file)?
+        image_put_be(&self.l1, Int(index) * 8, 8, offset | qcow_copied)
+        let l1_span = self.l1.span()
+        image_write(&self.file, l1_span[Int(index) * 8..<Int(index) * 8 + 8], self.l1_offset + index * 8)?
+        image_sync(self.file)?
+        if previous != 0 { self.change_ref(previous / self.cluster, false)? }
+        self.protect(offset, self.cluster)?
+        return .ok(offset)
+    }
+    mutating func replace_entry(_ source: ReadSpan<u8>, _ offset: u64, _ old: u64) -> Result<(), system.Error> {
+        // This transaction can change L1/L2 mappings and another mapping's
+        // COPIED bit when retiring shared data. Invalidate before any mutation,
+        // including failures; ordinary exclusive data writes leave L2 intact.
+        self.l2_cache_offset = .none
+        self.dirty(true)?
+        let table = self.writable_l2(offset)?
+        var bytes = image_buffer(Int(self.cluster))?
+        // Preserve the full cluster even when the public disk ends within it.
+        self.read_entry(old, bytes.mutable_span(), 0, offset - offset % self.cluster)?
+        let within = Int(offset % self.cluster)
+        for index in 0..<source.count { bytes[within + index] = source[index] }
+        let allocated = self.allocate_cluster()?
+        image_write(&self.file, bytes.span(), allocated)?
+        image_sync(self.file)? // data and positive references precede publication
+        var descriptor = image_buffer(8)?
+        image_put_be(&descriptor, 0, 8, allocated | qcow_copied)
+        let entry_offset = table + (offset / self.cluster) % (self.cluster / 8) * 8
+        image_write(&self.file, descriptor.span(), entry_offset)?
+        image_sync(self.file)?
+        if old & qcow_compressed != 0 {
+            let start = self.compressed_offset(old)
+            let end = start + self.compressed_bytes(old)
+            for retired in start / self.cluster..<(end - 1) / self.cluster + 1 { self.retire_data_ref(retired)? }
+        } else if self.data_offset(old) != 0 { self.retire_data_ref(self.data_offset(old) / self.cluster)? }
+        image_sync(self.file)?
+        return self.dirty(false)
+    }
+    mutating func write_fragment(_ source: ReadSpan<u8>, _ offset: u64) -> Result<Int, system.Error> {
+        let old = self.entry(offset)?
+        if !self.valid_entry(old) { return .err(image_error(.invalid)) }
+        let count = core.min(source.count, Int(self.cluster - offset % self.cluster))
+        if old & (qcow_compressed | qcow_zero) == 0 && self.data_offset(old) != 0 && self.refcount(self.data_offset(old) / self.cluster)? == 1 {
+            // No allocation metadata changes for an ordinary exclusive cluster.
+            // Clear autoclear flags even on this path before modifying payload.
+            if self.version == 3 && image_be(self.header.span(), 88, 8) != 0 { self.dirty(true)?; self.dirty(false)? }
+            image_write(&self.file, source[0..<count], self.data_offset(old) + offset % self.cluster)?
+        } else { self.replace_entry(source[0..<count], offset, old)? }
+        return .ok(count)
+    }
+    mutating func write_at(_ source: ReadSpan<u8>, offset: Int) -> Result<Int, system.Error> {
+        if self.failed || !self.writable || !self.valid_access(offset, source.count) { return .err(image_error(.invalid)) }
+        if source.count == 0 { return .ok(0) }
+        switch self.write_fragment(source, u64(offset)) {
+        case .ok(let count): return .ok(count)
+        case .err(let error): self.failed = true; return .err(error)
+        }
+    }
+    // Classifies one L2 entry for block status; runs continue while the class
+    // and host contiguity hold.
+    func mapping_class(_ entry: u64) -> QcowMapping {
+        if entry & qcow_compressed != 0 { return .compressed }
+        if entry & qcow_zero != 0 { return .zero }
+        if self.data_offset(entry) == 0 { return .unallocated }
+        return .data
+    }
+    func continues_run(_ first: u64, _ next: u64, _ distance: u64) -> Bool {
+        let kind = self.mapping_class(first)
+        if self.mapping_class(next) != kind { return false }
+        // Stored clusters merge only when their host bytes are contiguous;
+        // a zero cluster with storage keeps its offset, one without has none.
+        if kind == .data || kind == .zero {
+            let base = self.data_offset(first)
+            let following = self.data_offset(next)
+            if (base == 0) != (following == 0) { return false }
+            return base == 0 || following == base + distance
+        }
+        return true
+    }
+    // End of the guest range covered by the L2 table holding `offset`.
+    func table_end(_ offset: u64) -> u64 {
+        let table_bytes = self.cluster / 8 * self.cluster
+        return (offset / table_bytes + 1) * table_bytes
+    }
+    mutating func block_status(_ offset: u64, _ limit: u64) -> Result<BlockStatus, system.Error> {
+        if self.failed || limit == 0 || offset >= self.capacity { return .err(image_error(.invalid)) }
+        let end = core.min(offset + limit, self.capacity)
+        let entries_per_table = self.cluster / 8
+        let guest_cluster = offset / self.cluster
+        let l1_entry = image_be(self.l1.span(), Int(guest_cluster / entries_per_table) * 8, 8)
+        var run_end: u64
+        var first: u64 = 0
+        if l1_entry == 0 {
+            // No L2 table: the whole table's range is unallocated at once.
+            run_end = core.min(self.table_end(offset), end)
+        } else {
+            first = self.entry(offset)?
+            if !self.valid_entry(first) { return .err(image_error(.invalid)) }
+            let first_cluster_start = guest_cluster * self.cluster
+            run_end = core.min(first_cluster_start + self.cluster, end)
+            // End the run at its L2 table boundary,
+            // and a compressed cluster is always reported on its own.
+            let limit = core.min(end, self.table_end(offset))
+            while run_end < limit && self.mapping_class(first) != .compressed {
+                // run_end is now cluster aligned: the start of the next cluster.
+                let next = self.entry(run_end)?
+                if !self.valid_entry(next) { return .err(image_error(.invalid)) }
+                if !self.continues_run(first, next, run_end - first_cluster_start) { break }
+                run_end = core.min(run_end + self.cluster, end)
+            }
+        }
+        let bytes = run_end - offset
+        let within = offset % self.cluster
+        switch self.mapping_class(first) {
+        case .unallocated:
+            if let backing = inout self.backing { return backing.pointee.block_status(offset, bytes) }
+            return .ok(unallocated_status(bytes, 0))
+        case .zero:
+            // Report an explicit zero cluster with retained storage as
+            // data that reads as zeros, at its host offset.
+            let stored = self.data_offset(first)
+            if stored == 0 { return .ok(BlockStatus(bytes: bytes, present: true, zero: true, data: false)) }
+            return .ok(BlockStatus(bytes: bytes, present: true, zero: true, data: true, host_offset: .some(stored + within)))
+        case .compressed:
+            return .ok(BlockStatus(bytes: bytes, present: true, zero: false, data: true, compressed: true))
+        case .data:
+            let host = self.data_offset(first) + within
+            if self.metadata_preallocated { return self.host_refined_status(bytes, host) }
+            return .ok(BlockStatus(bytes: bytes, present: true, zero: false, data: true, host_offset: .some(host)))
+        }
+    }
+    // For metadata-preallocated images, refine
+    // the guest data run using the host file's allocation map. A host hole reads as
+    // zero (and a hole running to end of file does not limit the run); stored
+    // host data limits the run to the stored bytes.
+    mutating func host_refined_status(_ bytes: u64, _ host: u64) -> Result<BlockStatus, system.Error> {
+        let file_end = self.file_bytes
+        guard let probe = inout self.probe else {
+            return .ok(BlockStatus(bytes: bytes, present: true, zero: false, data: true, host_offset: .some(host)))
+        }
+        var run = bytes
+        var zero = true
+        if host < file_end {
+            guard case .ok(let next_data) = probe.pointee.next_data(host) else { return .err(image_error(.other)) }
+            if next_data == .some(host) {
+                guard case .ok(let hole) = probe.pointee.next_hole(host) else { return .err(image_error(.other)) }
+                run = core.min(run, hole - host)
+                zero = false
+            } else {
+                let hole_end = next_data ?? file_end
+                if hole_end < file_end { run = core.min(run, hole_end - host) }
+            }
+        }
+        return .ok(BlockStatus(bytes: run, present: true, zero: zero, data: true, host_offset: .some(host)))
+    }
+    mutating func sync() -> Result<(), system.Error> {
+        if self.failed { return .err(image_error(.other)) }
+        switch image_sync(self.file) {
+        case .ok(_): return .ok(())
+        case .err(let error): self.failed = true; return .err(error)
+        }
+    }
+}

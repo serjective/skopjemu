@@ -1,0 +1,236 @@
+import core
+
+const fifo_bytes: Int = 16
+const output_bytes: Int = 256 // Host backpressure bound, independent of guest FIFO depth.
+const input_clock_hz: u64 = 1843200 // Standard UART crystal; baud = clock / (16 * divisor).
+const nanoseconds_per_second: u64 = 1000000000
+const dlab: u8 = 1 << 7 // LCR.DLAB selects divisor latches at register offsets 0/1.
+const loopback: u8 = 1 << 4 // MCR.LOOP routes TX and modem outputs back to inputs.
+const ier_receive: u8 = 1
+const ier_transmit: u8 = 1 << 1
+const ier_line: u8 = 1 << 2
+const ier_modem: u8 = 1 << 3
+const no_interrupt: u8 = 1
+const interrupt_modem: u8 = 0
+const interrupt_transmit: u8 = 2
+const interrupt_receive: u8 = 4
+const interrupt_line: u8 = 6
+const interrupt_timeout: u8 = 12
+const line_overrun: u8 = 1 << 1
+const line_thre: u8 = 1 << 5
+const line_empty: u8 = 1 << 6
+struct Fifo {
+    var bytes: [u8; fifo_bytes] = [0; fifo_bytes]
+    var head: Int = 0
+    var count: Int = 0
+    mutating func push(_ byte: u8, capacity: Int) -> Bool {
+        if self.count >= capacity { return false }
+        self.bytes[(self.head + self.count) % fifo_bytes] = byte
+        self.count += 1
+        return true
+    }
+    mutating func take() -> Optional<u8> {
+        if self.count == 0 { return .none }
+        let byte = self.bytes[self.head]
+        self.head = (self.head + 1) % fifo_bytes
+        self.count -= 1
+        return .some(byte)
+    }
+}
+public struct Uart {
+    private var divisor: u16 = 0
+    private var interrupts: u8 = 0
+    private var fifo_control: u8 = 0
+    private var line_control: u8 = 0
+    private var modem_control: u8 = 0
+    private var scratch: u8 = 0
+    private var errors: u8 = 0
+    private var modem_delta: u8 = 0
+    private var modem_inputs: u8 = 0xb0 // Attached terminal asserts CTS, DSR and DCD; RI is low.
+    private var receive_fifo: Fifo = Fifo()
+    private var transmit_fifo: Fifo = Fifo()
+    private var shift: Optional<u8> = .none
+    private var shift_deadline: u64 = 0
+    private var transmit_interrupt: Bool = false
+    private var receive_activity: u64 = 0
+    private var now: u64 = 0
+    private var output: [u8; output_bytes] = [0; output_bytes]
+    private var output_head: Int = 0
+    private var output_count: Int = 0
+    func capacity() -> Int { return if self.fifo_control & 1 != 0 { fifo_bytes } else { 1 } }
+    func trigger() -> Int {
+        if self.capacity() == 1 { return 1 }
+        let levels: [Int; 4] = [1, 4, 8, 14] // FCR[7:6] receive thresholds.
+        return levels[Int(self.fifo_control >> 6)]
+    }
+    public func can_receive() -> Bool { return self.receive_fifo.count < self.capacity() }
+    public func modem_outputs() -> u8 { return self.modem_control }
+    public func character_nanoseconds() -> u64 {
+        // Count half-bits to represent 5-bit words with 1.5 stop bits exactly.
+        let data_bits = u64(5 + (self.line_control & 3))
+        let parity_half_bits: u64 = if self.line_control & (1 << 3) != 0 { 2 } else { 0 }
+        let stop_half_bits: u64 = if self.line_control & (1 << 2) == 0 { 2 } else { if data_bits == 5 { 3 } else { 4 } }
+        let half_bits = 2 + data_bits * 2 + parity_half_bits + stop_half_bits
+        let numerator = u64(self.divisor) * 8 * half_bits * nanoseconds_per_second
+        return (numerator + input_clock_hz - 1) / input_clock_hz
+    }
+    func receive_timeout() -> Bool {
+        let interval = self.character_nanoseconds()
+        return self.capacity() > 1 && self.receive_fifo.count != 0 && interval != 0 &&
+            self.now - self.receive_activity >= interval * 4
+    }
+    func cause() -> u8 {
+        if self.interrupts & ier_line != 0 && self.errors != 0 { return interrupt_line }
+        if self.interrupts & ier_receive != 0 {
+            if self.receive_timeout() { return interrupt_timeout }
+            if self.receive_fifo.count >= self.trigger() { return interrupt_receive }
+        }
+        if self.interrupts & ier_transmit != 0 && self.transmit_interrupt { return interrupt_transmit }
+        if self.interrupts & ier_modem != 0 && self.modem_delta != 0 { return interrupt_modem }
+        return no_interrupt
+    }
+    public func irq() -> Bool { return self.cause() != no_interrupt }
+    public mutating func receive(_ byte: u8) {
+        let capacity = self.capacity()
+        if !self.receive_fifo.push(byte, capacity: capacity) { self.errors |= line_overrun }
+        self.receive_activity = self.now
+    }
+    mutating func start_transmit() {
+        if self.shift != .none || self.divisor == 0 { return }
+        if let byte = self.transmit_fifo.take() {
+            self.shift = .some(byte)
+            let duration = self.character_nanoseconds()
+            self.shift_deadline = if duration <= ~u64(0) - self.now { self.now + duration } else { ~u64(0) }
+            if self.transmit_fifo.count == 0 { self.transmit_interrupt = true }
+        }
+    }
+    public mutating func tick(_ nanoseconds: u64) -> Result<(), StaticString> {
+        if nanoseconds < self.now { return .err("UART clock moved backwards") }
+        self.now = nanoseconds
+        // One FIFO plus the shift register bounds work even after a long idle.
+        for _ in 0..<(fifo_bytes + 1) {
+            guard let byte = self.shift else { break }
+            if self.shift_deadline > self.now { break }
+            let completed_at = self.shift_deadline
+            if self.modem_control & loopback != 0 {
+                self.now = completed_at
+                self.receive(byte)
+                self.now = nanoseconds
+            } else {
+                if self.output_count == output_bytes { break }
+                self.output[(self.output_head + self.output_count) % output_bytes] = byte
+                self.output_count += 1
+            }
+            self.shift = .none
+            // Preserve wire timing for queued characters instead of starting
+            // every completed character at the late host polling timestamp.
+            self.now = completed_at
+            self.start_transmit()
+            self.now = nanoseconds
+        }
+        self.start_transmit()
+        return .ok(())
+    }
+    public mutating func take_output() -> Optional<u8> {
+        if self.output_count == 0 { return .none }
+        let byte = self.output[self.output_head]
+        self.output_head = (self.output_head + 1) % output_bytes
+        self.output_count -= 1
+        return .some(byte)
+    }
+    public func deadline() -> Optional<u64> {
+        var result: Optional<u64> = .none
+        if self.shift != .none && (self.output_count < output_bytes || self.modem_control & loopback != 0) {
+            result = .some(core.max(self.now, self.shift_deadline))
+        }
+        let duration = self.character_nanoseconds() * 4
+        if self.interrupts & ier_receive != 0 && self.receive_fifo.count > 0 &&
+           !self.receive_timeout() && duration != 0 &&
+           duration <= ~u64(0) - self.receive_activity {
+            let receive_deadline = self.receive_activity + duration
+            if let transmit = result { result = .some(core.min(transmit, receive_deadline)) }
+            else { result = .some(receive_deadline) }
+        }
+        return result
+    }
+    mutating func set_modem(_ value: u8) {
+        var inputs: u8 = 0xb0
+        if value & loopback != 0 {
+            // MCR RTS->CTS, DTR->DSR, OUT1->RI and OUT2->DCD in loopback.
+            inputs = ((value & 2) << 3) | ((value & 1) << 5) |
+                ((value & 4) << 4) | ((value & 8) << 4)
+        }
+        let changed = (inputs ^ self.modem_inputs) >> 4
+        self.modem_delta |= changed & 0x0b // DCTS, DDSR and DDCD track both edges.
+        if self.modem_inputs & 0x40 != 0 && inputs & 0x40 == 0 { self.modem_delta |= 4 } // TERI: falling edge only.
+        self.modem_inputs = inputs
+        self.modem_control = value & 0x1f
+    }
+    public mutating func access(_ register: Int, write: Bool, value: u8 = 0) -> Result<u8, StaticString> {
+        if register < 0 || register > 7 { return .err("access outside 16550 register bank") }
+        if self.line_control & dlab != 0 && register < 2 {
+            if write {
+                if register == 0 { self.divisor = (self.divisor & 0xff00) | u16(value) }
+                else { self.divisor = (self.divisor & 0xff) | (u16(value) << 8) }
+                self.start_transmit()
+                return .ok(0)
+            }
+            return .ok(u8(truncating: if register == 0 { self.divisor } else { self.divisor >> 8 }))
+        }
+        if write {
+            switch register {
+            case 0:
+                let capacity = self.capacity()
+                let data_mask = u8((u16(1) << u16(5 + (self.line_control & 3))) - 1)
+                if !self.transmit_fifo.push(value & data_mask, capacity: capacity) { return .err("16550 transmit FIFO overflow") }
+                self.transmit_interrupt = false
+                self.start_transmit()
+            case 1:
+                if value & ier_transmit != 0 && self.interrupts & ier_transmit == 0 && self.transmit_fifo.count == 0 {
+                    self.transmit_interrupt = true
+                }
+                self.interrupts = value & 0x0f
+            case 2:
+                let changed = (value ^ self.fifo_control) & 1 != 0
+                if changed || value & 2 != 0 { self.receive_fifo = Fifo() }
+                if changed || value & 4 != 0 {
+                    self.transmit_fifo = Fifo()
+                    self.transmit_interrupt = true
+                }
+                self.fifo_control = value & 0xc9 // Enable, DMA mode and trigger; reset bits self-clear.
+            case 3:
+                if value & (1 << 6) != 0 { return .err("16550 transmit break is not implemented") }
+                self.line_control = value
+            case 4: self.set_modem(value)
+            case 7: self.scratch = value
+            default: {} // LSR/MSR are read-only registers.
+            }
+            return .ok(0)
+        }
+        switch register {
+        case 0:
+            self.receive_activity = self.now
+            return .ok(if let byte = self.receive_fifo.take() { byte } else { 0 })
+        case 1: return .ok(self.interrupts)
+        case 2:
+            let cause = self.cause()
+            if cause == interrupt_transmit { self.transmit_interrupt = false }
+            return .ok(cause | (if self.capacity() > 1 { 0xc0 } else { 0 }))
+        case 3: return .ok(self.line_control)
+        case 4: return .ok(self.modem_control)
+        case 5:
+            let value = self.errors | (if self.receive_fifo.count > 0 { u8(1) } else { 0 }) |
+                (if self.transmit_fifo.count == 0 { line_thre } else { 0 }) |
+                (if self.transmit_fifo.count == 0 && self.shift == .none { line_empty } else { 0 })
+            self.errors = 0
+            return .ok(value)
+        case 6:
+            let value = self.modem_inputs | self.modem_delta
+            self.modem_delta = 0
+            return .ok(value)
+        case 7: return .ok(self.scratch)
+        default: return .err("unreachable 16550 register")
+        }
+    }
+}
+public func uart() -> Uart { return Uart() }

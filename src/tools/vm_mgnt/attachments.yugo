@@ -1,0 +1,262 @@
+import core
+import system
+import base.json_wire
+
+enum DiskMode: core.Equatable {
+    case read_only
+    case persistent
+    case ephemeral
+
+    func input_kind() -> InputKind { return if self == .persistent { .write_locked } else { .read_locked } }
+}
+func disk_mode(_ text: borrowing Bytes) -> Result<DiskMode, Bytes> {
+    if equal(text, "read-only") { return .ok(.read_only) }
+    if equal(text, "persistent") { return .ok(.persistent) }
+    if equal(text, "ephemeral") { return .ok(.ephemeral) }
+    return .err(literal("disk mode must be read-only, persistent or ephemeral"))
+}
+func disk_format(_ text: Bytes) -> Result<Bytes, Bytes> {
+    return choice(text, "disk format", ["auto", "raw", "qcow2", "vhdx"])
+}
+struct Disk {
+    let path: Bytes
+    let interface: Bytes
+    var mode: DiskMode
+    var format: Bytes
+    let transport: Bytes
+
+    func emit(_ plan: inout LaunchPlan) {
+        let usb_disk = equal(self.interface, "usb")
+        let virtio_pc = plan.machine == .pc && equal(self.interface, "virtio")
+        let attachment: StaticString = if usb_disk { "--usb-disk" } else if virtio_pc { "--virtio-disk" } else { "--disk" }
+        plan.file_option(attachment, self.path, self.mode.input_kind())
+        if plan.machine.arm() && !usb_disk { plan.option("--disk-interface", self.interface) }
+        if !equal(self.format, "auto") {
+            let flag: StaticString = if usb_disk { "--usb-disk-format" }
+                                     else if virtio_pc { "--virtio-disk-format" } else { "--disk-format" }
+            plan.option(flag, self.format)
+        }
+        if !equal(self.transport, "auto") { plan.option("--disk-transport", self.transport) }
+        if self.mode == .persistent { plan.flag(if usb_disk { "--usb-disk-writable" } else { "--disk-writable" }) }
+        if self.mode == .ephemeral { plan.flag(if usb_disk { "--usb-disk-ephemeral" } else { "--disk-ephemeral" }) }
+    }
+}
+func main_disk(_ root: borrowing Fields, _ paths: borrowing Paths, _ machine: Machine) -> Result<Optional<Disk>, Bytes> {
+    guard let raw = root.get("disk") else { return .ok(.none) }
+    if equal(raw, "null") { return .ok(.none) }
+    let fields = object_fields(raw, "disk")?
+    var interface = literal("ide")
+    var transport = literal("auto")
+    var mode: DiskMode = .read_only
+    if machine.arm() {
+        fields.check("disk", ["path", "interface", "mode", "format"])?
+        interface = choice(fields.required_text("interface")?, "disk.interface", ["virtio", "nvme"])?
+        mode = disk_mode(fields.required_text("mode")?)?
+        if machine == .arm_v1 && equal(interface, "nvme") { return .err(literal("NVMe requires virt-aarch64-v2")) }
+    } else if machine == .apple {
+        fields.check("disk", ["path", "mode", "format", "transport"])?
+        transport = choice(fields.text("transport", fallback: "auto")?, "disk.transport", ["auto", "nbd", "image"])?
+        mode = disk_mode(fields.required_text("mode")?)?
+    } else {
+        fields.check("disk", ["path", "interface", "mode", "format"])?
+        interface = choice(fields.text("interface", fallback: "ide")?, "disk.interface", ["ide", "virtio"])?
+        mode = disk_mode(fields.text("mode", fallback: "read-only")?)?
+    }
+    let path = paths.saved(fields.required_text("path")?)?
+    return .ok(.some(Disk(path: path, interface: interface, mode: mode,
+                          format: disk_format(fields.text("format", fallback: "auto")?)?, transport: transport)))
+}
+func usb_attachment(_ root: borrowing Fields, _ paths: borrowing Paths, _ options: borrowing Options) -> Result<Optional<Disk>, Bytes> {
+    var disk: Optional<Disk> = .none
+    if let raw = root.get("usb_disk") {
+        if !equal(raw, "null") {
+            let fields = object_fields(raw, "usb_disk")?
+            fields.check("usb_disk", ["path", "mode", "format"])?
+            disk = .some(Disk(path: paths.saved(fields.required_text("path")?)?, interface: literal("usb"),
+                              mode: disk_mode(fields.text("mode", fallback: "read-only")?)?,
+                              format: disk_format(fields.text("format", fallback: "auto")?)?, transport: literal("auto")))
+        }
+    }
+    if options.has("--no-usb-disk") { disk = .none }
+    if let replacement = options.get("--usb-disk") {
+        // Selecting an unrelated image always starts with a read-only policy.
+        disk = .some(Disk(path: paths.override_path(replacement)?, interface: literal("usb"),
+                          mode: .read_only, format: literal("auto"), transport: literal("auto")))
+    }
+    guard var selected = disk else {
+        if options.has("--usb-disk-format") || options.has("--usb-disk-mode") {
+            return .err(literal("USB format and write mode require a USB disk attachment"))
+        }
+        return .ok(.none)
+    }
+    if let mode = options.get("--usb-disk-mode") { selected.mode = disk_mode(mode)? }
+    if let format = options.get("--usb-disk-format") { selected.format = disk_format(format)? }
+    return .ok(.some(selected))
+}
+func check_usb_size(_ disk: borrowing Disk) -> Result<(), Bytes> {
+    if !contains(disk.format, ["auto", "raw"]) { return .ok(()) }
+    var file = open_file(disk.path, system.OpenOptions(nonblocking: true))?
+    guard case .ok(let info) = file.metadata(), info.kind == .regular else {
+        return .err(problem(disk.path, "cannot inspect USB disk"))
+    }
+    if equal(disk.format, "auto") {
+        // QCOW2 has a four-byte magic and VHDX an eight-byte signature.
+        var signature: [u8; 8] = [0; 8]
+        guard case .ok(let read) = file.read_at(inout signature[0..<8], offset: 0) else {
+            return .err(problem(disk.path, "cannot read USB image signature"))
+        }
+        let qcow2: [u8; 4] = [b'Q', b'F', b'I', 0xfb]
+        if read >= 4 && core.bytes_equal(signature[0..<4], qcow2[0..<4]) { return .ok(()) }
+        if read == 8 && core.bytes_equal(signature[0..<8], core.string_bytes("vhdxfile")) { return .ok(()) }
+    }
+    let sector_bytes = 512 // Logical block size of the USB storage device.
+    if info.size < sector_bytes || info.size % sector_bytes != 0 {
+        return .err(problem(disk.path, "USB disk image must contain complete 512-byte logical blocks"))
+    }
+    return .ok(())
+}
+
+struct Media {
+    let iso: Optional<Bytes>
+    let empty_drive: Bool
+
+    func attached() -> Bool {
+        if let _ = self.iso { return true }
+        return self.empty_drive
+    }
+    func emit(_ plan: inout LaunchPlan) {
+        if let path = self.iso { plan.file_option("--cdrom", path) }
+        else if self.empty_drive { plan.flag("--cdrom-empty") }
+    }
+}
+func selected_media(_ root: borrowing Fields, _ paths: borrowing Paths, _ options: borrowing Options) -> Result<Media, Bytes> {
+    let fields = root.object("media")?
+    fields.check("media", ["cdrom", "installer", "cdrom_drive"])?
+    let saved_drive = boolean_value(fields.get("cdrom_drive"), "media.cdrom_drive")?
+    let saved_disc = paths.optional(fields, "cdrom")?
+    let installer = paths.optional(fields, "installer")?
+    if options.action == .install {
+        if let explicit = options.get("--iso") { return .ok(Media(iso: .some(paths.override_path(explicit)?), empty_drive: false)) }
+        guard let path = installer else { return .err(literal("install requires --iso or media.installer in the profile")) }
+        return .ok(Media(iso: .some(path), empty_drive: false))
+    }
+    if let explicit = options.get("--cdrom") { return .ok(Media(iso: .some(paths.override_path(explicit)?), empty_drive: false)) }
+    if options.has("--no-cdrom") { return .ok(Media(iso: .none, empty_drive: false)) }
+    if options.has("--cdrom-empty") { return .ok(Media(iso: .none, empty_drive: true)) }
+    return .ok(Media(iso: saved_disc, empty_drive: saved_drive))
+}
+struct Display {
+    let backend: Bytes
+    let scaling: Bytes
+    let adapter: Bytes
+    let pointer: Bytes
+    let resolution: Optional<Bytes>
+
+    func emit(_ plan: inout LaunchPlan) {
+        if equal(self.backend, "none") { return }
+        plan.option("--display", self.backend)
+        if plan.machine.arm() {
+            plan.option("--gpu", self.adapter)
+            plan.option("--pointer", self.pointer)
+        }
+        if equal(self.backend, "cocoa") {
+            plan.option("--display-scaling", self.scaling)
+            plan.option_if("--display-resolution", self.resolution)
+        }
+    }
+}
+func display_settings(_ root: borrowing Fields, _ options: borrowing Options, _ machine: Machine) -> Result<Display, Bytes> {
+    let fields = root.object("display")?
+    var adapter = literal("virtio")
+    var pointer = literal("absolute")
+    if machine.arm() {
+        fields.check("display", ["backend", "adapter", "pointer", "scaling"])?
+        adapter = choice(fields.required_text("adapter")?, "display.adapter", ["virtio", "ramfb"])?
+        let _ = fields.require("pointer")?
+        pointer = choice(options.get("--pointer") ?? fields.required_text("pointer")?, "display.pointer", ["absolute", "relative"])?
+    } else if machine == .apple { fields.check("display", ["backend", "scaling", "resolution"])? }
+    else { fields.check("display", ["backend", "scaling"])? }
+    if root.has("display") { let _ = fields.require("backend")? }
+    var backend = options.get("--display") ?? fields.text("backend", fallback: "none")?
+    var scaling = options.get("--display-scaling") ?? fields.text("scaling", fallback: "none")?
+    if machine == .apple {
+        backend = choice(backend, "display.backend", ["none", "cocoa"])?
+        scaling = choice(scaling, "display.scaling", ["none", "fit"])?
+    } else {
+        backend = choice(backend, "display.backend", ["none", "headless", "cocoa"])?
+        scaling = choice(scaling, "display.scaling", ["none", "fit", "sharp", "integer"])?
+    }
+    if !equal(backend, "cocoa") && (!equal(scaling, "none") || options.has("--display-scaling")) {
+        return .err(literal("display.scaling or --display-scaling requires the cocoa display"))
+    }
+    let resolution = fields.optional_text("resolution")?
+    if let _ = resolution {
+        if !equal(backend, "cocoa") { return .err(literal("display.resolution requires the cocoa display")) }
+    }
+    return .ok(Display(backend: backend, scaling: scaling, adapter: adapter, pointer: pointer, resolution: resolution))
+}
+func switch_setting(_ root: borrowing Fields, _ options: borrowing Options, _ key: StaticString,
+                    _ positive: StaticString, _ negative: StaticString) -> Result<Bool, Bytes> {
+    if options.has(positive) { return .ok(true) }
+    if options.has(negative) { return .ok(false) }
+    return boolean_value(root.get(key), key)
+}
+struct Integrations {
+    let clipboard: Bool
+    let agent: Bool
+    let exec: Bool
+
+    func emit(_ plan: inout LaunchPlan) {
+        if self.clipboard { plan.flag("--clipboard") }
+        if self.agent { plan.flag("--guest-agent") }
+        if self.exec { plan.flag("--guest-exec") }
+    }
+}
+func integrations(_ root: borrowing Fields, _ options: borrowing Options, _ machine: Machine) -> Result<Integrations, Bytes> {
+    let clipboard = switch_setting(root, options, "clipboard", "--clipboard", "--no-clipboard")?
+    let agent = switch_setting(root, options, "guest_agent", "--guest-agent", "--no-guest-agent")?
+    let exec = switch_setting(root, options, "guest_exec", "--guest-exec", "--no-guest-exec")?
+    if exec && !agent { return .err(literal("guest_exec requires guest_agent")) }
+    if machine == .arm_v1 && (clipboard || agent) {
+        return .err(literal("clipboard and guest agent require virt-aarch64-v2"))
+    }
+    return .ok(Integrations(clipboard: clipboard, agent: agent, exec: exec))
+}
+func share_options(_ root: borrowing Fields, _ paths: borrowing Paths, _ options: borrowing Options,
+                   _ plan: inout LaunchPlan) -> Result<(), Bytes> {
+    let raw_shares = root.get("shares") ?? literal("[]")
+    let shares = array_values(raw_shares, "shares")?
+    let maximum_shares = 4 // Number of export slots supported by each launcher.
+    if shares.count() > maximum_shares { return .err(literal("shares must hold at most four exports")) }
+    if shares.count() > 0 {
+        if plan.machine == .arm_v1 { return .err(literal("shared folders require virt-aarch64-v2")) }
+        if plan.machine == .arm_v2 && options.action == .resume { return .err(literal("resume with shared folders is unsupported")) }
+    }
+    var tags = core.buffer<Bytes>(capacity: shares.count())
+    for raw in shares.span() {
+        let share = object_fields(raw, "shares entry")?
+        share.check("shares entry", ["tag", "path", "mode"])?
+        let tag = share.required_text("tag")?
+        let maximum_tag_bytes = 36 // Virtio-fs device's tag field.
+        if tag.count() > maximum_tag_bytes { return .err(literal("share tag must be 1..36 UTF-8 bytes")) }
+        for byte in tag.span() { if byte == b'=' { return .err(literal("share tag cannot contain =")) } }
+        for previous in tags.span() {
+            if core.bytes_equal(tag.span(), previous.span()) { return .err(literal("shared-folder tags must be unique")) }
+        }
+        tags.append(tag)
+        let path = paths.saved(share.required_text("path")?)?
+        let mode = choice(share.text("mode", fallback: "read-only")?, "share mode", ["read-only", "persistent"])?
+        plan.input(path, .directory)
+        plan.option(if equal(mode, "persistent") { "--share-rw" } else { "--share" }, joined(tag.span(), "=", path.span()))
+    }
+    if plan.machine.arm() {
+        let maximum_share_id = 4294967294 // Unsigned 32-bit user/group ID, excluding the sentinel -1.
+        let uid = int_value(root.get("share_uid") ?? literal("1000"), "share_uid", 0, maximum_share_id)?
+        let gid = int_value(root.get("share_gid") ?? literal("1000"), "share_gid", 0, maximum_share_id)?
+        if shares.count() > 0 {
+            plan.option("--share-uid", decimal(uid))
+            plan.option("--share-gid", decimal(gid))
+        }
+    }
+    return .ok(())
+}

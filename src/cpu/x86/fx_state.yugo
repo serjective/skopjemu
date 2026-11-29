@@ -1,0 +1,176 @@
+import base.memory
+
+// The final 48 bytes of the 512-byte FXSAVE area belong to software and must remain untouched.
+public const fx_state_bytes: Int = 512
+public const fx_state_alignment: Int = 16
+public const fx_environment_offset: Int = 0 // FCW[15:0], FSW[31:16], FTW[39:32], reserved byte, FOP[63:48].
+public const fx_instruction_offset: Int = 8 // FIP64, or FIP32/FCS16/reserved16.
+public const fx_data_offset: Int = 16 // FDP64, or FDP32/FDS16/reserved16.
+public const fx_mxcsr_offset: Int = 24 // MXCSR32 followed by read-only MXCSR_MASK32.
+public const fx_fpu_offset: Int = 32 // Eight logical ST(i) slots, 80 data bits in a 16-byte stride.
+public const fx_register_stride: Int = 16
+public const fx_xmm_offset: Int = 160 // Eight legacy or sixteen long-mode XMM slots.
+public const fx_software_offset: Int = 464
+const fx_environment_bytes: Int = 24 // FCW/FSW/FTW/FOP and both pointer slots, excluding MXCSR.
+const fx_fpu_bytes: Int = 8 * fx_register_stride // Eight physical registers stored in logical ST order.
+const fx_xmm_bytes: Int = 16 * fx_register_stride // Full long-mode XMM component extent.
+public func fx_state_operation(_ operation: Operation) -> Bool { return operation == .save_fx_state || operation == .restore_fx_state }
+public func fx_sse_enabled(_ controls: Optional<ControlRegisters>) -> Bool {
+    if let value = controls { return value.cr4 & cr4_osfxsr != 0 }
+    return true // Raw long-mode fixtures retain their explicit SSE permission.
+}
+func check_fx_state(_ cpu: borrowing Cpu) -> Result<(), CpuError> {
+    if let controls = cpu.controls {
+        // Unlike SSE arithmetic, either EM or TS causes #NM here. OSFXSR
+        // gates the SSE portion of the image, not the entire instruction.
+        if controls.cr0 & (cr0_em | cr0_ts) != 0 { return .err(.guest(GuestFault(vector: 7))) }
+    }
+    return .ok(())
+}
+func read_fx_word(_ ram: borrowing memory.Ram, _ access: ResolvedAccess, offset: Int) -> Result<u64, CpuError> {
+    // Save areas and all qword slots are aligned. No eight-byte slot straddles
+    // a page; resolve_range has already checked both physical fragments.
+    return physical_read(ram, resolved_physical_byte(access, offset), width: 8)
+}
+func write_fx_word(_ ram: inout memory.Ram, _ access: ResolvedAccess, offset: Int, value: u64) -> Result<(), CpuError> {
+    switch ram.cpu_write(resolved_physical_byte(access, offset), 8, value) {
+    case .ok(_): return .ok(())
+    case .err(let message): return .err(.host(message))
+    }
+}
+// Component ranges keep the FXSAVE-compatible image layout separate from
+// access policy. XSAVE/XRSTOR select components independently; FXSAVE/FXRSTOR
+// still preflight their complete 512-byte extent before deriving these views.
+struct FpuImageAccess {
+    var environment: ResolvedAccess // Bytes 0..23: control/status/tags and pointers.
+    var registers: ResolvedAccess // Bytes 32..159: eight logical 16-byte ST slots.
+}
+struct SseImageAccess {
+    var control: ResolvedAccess // Bytes 24..31: MXCSR and MXCSR_MASK.
+    var registers: ResolvedAccess // Bytes 160..415: sixteen 16-byte XMM slots.
+}
+func fx_fpu_access(_ full: ResolvedAccess) -> FpuImageAccess {
+    return FpuImageAccess(environment: resolved_subrange(full,offset: 0,width: fx_environment_bytes),
+        registers: resolved_subrange(full,offset: fx_fpu_offset,width: fx_fpu_bytes))
+}
+func fx_sse_access(_ full: ResolvedAccess) -> SseImageAccess {
+    return SseImageAccess(control: resolved_subrange(full,offset: fx_mxcsr_offset,width: 8),
+        registers: resolved_subrange(full,offset: fx_xmm_offset,width: fx_xmm_bytes))
+}
+func save_fx_fpu(_ cpu: borrowing Cpu, _ ram: inout memory.Ram, _ access: FpuImageAccess, wide_pointers: Bool) -> Result<(), CpuError> {
+    let state = cpu.fpu
+    let tags = fpu_abridged_tags(state.tags)
+    let environment = (state.control & width_mask(2)) | ((state.status & width_mask(2)) << 16) |
+        (tags << 32) | ((state.opcode & fpu_opcode_mask) << 48)
+    write_fx_word(&ram, access.environment, offset: fx_environment_offset, value: environment)?
+    let instruction = if wide_pointers { state.instruction_pointer }
+        else { (state.instruction_pointer & width_mask(4)) | ((state.instruction_selector & width_mask(2)) << 32) }
+    let data = if wide_pointers { state.data_pointer }
+        else { (state.data_pointer & width_mask(4)) | ((state.data_selector & width_mask(2)) << 32) }
+    write_fx_word(&ram, access.environment, offset: fx_instruction_offset, value: instruction)?
+    write_fx_word(&ram, access.environment, offset: fx_data_offset, value: data)?
+    let top = Int((state.status >> fpu_top_shift) & 7)
+    for logical in 0..<fpu_registers {
+        let value = state.registers[(top + logical) % fpu_registers]
+        let offset = logical * fx_register_stride
+        write_fx_word(&ram, access.registers, offset: offset, value: value.significand)?
+        write_fx_word(&ram, access.registers, offset: offset + 8, value: value.sign_exponent & width_mask(2))?
+    }
+    return .ok(())
+}
+func save_fx_sse(_ cpu: borrowing Cpu, _ ram: inout memory.Ram, _ access: SseImageAccess) -> Result<(), CpuError> {
+    let control = (cpu.mxcsr & mxcsr_valid_mask) | (mxcsr_valid_mask << 32)
+    write_fx_word(&ram, access.control, offset: 0, value: control)?
+    let count = if cpu.mode == .long64 { 16 } else { 8 }
+    for index in 0..<count {
+        let offset = index * fx_register_stride
+        write_fx_word(&ram, access.registers, offset: offset, value: cpu.xmm[index].low)?
+        write_fx_word(&ram, access.registers, offset: offset + 8, value: cpu.xmm[index].high)?
+    }
+    return .ok(())
+}
+func read_fx_fpu(_ ram: borrowing memory.Ram, _ access: FpuImageAccess, wide_pointers: Bool) -> Result<FpuState, CpuError> {
+    let environment = read_fx_word(ram, access.environment, offset: fx_environment_offset)?
+    var state = FpuState(control: environment & width_mask(2), status: (environment >> 16) & width_mask(2),
+        tags: 0, opcode: (environment >> 48) & fpu_opcode_mask)
+    let instruction = read_fx_word(ram, access.environment, offset: fx_instruction_offset)?
+    let data = read_fx_word(ram, access.environment, offset: fx_data_offset)?
+    if wide_pointers {
+        // FXRSTOR sign-extends FIP at the supported 48-bit width but leaves FDP raw; promoted restores clear FCS/FDS.
+        let linear_sign_bit: u64 = 1 << 47 // Bit 47 is the sign of our 48-bit linear addresses.
+        let linear_mask: u64 = (linear_sign_bit << 1) - 1
+        let low_pointer = instruction & linear_mask
+        state.instruction_pointer = if low_pointer & linear_sign_bit != 0 { low_pointer | ~linear_mask } else { low_pointer }
+        state.data_pointer = data
+    } else {
+        state.instruction_pointer = instruction & width_mask(4)
+        state.data_pointer = data & width_mask(4)
+        state.instruction_selector = (instruction >> 32) & width_mask(2)
+        state.data_selector = (data >> 32) & width_mask(2)
+    }
+    let top = Int((state.status >> fpu_top_shift) & 7)
+    let abridged = (environment >> 32) & 255
+    for logical in 0..<fpu_registers {
+        let physical = (top + logical) % fpu_registers
+        let offset = logical * fx_register_stride
+        let significand = read_fx_word(ram, access.registers, offset: offset)?
+        let exponent = read_fx_word(ram, access.registers, offset: offset + 8)? & width_mask(2)
+        let value = FpuRegister(significand: significand, sign_exponent: exponent)
+        state.registers[physical] = value
+        let tag = if abridged & (u64(1) << u64(physical)) == 0 { fpu_tag_empty } else { fpu_data_tag(value) }
+        state.tags |= tag << u64(physical * 2)
+    }
+    return .ok(state)
+}
+func read_fx_vectors(_ cpu: borrowing Cpu, _ ram: borrowing memory.Ram, _ access: SseImageAccess) -> Result<[Xmm;16], CpuError> {
+    var xmm = cpu.xmm
+    let count = if cpu.mode == .long64 { 16 } else { 8 }
+    for index in 0..<count {
+        let offset = index * fx_register_stride
+        let low = read_fx_word(ram, access.registers, offset: offset)?
+        let high = read_fx_word(ram, access.registers, offset: offset + 8)?
+        xmm[index] = Xmm(low: low, high: high)
+    }
+    return .ok(xmm)
+}
+func read_fx_mxcsr(_ ram: borrowing memory.Ram, _ access: SseImageAccess) -> Result<u64, CpuError> {
+    let mxcsr = read_fx_word(ram,access.control,offset: 0)? & width_mask(4)
+    // The saved MXCSR_MASK cannot grant permission to set reserved bits.
+    if mxcsr & ~mxcsr_valid_mask != 0 { return .err(protection_fault()) }
+    return .ok(mxcsr)
+}
+func save_fx_state(_ cpu: borrowing Cpu, _ ram: inout memory.Ram, _ access: ResolvedAccess, wide_pointers: Bool) -> Result<(), CpuError> {
+    save_fx_fpu(cpu,&ram,fx_fpu_access(access),wide_pointers: wide_pointers)?
+    if fx_sse_enabled(cpu.controls) { save_fx_sse(cpu,&ram,fx_sse_access(access))? }
+    // Reserved padding in written slots is zero; other reserved/software
+    // bytes are untouched. Saving does not reset the FPU state.
+    return .ok(())
+}
+func restore_fx_state(_ cpu: inout Cpu, _ ram: borrowing memory.Ram, _ access: ResolvedAccess, wide_pointers: Bool) -> Result<(), CpuError> {
+    let sse = fx_sse_enabled(cpu.controls)
+    var mxcsr = cpu.mxcsr
+    if sse { mxcsr = read_fx_mxcsr(ram,fx_sse_access(access))? }
+    let state = read_fx_fpu(ram,fx_fpu_access(access),wide_pointers: wide_pointers)?
+    var xmm = cpu.xmm
+    if sse { xmm = read_fx_vectors(cpu,ram,fx_sse_access(access))? }
+    // All source checks and MXCSR validation precede publication. Restoring
+    // state itself does not deliver a pending x87 or SIMD exception.
+    cpu.fpu = state
+    cpu.xmm = xmm
+    cpu.mxcsr = mxcsr
+    return .ok(())
+}
+func execute_fx_state(_ cpu: inout Cpu, _ ram: inout memory.Ram, _ instruction: Instruction, next: u64) -> Result<(), CpuError> {
+    check_fx_state(cpu)?
+    let store = instruction.operation == .save_fx_state
+    let operand = if store { instruction.destination } else { instruction.source }
+    let linear = operand_address(cpu, operand, next: next, access: if store { .write } else { .read })?
+    if linear & u64(fx_state_alignment - 1) != 0 { return .err(protection_fault()) }
+    // At most two pages, including when most image fields are reserved.
+    // Preflight prevents a late permission/backing fault from publishing
+    // partial state or partially overwriting a destination save area.
+    let resolved = resolve_range(&cpu.paging, &ram, linear: linear, width: fx_state_bytes,
+        access: if store { .write } else { .read }, user: cpu.privilege == 3)?
+    if store { return save_fx_state(cpu, &ram, resolved, wide_pointers: instruction.wide_state_pointers) }
+    return restore_fx_state(&cpu, ram, resolved, wide_pointers: instruction.wide_state_pointers)
+}

@@ -1,0 +1,123 @@
+import core
+import base.memory
+import jit.memory as jit_memory
+import jit.runtime.ram as jit_ram
+import cpu.x86
+
+// Seventeen bits distinguish all 4-KiB pages in the default 512 MiB RAM.
+// Smaller hashes spuriously deny data stores that alias protected code pages;
+// larger RAM still collides conservatively.
+const store_guard_bits: Int = 17
+func store_guard_layout() -> jit_memory.GuardLayout { return jit_memory.GuardLayout(index_bits: store_guard_bits) }
+
+// The page-table pages a window's translation walked, per window slot
+// (parallel to RamWindows.entries). Meaningful only while that slot's entry
+// is live: every install rewrites it.
+struct WindowTables: ZeroValid {
+    var pages: [u64; 4] = [0; 4]
+    var count: Int = 0
+}
+// x86 policy over the shared RAM-window tables (jit.runtime.ram): one bank
+// per native context bank (engine.yugo), the store-guard layout above, and
+// x86-specific writability decisions.
+struct RamCache {
+    var windows: jit_ram.RamWindows
+    var tables: core.Buffer<WindowTables>
+    mutating func protect(_ address: u64, epoch: u64) {
+        self.windows.protect(address >> u64(jit_memory.page_shift), epoch: epoch)
+    }
+    mutating func protect_fetch(_ fetched: borrowing x86.FetchedInstruction, epoch: u64) {
+        self.protect(fetched.first.physical, epoch: epoch)
+        self.protect(fetched.last.physical, epoch: epoch)
+        for mapping in [fetched.first, fetched.last] {
+            for index in 0..<mapping.table_count { self.protect(mapping.table_pages[index], epoch: epoch) }
+        }
+    }
+    mutating func protect_tables(_ mapping: x86.Translation, epoch: u64) {
+        for index in 0..<mapping.table_count { self.protect(mapping.table_pages[index], epoch: epoch) }
+    }
+    mutating func clear() { self.windows.clear() }
+    mutating func install(_ ram: borrowing memory.Ram, address: u64, prepared: PreparedRam, store: Bool, epoch: u64) -> Bool {
+        let virtual_page = address >> u64(jit_memory.page_shift)
+        let physical_page = prepared.mapping.physical >> u64(jit_memory.page_shift)
+        let physical_base = physical_page * jit_memory.page_bytes
+        // Guard physical aliases, including tables reached through another
+        // virtual page and code watched by a different software backend.
+        let writable = prepared.writable && !ram.page_watched(physical_base) &&
+            !self.windows.guarded(physical_page, epoch: epoch)
+        // A read-only window cannot complete the failed store. Go directly
+        // to canonical completion instead of repeating fetch/decode/native
+        // entry only to hit the same write guard. Reads may still refill
+        // this page; no architectural access or A/D update occurs here.
+        if store && !writable { return false }
+        var permissions = jit_memory.readable
+        if writable { permissions |= jit_memory.writable }
+        if !self.windows.install(ram, virtual_page: virtual_page, physical_page: physical_page, permissions: permissions,
+                                 alignment: if prepared.alignment_check { 1 } else { 0 }, epoch: epoch) { return false }
+        let slot = self.windows.entry_slot(virtual_page)
+        self.tables[slot] = WindowTables(pages: prepared.mapping.table_pages, count: prepared.mapping.table_count)
+        // Tables reached by this translation must never take native stores.
+        self.protect_tables(prepared.mapping, epoch: epoch)
+        return true
+    }
+    // Revoke every window in the selected bank whose translation walked this
+    // page-table page (page aligned). A guest write to the page may have
+    // changed that translation; windows that never walked it are unaffected.
+    mutating func revoke_translations(through table_page: u64) {
+        let first = self.windows.entry_offset()
+        for slot in first..<(first + jit_memory.slots) {
+            let tables = self.tables[slot]
+            for index in 0..<tables.count {
+                if tables.pages[index] & ~(memory.tracking_page_bytes - 1) == table_page {
+                    self.windows.revoke(slot: slot)
+                    break
+                }
+            }
+        }
+    }
+}
+func ram_cache(banks: Int) -> RamCache {
+    let windows = jit_ram.ram_windows(banks: banks, layout: store_guard_layout())
+    let slots = windows.entries.count()
+    return RamCache(windows: consume windows, tables: core.buffer_zeroed<WindowTables>(count: slots))
+}
+
+struct PreparedRam {
+    let mapping: x86.Translation
+    let writable: Bool
+    let alignment_check: Bool
+}
+func prepare_ram(_ cpu: borrowing x86.Cpu, _ ram: inout memory.Ram, address: u64,
+                 bytes: u64, store: Bool) -> Optional<PreparedRam> {
+    // Include complete descriptor-table, PUSHAD and x87/FX/extended-state extents, alongside
+    // scalar and XMM transfers. The whole image must fit the same page.
+    const pushad_frame_bytes: u64 = 8*4 // Eight dword GPR slots, including saved ESP.
+    if bytes != 1 && bytes != 2 && bytes != 4 && bytes != 6 && bytes != 8 && bytes != 10 && bytes != 16 &&
+       bytes != u64(x86.fpu_environment_small_bytes) && bytes != u64(x86.fpu_environment_bytes) &&
+       bytes != u64(x86.fpu_state_small_bytes) && bytes != u64(x86.fpu_state_bytes) &&
+       bytes != pushad_frame_bytes && bytes != u64(x86.fx_state_bytes) && bytes != u64(x86.xstate_bytes) { return .none }
+    // Reject the entire extent before even a read-only walk. Split pages and
+    // segment/canonical failures must use the architectural helper's ordering.
+    let page_offset = address & (jit_memory.page_bytes - 1)
+    if bytes > jit_memory.page_bytes - page_offset { return .none }
+    if !x86.canonical(address) || !x86.canonical(address + (bytes - 1)) { return .none }
+    if cpu.mode != .long64 && address + (bytes - 1) > u64(0xffffffff) { return .none }
+    if !ram.observe_dependencies().unchanged(ram) { return .none }
+    let access = if store { x86.Access.write } else { x86.Access.read }
+    guard case .ok(let mapping) = x86.probe_translation(cpu.paging, &ram,
+        linear: address, access: access, user: cpu.privilege == 3) else { return .none }
+    let paged = cpu.paging.mode != .disabled
+    if !mapping.accessed || (paged && store && !mapping.dirty) { return .none }
+    var writable = !paged || store
+    if paged && !store && mapping.dirty {
+        if case .ok(let write) = x86.probe_translation(cpu.paging, &ram,
+            linear: address, access: .write, user: cpu.privilege == 3) {
+            writable = write.accessed && write.dirty && write.physical == mapping.physical
+        }
+    }
+    // Register dependencies before taking the epoch used to install the entry:
+    // a new table watch must revoke any older writable alias of that table.
+    if !watch_tables(&ram, mapping) { return .none }
+    if !ram.observe_dependencies().unchanged(ram) { return .none }
+    return .some(PreparedRam(mapping: mapping, writable: writable, alignment_check: x86.alignment_check_enabled(cpu)))
+}

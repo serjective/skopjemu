@@ -1,0 +1,390 @@
+import core
+import devices.scsi
+import base.wake_signal
+import sync
+import devices.storage
+import devices.media
+
+// The drive is permanent; only its read-only image changes. The media worker
+// owns current/staged disks across board resets. The SCSI owner adopts a staged
+// port between commands before the worker releases the previous file/lock.
+public enum Phase: core.Equatable {
+    case idle
+    case opening // media worker validates a replacement without touching the current image
+    case inserting // device owner waits for an idle command boundary
+    case ejecting // device owner rechecks guest removal permission
+    case retiring // media worker releases the replaced image
+    case closing // media worker releases the ejected image
+    case discarding // media worker releases a staged image rejected by the device
+    case failed
+}
+public struct Status {
+    public var enabled: Bool = false
+    public var phase: Phase = .idle
+    public var revision: u64 = 0
+    public var loaded: Bool = false // selected host image, even with the tray open
+    public var present: Bool = false // selected image is readable with the tray closed
+    public var tray_open: Bool = false
+    public var locked: Bool = false
+    public var message: StaticString = "CD-ROM: no drive"
+    public var options: Optional<storage.Options> = .none
+    public var source: Optional<media.Source> = .none
+    public var pending_source: Optional<media.Source> = .none
+    public var folder_supported: Bool = false
+    public var operation: u64 = 0
+    public var completed_operation: u64 = 0
+    public var success: Bool = true
+    public var progress: media.ProgressState = media.ProgressState()
+}
+public struct Snapshot {
+    public let status: Status
+    public let image: Optional<storage.Port>
+}
+struct State {
+    var status: Status
+    var progress: media.Progress
+    var replacing: Bool = false
+    var image: Optional<storage.Port> = .none
+    var staged: Optional<storage.Port> = .none
+    var request: Optional<media.Source> = .none
+    var wakeup: Optional<wake_signal.Signal> = .none
+    var stop: Bool = false
+}
+// Guest-visible medium state that observe() publishes into Status, as bits.
+// published_medium holds one combination of the first three, or unpublished.
+const medium_present_bit: u8 = 1 << 0
+const medium_tray_open_bit: u8 = 1 << 1
+const medium_locked_bit: u8 = 1 << 2 // The guest prevents removal.
+const medium_unpublished: u8 = 1 << 7 // Not a combination of the bits above.
+func medium_bits(present: Bool, tray_open: Bool, locked: Bool) -> u8 {
+    return (if present { medium_present_bit } else { 0 }) | (if tray_open { medium_tray_open_bit } else { 0 }) |
+        (if locked { medium_locked_bit } else { 0 })
+}
+struct Control {
+    let state: Mutex<State>
+    let changed: sync.Condvar
+    // Lock-free summaries of `state` for service(), which the device owner
+    // calls on every board poll while the drive is usually idle and unchanged.
+    // Both are written only while `state` is locked. A stale read is harmless:
+    // a request missed by one poll is seen on the next, and a stale medium
+    // summary only sends observe() down its locked comparison.
+    // device_action: the phase is inserting or ejecting, so the device owner
+    // must act at its next idle command boundary.
+    let device_action: sync.Atomic<Bool>
+    // The medium bits observe() last published, or medium_unpublished after
+    // another writer changed Status.present, tray_open or locked.
+    let published_medium: sync.Atomic<u8>
+}
+func available(_ phase: Phase) -> Bool { return phase == .idle || phase == .failed }
+func update(_ control: borrowing Control, _ state: inout State, _ phase: Phase, _ message: StaticString) {
+    state.status.phase = phase
+    state.status.message = message
+    state.status.revision &+= 1
+    control.device_action.store(phase == .inserting || phase == .ejecting, ordering: .releasing)
+    if let wakeup = state.wakeup { wakeup.wake() }
+}
+public struct Channel {
+    private let control: sync.Shared<Control>
+    public func status() -> Status {
+        let state = core.lock_mutex(self.control.pointee.state)
+        var status = state.pointee.status
+        status.progress = state.pointee.progress.status()
+        return status
+    }
+    public func snapshot() -> Snapshot {
+        let state = core.lock_mutex(self.control.pointee.state)
+        var status = state.pointee.status
+        status.progress = state.pointee.progress.status()
+        return Snapshot(status: status, image: state.pointee.image)
+    }
+    public func port() -> Optional<storage.Port> { return core.lock_mutex(self.control.pointee.state).pointee.image }
+    public func staged() -> Optional<storage.Port> { return core.lock_mutex(self.control.pointee.state).pointee.staged }
+    public func set_wakeup(_ wakeup: Optional<wake_signal.Signal>) {
+        let state = core.lock_mutex(self.control.pointee.state)
+        state.pointee.wakeup = wakeup
+        if let port = state.pointee.image { port.set_wakeup(wakeup) }
+        if let port = state.pointee.staged { port.set_wakeup(wakeup) }
+    }
+    public func insert(_ path: core.Array<u8>) -> Bool {
+        return self.load(media.Source(kind: .image, path: sync.share_array(path)), replace: false)
+    }
+    public func load(_ source: media.Source, replace: Bool) -> Bool {
+        let state = core.lock_mutex(self.control.pointee.state)
+        if state.pointee.stop || !state.pointee.status.enabled || !available(state.pointee.status.phase) { return false }
+        if source.kind == .folder && !state.pointee.status.folder_supported { return false }
+        if !replace && state.pointee.status.loaded && !state.pointee.status.tray_open { return false }
+        if state.pointee.status.locked { return false }
+        state.pointee.request = .some(source)
+        state.pointee.status.pending_source = .some(source)
+        state.pointee.status.operation &+= 1
+        state.pointee.progress = media.progress()
+        state.pointee.replacing = replace
+        update(self.control.pointee, &state.pointee, .opening, "CD-ROM: preparing medium")
+        self.control.pointee.changed.notify_one()
+        return true
+    }
+    public func cancel() -> Bool {
+        let state = core.lock_mutex(self.control.pointee.state)
+        if state.pointee.status.phase == .ejecting {
+            // Reset can revoke an eject that is still waiting for the device's
+            // command boundary. No backend ownership has changed at this point.
+            finished(self.control.pointee, &state.pointee, success: false, "CD-ROM: ejection cancelled")
+            return true
+        }
+        if state.pointee.status.phase != .opening && state.pointee.status.phase != .inserting { return false }
+        state.pointee.progress.cancel()
+        if state.pointee.status.phase == .inserting {
+            state.pointee.staged = .none
+            update(self.control.pointee, &state.pointee, .discarding, "CD-ROM: preparation cancelled")
+        } else {
+            update(self.control.pointee, &state.pointee, .opening, "CD-ROM: cancelling preparation")
+        }
+        self.control.pointee.changed.notify_one()
+        return true
+    }
+    public func eject() -> Bool {
+        let state = core.lock_mutex(self.control.pointee.state)
+        if state.pointee.stop || !state.pointee.status.enabled || !available(state.pointee.status.phase) || state.pointee.status.locked { return false }
+        state.pointee.status.operation &+= 1
+        update(self.control.pointee, &state.pointee, .ejecting, "CD-ROM: waiting for idle transport and guest removal permission")
+        return true
+    }
+    // Notification for an owner that has already relinquished the old backend.
+    public func ejected() {
+        let state = core.lock_mutex(self.control.pointee.state)
+        if state.pointee.status.phase != .ejecting { return }
+        state.pointee.image = .none
+        state.pointee.status.options = .none
+        state.pointee.status.source = .none
+        state.pointee.status.loaded = false
+        state.pointee.status.present = false
+        state.pointee.status.tray_open = true
+        self.control.pointee.published_medium.store(medium_unpublished, ordering: .releasing)
+        update(self.control.pointee, &state.pointee, .closing, "CD-ROM: releasing medium")
+        self.control.pointee.changed.notify_one()
+    }
+    // The target is authoritative for guest tray/lock state. Publishing it does
+    // not release a file: a guest-opened tray still retains its selected ISO.
+    public func observe(_ present: Bool, tray_open: Bool, locked: Bool) {
+        let bits = medium_bits(present: present, tray_open: tray_open, locked: locked)
+        if self.control.pointee.published_medium.load(ordering: .acquiring) == bits { return }
+        let state = core.lock_mutex(self.control.pointee.state)
+        if state.pointee.status.present != present || state.pointee.status.tray_open != tray_open || state.pointee.status.locked != locked {
+            state.pointee.status.present = present
+            state.pointee.status.tray_open = tray_open
+            state.pointee.status.locked = locked
+            state.pointee.status.revision &+= 1
+        }
+        self.control.pointee.published_medium.store(bits, ordering: .releasing)
+    }
+}
+
+public func channel() -> Channel {
+    return Channel(control: sync.shared(Control(state: core.mutex(State(status: Status(), progress: media.progress())), changed: sync.condvar(),
+        device_action: sync.atomic(false), published_medium: sync.atomic(medium_unpublished))))
+}
+
+// The transport supplies its command boundary. Only the target owner can
+// release the old backend and publish guest-visible media notifications.
+public func service(_ channel: Channel, _ target: inout scsi.Target, idle: Bool) {
+    if idle && channel.control.pointee.device_action.load(ordering: .acquiring) { apply_request(channel, &target) }
+    channel.observe(target.medium_present(), tray_open: target.tray_is_open(), locked: target.prevents_removal())
+}
+func finished(_ control: borrowing Control, _ state: inout State, success: Bool, _ message: StaticString) {
+    state.request = .none
+    state.status.pending_source = .none
+    state.status.completed_operation = state.status.operation
+    state.status.success = success
+    update(control, &state, if success { .idle } else { .failed }, message)
+}
+func apply_request(_ channel: Channel, _ target: inout scsi.Target) {
+    // Holding the mailbox lock makes cancellation and the device commit mutually
+    // exclusive. Replacing a Port performs no host I/O; retirement stays on the worker.
+    let state = core.lock_mutex(channel.control.pointee.state)
+    let phase = state.pointee.status.phase
+    if phase != .inserting && phase != .ejecting { return }
+    if target.prevents_removal() || (phase == .inserting && !state.pointee.replacing && !target.can_insert()) {
+        let message: StaticString = "CD-ROM: guest prevents insertion/removal; eject in the guest and retry"
+        if phase == .inserting {
+            state.pointee.staged = .none
+            update(channel.control.pointee, &state.pointee, .discarding, message)
+            channel.control.pointee.changed.notify_one()
+        } else { finished(channel.control.pointee, &state.pointee, success: false, message) }
+        return
+    }
+    if phase == .ejecting {
+        target.replace_optical(.none)
+        state.pointee.image = .none
+        state.pointee.status.options = .none
+        state.pointee.status.source = .none
+        state.pointee.status.loaded = false
+        state.pointee.status.present = false
+        state.pointee.status.tray_open = true
+        update(channel.control.pointee, &state.pointee, .closing, "CD-ROM: releasing medium")
+    } else {
+        guard var image = state.pointee.staged else { return }
+        image.reset()
+        target.replace_optical(.some(Unique<any storage.Backend>(core.unique(image))))
+        state.pointee.image = state.pointee.staged
+        state.pointee.staged = .none
+        state.pointee.status.source = state.pointee.request
+        if let source = state.pointee.request, source.kind == .image {
+            state.pointee.status.options = .some(storage.Options(path: source.path, mode: .read_only, format: .raw))
+        } else { state.pointee.status.options = .none }
+        state.pointee.status.loaded = true
+        state.pointee.status.present = true
+        state.pointee.status.tray_open = false
+        update(channel.control.pointee, &state.pointee, .retiring, "CD-ROM: releasing previous medium")
+    }
+    channel.control.pointee.published_medium.store(medium_unpublished, ordering: .releasing)
+    channel.control.pointee.changed.notify_one()
+}
+public struct Owner {
+    private let channel: Channel
+    private var threads: core.Buffer<Thread<Int>>
+    deinit {
+        {
+            let state = core.lock_mutex(self.channel.control.pointee.state)
+            state.pointee.stop = true
+            state.pointee.progress.cancel()
+            self.channel.control.pointee.changed.notify_one()
+        }
+        // Final stop may join outstanding host I/O, after the board retires.
+        while let thread = self.threads.pop() {
+            let _ = core.join(consume thread)
+        }
+    }
+}
+struct Job {
+    let channel: Channel
+    var preparer: Optional<Unique<any media.Preparer & Send>>
+    var active: storage.Disk
+    var staged: storage.Disk
+}
+func open_image(_ options: Optional<storage.Options>) -> Result<storage.Disk, StaticString> {
+    if let settings = options {
+        if settings.mode != .read_only { return .err("CD-ROM images must be read-only") }
+    }
+    // Optical media always uses raw ISO byte addressing, including callers
+    // that constructed Options before format selection was introduced.
+    let raw_options: Optional<storage.Options> = if let settings = options {
+        .some(storage.Options(path: settings.path, mode: .read_only, format: .raw))
+    } else { .none }
+    let disk = storage.open(raw_options)?
+    if let port = disk.port() {
+        let block_bytes: u64 = 2048 // MMC DVD-ROM logical block size
+        if port.capacity_bytes() == 0 || port.capacity_bytes() % block_bytes != 0 {
+            return .err("CD-ROM image must contain complete 2048-byte logical blocks")
+        }
+    }
+    return .ok(consume disk)
+}
+func prepare_source(_ source: Optional<media.Source>, _ preparer: inout Optional<Unique<any media.Preparer & Send>>,
+                    _ progress: media.Progress) -> Result<storage.Disk, StaticString> {
+    guard let selected = source else { return .ok(storage.empty_disk()) }
+    progress.check()?
+    if let provider = inout preparer {
+        let prepared = provider.pointee.pointee.prepare(selected, profile: .cdrom, progress: progress)?
+        progress.check()?
+        return media.start(consume prepared)
+    }
+    if selected.kind != .image { return .err("folder media is unavailable on this drive") }
+    return open_image(.some(storage.Options(path: selected.path, mode: .read_only, format: .raw)))
+}
+func worker(_ input: Job) -> Int {
+    var job = consume input
+    while true {
+        var phase = Phase.idle
+        var request: Optional<media.Source> = .none
+        var progress = media.progress()
+        {
+            let locked = core.lock_mutex(job.channel.control.pointee.state)
+            var waiting = { [] (state: borrowing State) -> Bool in
+                let phase = state.status.phase
+                return !state.stop && phase != .opening && phase != .retiring && phase != .closing && phase != .discarding
+            }
+            let state = job.channel.control.pointee.changed.wait_while(consume locked, job.channel.control.pointee.state, &waiting)
+            if state.pointee.stop { return 0 }
+            phase = state.pointee.status.phase
+            request = state.pointee.request
+            progress = state.pointee.progress
+        }
+        if phase == .opening {
+            switch prepare_source(request, &job.preparer, progress) {
+            case .err(let message):
+                let state = core.lock_mutex(job.channel.control.pointee.state)
+                finished(job.channel.control.pointee, &state.pointee, success: false,
+                    if progress.cancelled() { "CD-ROM: preparation cancelled" } else { message })
+            case .ok(let disk):
+                job.staged = consume disk
+                let state = core.lock_mutex(job.channel.control.pointee.state)
+                if state.pointee.stop { return 0 }
+                if progress.cancelled() {
+                    update(job.channel.control.pointee, &state.pointee, .discarding, "CD-ROM: preparation cancelled")
+                } else {
+                    if let port = job.staged.port() { port.set_wakeup(state.pointee.wakeup) }
+                    state.pointee.staged = job.staged.port()
+                    update(job.channel.control.pointee, &state.pointee, .inserting, "CD-ROM: waiting for idle transport")
+                }
+            }
+        } else {
+            // Completion includes release of the old image/lock. Never join host
+            // storage threads while holding the channel's mailbox lock.
+            if phase == .retiring { job.active = core.replace(&job.staged, storage.empty_disk()) }
+            else if phase == .closing { job.active = storage.empty_disk() }
+            else {
+                assert(phase == .discarding)
+                job.staged = storage.empty_disk()
+            }
+            let state = core.lock_mutex(job.channel.control.pointee.state)
+            let message = state.pointee.status.message
+            finished(job.channel.control.pointee, &state.pointee, success: phase != .discarding,
+                if phase == .discarding { message } else if phase == .closing { "CD-ROM: ejected" } else { "CD-ROM: inserted" })
+        }
+    }
+}
+public func start_source(_ channel: Channel, enabled: Bool, source: Optional<media.Source>,
+                         preparer: Optional<Unique<any media.Preparer & Send>>) -> Result<Owner, StaticString> {
+    var provider = consume preparer
+    let disk = prepare_source(source, &provider, media.progress())?
+    return start_ready(channel, enabled: enabled, source: source, disk: consume disk, preparer: consume provider)
+}
+public func start_ready(_ channel: Channel, enabled: Bool, source: Optional<media.Source>, disk: storage.Disk,
+                        preparer: Optional<Unique<any media.Preparer & Send>>) -> Result<Owner, StaticString> {
+    if core.is_some(source) != core.is_some(disk.port()) { return .err("optical source must match its prepared image") }
+    if let port = disk.port() {
+        let block_bytes: u64 = 2048 // MMC logical block size, also used by ATAPI.
+        if !port.read_only() || port.capacity_bytes() == 0 || port.capacity_bytes() % block_bytes != 0 {
+            return .err("optical media must be read-only and contain whole 2048-byte blocks")
+        }
+    }
+    let folder_supported = if let _ = borrow preparer { true } else { false }
+    let provider = consume preparer
+    var threads = core.buffer<Thread<Int>>(capacity: 1)
+    if !enabled { return .ok(Owner(channel: channel, threads: consume threads)) }
+    {
+        let state = core.lock_mutex(channel.control.pointee.state)
+        state.pointee.status.enabled = true
+        state.pointee.status.source = source
+        state.pointee.status.folder_supported = folder_supported
+        if let selected = source, selected.kind == .image {
+            state.pointee.status.options = .some(storage.Options(path: selected.path, mode: .read_only, format: .raw))
+        }
+        state.pointee.image = disk.port()
+        let loaded = if let _ = source { true } else { false }
+        state.pointee.status.loaded = loaded
+        state.pointee.status.present = loaded
+        channel.control.pointee.published_medium.store(medium_unpublished, ordering: .releasing)
+        update(channel.control.pointee, &state.pointee, .idle, if loaded { "CD-ROM: inserted" } else { "CD-ROM: empty" })
+    }
+    switch core.try_spawn(worker, Job(channel: channel, preparer: consume provider, active: consume disk, staged: storage.empty_disk())) {
+    case .err(_): return .err("could not start optical media worker")
+    case .ok(let thread): threads.append(consume thread)
+    }
+    return .ok(Owner(channel: channel, threads: consume threads))
+}
+public func start(_ channel: Channel, enabled: Bool, image: Optional<storage.Options>) -> Result<Owner, StaticString> {
+    if let settings = image, settings.mode != .read_only { return .err("CD-ROM images must be read-only") }
+    let source: Optional<media.Source> = if let settings = image { .some(media.Source(kind: .image, path: settings.path)) } else { .none }
+    return start_source(channel, enabled: enabled, source: source, preparer: .none)
+}

@@ -1,0 +1,343 @@
+import core
+import devices.storage
+import host.filelock as host_filelock
+
+// Round "file length" and the file child's virtual size up to whole
+// 512-byte sectors.
+const qemu_protocol_sector_bytes: u64 = 512
+
+// Recognized info options. The last three explicitly report unsupported.
+enum InfoOption: core.Equatable {
+    case help
+    case format
+    case output
+    case backing_chain
+    case force_share
+    case image_opts
+    case object
+}
+
+struct InfoRequest {
+    var filename: Int = -1 // command-line index of the image
+    var filename_count: Int = 0
+    var format_name: Optional<OptionValue> = .none // validated once the image name is known
+    var format: storage.Format = .auto
+    var output: OutputFormat = .human
+    var backing_chain: Bool = false
+}
+
+func info_option_table() -> [OptionSpec<InfoOption>; 7] {
+    return [
+        OptionSpec<InfoOption>(short: b'h', long: "help", takes_value: false, id: .help),
+        OptionSpec<InfoOption>(short: b'f', long: "format", takes_value: true, id: .format),
+        OptionSpec<InfoOption>(short: 0, long: "output", takes_value: true, id: .output),
+        OptionSpec<InfoOption>(short: 0, long: "backing-chain", takes_value: false, id: .backing_chain),
+        OptionSpec<InfoOption>(short: b'U', long: "force-share", takes_value: false, id: .force_share),
+        OptionSpec<InfoOption>(short: 0, long: "image-opts", takes_value: false, id: .image_opts),
+        OptionSpec<InfoOption>(short: 0, long: "object", takes_value: true, id: .object),
+    ]
+}
+
+func apply_info_option(_ request: inout InfoRequest, _ option: InfoOption, _ value: Optional<OptionValue>,
+                       _ args: borrowing core.Array<core.Array<u8>>) -> Result<(), Failure> {
+    switch option {
+    case .help: return .ok(()) // handled by the caller before any other validation
+    case .format: request.format_name = value
+    case .output:
+        guard let found = value else { return .err(usage_message("missing value for --output")) }
+        request.output = output_format(value_bytes(args, found))?
+    case .backing_chain: request.backing_chain = true
+    case .force_share: return .err(force_share_unsupported())
+    case .image_opts: return .err(unsupported_message("option '--image-opts' (block-driver option strings)"))
+    case .object: return .err(unsupported_message("option '--object' (QEMU user-creatable objects)"))
+    }
+    return .ok(())
+}
+
+// Returns .none when --help was requested.
+func parse_info(_ args: borrowing core.Array<core.Array<u8>>, _ first: Int) -> Result<Optional<InfoRequest>, Failure> {
+    let table = info_option_table()
+    var scanner = scanner(first: first)
+    var request = InfoRequest()
+    while let token = scanner.next(args, table[0..<7])? {
+        switch token {
+        case .positional(let index):
+            request.filename = index
+            request.filename_count += 1
+        case .option(let option, let value):
+            if option == .help { return .ok(.none) }
+            apply_info_option(&request, option, value, args)?
+        }
+    }
+    if request.filename_count != 1 { return .err(usage_message("Expecting one image file name")) }
+    if let name = request.format_name {
+        request.format = requested_format(value_bytes(args, name), image: args[request.filename].span())?
+    }
+    return .ok(.some(request))
+}
+
+// One image of the reported chain.
+struct InfoRecord {
+    let path: core.Array<u8>
+    let description: storage.ImageDescription
+    let allocated_bytes: u64
+    // The full backing filename resolves the stored name against this
+    // image's directory, .none when it cannot be resolved.
+    let full_backing: Optional<core.Array<u8>>
+}
+
+func describe_one(_ path: core.Array<u8>, _ format: storage.Format,
+                  _ identities: inout core.Buffer<host_filelock.Identity>) -> Result<InfoRecord, Failure> {
+    var inspected: host_filelock.Inspected
+    switch host_filelock.open_inspected(path.span(), writable: false) {
+    case .err(let reason): return .err(open_failure(path.span(), reason))
+    case .ok(let opened): inspected = consume opened
+    }
+    for known in identities.span() {
+        if known == inspected.identity { return .err(open_failure(path.span(), "backing chain contains a file identity cycle")) }
+    }
+    identities.append(inspected.identity)
+    let description: storage.ImageDescription
+    switch storage.describe_image(&inspected.file, format: format) {
+    case .err(let reason): return .err(open_failure(path.span(), reason))
+    case .ok(let found): description = consume found
+    }
+    let allocated: u64
+    switch inspected.probe.allocated_bytes() {
+    case .err(let reason): return .err(open_failure(path.span(), reason))
+    case .ok(let bytes): allocated = bytes
+    }
+    var full_backing: Optional<core.Array<u8>> = .none
+    if let backing = description.backing {
+        if case .ok(let resolved) = storage.backing_path(child: .some(path), name: backing.name.span()) {
+            full_backing = .some(resolved)
+        }
+    }
+    return .ok(InfoRecord(path: path, description: description, allocated_bytes: allocated, full_backing: full_backing))
+}
+
+public func info_command(_ args: borrowing core.Array<core.Array<u8>>, _ first: Int) -> Result<Completion, Failure> {
+    guard let request = parse_info(args, first)? else { return .ok(.help_requested) }
+    var records = core.buffer<InfoRecord>(capacity: 1)
+    var path = args[request.filename]
+    var format = request.format
+    var identities = core.buffer<host_filelock.Identity>(capacity: storage.maximum_chain_images())
+    while true {
+        let record = describe_one(path, format, &identities)?
+        var parent: Optional<core.Array<u8>> = .none
+        var parent_format = storage.Format.raw
+        if request.backing_chain {
+            if let backing = record.description.backing {
+                guard let resolved = record.full_backing else {
+                    var message = text_of("Could not determine the backing file path of ")
+                    message.quoted(path.span())
+                    return .err(operation_failure(consume message))
+                }
+                parent = .some(resolved)
+                // The runtime opens a parent with no recorded format as raw
+                // bytes and never probes them; report the chain it would open.
+                parent_format = backing.format ?? .raw
+            }
+        }
+        records.append(record)
+        guard let next = parent else { break }
+        if records.count() >= storage.maximum_chain_images() {
+            return .err(operation_message("backing chain exceeds the runtime limit of 16 images"))
+        }
+        path = next
+        format = parent_format
+    }
+    let output = if request.output == .json { info_json(records.span(), request.backing_chain) } else { info_human(records.span()) }
+    if !emit(.standard_output, output.view()) { return .err(operation_message("could not write to standard output")) }
+    return .ok(.success)
+}
+
+func file_length(_ record: borrowing InfoRecord) -> u64 {
+    let bytes = record.description.file_bytes
+    return (bytes + qemu_protocol_sector_bytes - 1) / qemu_protocol_sector_bytes * qemu_protocol_sector_bytes
+}
+// A raw image's virtual size is its file child's length. Report
+// it in whole 512-byte sectors too. The Skopjemu runtime refuses to attach a
+// raw file that is not a whole number of sectors; info still describes it.
+func virtual_size(_ record: borrowing InfoRecord) -> u64 {
+    return if record.description.format == .raw { file_length(record) } else { record.description.virtual_bytes }
+}
+
+func append_size_line(_ output: inout Text, _ label: StaticString, _ bytes: u64) {
+    output.literal(label)
+    append_human_size(&output, bytes)
+    output.literal(" (")
+    output.decimal(bytes)
+    output.literal(" bytes)")
+    output.newline()
+}
+func append_flag(_ output: inout Text, _ label: StaticString, _ value: Bool) {
+    output.literal(label)
+    output.literal(if value { "true" } else { "false" })
+    output.newline()
+}
+
+func compat_name(_ compat: storage.QcowCompat) -> StaticString {
+    return if compat == .v0_10 { "0.10" } else { "1.1" }
+}
+func compression_name(_ compression: storage.CompressionType) -> StaticString {
+    return if compression == .zstd { "zstd" } else { "zlib" }
+}
+
+func append_backing_lines(_ output: inout Text, _ record: borrowing InfoRecord) {
+    guard let backing = record.description.backing else { return }
+    output.literal("backing file: ")
+    output.raw(backing.name.span())
+    if let full = record.full_backing {
+        if !same_bytes(full.span(), backing.name.span()) {
+            output.literal(" (actual path: ")
+            output.raw(full.span())
+            output.byte(b')')
+        }
+    } else {
+        output.literal(" (cannot determine actual path)")
+    }
+    output.newline()
+    if let format = backing.format {
+        output.literal("backing file format: ")
+        output.literal(storage.format_name(format))
+        output.newline()
+    }
+}
+
+func append_qcow2_human(_ output: inout Text, _ details: borrowing storage.QcowDetails) {
+    output.literal("Format specific information:\n")
+    output.literal("    compat: ")
+    output.literal(compat_name(details.compat))
+    output.newline()
+    output.literal("    compression type: ")
+    output.literal(compression_name(details.compression))
+    output.newline()
+    // Version 2 has no feature words, so omit these lines.
+    if details.compat == .v1_1 { append_flag(&output, "    lazy refcounts: ", details.lazy_refcounts) }
+    output.literal("    refcount bits: ")
+    output.decimal(details.refcount_bits)
+    output.newline()
+    if details.compat == .v1_1 {
+        append_flag(&output, "    corrupt: ", details.corrupt)
+        append_flag(&output, "    extended l2: ", details.extended_l2)
+    }
+}
+
+func append_record_human(_ output: inout Text, _ record: borrowing InfoRecord) {
+    let description = record.description
+    output.literal("image: ")
+    output.raw(record.path.span())
+    output.newline()
+    output.literal("file format: ")
+    output.literal(storage.format_name(description.format))
+    output.newline()
+    append_size_line(&output, "virtual size: ", virtual_size(record))
+    output.literal("disk size: ")
+    append_human_size(&output, record.allocated_bytes)
+    output.newline()
+    if let cluster = description.cluster_bytes {
+        output.literal("cluster_size: ")
+        output.decimal(cluster)
+        output.newline()
+    }
+    if description.dirty { output.literal("cleanly shut down: no\n") }
+    append_backing_lines(&output, record)
+    if case .qcow2(let details) = description.details { append_qcow2_human(&output, details) }
+    output.literal("Child node '/file':\n")
+    output.literal("    filename: ")
+    output.raw(record.path.span())
+    output.newline()
+    output.literal("    protocol type: file\n")
+    append_size_line(&output, "    file length: ", file_length(record))
+    output.literal("    disk size: ")
+    append_human_size(&output, record.allocated_bytes)
+    output.newline()
+}
+
+func info_human(_ records: ReadSpan<InfoRecord>) -> Text {
+    var output = text()
+    for index in 0..<records.count {
+        if index > 0 { output.newline() }
+        append_record_human(&output, records[index])
+    }
+    return consume output
+}
+
+// The "file" child node: the host file holding the image.
+func append_file_child_json(_ json: inout JsonWriter, _ record: borrowing InfoRecord) {
+    json.begin_array("children")
+    json.begin_object_element()
+    json.literal_string("name", "file")
+    json.begin_object("info")
+    json.begin_array("children")
+    json.end_array()
+    json.number("virtual-size", file_length(record))
+    json.string("filename", record.path.span())
+    json.literal_string("format", "file")
+    json.number("actual-size", record.allocated_bytes)
+    json.begin_object("format-specific")
+    json.literal_string("type", "file")
+    json.begin_object("data")
+    json.end_object()
+    json.end_object()
+    json.boolean("dirty-flag", false)
+    json.end_object()
+    json.end_object()
+    json.end_array()
+}
+
+func append_qcow2_json(_ json: inout JsonWriter, _ details: borrowing storage.QcowDetails) {
+    json.begin_object("format-specific")
+    json.literal_string("type", "qcow2")
+    json.begin_object("data")
+    json.literal_string("compat", compat_name(details.compat))
+    json.literal_string("compression-type", compression_name(details.compression))
+    if details.compat == .v1_1 { json.boolean("lazy-refcounts", details.lazy_refcounts) }
+    json.number("refcount-bits", details.refcount_bits)
+    if details.compat == .v1_1 {
+        json.boolean("corrupt", details.corrupt)
+        json.boolean("extended-l2", details.extended_l2)
+    }
+    json.end_object()
+    json.end_object()
+}
+
+func append_record_json(_ json: inout JsonWriter, _ record: borrowing InfoRecord) {
+    let description = record.description
+    append_file_child_json(&json, record)
+    if let backing = description.backing {
+        if let format = backing.format { json.literal_string("backing-filename-format", storage.format_name(format)) }
+    }
+    json.number("virtual-size", virtual_size(record))
+    json.string("filename", record.path.span())
+    if let cluster = description.cluster_bytes { json.number("cluster-size", cluster) }
+    json.literal_string("format", storage.format_name(description.format))
+    json.number("actual-size", record.allocated_bytes)
+    if case .qcow2(let details) = description.details { append_qcow2_json(&json, details) }
+    if let backing = description.backing {
+        if let full = record.full_backing { json.string("full-backing-filename", full.span()) }
+        json.string("backing-filename", backing.name.span())
+    }
+    json.boolean("dirty-flag", description.dirty)
+}
+
+func info_json(_ records: ReadSpan<InfoRecord>, _ chain: Bool) -> Text {
+    var json = json_writer()
+    if chain {
+        json.begin_root_array()
+        for index in 0..<records.count {
+            json.begin_object_element()
+            append_record_json(&json, records[index])
+            json.end_object()
+        }
+        json.end_array()
+    } else {
+        json.begin_root_object()
+        append_record_json(&json, records[0])
+        json.end_object()
+    }
+    json.finish()
+    let JsonWriter(output: output, depth: _depth, first_member: _members) = consume json
+    return consume output
+}

@@ -1,0 +1,369 @@
+import core
+import base.memory
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import x86_page_fixture as paged
+import test
+
+const code_base: u64 = 0x1230 // Separate paragraph CS, deliberately not page aligned.
+const stack_base: u64 = 0x20000 // A full 64-KiB SS region, disjoint from code.
+const word_mask: u64 = 0xffff
+const stack_offset: u64 = 0x8000
+const upper_word: u64 = 0xa5a50000 // Detect accidental widening of word GPR/SP updates.
+const slot_pattern: u64 = 0x76543200 // Low byte identifies a saved stack slot.
+const register_slots: Int = 8 // AX, CX, DX, BX, original SP, BP, SI, DI.
+
+func ram_fixture() -> memory.Ram {
+    let ranges = [memory.Range(base: 0, bytes: 0x40000)]
+    return test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+}
+func machine(_ variant: Int, stack32: Bool = false) -> x86.Interpreter {
+    // Installed caches: real16, protected16, VM86, segmented protected32.
+    var cpu = x86.interpreter(mode: .real16)
+    cpu.cpu.cs.base = code_base
+    cpu.cpu.ss.base = stack_base
+    cpu.cpu.ss.default32 = stack32
+    cpu.cpu.fs.usable = false // Explicit FS/67 prefixes must not affect implicit SS.
+    if variant != 0 {
+        cpu.cpu.mode = .protected32
+        cpu.cpu.controls = .some(x86.protected_controls)
+    }
+    cpu.cpu.cs.default32 = variant == 3
+    for register in 0..<16 { cpu.cpu.gpr[register] = upper_word | u64(register * 257 + 1) }
+    cpu.cpu.gpr[4] = stack_offset | (if stack32 { 0 } else { upper_word })
+    cpu.cpu.gpr[5] = 0x7000 | (if stack32 { 0 } else { upper_word })
+    let virtual_flags = if variant == 2 { x86.virtual_mode_flag | x86.iopl_flags } else { u64(0) }
+    cpu.cpu.flags.set(x86.reserved_flag | x86.interrupt_flag | virtual_flags)
+    cpu.cpu.flags.defer_arithmetic(x86.flags_subtract, width: 1, left: 0, right: 1, result: 255)
+    if variant == 2 {
+        cpu.cpu.privilege = 3
+        cpu.cpu.cs.privilege = 3
+        cpu.cpu.ss.privilege = 3
+    }
+    return consume cpu
+}
+func encoding(_ opcode: u8, width: Int, code32: Bool, allocation: u16 = 0, nesting: u8 = 0) -> core.Array<u8> {
+    var bytes = core.buffer<u8>(capacity: 7)
+    bytes.append(0x64) // FS override is ignored by these implicit-stack operations.
+    bytes.append(0x67) // Address override cannot select SP versus ESP; SS.B does.
+    if (width == 2) == code32 { bytes.append(0x66) }
+    bytes.append(opcode) // 60 PUSHA, 61 POPA, C8 ENTER, C9 LEAVE.
+    if opcode == 0xc8 {
+        bytes.append(u8(truncating: allocation))
+        bytes.append(u8(allocation >> 8))
+        bytes.append(nesting)
+    }
+    return core.freeze(consume bytes)
+}
+func same_flags(_ actual: x86.Flags, _ expected: x86.Flags) {
+    assert(actual.read() == expected.read() && actual.operation == expected.operation)
+    assert(actual.stored == expected.stored && actual.changed == expected.changed)
+    assert(actual.left == expected.left && actual.right == expected.right && actual.result == expected.result)
+}
+
+@test func segmented_all_register_stack_runs_natively_with_independent_operand_and_stack_widths() {
+    for variant in 0..<4 {
+        for stack32 in [false, true] {
+            if variant == 2 && stack32 { continue } // VM86 installs a word-addressed SS.
+            for width in [2, 4] {
+                for pop in [false, true] {
+                    for native in [false, true] {
+                        var ram = ram_fixture()
+                        let cpu = machine(variant, stack32: stack32)
+                        let before = cpu.cpu
+                        let code = encoding(if pop { 0x61 } else { 0x60 }, width: width, code32: variant == 3)
+                        test.expect_ok(ram.copy(code.span(), at: code_base))
+                        if pop {
+                            for slot in 0..<register_slots {
+                                test.expect_ok(ram.write(stack_base + stack_offset + u64(slot * width), width, slot_pattern | u64(slot)))
+                            }
+                        }
+                        var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error,
+                            engine: if native { .jit } else { .interp }))
+                        assert(jit.run(&ram, budget: 1).kind == .timeslice)
+                        let actual = jit.machine.cpu
+                        let moved = if pop { stack_offset + u64(register_slots * width) } else { stack_offset - u64(register_slots * width) }
+                        assert(actual.gpr[4] == moved | (if stack32 { 0 } else { upper_word }))
+                        for register in 0..<16 {
+                            if register == 4 { continue }
+                            var expected = before.gpr[register]
+                            if pop && register < register_slots {
+                                let value = slot_pattern | u64(7 - register)
+                                expected = if width == 2 { (expected & ~word_mask) | (value & word_mask) } else { value }
+                            }
+                            assert(actual.gpr[register] == expected)
+                        }
+                        if !pop {
+                            for register in 0..<register_slots {
+                                let address = stack_base + stack_offset - u64((register + 1) * width)
+                                assert(test.expect_ok(ram.read(address, width)) == before.gpr[register] & x86.width_mask(width))
+                            }
+                        }
+                        same_flags(actual.flags, before.flags)
+                        assert(actual.rip == u64(code.count()) && actual.retired == 1)
+                        assert(jit.statistics.fallback_instructions == 0)
+                        if native { assert(jit.statistics.native_instructions == 1 && jit.statistics.memory_helpers == 0) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@test func segmented_enter_builds_native_frames_and_recovers_nested_displays_without_fallback() {
+    for variant in 0..<4 {
+        for stack32 in [false, true] {
+            if variant == 2 && stack32 { continue }
+            for width in [2, 4] {
+                for nesting in [0, 1, 2, 31] {
+                    var ram = ram_fixture()
+                    let cpu = machine(variant, stack32: stack32)
+                    let before = cpu.cpu
+                    const allocation: u16 = 3 // Odd allocation probes permissions, never alignment.
+                    let code = encoding(0xc8, width: width, code32: variant == 3, allocation: allocation, nesting: u8(nesting))
+                    test.expect_ok(ram.copy(code.span(), at: code_base))
+                    for index in 1..<nesting {
+                        test.expect_ok(ram.write(stack_base + 0x7000 - u64(index * width), width, slot_pattern | u64(index)))
+                    }
+                    var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+                    assert(jit.run(&ram, budget: 1).kind == .timeslice)
+                    let frame = (before.gpr[4] - u64(width)) & x86.width_mask(width)
+                    let slots = if nesting == 0 { 1 } else { nesting + 1 }
+                    let final_offset = stack_offset - u64(slots * width) - u64(allocation)
+                    assert(jit.machine.cpu.gpr[4] == final_offset | (if stack32 { 0 } else { upper_word }))
+                    assert(jit.machine.cpu.gpr[5] == frame | (if width == 2 { before.gpr[5] & ~word_mask } else { 0 }))
+                    assert(test.expect_ok(ram.read(stack_base + stack_offset - u64(width), width)) == before.gpr[5] & x86.width_mask(width))
+                    for index in 1..<nesting {
+                        assert(test.expect_ok(ram.read(stack_base + stack_offset - u64((index + 1) * width), width)) == (slot_pattern | u64(index)) & x86.width_mask(width))
+                    }
+                    if nesting != 0 {
+                        assert(test.expect_ok(ram.read(stack_base + stack_offset - u64(slots * width), width)) == frame)
+                    }
+                    same_flags(jit.machine.cpu.flags, before.flags)
+                    assert(jit.machine.cpu.retired == 1 && jit.machine.cpu.rip == u64(code.count()))
+                    assert(jit.statistics.native_instructions == (if nesting <= 1 { 1 } else { 0 }))
+                    assert(jit.statistics.predicate_helpers == (if nesting <= 1 { 0 } else { 1 }))
+                    assert(jit.statistics.fallback_instructions == 0)
+                }
+            }
+        }
+    }
+}
+
+@test func segmented_all_register_stack_recovers_each_late_limit_fault_in_canonical_order() {
+    for pop in [false, true] {
+        for width in [2, 4] {
+            for completed in 0..<register_slots {
+                if pop && completed == 3 { continue } // Saved SP has no access.
+                var ram = ram_fixture()
+                var cpu = machine(1)
+                let offset: u64 = if pop { 0x100 } else { 0x200 }
+                cpu.cpu.gpr[4] = upper_word | offset
+                if pop { cpu.cpu.ss.limit = offset + u64(completed * width) - 1 }
+                else {
+                    cpu.cpu.ss.expand_down = true
+                    cpu.cpu.ss.limit = offset - u64((completed + 1) * width)
+                }
+                let before = cpu.cpu
+                let code = encoding(if pop { 0x61 } else { 0x60 }, width: width, code32: false)
+                test.expect_ok(ram.copy(code.span(), at: code_base))
+                if pop {
+                    for slot in 0..<register_slots { test.expect_ok(ram.write(stack_base + offset + u64(slot * width), width, slot_pattern | u64(slot))) }
+                }
+                var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+                let event = jit.run(&ram, budget: 1)
+                assert(event.kind == .guest_trap && event.value == 12) // #SS, not a generic RAM failure.
+                assert(jit.machine.cpu.rip == 0 && jit.machine.cpu.retired == 0)
+                for register in 0..<16 {
+                    var expected = before.gpr[register]
+                    if pop && register < register_slots && register != 4 && 7 - register < completed {
+                        let value = slot_pattern | u64(7 - register)
+                        expected = if width == 2 { (expected & ~word_mask) | (value & word_mask) } else { value }
+                    }
+                    assert(jit.machine.cpu.gpr[register] == expected)
+                }
+                if !pop {
+                    for register in 0..<register_slots {
+                        let actual = test.expect_ok(ram.read(stack_base + offset - u64((register + 1) * width), width))
+                        assert(actual == (if register < completed { before.gpr[register] & x86.width_mask(width) } else { 0 }))
+                    }
+                }
+                same_flags(jit.machine.cpu.flags, before.flags)
+                assert(jit.statistics.memory_helpers == 1 && jit.statistics.fallback_instructions == 0)
+            }
+        }
+    }
+}
+
+@test func segmented_enter_allocation_fault_keeps_earlier_pushes_and_retry_does_not_repeat_prefix() {
+    for width in [2, 4] {
+        for nesting in [0, 1] {
+            var ram = ram_fixture()
+            var cpu = machine(1)
+            cpu.cpu.ss.expand_down = true
+            cpu.cpu.ss.limit = stack_offset - u64((nesting + 1) * width) - 8
+            let before = cpu.cpu
+            let code = encoding(0xc8, width: width, code32: false, allocation: 16, nesting: u8(nesting))
+            test.expect_ok(ram.write(code_base, 1, 0x46)) // INC SI is a retired native prefix.
+            test.expect_ok(ram.copy(code.span(), at: code_base + 1))
+            var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+            let event = jit.run(&ram, budget: 2)
+            assert(event.kind == .guest_trap && event.value == 12)
+            assert(jit.machine.cpu.rip == 1 && jit.machine.cpu.retired == 1)
+            assert(jit.machine.cpu.gpr[4] == before.gpr[4] && jit.machine.cpu.gpr[5] == before.gpr[5])
+            assert(jit.machine.cpu.gpr[6] == before.gpr[6] + 1)
+            assert(test.expect_ok(ram.read(stack_base + stack_offset - u64(width), width)) == before.gpr[5] & x86.width_mask(width))
+            if nesting != 0 {
+                assert(test.expect_ok(ram.read(stack_base + stack_offset - u64(2 * width), width)) == (before.gpr[4] - u64(width)) & x86.width_mask(width))
+            }
+            jit.machine.cpu.ss.limit = 0 // Repair the live cache; stale compiled checks must not retain the old limit.
+            assert(jit.run(&ram, budget: 1).kind == .timeslice)
+            assert(jit.machine.cpu.retired == 2 && jit.machine.cpu.gpr[6] == before.gpr[6] + 1)
+            assert(jit.machine.cpu.gpr[4] == before.gpr[4] - u64((nesting + 1) * width) - 16)
+            assert(jit.statistics.fallback_instructions == 0)
+        }
+    }
+}
+
+@test func segmented_frame_blocks_preserve_budget_boundaries_and_ir_capacity() {
+    // A dense POPA block needs seven segment checks per instruction. ENTER
+    // needs two; PUSHA needs one full-frame proof. Exercise compilation splits.
+    for opcode in [u8(0x60), 0x61, 0xc8] {
+        for width in [2, 4] {
+            var ram = ram_fixture()
+            let cpu = machine(1)
+            let before = cpu.cpu
+            let code = encoding(opcode, width: width, code32: false, nesting: 1)
+            const instructions: Int = 64
+            for index in 0..<instructions { test.expect_ok(ram.copy(code.span(), at: code_base + u64(index * code.count()))) }
+            var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+            assert(jit.run(&ram, budget: 33).kind == .timeslice)
+            assert(jit.run(&ram, budget: instructions - 33).kind == .timeslice)
+            let slots = if opcode == 0xc8 { 2 } else { register_slots }
+            let movement = u64(instructions * slots * width)
+            let expected = if opcode == 0x61 { before.gpr[4] + movement } else { before.gpr[4] - movement }
+            assert(jit.machine.cpu.gpr[4] == expected)
+            assert(jit.machine.cpu.retired == u64(instructions) && jit.machine.cpu.rip == u64(instructions * code.count()))
+            same_flags(jit.machine.cpu.flags, before.flags)
+            assert(jit.statistics.native_instructions == u64(instructions) && jit.statistics.fallback_instructions == 0)
+        }
+    }
+}
+
+@test func segmented_all_register_stack_wraps_between_slots_and_preserves_word_sp_upper_bits() {
+    for pop in [false, true] {
+        for width in [2, 4] {
+            var ram = ram_fixture()
+            var cpu = machine(1)
+            let start = if pop { word_mask + 1 - u64(2 * width) } else { u64(2 * width) }
+            cpu.cpu.gpr[4] = upper_word | start
+            let before = cpu.cpu
+            let code = encoding(if pop { 0x61 } else { 0x60 }, width: width, code32: false)
+            test.expect_ok(ram.copy(code.span(), at: code_base))
+            if pop {
+                for slot in 0..<register_slots {
+                    let offset = (start + u64(slot * width)) & word_mask
+                    test.expect_ok(ram.write(stack_base + offset, width, slot_pattern | u64(slot)))
+                }
+            }
+            var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+            assert(jit.run(&ram, budget: 1).kind == .timeslice)
+            let moved = if pop { start &+ u64(register_slots * width) } else { start &- u64(register_slots * width) }
+            assert(jit.machine.cpu.gpr[4] == upper_word | (moved & word_mask))
+            for register in 0..<register_slots {
+                if pop {
+                    if register != 4 {
+                        let value = slot_pattern | u64(7 - register)
+                        let expected = if width == 2 { upper_word | (value & word_mask) } else { value }
+                        assert(jit.machine.cpu.gpr[register] == expected)
+                    }
+                } else {
+                    let offset = (start &- u64((register + 1) * width)) & word_mask
+                    assert(test.expect_ok(ram.read(stack_base + offset, width)) == before.gpr[register] & x86.width_mask(width))
+                }
+            }
+            same_flags(jit.machine.cpu.flags, before.flags)
+            assert(jit.statistics.fallback_instructions == 0 && jit.machine.cpu.retired == 1)
+            if !pop { assert(jit.statistics.predicate_helpers == 1) }
+        }
+    }
+}
+
+@test func segmented_stack_page_fault_precedes_later_segment_fault_and_restarts_with_original_registers() {
+    for pop in [false, true] {
+        for width in [2, 4] {
+            for first_segment_fault in [false, true] {
+                var ram = paged.ram()
+                var cpu = paged.engine(&ram, .legacy32)
+                cpu.cpu.cs.base = paged.code_linear
+                cpu.cpu.cs.default32 = false
+                cpu.cpu.cs.limit = word_mask
+                cpu.cpu.rip = 0
+                cpu.cpu.ss.base = if pop { paged.data_linear } else { paged.data_linear - paged.page_bytes }
+                cpu.cpu.ss.default32 = false
+                let start = if pop { paged.page_bytes - u64(2 * width) } else { paged.page_bytes + u64(2 * width) }
+                cpu.cpu.gpr[4] = upper_word | start
+                for register in 0..<register_slots {
+                    if register != 4 { cpu.cpu.gpr[register] = upper_word | u64(register + 1) }
+                }
+                cpu.cpu.ss.expand_down = !pop
+                cpu.cpu.ss.limit = if pop { start + u64((if first_segment_fault { 0 } else { 4 }) * width) - 1 }
+                    else { start - u64((if first_segment_fault { 1 } else { 4 }) * width) }
+                let before = cpu.cpu
+                let code = encoding(if pop { 0x61 } else { 0x60 }, width: width, code32: false)
+                test.expect_ok(ram.copy(code.span(), at: paged.code_physical))
+                if pop {
+                    for slot in 0..<2 {
+                        test.expect_ok(ram.write(paged.data_physical + paged.page_bytes - u64((2 - slot) * width), width, slot_pattern | u64(slot)))
+                    }
+                }
+                var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+                let event = jit.run(&ram, budget: 1)
+                assert(event.kind == .guest_trap && event.value == (if first_segment_fault { 12 } else { 14 }))
+                assert(jit.machine.cpu.rip == 0 && jit.machine.cpu.retired == 0)
+                for register in 0..<16 { assert(jit.machine.cpu.gpr[register] == before.gpr[register]) }
+                if !first_segment_fault {
+                    let failed_linear = if pop { paged.data_linear + paged.page_bytes } else { paged.data_linear - u64(width) }
+                    assert(jit.machine.cpu.paging.cr2 == failed_linear && event.argument2 == (if pop { 0 } else { 2 }))
+                    if !pop {
+                        assert(test.expect_ok(ram.read(paged.data_physical + u64(width), width)) == before.gpr[0] & x86.width_mask(width))
+                        assert(test.expect_ok(ram.read(paged.data_physical, width)) == before.gpr[1] & x86.width_mask(width))
+                    }
+                    let missing_page = if pop { paged.data_linear + paged.page_bytes } else { paged.data_linear - paged.page_bytes }
+                    paged.map(&ram, .legacy32, linear: missing_page, physical: paged.other_data)
+                    jit.machine.cpu.ss.expand_down = false
+                    jit.machine.cpu.ss.limit = word_mask
+                    assert(jit.run(&ram, budget: 1).kind == .timeslice)
+                    let moved = if pop { start + u64(register_slots * width) } else { start - u64(register_slots * width) }
+                    assert(jit.machine.cpu.gpr[4] == upper_word | moved)
+                    assert(jit.machine.cpu.retired == 1)
+                }
+                assert(jit.statistics.fallback_instructions == 0)
+            }
+        }
+    }
+}
+
+@test func segmented_frame_stores_invalidate_following_code_before_it_executes() {
+    for enter in [false, true] {
+        for width in [2, 4] {
+            var ram = ram_fixture()
+            var cpu = machine(1)
+            const entry: u64 = 64 // Room below the instruction for the complete PUSHA frame.
+            cpu.cpu.rip = entry
+            cpu.cpu.ss.base = code_base
+            let code = encoding(if enter { 0xc8 } else { 0x60 }, width: width, code32: false)
+            let next = entry + u64(code.count())
+            test.expect_ok(ram.copy(code.span(), at: code_base + entry))
+            test.expect_ok(ram.write(code_base + next, 1, 0x40)) // INC AX must become NOP before execution.
+            cpu.cpu.gpr[4] = upper_word | (next + u64(width))
+            cpu.cpu.gpr[if enter { 5 } else { 0 }] = 0x90909090 // The first saved register supplies NOP bytes.
+            let accumulator = cpu.cpu.gpr[0]
+            var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+            assert(jit.run(&ram, budget: 2).kind == .timeslice)
+            assert(jit.machine.cpu.gpr[0] == accumulator && jit.machine.cpu.rip == next + 1)
+            assert(jit.machine.cpu.retired == 2 && test.expect_ok(ram.read(code_base + next, 1)) == 0x90)
+            assert(jit.statistics.memory_helpers == 1 && jit.statistics.fallback_instructions == 0)
+        }
+    }
+}

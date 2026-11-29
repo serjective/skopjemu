@@ -1,0 +1,329 @@
+import core
+import base.memory
+import machines.pc
+import machines.pc.firmware as pc_firmware
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import test
+import sync
+
+// Independent 64-KiB ROM fixture. RESET jumps from the high alias to F000:0;
+// its GDT and protected-mode trampoline both remain in immutable firmware.
+const rom_bytes: Int = 65536
+const low_rom: u64 = 0xf0000
+const high_rom: u64 = 0xffff0000
+const reset_offset: Int = 0xfff0
+func ram_fixture() -> memory.Ram {
+    let ranges = test.expect_ok(pc.ram_ranges(16))
+    return test.expect_ok(memory.allocate_ranges(ranges[0..<2]))
+}
+func put(_ bytes: inout core.Buffer<u8>, _ offset: Int, _ source: ReadSpan<u8>) {
+    for index in 0..<source.count { bytes[offset + index] = source[index] }
+}
+func firmware() -> sync.Array<u8> {
+    var bytes = core.buffer_repeating<u8>(0, count: rom_bytes)
+    let reset: [u8; 5] = [0xea, 0, 0, 0, 0xf0] // JMP FAR F000:0000.
+    put(&bytes, reset_offset, reset[0..<5])
+    // CLI; LGDT CS:[0080]; MOV EAX,CR0; OR EAX,1; MOV CR0,EAX;
+    // JMP FAR dword 0008:000F0040. Prefix66 selects a 32-bit far offset.
+    let entry: [u8; 25] = [0xfa, 0x2e, 0x0f, 0x01, 0x16, 0x80, 0,
+        0x0f, 0x20, 0xc0, 0x66, 0x83, 0xc8, 1, 0x0f, 0x22, 0xc0,
+        0x66, 0xea, 0x40, 0, 0x0f, 0, 8, 0]
+    put(&bytes, 0, entry[0..<25])
+    let protected: [u8; 6] = [0xb8, 0x78, 0x56, 0x34, 0x12, 0xf4] // MOV EAX,12345678h; HLT.
+    put(&bytes, 0x40, protected[0..<6])
+    let gdtr: [u8; 6] = [15, 0, 0x90, 0, 0x0f, 0] // Two descriptors at physical F0090h.
+    put(&bytes, 0x80, gdtr[0..<6])
+    // GDT[1]: base0, limitFFFFFh, G=1, D=1, P=1, S=1, type=read/execute.
+    // The accessed-bit write targets ROM and is electrically ignored.
+    let code: [u8; 8] = [0xff, 0xff, 0, 0, 0, 0x9a, 0xcf, 0]
+    put(&bytes, 0x98, code[0..<8])
+    return sync.freeze(consume bytes)
+}
+
+@test func reset_uses_high_hidden_cs_and_family_six_powerup_state() {
+    let cpu = x86.reset_cpu()
+    assert(cpu.mode == .real16 && cpu.rip == 0xfff0)
+    assert(cpu.cs.selector == 0xf000 && cpu.cs.base == 0xffff0000 && cpu.cs.limit == 0xffff)
+    assert(!cpu.cs.default32 && cpu.flags.read() == 2)
+    assert(test.expect_ok(x86.read_control(cpu, selector: 0)) == 0x60000010)
+    assert(cpu.gpr[2] == 0x600 && cpu.paging.mode == .disabled)
+    assert(cpu.gdtr.base == 0 && cpu.gdtr.limit == 0xffff)
+    assert(cpu.idtr.base == 0 && cpu.idtr.limit == 0xffff)
+    assert(cpu.ldtr.valid && cpu.ldtr.selector == 0 && cpu.ldtr.base == 0 && cpu.ldtr.limit == 0xffff)
+    assert(cpu.tr.valid && cpu.tr.selector == 0 && cpu.tr.base == 0 && cpu.tr.limit == 0xffff)
+    for segment in [x86.Segment.ds, .es, .ss, .fs, .gs] {
+        let cached = x86.segment_cache(cpu, segment)
+        assert(cached.selector == 0 && cached.base == 0 && cached.limit == 0xffff && !cached.default32)
+    }
+    assert(cpu.fpu.control == 0x40 && cpu.fpu.tags == 0x5555)
+}
+
+@test func reset_jump_and_protected_mode_transition_execute_from_rom() {
+    var ram = ram_fixture()
+    var machine = test.expect_ok(pc_firmware.load(&ram, firmware()))
+    assert(machine.run(&ram, budget: 1).kind == .timeslice)
+    assert(machine.cpu.cs.base == low_rom && machine.cpu.rip == 0)
+    assert(machine.run(&ram, budget: 20).kind == .idle)
+    assert(machine.cpu.mode == .protected32 && machine.cpu.cs.default32)
+    assert(machine.cpu.cs.selector == 8 && machine.cpu.cs.base == 0)
+    assert(machine.cpu.rip == low_rom + 0x46 && machine.cpu.gpr[0] == 0x12345678)
+    assert(machine.cpu.retired == 9)
+    // A descriptor accessed-bit update cannot mutate either ROM alias.
+    assert(test.expect_ok(ram.cpu_read(low_rom + 0x9d, 1)) == 0x9a)
+    assert(test.expect_ok(ram.cpu_read(high_rom + 0x9d, 1)) == 0x9a)
+}
+
+@test func bios_aliases_do_not_export_writable_ram_or_accept_dma() {
+    var ram = ram_fixture()
+    let image = firmware()
+    let _ = test.expect_ok(pc_firmware.load(&ram, image))
+    assert(!ram.contains(low_rom, 1) && !ram.contains(high_rom, 1))
+    test.expect_err(ram.read(low_rom, 1))
+    test.expect_err(ram.write(high_rom, 1, 0))
+    let witness = ram.observe_mutations()
+    test.expect_ok(ram.cpu_write(low_rom + u64(reset_offset), 4, 0))
+    assert(witness.unchanged(ram))
+    assert(test.expect_ok(ram.cpu_read(low_rom + u64(reset_offset), 1)) == 0xea)
+    assert(test.expect_ok(ram.cpu_read(high_rom + u64(reset_offset), 1)) == 0xea)
+    assert(image[reset_offset] == 0xea)
+    assert(ram.region_count() == 2)
+}
+
+@test func jit_reset_and_protected_transition_execute_immutable_firmware() {
+    var ram = ram_fixture()
+    var machine = test.expect_ok(x86_jit.create(test.expect_ok(pc_firmware.load(&ram, firmware()))))
+    assert(machine.run(&ram, budget: 20).kind == .idle)
+    assert(machine.machine.cpu.mode == .protected32 && machine.machine.cpu.cs.default32)
+    assert(machine.machine.cpu.rip == low_rom + 0x46 && machine.machine.cpu.gpr[0] == 0x12345678)
+    assert(machine.machine.cpu.retired == 9 && machine.statistics.native_instructions >= 2)
+    assert(test.expect_ok(ram.cpu_read(low_rom + 0x9d, 1)) == 0x9a)
+    test.expect_ok(machine.close())
+}
+
+@test func jit_retains_rom_and_shadow_loops_but_observes_shadow_patches_and_routing() {
+    var ram = ram_fixture()
+    var image = core.buffer_repeating<u8>(0, count: rom_bytes)
+    let loop: [u8; 3] = [0x40, 0xeb, 0xfd] // INC AX; JMP short back to INC.
+    put(&image, 0, loop[0..<3])
+    var interpreter = test.expect_ok(pc_firmware.load(&ram, sync.freeze(consume image)))
+    interpreter.cpu = x86.real_mode_cpu()
+    interpreter.cpu.cs.base = low_rom
+    interpreter.cpu.cs.selector = 0xf000
+    var machine = test.expect_ok(x86_jit.create(consume interpreter, fallback: .error))
+    assert(machine.run(&ram, budget: 20).kind == .timeslice)
+    assert(machine.machine.cpu.gpr[0] == 10 && machine.statistics.native_instructions == 20)
+    let compiled_rom = machine.statistics.compilations
+    test.expect_ok(ram.write(0x1000, 4, 7))
+    test.expect_ok(ram.configure_shadow(low_rom, read_from_ram: false, write_to_ram: true))
+    // Establish a new mapping epoch once, then prove hidden shadow writes do
+    // not cause ROM recompilation on every firmware-copy iteration.
+    assert(machine.run(&ram, budget: 20).kind == .timeslice)
+    let routed_rom = machine.statistics.compilations
+    assert(routed_rom == compiled_rom && machine.statistics.source_revalidations > 0)
+    test.expect_ok(ram.cpu_write(low_rom, 2, 0xeb43)) // INC BX; same short JMP.
+    test.expect_ok(ram.cpu_write(low_rom + 2, 1, 0xfd))
+    assert(machine.run(&ram, budget: 20).kind == .timeslice)
+    assert(machine.machine.cpu.gpr[0] == 30 && machine.statistics.compilations == routed_rom)
+    test.expect_ok(ram.configure_shadow(low_rom, read_from_ram: true, write_to_ram: true))
+    assert(machine.run(&ram, budget: 20).kind == .timeslice)
+    assert(machine.machine.cpu.gpr[3] == 10)
+    let compiled_shadow = machine.statistics.compilations
+    test.expect_ok(ram.cpu_write(low_rom + 4096, 1, 0))
+    assert(machine.run(&ram, budget: 20).kind == .timeslice)
+    assert(machine.machine.cpu.gpr[3] == 20 && machine.statistics.compilations == compiled_shadow)
+    test.expect_ok(ram.cpu_write(low_rom, 1, 0x41)) // INC CX replaces previously compiled INC BX.
+    assert(machine.run(&ram, budget: 20).kind == .timeslice)
+    assert(machine.machine.cpu.gpr[1] == 10 && machine.machine.cpu.gpr[3] == 20)
+    test.expect_ok(ram.configure_shadow(low_rom, read_from_ram: false, write_to_ram: false))
+    assert(machine.run(&ram, budget: 20).kind == .timeslice)
+    assert(machine.machine.cpu.gpr[0] == 40 && machine.statistics.fallback_instructions == 0)
+    test.expect_ok(machine.close())
+}
+
+@test func jit_rom_lookahead_cannot_borrow_execute_permission_from_an_adjacent_region() {
+    var ram = ram_fixture()
+    test.expect_ok(ram.install_readonly(low_rom, bytes: sync.freeze(core.buffer_repeating<u8>(0x40, count: 1)))) // INC EAX.
+    test.expect_ok(ram.install_readonly(low_rom + 1, bytes: sync.freeze(core.buffer_repeating<u8>(0x43, count: 1)), executable: false)) // INC EBX, data only.
+    var machine = test.expect_ok(x86_jit.create(x86.interpreter(entry: low_rom, mode: .protected32), fallback: .error))
+    assert(machine.run(&ram, budget: 2).kind == .fault)
+    assert(machine.machine.cpu.retired == 1 && machine.machine.cpu.rip == low_rom + 1)
+    assert(machine.machine.cpu.gpr[0] == 1 && machine.machine.cpu.gpr[3] == 0)
+    test.expect_ok(machine.close())
+}
+
+@test func jit_shadow_self_modification_restarts_before_the_next_compiled_instruction() {
+    var ram = ram_fixture()
+    let _ = test.expect_ok(pc_firmware.load(&ram, firmware()))
+    test.expect_ok(ram.configure_shadow(low_rom, read_from_ram: true, write_to_ram: true))
+    // MOV byte CS:[0007],34h; MOV AX,1211h. The first instruction patches
+    // the low immediate of the second, already visible to block lookahead.
+    let code: [u8; 9] = [0x2e, 0xc6, 0x06, 7, 0, 0x34, 0xb8, 0x11, 0x12]
+    for index in 0..<9 { test.expect_ok(ram.cpu_write(low_rom + u64(index), 1, u64(code[index]))) }
+    var interpreter = x86.interpreter(mode: .real16)
+    interpreter.cpu.cs.base = low_rom
+    interpreter.cpu.cs.selector = 0xf000
+    var machine = test.expect_ok(x86_jit.create(consume interpreter, fallback: .error))
+    assert(machine.run(&ram, budget: 2).kind == .timeslice)
+    assert(machine.machine.cpu.gpr[0] == 0x1234 && machine.machine.cpu.rip == 9)
+    assert(machine.machine.cpu.retired == 2 && machine.statistics.fallback_instructions == 0)
+    assert(machine.statistics.memory_helpers == 1 && machine.statistics.native_instructions == 1)
+    test.expect_ok(machine.close())
+}
+
+@test func legacy_alias_contains_only_the_final_128_kib() {
+    var ram = ram_fixture()
+    var bytes = core.buffer_repeating<u8>(0, count: 256 * 1024)
+    // Distinguish all four 64-KiB image banks without sharing loader offsets.
+    bytes[0] = 1
+    bytes[65536] = 2
+    bytes[131072] = 3
+    bytes[196608] = 4
+    let _ = test.expect_ok(pc_firmware.load(&ram, sync.freeze(consume bytes)))
+    assert(test.expect_ok(ram.cpu_read(0xfffc0000, 1)) == 1)
+    assert(test.expect_ok(ram.cpu_read(0xfffd0000, 1)) == 2)
+    assert(test.expect_ok(ram.cpu_read(0xe0000, 1)) == 3)
+    assert(test.expect_ok(ram.cpu_read(0xf0000, 1)) == 4)
+    assert(test.expect_ok(ram.cpu_read(0xdffff, 1)) == 0xff)
+    assert(!ram.cpu_contains(0xdffff, 1, access: .execute))
+}
+
+@test func invalid_rom_images_and_overlapping_mappings_are_rejected() {
+    var ram = ram_fixture()
+    for count in [0, 1, rom_bytes - 1, rom_bytes + 1] {
+        let bytes = core.freeze(core.buffer_repeating<u8>(0, count: count))
+        let before = ram.observe_mutations()
+        test.expect_err(pc_firmware.load(&ram, sync.share_array(bytes)))
+        assert(before.unchanged(ram))
+    }
+    test.expect_err(ram.install_readonly(0, bytes: firmware()))
+    test.expect_ok(ram.install_readonly(low_rom, bytes: firmware()))
+    test.expect_err(ram.install_readonly(low_rom + 1, bytes: firmware()))
+}
+
+@test func nonexecutable_rom_rejects_fetch_but_permits_data_reads() {
+    var ram = ram_fixture()
+    test.expect_ok(ram.install_readonly(high_rom, bytes: firmware(), executable: false))
+    var machine = x86.interpreter()
+    machine.cpu = x86.reset_cpu()
+    assert(test.expect_ok(ram.cpu_read(0xfffffff0, 1)) == 0xea)
+    assert(machine.run(&ram, budget: 1).kind == .fault && machine.cpu.retired == 0)
+}
+
+@test func rom_rmw_updates_cpu_flags_without_changing_firmware() {
+    var ram = ram_fixture()
+    let _ = test.expect_ok(pc_firmware.load(&ram, firmware()))
+    var cpu = x86.real_mode_cpu()
+    test.expect_ok(x86.load_segment(&cpu, &ram, segment: .ds, selector: 0xf000))
+    cpu.gpr[3] = 0x100 // Zero-filled ROM byte.
+    let bytes: [u8; 3] = [0x80, 0x2f, 1] // SUB byte [BX],1, exercising generic RMW.
+    let decoded = test.expect_ok(x86.decode(bytes[0..<3], mode: .real16))
+    test.expect_ok(x86.execute(&cpu, &ram, decoded))
+    assert(cpu.flags.read() & (x86.carry_flag | x86.sign_flag) == x86.carry_flag | x86.sign_flag)
+    assert(test.expect_ok(ram.cpu_read(low_rom + 0x100, 1)) == 0)
+}
+
+@test func address_line_mask_applies_to_cpu_accesses_without_aliasing_dma() {
+    let ranges = [memory.Range(base: 0, bytes: 2 * 1024 * 1024)]
+    var ram = test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+    test.expect_ok(ram.write(0x10, 2, 0x1234))
+    test.expect_ok(ram.write(0x100010, 2, 0xabcd))
+    let before = ram.observe_dependencies()
+    ram.mask_cpu_addresses(~(u64(1) << 20)) // A20 low, all other address lines retained.
+    assert(!before.unchanged(ram))
+    assert(test.expect_ok(ram.cpu_read(0x100010, 2)) == 0x1234)
+    test.expect_ok(ram.cpu_write(0x100010, 2, 0x5678))
+    assert(test.expect_ok(ram.read(0x10, 2)) == 0x5678)
+    assert(test.expect_ok(ram.read(0x100010, 2)) == 0xabcd)
+    // Split at the address-line boundary, including preflight of both bytes.
+    test.expect_ok(ram.cpu_write(0xfffff, 2, 0x4321))
+    assert(test.expect_ok(ram.read(0xfffff, 1)) == 0x21)
+    assert(test.expect_ok(ram.read(0, 1)) == 0x43)
+    assert(test.expect_ok(ram.cpu_read(0xfffff, 2)) == 0x4321)
+    ram.mask_cpu_addresses(~u64(0))
+    assert(test.expect_ok(ram.cpu_read(0x100010, 2)) == 0xabcd)
+}
+
+@test func address_line_mask_also_applies_to_fetch_and_mmio_exits() {
+    var ram = ram_fixture()
+    // Protected flat code makes the physical address-line effect independent
+    // of real-mode segment arithmetic. Port/device addresses are post-mask.
+    let bytes: [u8; 6] = [0xa1, 0, 0, 0x1a, 0, 0xf4] // MOV EAX,[1A0000h]; HLT.
+    test.expect_ok(ram.copy(bytes[0..<6], at: 0x100))
+    ram.mask_cpu_addresses(~(u64(1) << 20))
+    var machine = x86.interpreter(entry: 0x100100, mode: .protected32)
+    machine.device_memory = true
+    let event = machine.run(&ram, budget: 1)
+    assert(event.kind == .read && event.address == 0xa0000)
+    assert(event.virtual_address == .some(0x1a0000))
+    test.expect_ok(machine.complete(0x12345678))
+    assert(machine.cpu.gpr[0] == 0x12345678)
+}
+
+@test func native_execution_falls_back_while_address_lines_are_masked() {
+    var ram = ram_fixture()
+    test.expect_ok(ram.write(0x100, 1, 0x40)) // INC EAX in flat 32-bit code.
+    test.expect_ok(ram.write(0x100100, 1, 0x43)) // INC EBX at the unmasked address.
+    var machine = test.expect_ok(x86_jit.create(x86.interpreter(entry: 0x100100, mode: .protected32)))
+    assert(machine.run(&ram, budget: 1).kind == .timeslice)
+    assert(machine.machine.cpu.gpr[3] == 1 && machine.statistics.native_instructions == 1)
+    machine.machine.cpu.rip = 0x100100
+    ram.mask_cpu_addresses(~(u64(1) << 20))
+    assert(machine.run(&ram, budget: 1).kind == .timeslice)
+    assert(machine.machine.cpu.gpr[0] == 1 && machine.machine.cpu.gpr[3] == 1)
+    assert(machine.statistics.native_instructions == 1)
+    ram.mask_cpu_addresses(~u64(0))
+    machine.machine.cpu.rip = 0x100100
+    assert(machine.run(&ram, budget: 1).kind == .timeslice)
+    assert(machine.machine.cpu.gpr[3] == 2 && machine.statistics.native_instructions == 2)
+    test.expect_ok(machine.close())
+    ram.mask_cpu_addresses(~(u64(1) << 20))
+    var strict = test.expect_ok(x86_jit.create(x86.interpreter(entry: 0x100100, mode: .protected32), fallback: .error))
+    assert(strict.run(&ram, budget: 1).kind == .fault && strict.machine.cpu.retired == 0)
+    test.expect_ok(strict.close())
+}
+
+@test func a20_masks_page_walks_accessed_dirty_updates_and_final_frames() {
+    var ram = ram_fixture()
+    // CR3 names101000h, PDE names102000h, PTE names103000h. With A20 low
+    // all three reach the corresponding pages below1MiB. P/RW bits are0/1.
+    let present_writable: u64 = 3
+    test.expect_ok(ram.write(0x1000, 4, 0x102000 | present_writable))
+    test.expect_ok(ram.write(0x2000, 4, 0x103000 | present_writable))
+    ram.mask_cpu_addresses(~(u64(1) << 20))
+    var paging = x86.paging(mode: .legacy32, root: 0x101000)
+    test.expect_ok(x86.write_linear(&paging, &ram, linear: 0x20, width: 4, value: 0x12345678))
+    assert(test.expect_ok(ram.read(0x3020, 4)) == 0x12345678)
+    assert(test.expect_ok(ram.read(0x103020, 4)) == 0)
+    let accessed: u64 = 1 << 5
+    let dirty: u64 = 1 << 6
+    assert(test.expect_ok(ram.read(0x1000, 4)) == 0x102000 | present_writable | accessed)
+    assert(test.expect_ok(ram.read(0x2000, 4)) == 0x103000 | present_writable | accessed | dirty)
+    assert(test.expect_ok(ram.read(0x101000, 4)) == 0 && test.expect_ok(ram.read(0x102000, 4)) == 0)
+}
+
+@test func split_cpu_writes_preflight_all_backing_before_mutating_ram() {
+    let boundary: u64 = 65536 // Host-page aligned on supported 4/16/64-KiB hosts.
+    let ranges = [memory.Range(base: 0, bytes: boundary)]
+    var ram = test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+    let rom = sync.freeze(core.buffer_repeating<u8>(0xaa, count: 2))
+    test.expect_ok(ram.install_readonly(boundary, bytes: rom))
+    test.expect_ok(ram.write(boundary - 1, 1, 0x55))
+    let before = ram.observe_mutations()
+    test.expect_err(ram.cpu_write(boundary - 1, 4, 0x12345678)) // Last byte has no recipient.
+    assert(before.unchanged(ram) && test.expect_ok(ram.read(boundary - 1, 1)) == 0x55)
+    test.expect_ok(ram.cpu_write(boundary - 1, 2, 0x1234)) // RAM first byte, ignored ROM second byte.
+    assert(test.expect_ok(ram.read(boundary - 1, 1)) == 0x34)
+    assert(test.expect_ok(ram.cpu_read(boundary, 1)) == 0xaa)
+}
+
+@test func firmware_loader_keeps_the_selected_cpu_profile_through_mode_switches() {
+    for profile in [x86.Profile.x86,.x64] {
+        var ram = ram_fixture()
+        var machine = test.expect_ok(pc_firmware.load(&ram,firmware(),profile: profile))
+        assert(machine.cpu.profile == profile && machine.cpu.mode == .real16)
+        assert(machine.run(&ram,budget: 30).kind == .idle)
+        assert(machine.cpu.profile == profile && machine.cpu.mode == .protected32)
+        assert(machine.cpu.gpr[0] == 0x12345678)
+    }
+}

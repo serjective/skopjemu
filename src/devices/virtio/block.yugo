@@ -1,0 +1,167 @@
+import core
+import base.checkpoint
+import base.memory
+import devices.storage
+import sync
+
+const block_id: u32 = 2
+const feature_size_max: u64 = 1 << 1 // maximum bytes in one data segment
+const feature_seg_max: u64 = 1 << 2 // maximum data segments in one request
+const feature_read_only: u64 = 1 << 5
+const feature_block_size: u64 = 1 << 6 // blk_size configuration field
+const feature_flush: u64 = 1 << 9
+const feature_topology: u64 = 1 << 10 // physical exponent and I/O alignment
+const sector_bytes: u64 = 512 // protocol units, independent of host sector size
+const size_max: u32 = 4096 // maximum data bytes per descriptor
+const seg_max: u32 = 126 // 128 queue entries minus typical header and status
+const header_bytes: u64 = 16 // type:u32, reserved:u32, sector:u64
+const request_in: u64 = 0
+const request_out: u64 = 1
+const request_flush: u64 = 4
+const request_get_id: u64 = 8
+const status_ok: u8 = 0
+const status_io_error: u8 = 1
+const status_unsupported: u8 = 2
+const id_bytes: Int = 20
+public struct Block: Device {
+    public mutating func checkpoint(_ archive: inout checkpoint.Archive) -> Result<(), StaticString> {
+        archive.tag("virtio-block")?
+        self.disk.pointee.checkpoint(&archive)?
+        archive.field(&self.active)?
+        return .ok(())
+    }
+    private var disk: Unique<any storage.Backend>
+    private var active: Optional<Pending> = .none
+    public func device_id() -> u32 { return block_id }
+    public func queue_count() -> Int { return 1 }
+    public func config_size() -> u64 { return 32 } // through topology.opt_io_size
+    public func features() -> u64 {
+        return feature_size_max | feature_seg_max | feature_block_size | feature_topology | feature_flush | (if self.disk.pointee.read_only() { feature_read_only } else { 0 })
+    }
+    public func config_read(_ offset: u64, _ width: Int) -> Result<u64, StaticString> {
+        // PCI drivers access topology fields at their declared u8/u16 widths.
+        if width != 1 && width != 2 && width != 4 && width != 8 { return .err("invalid virtio-block config width") }
+        if offset % u64(width) != 0 || offset >= self.config_size() || u64(width) > self.config_size() - offset {
+            return .err("virtio-block config access is unaligned or outside the device")
+        }
+        var value: u64 = 0
+        for index in 0..<width {
+            let position = offset + u64(index)
+            let word = self.config_word(position / 4 * 4)?
+            let byte = (word >> (position % 4 * 8)) & 255
+            value |= byte << u64(index * 8)
+        }
+        return .ok(value)
+    }
+    func config_word(_ offset: u64) -> Result<u64, StaticString> {
+        let sectors = self.disk.pointee.capacity_bytes() / sector_bytes
+        let geometry = self.disk.pointee.geometry()
+        switch offset {
+        case 0: return .ok(sectors & 0xffffffff) // capacity[31:0]
+        case 4: return .ok(sectors >> 32) // capacity[63:32]
+        case 8: return .ok(u64(size_max))
+        case 12: return .ok(u64(seg_max))
+        case 16: return .ok(0) // CHS geometry not advertised
+        case 20: return .ok(u64(geometry.logical_bytes))
+        case 24:
+            // physical_block_exp:u8, alignment_offset:u8, min_io_size:u16.
+            // LBA zero is physically aligned; minimum I/O is in logical blocks.
+            return .ok(u64(geometry.physical_exponent()) | (u64(geometry.physical_bytes / geometry.logical_bytes) << 16))
+        case 28: return .ok(0) // no additional optimal I/O size recommendation
+        default: return .err("unsupported virtio-block configuration field")
+        }
+    }
+    public mutating func config_write(_ offset: u64, _ width: Int, _ value: u64) -> Result<(), StaticString> {
+        return .err("virtio-block configuration is read-only")
+    }
+    public mutating func reset() {
+        block_cancel(&self.active)
+        self.disk.pointee.reset()
+    }
+    public mutating func stop_queue(_ queue: Int) { if queue == 0 { self.reset() } }
+    func finish(_ chain: borrowing Chain, _ ram: inout any memory.Dma, _ status: u8, _ data_written: Int = 0) -> Result<Optional<u32>, StaticString> {
+        // used.len is an initialized prefix: include status only when every preceding
+        // data byte was initialized, retaining completed chunks after failure.
+        guard let prefix = block_used_length(chain.writable, data_written) else {
+            return .err("invalid virtio-block initialized prefix")
+        }
+        let byte: [u8; 1] = [status]
+        chain.scatter(&ram, chain.writable - 1, byte[0..<1])?
+        return .ok(.some(prefix))
+    }
+
+    mutating func advance(_ chain: borrowing Chain, _ ram: inout any memory.Dma, _ state: Pending) -> Result<Optional<u32>, StaticString> {
+        var pending = state
+        if pending.waiting {
+            guard case .some(let result) = self.disk.pointee.poll() else { return .ok(.none) }
+            self.active = .none
+            let previous_done = pending.done
+            let outcome = block_completed(&pending, result.success, result.bytes.count())
+            if outcome == .failed {
+                // Failed later chunks retain only the initialized prefix.
+                return self.finish(chain, &ram, status_io_error, if pending.read { previous_done } else { 0 })
+            }
+            if outcome == .malformed { return .err("storage completion size mismatch") }
+            if pending.read { chain.scatter(&ram, u64(previous_done), result.bytes.span())? }
+            if outcome == .complete {
+                return self.finish(chain, &ram, status_ok, if pending.read { pending.count } else { 0 })
+            }
+        }
+
+        // SIZE_MAX is optional to negotiate. Firmware may submit one large
+        // descriptor for an entire EFI image; the host worker's allocation bound
+        // must not become an unadvertised guest request limit. Advance at most
+        // one completion and submit one bounded chunk per CPU checkpoint.
+        let count = block_chunk(pending, storage.maximum_request_bytes)
+        var bytes = storage.empty_payload()
+        if !pending.read && !pending.flush {
+            // The gathered bytes have no other handle, so they become the
+            // request's thread-safe payload in place.
+            bytes = sync.share_array(chain.gather(ram, header_bytes + u64(pending.done), count)?)
+        }
+        let operation: storage.Operation = if pending.flush { .flush } else if pending.read { .read } else { .write }
+        let request = storage.Request(operation: operation, offset: pending.offset + u64(pending.done),
+            count: count, bytes: bytes, stable: pending.stable)
+        let accepted = self.disk.pointee.submit(request)
+        block_submitted(&pending, count, accepted)
+        self.active = .some(pending)
+        return .ok(.none)
+    }
+    public mutating func process(_ queue: Int, _ chain: borrowing Chain, _ ram: inout any memory.Dma, _ features: u64) -> Result<Optional<u32>, StaticString> {
+        if let pending = self.active { return self.advance(chain, &ram, pending) }
+        if queue != 0 || chain.readable < header_bytes || chain.writable < 1 { return .err("invalid virtio-block request framing") }
+        let captured = chain.capture(ram, 0, Int(header_bytes))?
+        let kind = captured.read(0, 4)?
+        let sector = captured.read(8, 8)?
+        // A guest error with a valid status buffer receives IOERR; unsafe ring
+        // structure instead requests device reset without touching guest buffers.
+        let outgoing = chain.readable - header_bytes
+        let incoming = chain.writable - 1
+        if kind == request_get_id {
+            if outgoing != 0 || incoming != u64(id_bytes) { return self.finish(chain, &ram, status_io_error) }
+            var identifier: [u8; id_bytes] = [0; id_bytes]
+            let name = core.string_bytes("skopjemu-disk0")
+            for i in 0..<name.count { identifier[i] = name[i] }
+            chain.scatter(&ram, 0, identifier[0..<id_bytes])?
+            return self.finish(chain, &ram, status_ok, id_bytes)
+        }
+        if kind != request_in && kind != request_out && kind != request_flush { return self.finish(chain, &ram, status_unsupported) }
+        if kind == request_flush {
+            if (features & feature_flush) == 0 { return self.finish(chain, &ram, status_unsupported) }
+            if sector != 0 || outgoing != 0 || incoming != 0 { return self.finish(chain, &ram, status_io_error) }
+            return self.advance(chain, &ram, Pending(read: false, count: 0, flush: true))
+        }
+        let read = kind == request_in
+        let count = if read { incoming } else { outgoing }
+        if (read && outgoing != 0) || (!read && incoming != 0) || count % sector_bytes != 0 {
+            return self.finish(chain, &ram, status_io_error)
+        }
+        let capacity_sectors = self.disk.pointee.capacity_bytes() / sector_bytes
+        let sectors = count / sector_bytes
+        if sectors > capacity_sectors || sector > capacity_sectors - sectors { return self.finish(chain, &ram, status_io_error) }
+        if !read && self.disk.pointee.read_only() { return self.finish(chain, &ram, status_io_error) }
+        return self.advance(chain, &ram, Pending(read: read, count: Int(count), offset: sector * sector_bytes,
+            stable: (features & feature_flush) == 0))
+    }
+}
+public func block(_ disk: Unique<any storage.Backend>) -> Block { return Block(disk: consume disk) }

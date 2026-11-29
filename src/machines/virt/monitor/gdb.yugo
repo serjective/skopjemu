@@ -1,0 +1,579 @@
+import core
+import net
+import system
+import base.diagnostics
+import cpu.aarch64.gdb as aarch64_gdb
+import host.platform
+import machines.virt.session
+import services.gdb_remote as gdb
+import sync
+
+// Other controls can resume the VM between GDB requests; pause again before any all-stop state access.
+
+// Advertised as PacketSize in qSupported: GDB never sends a longer payload
+// and replies stay below it. 16 KiB permits 8-KiB `M` writes per packet.
+const maximum_payload_bytes: Int = 16 * 1024
+const packet_size_text: StaticString = "4000" // maximum_payload_bytes in hexadecimal
+const output_limit_bytes: Int = 64 * 1024 // the largest reply and a retransmitted one, with ample margin
+const input_chunk_bytes: Int = 1024
+// GDB waits for each reply before sending its next packet; a longer queue
+// means the peer is not following the protocol.
+const queued_packet_limit: Int = 8
+const packets_per_poll: Int = 16 // replies that need no worker round trip
+// `m` replies stop at a 4-KiB page boundary, the only stage-1 granule that
+// inspection translates. A short reply is a partial transfer: GDB asks for
+// the remainder, so a fault on a later page does not hide this one.
+const page_bytes: u64 = 4096
+// Thread IDs are CPU index + 1 because GDB reserves 0 ("any") and -1 ("all").
+const thread_id_offset: u64 = 1
+const signal_interrupt: u8 = 2 // GDB_SIGNAL_INT: Ctrl-C or another controller's pause
+const signal_trap: u8 = 5 // GDB_SIGNAL_TRAP: breakpoint, step or attach
+const signal_abort: u8 = 6 // GDB_SIGNAL_ABRT: the emulator stopped the VM with a failure
+// "Enn" error replies. GDB treats the number as opaque; POSIX errno values
+// keep a protocol trace readable.
+const error_permission: u8 = 1 // EPERM: not supported by this backend or profile
+const error_io: u8 = 5 // EIO: the VM ended, or its paused checkpoint was not reached
+const error_fault: u8 = 14 // EFAULT: a memory access failed
+const error_invalid: u8 = 22 // EINVAL: malformed request or unknown thread
+// now(), retryable() and stalled_nanoseconds are shared with server.yugo.
+
+// Per-connection protocol state: framing, acknowledgements and the output queue.
+struct Connection {
+    var stream: net.Stream
+    var live: Bool = true
+    var acknowledgements: Bool = true
+    var interrupt: Bool = false
+    var decoder: gdb.Decoder
+    var packets: core.Buffer<core.Array<u8>>
+    var next_packet: Int = 0
+    var last_frame: core.Array<u8> // retransmitted when the peer answers '-'
+    var received: [u8; input_chunk_bytes] = [0; input_chunk_bytes]
+    var output: core.Buffer<u8>
+    var sent: Int = 0
+    var output_progress: Int = 0
+    mutating func enqueue(_ bytes: ReadSpan<u8>) {
+        if bytes.count > output_limit_bytes - self.output.count() {
+            self.live = false
+            return
+        }
+        if self.output.count() == 0 { self.output_progress = now() }
+        for byte in bytes { self.output.append(byte) }
+    }
+    mutating func send_byte(_ byte: u8) {
+        let single: [u8; 1] = [byte]
+        self.enqueue(single[0..<1])
+    }
+    mutating func reply(_ payload: ReadSpan<u8>) {
+        let frame = gdb.frame(payload)
+        self.enqueue(frame.span())
+        self.last_frame = frame
+    }
+    mutating func receive() {
+        if !self.live { return }
+        var count = 0
+        switch self.stream.try_read(inout self.received[0..<input_chunk_bytes]) {
+        case .err(let failure):
+            if !retryable(failure) { self.live = false }
+            return
+        case .ok(let value):
+            if value == 0 {
+                self.live = false
+                return
+            }
+            count = value
+        }
+        for index in 0..<count {
+            let byte = self.received[index]
+            guard let event = self.decoder.push(byte) else { continue }
+            switch event {
+            case .packet(let payload):
+                if self.acknowledgements { self.send_byte(gdb.acknowledgement()) }
+                if self.packets.count() - self.next_packet >= queued_packet_limit {
+                    platform.message("gdb: the debugger sent packets without waiting for replies; disconnecting")
+                    self.live = false
+                    return
+                }
+                self.packets.append(payload)
+            case .corrupt: if self.acknowledgements { self.send_byte(gdb.retransmit_request()) }
+            case .oversized:
+                platform.message("gdb: packet exceeds the advertised PacketSize; disconnecting")
+                self.live = false
+                return
+            case .interrupt: self.interrupt = true
+            case .acknowledged: {}
+            case .retransmit:
+                if self.acknowledgements {
+                    let frame = self.last_frame
+                    self.enqueue(frame.span())
+                }
+            }
+        }
+    }
+    mutating func take_packet() -> Optional<core.Array<u8>> {
+        if self.next_packet == self.packets.count() { return .none }
+        let packet = self.packets[self.next_packet]
+        self.next_packet += 1
+        if self.next_packet == self.packets.count() {
+            self.packets.clear()
+            self.next_packet = 0
+        }
+        return .some(packet)
+    }
+    mutating func flush() {
+        if self.sent == self.output.count() { return }
+        let bytes = self.output.span()
+        switch self.stream.try_write(bytes[self.sent..<bytes.count]) {
+        case .ok(let count):
+            if count <= 0 {
+                self.live = false
+                return
+            }
+            self.sent += count
+            self.output_progress = now()
+        case .err(let failure): if !retryable(failure) { self.live = false }
+        }
+        if self.sent == self.output.count() {
+            self.output.clear()
+            self.sent = 0
+        } else if now() - self.output_progress > stalled_nanoseconds { self.live = false }
+    }
+}
+
+enum Phase: core.Equatable {
+    case ready
+    case pausing // waiting for the VM to reach its paused checkpoint
+    case inspecting // a worker debug request is outstanding
+    case running // resumed; waiting for a stop
+}
+struct Work {
+    let request: gdb.Request
+    var phase: Phase = .ready
+    var generation: u64 = 0 // inspection generation, or the stop generation before resuming
+    var began: Int = 0 // start of the current phase, for the stalled bound
+    var ticks: u64 = 0 // VM counter when resumed; a change proves the VM ran
+    var ran: Bool = false
+    var interrupted: Bool = false // GDB sent Ctrl-C while running
+    var pause_requested: Bool = false // this lane asked for a pause since the VM was last seen paused
+}
+enum Outcome {
+    case wait(Work)
+    case reply(core.Array<u8>)
+    case silent // no reply: GDB does not wait for one after `k`
+}
+// Whether a request that needs a stopped target may proceed.
+enum Readiness {
+    case ready(Work) // the VM is at its paused checkpoint
+    case waiting(Outcome) // still pausing, or timed out
+}
+
+public struct GdbLane {
+    var connection: Optional<Connection> = .none
+    var current: Optional<Work> = .none
+    var general_cpu: u64 = 0 // Hg selection: registers and virtual addresses use this CPU
+    var owned: core.Buffer<u64> // breakpoints this debugger inserted, removed when it leaves
+    var command: Optional<Command> = .none // a lifecycle request for the server to submit
+    public func connected() -> Bool {
+        if let _ = borrow self.connection { return true }
+        return false
+    }
+    // True while the shared session debug-request slot holds this lane's request.
+    public func inspecting() -> Bool {
+        if let work = borrow self.current { return work.pointee.phase == .inspecting }
+        return false
+    }
+    public mutating func attach(_ stream: net.Stream) {
+        self.connection = .some(Connection(stream: consume stream, decoder: gdb.decoder(maximum_payload_bytes: maximum_payload_bytes),
+            packets: core.buffer<core.Array<u8>>(capacity: queued_packet_limit), last_frame: gdb.frame(core.string_bytes("")),
+            output: core.buffer<u8>(capacity: 4096)))
+        self.current = .none
+        self.general_cpu = 0
+        self.command = .none
+    }
+    public mutating func take_command() -> Optional<Command> { return core.replace(&self.command, .none) }
+    public mutating func receive() {
+        var interrupt = false
+        if let connection = inout self.connection {
+            connection.pointee.receive()
+            interrupt = connection.pointee.interrupt
+            connection.pointee.interrupt = false
+        }
+        // Ctrl-C matters only while GDB waits for a stop.
+        if !interrupt { return }
+        var pause = false
+        if let work = inout self.current {
+            if work.pointee.phase == .running && !work.pointee.interrupted {
+                work.pointee.interrupted = true
+                pause = true
+            }
+        }
+        if pause { self.command = .some(.pause) }
+    }
+    // Advances the current request and starts queued ones. `other_inspection`
+    // is the JSON lane's pending request: the session has one result slot,
+    // and neither lane may supersede the other's unread result.
+    public mutating func service(_ machine: borrowing session.Session, other_inspection: Bool) {
+        if !self.connected() { return }
+        for _ in 0..<packets_per_poll {
+            guard let active = self.next_work() else { return }
+            let no_acknowledgements = starts_no_acknowledgement_mode(active.request)
+            switch self.step(active, machine, other_inspection: other_inspection) {
+            case .wait(let waiting):
+                self.current = .some(waiting)
+                return
+            case .reply(let payload):
+                if let connection = inout self.connection {
+                    connection.pointee.reply(payload.span())
+                    // QStartNoAckMode was already acknowledged; disable ACKs after its reply.
+                    if no_acknowledgements { connection.pointee.acknowledgements = false }
+                }
+            case .silent: {}
+            }
+        }
+    }
+    // The request still in progress, else the next queued packet.
+    mutating func next_work() -> Optional<Work> {
+        let pending: Optional<Work> = core.replace(&self.current, .none)
+        if let work = pending { return .some(work) }
+        var packet: Optional<core.Array<u8>> = .none
+        if let connection = inout self.connection { packet = connection.pointee.take_packet() }
+        guard let payload = packet else { return .none }
+        return .some(Work(request: gdb.parse(payload.span())))
+    }
+    // Writes pending output; drops a closed or failed connection and removes
+    // the breakpoints it inserted. A resumed VM keeps running.
+    public mutating func flush(_ machine: borrowing session.Session) {
+        var live = true
+        if let connection = inout self.connection {
+            connection.pointee.flush()
+            live = connection.pointee.live
+        }
+        if live || !self.connected() { return }
+        self.connection = .none
+        self.current = .none
+        self.release_breakpoints(machine)
+    }
+    public func has_output() -> Bool {
+        if let connection = borrow self.connection { return connection.pointee.live && connection.pointee.output.count() != 0 }
+        return false
+    }
+
+    mutating func step(_ work: Work, _ machine: borrowing session.Session, other_inspection: Bool) -> Outcome {
+        let snapshot = machine.snapshot()
+        switch work.request {
+        case .stop_reason:
+            if let ended = exit_packet(snapshot.state) { return .reply(ended) }
+            switch self.ensure_paused(work, snapshot.state) {
+            case .waiting(let outcome): return outcome
+            case .ready(_): return .reply(stop_packet(signal_trap, self.general_cpu))
+            }
+        case .read_registers, .read_register(_), .read_memory(_, _), .write_memory(_, _):
+            if ended(snapshot.state) { return .reply(error_packet(error_io)) }
+            return self.inspect(work, machine, snapshot.state, other_inspection: other_inspection)
+        case .write_registers, .write_register(_):
+            platform.message("gdb: register writes are not supported")
+            return .reply(error_packet(error_permission))
+        case .resume(let kind): return self.resume(work, kind, machine, snapshot)
+        case .resume_at(_, _):
+            platform.message("gdb: resuming at a new address needs a register write, which is not supported")
+            return .reply(error_packet(error_permission))
+        case .insert_point(let kind, let address): return self.insert_point(kind, address, machine)
+        case .remove_point(let kind, let address):
+            if !code_point(kind) { return .reply(empty()) }
+            if let index = self.owned_index(address) {
+                let _ = machine.debug_breakpoint(address, set: false)
+                self.forget(index)
+            }
+            return .reply(ok())
+        case .select_thread(let use, let thread):
+            switch thread {
+            case .id(let id):
+                guard let cpu = cpu_of(id, machine) else { return .reply(error_packet(error_invalid)) }
+                if use == .general { self.general_cpu = cpu }
+            case .any, .all: {} // keep the current selection
+            }
+            return .reply(ok())
+        case .thread_alive(let thread):
+            if case .id(let id) = thread {
+                if let _ = cpu_of(id, machine) { return .reply(ok()) }
+            }
+            return .reply(error_packet(error_invalid))
+        case .detach:
+            // Detaching removes this debugger's breakpoints and
+            // lets the VM run. GDB acknowledges the reply and then closes the
+            // connection itself; closing first would break that acknowledgement.
+            self.release_breakpoints(machine)
+            if snapshot.state != .running { self.command = .some(.resume) }
+            return .reply(ok())
+        case .kill:
+            // GDB's kill ends the inferior; for a whole machine that is quit.
+            self.release_breakpoints(machine)
+            self.command = .some(.quit)
+            return .silent
+        case .supported:
+            var reply = text("PacketSize=")
+            append(&reply, packet_size_text)
+            append(&reply, ";qXfer:features:read+;QStartNoAckMode+")
+            return .reply(core.freeze(consume reply))
+        case .start_no_acknowledgements: return .reply(ok())
+        case .target_description(let offset, let length): return .reply(description_chunk(offset, length))
+        case .unknown_annex: return .reply(error_packet(error_invalid))
+        case .current_thread:
+            var reply = text("QC")
+            gdb.append_hex_number(&reply, self.general_cpu + thread_id_offset)
+            return .reply(core.freeze(consume reply))
+        case .first_threads:
+            var reply = text("m")
+            for cpu in 0..<machine.cpu_count() {
+                if cpu != 0 { reply.append(b',') }
+                gdb.append_hex_number(&reply, u64(cpu) + thread_id_offset)
+            }
+            return .reply(core.freeze(consume reply))
+        case .next_threads: return .reply(text_reply("l")) // the first reply listed every CPU
+        case .attached: return .reply(text_reply("1")) // attached: quitting GDB detaches rather than kills
+        case .thread_description(let thread):
+            guard case .id(let id) = thread else { return .reply(error_packet(error_invalid)) }
+            guard let cpu = cpu_of(id, machine) else { return .reply(error_packet(error_invalid)) }
+            var label = text("CPU ")
+            decimal(&label, cpu)
+            var reply = core.buffer<u8>(capacity: label.count() * 2)
+            gdb.append_hex_data(&reply, label.span())
+            return .reply(core.freeze(consume reply))
+        case .unsupported: return .reply(empty())
+        case .malformed(_): return .reply(error_packet(error_invalid))
+        }
+    }
+    // Ready once the VM is at its paused checkpoint. Otherwise asks for a
+    // pause, again if another controller resumed the VM meanwhile, and waits
+    // at most the stalled interval from the request's first attempt.
+    mutating func ensure_paused(_ work: Work, _ state: session.State) -> Readiness {
+        var next = work
+        if next.phase != .pausing {
+            next.phase = .pausing
+            next.began = now()
+            next.pause_requested = false
+        }
+        if state == .paused {
+            next.pause_requested = false
+            return .ready(next)
+        }
+        if now() - next.began > stalled_nanoseconds { return .waiting(.reply(error_packet(error_io))) }
+        if !next.pause_requested {
+            next.pause_requested = true
+            self.command = .some(.pause)
+        }
+        return .waiting(.wait(next))
+    }
+    mutating func inspect(_ work: Work, _ machine: borrowing session.Session, _ state: session.State, other_inspection: Bool) -> Outcome {
+        if work.phase == .inspecting {
+            let result = machine.debug_result()
+            if result.generation != work.generation { return .reply(error_packet(error_io)) }
+            if result.state == .complete || result.state == .failed { return .reply(self.inspection_reply(work.request, result)) }
+            return .wait(work)
+        }
+        guard let request = debug_work(work.request, self.general_cpu) else { return .reply(error_packet(error_invalid)) }
+        let paused = switch self.ensure_paused(work, state) {
+        case .waiting(let outcome): return outcome
+        case .ready(let next): next
+        }
+        // The JSON lane's unread result occupies the shared slot; try next poll.
+        if other_inspection { return .wait(paused) }
+        switch machine.debug_request(request) {
+        case .ok(let generation):
+            var next = paused
+            next.phase = .inspecting
+            next.generation = generation
+            return .wait(next)
+        // The snapshot was older than another controller's resume, or the
+        // session still services an earlier request. Retry next poll; a
+        // running VM is paused again by ensure_paused.
+        case .err(_): return .wait(paused)
+        }
+    }
+    func inspection_reply(_ request: gdb.Request, _ result: session.DebugResult) -> core.Array<u8> {
+        switch request {
+        case .read_registers, .read_register(_):
+            guard let records = result.records else { return error_packet(error_io) }
+            guard let registers = aarch64_gdb.collect(records.span(), cpu: self.general_cpu) else { return error_packet(error_io) }
+            var reply = core.buffer<u8>(capacity: 2048)
+            if case .read_register(let number) = request {
+                guard let value = aarch64_gdb.register_value(registers, number) else { return error_packet(error_invalid) }
+                append_register(&reply, value)
+            } else {
+                for number in 0..<aarch64_gdb.register_count {
+                    if let value = aarch64_gdb.register_value(registers, u64(number)) { append_register(&reply, value) }
+                }
+            }
+            return core.freeze(consume reply)
+        case .read_memory(_, _):
+            if result.state != .complete { return error_packet(error_fault) }
+            guard let bytes = result.bytes else { return error_packet(error_fault) }
+            var reply = core.buffer<u8>(capacity: bytes.count() * 2)
+            gdb.append_hex_data(&reply, bytes.span())
+            return core.freeze(consume reply)
+        case .write_memory(_, _): return if result.state == .complete { ok() } else { error_packet(error_fault) }
+        default: return error_packet(error_invalid)
+        }
+    }
+    mutating func resume(_ work: Work, _ kind: gdb.ResumeKind, _ machine: borrowing session.Session, _ snapshot: session.Snapshot) -> Outcome {
+        if work.phase == .running { return self.watch(work, machine, snapshot) }
+        if let ended = exit_packet(snapshot.state) { return .reply(ended) }
+        let execution_control = machine.debug_execution_supported()
+        if kind == .step && !execution_control {
+            platform.message("gdb: single-stepping requires --backend interp or jit")
+            return .reply(error_packet(error_permission))
+        }
+        var next = switch self.ensure_paused(work, snapshot.state) {
+        case .waiting(let outcome): return outcome
+        case .ready(let paused): paused
+        }
+        let attempt = next // stays in the pausing phase if the resume must be retried
+        next.phase = .running
+        next.began = now()
+        next.ticks = snapshot.ticks
+        if execution_control {
+            switch machine.debug_resume(steps: if kind == .step { 1 } else { 0 }) {
+            case .ok(let baseline): next.generation = baseline
+            case .err(_): return .wait(attempt) // raced with another controller's resume
+            }
+            return .wait(next)
+        }
+        // HVF has no host execution control: run until GDB interrupts it.
+        next.generation = machine.debug_status().stop.generation
+        self.command = .some(.resume)
+        return .wait(next)
+    }
+    mutating func watch(_ work: Work, _ machine: borrowing session.Session, _ snapshot: session.Snapshot) -> Outcome {
+        if let ended = exit_packet(snapshot.state) { return .reply(ended) }
+        var next = work
+        if snapshot.state == .running || snapshot.ticks != work.ticks { next.ran = true }
+        let status = machine.debug_status()
+        if status.stop.generation != work.generation {
+            // Breakpoints and steps exist only on the single-CPU software backends.
+            self.general_cpu = 0
+            return .reply(stop_packet(signal_trap, 0))
+        }
+        // Paused, but not by a debug stop: GDB's Ctrl-C or another controller.
+        if snapshot.state == .paused && (next.ran || next.interrupted) {
+            return .reply(stop_packet(signal_interrupt, self.general_cpu))
+        }
+        return .wait(next)
+    }
+    mutating func insert_point(_ kind: gdb.PointKind, _ address: u64, _ machine: borrowing session.Session) -> Outcome {
+        // Watchpoints are not offered; the empty reply lets GDB say so.
+        if !code_point(kind) { return .reply(empty()) }
+        if !machine.debug_execution_supported() {
+            // An error, not an empty reply: GDB would otherwise write BRK into
+            // guest memory, which the guest's own vectors would then take.
+            platform.message("gdb: breakpoints require --backend interp or jit")
+            return .reply(error_packet(error_permission))
+        }
+        if let _ = self.owned_index(address) { return .reply(ok()) }
+        // A breakpoint the JSON monitor set stays owned by it.
+        let status = machine.debug_status()
+        for existing in status.breakpoints.span() {
+            if existing == address { return .reply(ok()) }
+        }
+        if case .err(let reason) = machine.debug_breakpoint(address, set: true) {
+            platform.message(reason)
+            return .reply(error_packet(error_permission))
+        }
+        self.owned.append(address)
+        return .reply(ok())
+    }
+    func owned_index(_ address: u64) -> Optional<Int> {
+        for index in 0..<self.owned.count() { if self.owned[index] == address { return .some(index) } }
+        return .none
+    }
+    mutating func forget(_ index: Int) {
+        let last = self.owned.count() - 1
+        self.owned[index] = self.owned[last]
+        let _ = self.owned.pop()
+    }
+    mutating func release_breakpoints(_ machine: borrowing session.Session) {
+        for address in self.owned.span() { let _ = machine.debug_breakpoint(address, set: false) }
+        self.owned.clear()
+    }
+}
+public func gdb_lane() -> GdbLane { return GdbLane(owned: core.buffer<u64>(capacity: session.maximum_breakpoints)) }
+
+func starts_no_acknowledgement_mode(_ request: gdb.Request) -> Bool {
+    if case .start_no_acknowledgements = request { return true }
+    return false
+}
+func ended(_ state: session.State) -> Bool { return state == .stopped || state == .failed || state == .suspended }
+// E.5: W exit status, X signal. A powered-off or suspended VM exited
+// normally; a failed one was stopped by the emulator.
+func exit_packet(_ state: session.State) -> Optional<core.Array<u8>> {
+    if state == .stopped || state == .suspended { return .some(text_reply("W00")) }
+    if state == .failed {
+        var reply = text("X")
+        gdb.append_hex_byte(&reply, signal_abort)
+        return .some(core.freeze(consume reply))
+    }
+    return .none
+}
+func stop_packet(_ signal: u8, _ cpu: u64) -> core.Array<u8> {
+    var reply = text("T")
+    gdb.append_hex_byte(&reply, signal)
+    append(&reply, "thread:")
+    gdb.append_hex_number(&reply, cpu + thread_id_offset)
+    reply.append(b';')
+    return core.freeze(consume reply)
+}
+func code_point(_ kind: gdb.PointKind) -> Bool { return kind == .software || kind == .hardware }
+func cpu_of(_ thread: u64, _ machine: borrowing session.Session) -> Optional<u64> {
+    if thread < thread_id_offset || thread - thread_id_offset >= u64(machine.cpu_count()) { return .none }
+    return .some(thread - thread_id_offset)
+}
+// Reads stop at the first page boundary.
+func debug_work(_ request: gdb.Request, _ cpu: u64) -> Optional<session.DebugRequest> {
+    switch request {
+    case .read_registers, .read_register(_): return .some(.state)
+    case .read_memory(let address, let length):
+        if length == 0 { return .none }
+        let to_page_end = page_bytes - address % page_bytes
+        let count = core.min(length, to_page_end)
+        return .some(.read(.debugger, address, Int(count), cpu, .current))
+    case .write_memory(let address, let data):
+        if data.count() == 0 { return .none }
+        if address > ~u64(0) - u64(data.count() - 1) { return .none } // wraps the 64-bit space
+        return .some(.write(.debugger, address, sync.share_array(data), cpu, .current))
+    default: return .none
+    }
+}
+func append_register(_ reply: inout core.Buffer<u8>, _ value: aarch64_gdb.RegisterValue) {
+    gdb.append_register(&reply, byte_count: value.byte_count, low: value.low, high: value.high, available: value.available)
+}
+// qXfer:features:read reply: 'm' when more remains, 'l' for the last part.
+func description_chunk(_ offset: u64, _ length: u64) -> core.Array<u8> {
+    let xml = aarch64_gdb.target_description()
+    let total = u64(xml.count())
+    if offset >= total { return text_reply("l") }
+    // Every byte could need a two-byte escape; keep the reply in one packet.
+    let escaped_limit = u64((maximum_payload_bytes - 1) / 2)
+    let count = core.min(core.min(length, total - offset), escaped_limit)
+    let end = offset + count
+    var reply = text(if end < total { "m" } else { "l" })
+    let bytes = xml.span()
+    gdb.append_binary(&reply, bytes[Int(offset)..<Int(end)])
+    return core.freeze(consume reply)
+}
+func error_packet(_ code: u8) -> core.Array<u8> {
+    var reply = text("E")
+    gdb.append_hex_byte(&reply, code)
+    return core.freeze(consume reply)
+}
+func ok() -> core.Array<u8> { return text_reply("OK") }
+func empty() -> core.Array<u8> { return core.freeze(core.buffer<u8>(capacity: 0)) }
+func text(_ value: StaticString) -> core.Buffer<u8> {
+    var bytes = core.buffer<u8>(capacity: 64)
+    append(&bytes, value)
+    return consume bytes
+}
+func text_reply(_ value: StaticString) -> core.Array<u8> { return core.freeze(text(value)) }
+func append(_ bytes: inout core.Buffer<u8>, _ value: StaticString) { for byte in core.string_bytes(value) { bytes.append(byte) } }
+func decimal(_ bytes: inout core.Buffer<u8>, _ value: u64) {
+    let radix: u64 = 10
+    if value >= radix { decimal(&bytes, value / radix) }
+    bytes.append(b'0' + u8(truncating: value % radix))
+}

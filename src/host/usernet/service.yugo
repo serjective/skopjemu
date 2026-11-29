@@ -1,0 +1,383 @@
+import core
+import base.checkpoint
+import devices.network
+import services.network_control
+import host.descriptor
+import sync
+
+// Ring each doorbell on empty-to-nonempty transitions and clear it under
+// the queue mutex. Queue nonempty must imply doorbell readable to avoid
+// lost wakeups between checking and waiting.
+
+// Frames queued toward the guest. One libslirp poll can release about 90
+// segments per connection (native/usernet.c) and the device takes up to 128
+// per poll; while this queue is full, frames wait in libslirp's FIFO.
+const receive_queue_frames: Int = 512
+// Frames queued from the guest; a full queue drops the frame as congestion.
+// The device sends at most 128 per poll and the service drains it whole.
+const transmit_queue_frames: Int = 512
+// Longest service wait with nothing to do. libslirp shortens it for its own
+// TCP timers (2 ms fast, 499 ms slow in slirp.c), and frames, host sockets
+// and the doorbell end it at once; this bounds only an idle loop.
+const idle_wait_ms: Int = 100
+// Retry interval while the receive queue is full: the worker drains it only as
+// the guest posts receive buffers, and does not ring for space.
+const blocked_wait_ms: Int = 1
+// How long the worker waits for the service thread to start, reset or
+// restore before treating it as failed.
+const request_timeout_ns: Int = 10 * 1000 * 1000 * 1000
+
+enum Request {
+    case idle
+    case reset                                       // Backend.reset: new connections, committed rules
+    case restore(network_control.Configuration)      // checkpoint restore
+}
+struct ServiceState {
+    var started: Bool                     // UserNet opened, or failed to
+    var stop: Bool
+    var paused: Bool
+    var request: Request
+    var request_number: u64               // the worker's latest request
+    var completed_number: u64             // the latest one the service finished
+    var completion: Optional<StaticString> // why it failed, if it did
+    var failure: Optional<StaticString>   // the service can no longer carry frames
+    var link_up: Bool
+    // Frames for the guest. Cleared at a cable transition, reset or restore:
+    // frames queued before one belong to the old state.
+    var receive: core.Deque<sync.Array<u8>>
+    var transmit: core.Deque<sync.Array<u8>> // frames from the guest
+    var worker_rung: Bool  // the worker's doorbell holds a byte
+    var service_rung: Bool // the service's doorbell holds a byte
+}
+func service_state() -> ServiceState {
+    return ServiceState(started: false, stop: false, paused: false, request: .idle, request_number: 0,
+        completed_number: 0, completion: .none, failure: .none, link_up: false,
+        receive: core.deque<sync.Array<u8>>(capacity: receive_queue_frames),
+        transmit: core.deque<sync.Array<u8>>(capacity: transmit_queue_frames), worker_rung: false, service_rung: false)
+}
+// What both threads share. The service notifies `finished` when it has
+// started or completed a request; the worker waits on it for those only.
+struct Exchange {
+    let state: Mutex<ServiceState>
+    let finished: sync.Condvar
+}
+// Ring the service's doorbell unless it already holds a byte; call with the
+// state locked, so the service cannot clear it in between.
+func ring_service(_ state: inout ServiceState, _ bell: borrowing descriptor.Owned) {
+    if state.service_rung { return }
+    state.service_rung = true
+    descriptor.ring(bell)
+}
+struct ServiceJob {
+    let settings: network.UserSettings
+    let control: network_control.Channel
+    let bell: descriptor.Owned        // the waiting end of the service's doorbell
+    let worker_bell: descriptor.Owned // the ringing end of the worker's doorbell
+    let exchange: sync.Shared<Exchange>
+}
+
+struct Factory: network.Factory {
+    let settings: network.UserSettings
+    let control: network_control.Channel
+    // One service thread and libslirp context per machine epoch, as the
+    // worker-owned context was: a new board starts with no old connections.
+    func create() -> Result<Unique<any network.Backend>, StaticString> {
+        let service_pair = descriptor.local_pair(.stream)?
+        let worker_pair = descriptor.local_pair(.stream)?
+        let descriptor.Pair(host: service_waits, guest: service_ringer) = consume service_pair
+        let descriptor.Pair(host: worker_waits, guest: worker_ringer) = consume worker_pair
+        let exchange = sync.shared(Exchange(state: core.mutex(service_state()), finished: sync.condvar()))
+        let job = ServiceJob(settings: self.settings, control: self.control, bell: consume service_waits,
+            worker_bell: consume worker_ringer, exchange: exchange)
+        var threads = core.buffer<Thread<Int>>(capacity: 1)
+        switch core.try_spawn(service, consume job) {
+        case .err(_): return .err("could not start the user network thread")
+        case .ok(let thread): threads.append(consume thread)
+        }
+        var client = UserNetClient(bell: consume worker_waits, service_bell: consume service_ringer, exchange: exchange,
+            control: self.control, settings: self.settings, threads: consume threads)
+        client.await_start()?
+        return .ok(Unique<any network.Backend>(core.unique(consume client)))
+    }
+}
+// `control` must be the channel made from the same user selection.
+public func factory(_ settings: network.UserSettings, _ control: network_control.Channel) -> Unique<any network.Factory> {
+    return Unique<any network.Factory>(core.unique(Factory(settings: settings, control: control)))
+}
+
+// The machine worker's user-network backend. Every operation is a short
+// critical section; none waits for libslirp except reset and restore, which
+// the device needs finished before it continues.
+public struct UserNetClient: network.Backend {
+    private let bell: descriptor.Owned         // the waiting end of the worker's doorbell
+    private let service_bell: descriptor.Owned // the ringing end of the service's doorbell
+    private let exchange: sync.Shared<Exchange>
+    private let control: network_control.Channel
+    private let settings: network.UserSettings
+    private var threads: core.Buffer<Thread<Int>>
+    deinit {
+        {
+            let state = core.lock_mutex(self.exchange.pointee.state)
+            state.pointee.stop = true
+            ring_service(&state.pointee, self.service_bell)
+        }
+        // Joining closes libslirp on the service thread before the doorbells
+        // close here.
+        while let thread = self.threads.pop() { let _ = core.join(consume thread) }
+    }
+    public mutating func checkpoint(_ archive: inout checkpoint.Archive) -> Result<(), StaticString> {
+        archive.tag("user-network")?
+        if let _ = self.failed() { return .err("cannot save a failed network backend") }
+        let status = self.control.status()
+        if status.phase == .pending { return .err("network change is still pending") }
+        // The channel holds the committed configuration (the service commits
+        // an edit there when it completes), so saving needs no request.
+        var configuration = status.configuration
+        archive.field(&configuration)?
+        network.validate_forwards(self.settings, configuration.forwards.span())?
+        if archive.restoring() {
+            self.request(.restore(configuration))?
+        }
+        return .ok(())
+    }
+    public func link_up() -> Bool {
+        let state = core.lock_mutex(self.exchange.pointee.state)
+        return state.pointee.link_up && core.is_none(state.pointee.failure)
+    }
+    public mutating func reset() {
+        // A failed reset is latched in the shared state and reported by poll.
+        let _ = self.request(.reset)
+    }
+    public mutating func pause(_ paused: Bool) {
+        let state = core.lock_mutex(self.exchange.pointee.state)
+        state.pointee.paused = paused
+        ring_service(&state.pointee, self.service_bell)
+    }
+    // Host controls (cable and forwarding edits) run on the service thread.
+    public mutating func poll_controls() {}
+    public mutating func poll() -> Result<(), StaticString> {
+        if let reason = self.failed() { return .err(reason) }
+        return .ok(())
+    }
+    // The worker's doorbell: readable exactly while frames wait. An empty
+    // queue's leftover ring is cleared here, under the lock the service rings
+    // under, so the next frame rings it again.
+    public mutating func idle_descriptor() -> Optional<i32> {
+        let state = core.lock_mutex(self.exchange.pointee.state)
+        if state.pointee.worker_rung && state.pointee.receive.count() == 0 {
+            descriptor.clear(self.bell)
+            state.pointee.worker_rung = false
+        }
+        return .some(self.bell.lend())
+    }
+    public mutating func transmit(_ frame: core.Array<u8>) -> Result<(), StaticString> {
+        let count = frame.count()
+        if count < network.ethernet_header_bytes || count > network.frame_limit {
+            return .err("invalid user network frame length")
+        }
+        let state = core.lock_mutex(self.exchange.pointee.state)
+        if let reason = state.pointee.failure { return .err(reason) }
+        // A disconnected cable or a full queue drops the frame, as Ethernet does.
+        if !state.pointee.link_up || state.pointee.transmit.count() >= transmit_queue_frames { return .ok(()) }
+        // The device hands over its only handle, so this changes the frame's
+        // family in place; the bytes are not copied.
+        state.pointee.transmit.push_back(sync.share_array(consume frame))
+        ring_service(&state.pointee, self.service_bell)
+        return .ok(())
+    }
+    public mutating func receive() -> Result<Optional<core.Array<u8>>, StaticString> {
+        let state = core.lock_mutex(self.exchange.pointee.state)
+        if let reason = state.pointee.failure { return .err(reason) }
+        if !state.pointee.link_up { return .ok(.none) }
+        guard let frame = state.pointee.receive.pop_front() else { return .ok(.none) }
+        // The queue held the only handle, so the frame becomes the worker's
+        // single-threaded array in place; the bytes are not copied.
+        return .ok(.some(sync.local_array(consume frame)))
+    }
+
+    func failed() -> Optional<StaticString> {
+        return core.lock_mutex(self.exchange.pointee.state).pointee.failure
+    }
+    // Wait for the service thread to open libslirp, so a launch failure (for
+    // example a forwarding port in use) is reported by the factory.
+    mutating func await_start() -> Result<(), StaticString> {
+        let deadline = monotonic_ns() + request_timeout_ns
+        while true {
+            let state = core.lock_mutex(self.exchange.pointee.state)
+            if state.pointee.started {
+                if let reason = state.pointee.failure { return .err(reason) }
+                return .ok(())
+            }
+            let remaining = deadline - monotonic_ns()
+            if remaining <= 0 { break }
+            // The check above and this wait share the lock, so the service's
+            // notification cannot fall between them.
+            let _ = self.exchange.pointee.finished.wait_timeout(consume state, self.exchange.pointee.state, nanoseconds: remaining)
+        }
+        return .err(self.fail("user network thread did not start"))
+    }
+    // Hand `request` to the service thread and wait until it has finished.
+    // Frames queued in either direction before it are discarded.
+    mutating func request(_ request: Request) -> Result<(), StaticString> {
+        var number: u64 = 0
+        {
+            let state = core.lock_mutex(self.exchange.pointee.state)
+            if let reason = state.pointee.failure {
+                // Only a reset can recover a failed service; a restore cannot.
+                if case .restore(_) = request { return .err(reason) }
+            }
+            state.pointee.request_number &+= 1
+            number = state.pointee.request_number
+            state.pointee.request = request
+            ring_service(&state.pointee, self.service_bell)
+        }
+        let deadline = monotonic_ns() + request_timeout_ns
+        while true {
+            let state = core.lock_mutex(self.exchange.pointee.state)
+            if state.pointee.completed_number == number {
+                if let reason = state.pointee.completion { return .err(reason) }
+                return .ok(())
+            }
+            let remaining = deadline - monotonic_ns()
+            if remaining <= 0 { break }
+            let _ = self.exchange.pointee.finished.wait_timeout(consume state, self.exchange.pointee.state, nanoseconds: remaining)
+        }
+        return .err(self.fail("user network thread did not respond"))
+    }
+    // A service that stops answering is latched as failed for every caller.
+    mutating func fail(_ reason: StaticString) -> StaticString {
+        let state = core.lock_mutex(self.exchange.pointee.state)
+        state.pointee.failure = .some(reason)
+        return reason
+    }
+}
+
+// Latch why the service cannot start, for the waiting factory.
+func failed_start(_ exchange: sync.Shared<Exchange>, _ reason: StaticString) -> Int {
+    {
+        let shared = core.lock_mutex(exchange.pointee.state)
+        shared.pointee.failure = .some(reason)
+        shared.pointee.started = true
+    }
+    exchange.pointee.finished.notify_all()
+    return 1
+}
+func service(_ job: ServiceJob) -> Int {
+    var net = switch open(job.settings, job.control) {
+    case .ok(let opened): consume opened
+    case .err(let reason): return failed_start(job.exchange, reason)
+    }
+    var outbound = core.buffer_repeating<u8>(0, count: network.frame_limit)
+    var guest_frames = core.buffer<sync.Array<u8>>(capacity: transmit_queue_frames)
+    var link = net.link_up()
+    {
+        let state = core.lock_mutex(job.exchange.pointee.state)
+        state.pointee.link_up = link
+        state.pointee.started = true
+    }
+    job.exchange.pointee.finished.notify_all()
+    let waits: [i32; 1] = [job.bell.lend()]
+    while true {
+        // Under one lock: stop, pause and requests first, since the worker
+        // may be waiting for them; then every guest frame while running. The
+        // doorbell is cleared each time: whatever it announced is taken here,
+        // and frames left queued during a pause are announced again by
+        // pause(false).
+        var paused = false
+        var request: Request = .idle
+        var number: u64 = 0
+        {
+            let state = core.lock_mutex(job.exchange.pointee.state)
+            if state.pointee.stop { return 0 }
+            paused = state.pointee.paused || !core.is_none(net.failed())
+            if state.pointee.request_number != state.pointee.completed_number {
+                number = state.pointee.request_number
+                request = state.pointee.request
+                state.pointee.request = .idle
+            } else if !paused {
+                while let frame = state.pointee.transmit.pop_front() { guest_frames.append(consume frame) }
+            }
+            if state.pointee.service_rung {
+                descriptor.clear(job.bell)
+                state.pointee.service_rung = false
+            }
+        }
+        if number != 0 {
+            var outcome: Optional<StaticString> = .none
+            switch request {
+            case .idle: {}
+            case .reset:
+                net.reset()
+                outcome = net.failed()
+            case .restore(let configuration):
+                if case .err(let reason) = net.restore(configuration) { outcome = .some(reason) }
+            }
+            link = net.link_up()
+            {
+                let state = core.lock_mutex(job.exchange.pointee.state)
+                state.pointee.completed_number = number
+                state.pointee.completion = outcome
+                state.pointee.failure = net.failed()
+                state.pointee.link_up = link
+                state.pointee.receive.clear()
+                state.pointee.transmit.clear()
+            }
+            job.exchange.pointee.finished.notify_all()
+            continue
+        }
+        // Paused, or unable to carry frames: serve only the doorbell, so
+        // host sockets and timers stand still as on the paused worker.
+        if paused {
+            let _ = descriptor.wait(waits[0..<1], timeout_ms: idle_wait_ms)
+            continue
+        }
+        // Guest to host. Not a valid Ethernet frame (checked by the client): drop.
+        for frame in guest_frames.span() { net.transmit(frame.span()) }
+        guest_frames.clear()
+        net.poll_controls()
+        // Frames queued on either side of a cable transition belong to the
+        // old link state; neither reconnect nor disconnect delivers them.
+        let transition = net.link_up() != link
+        link = net.link_up()
+        let first = flush(&net, job, &outbound, link, transition)
+        let timeout_ms = if first { blocked_wait_ms } else { idle_wait_ms }
+        let _ = net.wait(waits[0..<1], timeout_ms: timeout_ms)
+        let _ = flush(&net, job, &outbound, link, false)
+    }
+}
+// Move frames from libslirp's FIFO to the receive queue until either is empty
+// or the queue is full, and publish the cable and failure state. Returns true
+// when the queue was full, so frames may still wait in libslirp.
+func flush(_ net: inout UserNet, _ job: borrowing ServiceJob, _ outbound: inout core.Buffer<u8>, _ link: Bool,
+           _ transition: Bool) -> Bool {
+    var room = 0
+    {
+        let state = core.lock_mutex(job.exchange.pointee.state)
+        if transition { state.pointee.receive.clear() }
+        room = receive_queue_frames - state.pointee.receive.count()
+    }
+    // Copy outside the lock; only this thread adds frames, so the room stays.
+    var frames = core.deque<sync.Array<u8>>(capacity: core.max(room, 0))
+    while frames.count() < room {
+        let count = net.receive(outbound.mutable_span())
+        if count == 0 { break }
+        var frame = core.buffer<u8>(capacity: count)
+        let bytes = outbound.span()
+        // Bulk copy into reserved capacity, which cannot fail.
+        let copied = core.try_append_bytes(&frame, bytes[0..<count])
+        assert(copied)
+        frames.push_back(sync.freeze(consume frame))
+    }
+    let state = core.lock_mutex(job.exchange.pointee.state)
+    while let frame = frames.pop_front() { state.pointee.receive.push_back(consume frame) }
+    if state.pointee.receive.count() != 0 && !state.pointee.worker_rung {
+        state.pointee.worker_rung = true
+        descriptor.ring(job.worker_bell)
+    }
+    state.pointee.link_up = link
+    state.pointee.failure = net.failed()
+    return room == 0
+}
+func monotonic_ns() -> Int {
+    unsafe { return sync.monotonic_nanoseconds() }
+}

@@ -1,0 +1,212 @@
+import core
+import devices.storage
+
+enum MapOption: core.Equatable {
+    case help
+    case format
+    case output
+    case start_offset
+    case max_length
+    case force_share // recognized only to reject it
+    case image_opts // recognized only to reject it
+    case object // recognized only to reject it
+}
+
+func map_option_table() -> [OptionSpec<MapOption>; 8] {
+    return [
+        OptionSpec<MapOption>(short: b'h', long: "help", takes_value: false, id: .help),
+        OptionSpec<MapOption>(short: b'f', long: "format", takes_value: true, id: .format),
+        OptionSpec<MapOption>(short: 0, long: "output", takes_value: true, id: .output),
+        OptionSpec<MapOption>(short: 0, long: "start-offset", takes_value: true, id: .start_offset),
+        OptionSpec<MapOption>(short: 0, long: "max-length", takes_value: true, id: .max_length),
+        OptionSpec<MapOption>(short: b'U', long: "force-share", takes_value: false, id: .force_share),
+        OptionSpec<MapOption>(short: 0, long: "image-opts", takes_value: false, id: .image_opts),
+        OptionSpec<MapOption>(short: 0, long: "object", takes_value: true, id: .object),
+    ]
+}
+
+struct MapRequest {
+    var filename: Int = -1
+    var filenames: Int = 0
+    var format_name: Optional<OptionValue> = .none
+    var output: OutputFormat = .human
+    var start_offset: u64 = 0
+    var max_length: Optional<u64> = .none
+}
+
+func apply_map_option(_ request: inout MapRequest, _ option: MapOption, _ value: Optional<OptionValue>,
+                      _ args: borrowing core.Array<core.Array<u8>>) -> Result<(), Failure> {
+    switch option {
+    case .help: return .ok(()) // handled by the caller
+    case .format: request.format_name = value
+    case .output: if let found = value { request.output = output_format(value_bytes(args, found))? }
+    case .start_offset: if let found = value { request.start_offset = size_argument("start offset", value_bytes(args, found))? }
+    case .max_length: if let found = value { request.max_length = .some(size_argument("max length", value_bytes(args, found))?) }
+    case .force_share: return .err(force_share_unsupported())
+    case .image_opts: return .err(unsupported_message("option '--image-opts' (block-driver option strings)"))
+    case .object: return .err(unsupported_message("option '--object' (QEMU user-creatable objects)"))
+    }
+    return .ok(())
+}
+
+func parse_map(_ args: borrowing core.Array<core.Array<u8>>, _ first: Int) -> Result<Optional<MapRequest>, Failure> {
+    let table = map_option_table()
+    var scanner = scanner(first: first)
+    var request = MapRequest()
+    while let token = scanner.next(args, table[0..<8])? {
+        switch token {
+        case .positional(let index):
+            request.filename = index
+            request.filenames += 1
+        case .option(let option, let value):
+            if option == .help { return .ok(.none) }
+            apply_map_option(&request, option, value, args)?
+        }
+    }
+    if request.filenames != 1 { return .err(usage_message("Expecting one image file name")) }
+    return .ok(.some(request))
+}
+
+// One merged run of the map.
+struct MapEntry {
+    var start: u64
+    var length: u64
+    let depth: u32
+    let present: Bool
+    let zero: Bool
+    let data: Bool
+    let compressed: Bool
+    let offset: Optional<u64> // Present only for stored data.
+}
+func map_entry(_ start: u64, _ status: borrowing storage.BlockStatus) -> MapEntry {
+    let offset: Optional<u64> = if status.data { status.host_offset } else { .none }
+    return MapEntry(start: start, length: status.bytes, depth: status.depth, present: status.present, zero: status.zero,
+        data: status.data, compressed: status.compressed, offset: offset)
+}
+// Merge entries with equal flags and depth and contiguous storage.
+func mergeable(_ current: borrowing MapEntry, _ next: borrowing MapEntry) -> Bool {
+    if current.length == 0 { return false }
+    if current.zero != next.zero || current.data != next.data || current.compressed != next.compressed { return false }
+    if current.depth != next.depth || current.present != next.present { return false }
+    switch current.offset {
+    case .none: if let _ = next.offset { return false }
+    case .some(let offset):
+        guard let following = next.offset else { return false }
+        if offset + current.length != following { return false }
+    }
+    return true
+}
+
+func append_json_entry(_ output: inout Text, _ entry: borrowing MapEntry) {
+    output.literal("{ \"start\": ")
+    output.decimal(entry.start)
+    output.literal(", \"length\": ")
+    output.decimal(entry.length)
+    output.literal(", \"depth\": ")
+    output.decimal(u64(entry.depth))
+    output.literal(", \"present\": ")
+    output.literal(if entry.present { "true" } else { "false" })
+    output.literal(", \"zero\": ")
+    output.literal(if entry.zero { "true" } else { "false" })
+    output.literal(", \"data\": ")
+    output.literal(if entry.data { "true" } else { "false" })
+    if let offset = entry.offset {
+        output.literal(", \"offset\": ")
+        output.decimal(offset)
+    }
+    output.byte(b'}')
+}
+
+// C's "%#-16" PRIx64: "0x" then lowercase hexadecimal ("0" alone for zero),
+// padded with spaces to 16 columns.
+func append_hex_column(_ output: inout Text, _ value: u64) {
+    let start = output.bytes.count()
+    if value == 0 {
+        output.byte(b'0')
+    } else {
+        output.literal("0x")
+        var digits: [u8; 16] = [0; 16]
+        var count = 0
+        var rest = value
+        let alphabet = core.string_bytes("0123456789abcdef")
+        while rest != 0 {
+            digits[count] = alphabet[Int(rest % 16)]
+            count += 1
+            rest /= 16
+        }
+        while count > 0 {
+            count -= 1
+            output.byte(digits[count])
+        }
+    }
+    while output.bytes.count() - start < 16 { output.byte(b' ') }
+}
+
+const human_map_column: Int = 16 // Minimum width of a human-readable map column.
+
+// The human-readable map lists only stored, nonzero data with a host offset.
+func append_human_entry(_ output: inout Text, _ entry: borrowing MapEntry, _ paths: ReadSpan<core.Array<u8>>) -> Result<(), Failure> {
+    if !entry.data { return .ok(()) }
+    guard let offset = entry.offset else {
+        return .err(operation_message("File contains external, encrypted or compressed clusters."))
+    }
+    if entry.zero { return .ok(()) }
+    append_hex_column(&output, entry.start)
+    append_hex_column(&output, entry.length)
+    append_hex_column(&output, offset)
+    if Int(entry.depth) < paths.count { output.raw(paths[Int(entry.depth)].span()) }
+    output.newline()
+    return .ok(())
+}
+
+public func map_command(_ args: borrowing core.Array<core.Array<u8>>, _ first: Int) -> Result<Completion, Failure> {
+    guard let request = parse_map(args, first)? else { return .ok(.help_requested) }
+    let path = args[request.filename]
+    var format = storage.Format.auto
+    if let name = request.format_name { format = requested_format(value_bytes(args, name), image: path.span())? }
+    var inspected = open_inspected_image(path, format)?
+    var length = u64(inspected.opened.capacity)
+    if let maximum = request.max_length { length = core.min(request.start_offset + maximum, length) }
+    var output = text()
+    if request.output == .human {
+        output.literal("Offset          Length          Mapped to       File\n")
+    } else {
+        output.byte(b'[')
+    }
+    // The first entry is an empty run at the start offset, so a range that
+    // starts at or beyond the end prints one zero-length entry.
+    var current = MapEntry(start: request.start_offset, length: 0, depth: 0, present: false, zero: false, data: false,
+        compressed: false, offset: .none)
+    var failure: Optional<Failure> = .none
+    while current.start + current.length < length {
+        let offset = current.start + current.length
+        let status = block_status(&inspected.opened, offset, length - offset)?
+        let next = map_entry(offset, status)
+        if mergeable(current, next) {
+            current.length += next.length
+            continue
+        }
+        if current.length > 0 {
+            if request.output == .json {
+                append_json_entry(&output, current)
+                output.literal(",\n")
+            } else if case .err(let error) = append_human_entry(&output, current, inspected.layer_paths.span()) {
+                failure = .some(error)
+                break
+            }
+        }
+        current = next
+    }
+    if case .none = failure {
+        if request.output == .json {
+            append_json_entry(&output, current)
+            output.literal("]\n")
+        } else if case .err(let error) = append_human_entry(&output, current, inspected.layer_paths.span()) {
+            failure = .some(error)
+        }
+    }
+    // Keep entries already printed if a later range fails.
+    if !emit(.standard_output, output.view()) { return .err(operation_message("could not write to standard output")) }
+    if let error = consume failure { return .err(error) }
+    return .ok(.success)
+}

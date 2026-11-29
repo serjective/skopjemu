@@ -1,0 +1,198 @@
+import core
+import frontend.input
+import base.lifecycle
+
+const mode_keyboard_irq: u8 = 1
+const mode_mouse_irq: u8 = 1 << 1
+const mode_system: u8 = 1 << 2
+const mode_keyboard_disabled: u8 = 1 << 4
+const mode_mouse_disabled: u8 = 1 << 5
+const mode_translation: u8 = 1 << 6
+const output_reset: u8 = 1 // Output-port bit0 is an active-low system reset.
+const output_a20: u8 = 1 << 1 // Output-port bit1 drives the board's keyboard A20 gate.
+enum Pending { case mode; case output; case keyboard_byte; case mouse_byte; case mouse_command }
+struct Output { let byte: u8; let auxiliary: Bool }
+public struct Controller {
+    private var keyboard: Keyboard = Keyboard()
+    private var mouse: Mouse = Mouse()
+    private var replies: Queue = Queue()
+    private var reply_auxiliary: [Bool; queue_bytes] = [false; queue_bytes]
+    private var mode: u8 = mode_keyboard_disabled | mode_mouse_disabled
+    private var output: u8 = output_reset | output_a20
+    private var pending: Optional<Pending> = .none
+    private var last_command: Bool = false
+    private var self_test_passed: Bool = false
+    private var request: Optional<lifecycle.MachineRequest> = .none
+    private var now: u64 = 0
+    private var latch: Optional<Output> = .none
+    private var last_data: u8 = 0
+    func translated() -> Bool { return self.mode & mode_translation != 0 }
+    mutating func reply(_ byte: u8, auxiliary: Bool = false) -> Result<(), StaticString> {
+        let slot = (self.replies.head + self.replies.count) % queue_bytes
+        self.replies.reply(byte)?
+        self.reply_auxiliary[slot] = auxiliary
+        return .ok(())
+    }
+    func source() -> Int {
+        if let output = self.latch { return if output.auxiliary { 3 } else { 1 } }
+        return 0
+    }
+    mutating func promote() {
+        // Once OBF is full, its byte and AUX tag cannot change under a guest
+        // status/data pair. A later keyboard byte cannot steal a mouse latch.
+        if let _ = self.latch { return }
+        if self.replies.count != 0 {
+            let auxiliary = self.reply_auxiliary[self.replies.head]
+            self.latch = .some(Output(byte: self.replies.pop(), auxiliary: auxiliary))
+        } else if self.keyboard.queue.count != 0 && self.mode & mode_keyboard_disabled == 0 {
+            self.latch = .some(Output(byte: self.keyboard.queue.pop(), auxiliary: false))
+        } else if self.mouse.queue.count != 0 && self.mode & mode_mouse_disabled == 0 {
+            self.latch = .some(Output(byte: self.mouse.queue.pop(), auxiliary: true))
+        }
+    }
+    public func keyboard_irq() -> Bool { return self.source() != 0 && self.source() != 3 && self.mode & mode_keyboard_irq != 0 }
+    public func mouse_irq() -> Bool { return self.source() == 3 && self.mode & mode_mouse_irq != 0 }
+    public func a20_enabled() -> Bool { return self.output & output_a20 != 0 }
+    public func status() -> u8 {
+        // Processing is synchronous: IBF=0, no invented wire parity/timeout.
+        // Bit4 reports the keyboard lock input high (unlocked).
+        return u8(1 << 4) | (self.mode & mode_system) | (if self.self_test_passed { mode_system } else { 0 }) |
+            (if self.last_command { u8(1 << 3) } else { 0 }) |
+            (if self.source() != 0 { u8(1) } else { 0 }) |
+            (if self.source() == 3 { u8(1 << 5) } else { 0 })
+    }
+    public mutating func read() -> u8 {
+        guard let output = self.latch else { return self.last_data }
+        self.latch = .none
+        self.last_data = output.byte
+        self.keyboard.drain_releases(translated: self.translated())
+        if self.mode & mode_mouse_disabled == 0 { self.mouse.service() }
+        self.promote()
+        return output.byte
+    }
+    public mutating func command(_ byte: u8) -> Result<(), StaticString> {
+        let result = self.issue_command(byte)
+        self.promote()
+        return result
+    }
+    mutating func issue_command(_ byte: u8) -> Result<(), StaticString> {
+        self.last_command = true
+        self.pending = .none
+        switch byte {
+        case 0x20: return self.reply(self.mode)
+        case 0x60: self.pending = .some(.mode)
+        case 0xa7: self.mode |= mode_mouse_disabled
+        case 0xa8: self.mode &= ~mode_mouse_disabled
+        case 0xa9, 0xab: return self.reply(0) // Interface test: both attached links are healthy.
+        case 0xaa:
+            // Controller BAT sets the status System Flag, independently of
+            // the stored command byte returned by command20h.
+            self.self_test_passed = true
+            return self.reply(0x55) // Controller self-test (distinct from keyboard BAT).
+        case 0xad: self.mode |= mode_keyboard_disabled
+        case 0xae: self.mode &= ~mode_keyboard_disabled
+        case 0xc0: return self.reply(0x80) // Input port: keyboard lock input bit7 high.
+        case 0xd0:
+            let flags = (if self.source() != 0 && self.source() != 3 { u8(1 << 4) } else { 0 }) |
+                (if self.source() == 3 { u8(1 << 5) } else { 0 })
+            return self.reply(self.output | flags)
+        case 0xd1: self.pending = .some(.output)
+        case 0xd2: self.pending = .some(.keyboard_byte)
+        case 0xd3: self.pending = .some(.mouse_byte)
+        case 0xd4: self.pending = .some(.mouse_command)
+        case 0xdd: self.output &= ~output_a20
+        case 0xdf: self.output |= output_a20
+        default:
+            // F0..FF pulse selected output lines low. Only reset is wired;
+            // the other pulse outputs have no recipient in this board profile.
+            if byte >= 0xf0 {
+                if byte & 1 == 0 { self.request = .some(.reset) }
+            } else { return .err("unsupported 8042 controller command") }
+        }
+        return .ok(())
+    }
+    public mutating func write(_ byte: u8) -> Result<(), StaticString> {
+        let result = self.write_data(byte)
+        self.promote()
+        return result
+    }
+    mutating func write_data(_ byte: u8) -> Result<(), StaticString> {
+        self.last_command = false
+        let pending = self.pending
+        self.pending = .none
+        if let command = pending {
+            switch command {
+            case .mode:
+                if byte & mode_translation != 0 && self.keyboard.scan_set != 2 {
+                    return .err("8042 translation requires keyboard scan-code set 2")
+                }
+                self.mode = byte & 0x7f // Command-byte bit7 is reserved.
+            case .output:
+                if byte & output_reset == 0 { self.request = .some(.reset) }
+                self.output = byte & (output_reset | output_a20)
+            // D2/D3 inject into the controller output path, bypassing the
+            // physical clock gates. Linux uses D3 while probing a disabled AUX
+            // link and later uses it to test IRQ12 delivery (i8042_check_aux).
+            case .keyboard_byte: return self.reply(byte)
+            case .mouse_byte: return self.reply(byte, auxiliary: true)
+            case .mouse_command:
+                self.mode &= ~mode_mouse_disabled
+                return self.mouse.command(byte)
+            }
+        } else {
+            self.mode &= ~mode_keyboard_disabled
+            return self.keyboard.command(byte, translated: self.translated())
+        }
+        return .ok(())
+    }
+    public mutating func event(_ event: input.Event) -> Bool {
+        let accepted = self.receive_event(event)
+        self.promote()
+        return accepted
+    }
+    mutating func receive_event(_ event: input.Event) -> Bool {
+        switch event {
+        case .key(let key, let down):
+            // An inhibited host interface does not let a lost physical release
+            // leave an earlier accepted make held indefinitely.
+            if down && self.mode & mode_keyboard_disabled != 0 { return true }
+            return self.keyboard.event(key, down: down, translated: self.translated(), now: self.now)
+        case .release_all:
+            self.keyboard.release_all(translated: self.translated())
+            self.mouse.release_all()
+        default:
+            if self.mode & mode_mouse_disabled == 0 { self.mouse.event(event) }
+            else if case .button(_, let down) = event { if !down { self.mouse.event(event) } }
+        }
+        return true
+    }
+    public mutating func tick(_ nanoseconds: u64) -> Result<(), StaticString> {
+        if nanoseconds < self.now { return .err("8042 clock moved backwards") }
+        self.now = nanoseconds
+        if self.mode & mode_keyboard_disabled == 0 { self.keyboard.tick(nanoseconds, translated: self.translated()) }
+        if self.mode & mode_mouse_disabled == 0 { self.mouse.tick(nanoseconds) }
+        self.promote()
+        return .ok(())
+    }
+    public func deadline() -> Optional<u64> {
+        var deadline: Optional<u64> = .none
+        if self.mode & mode_keyboard_disabled == 0 && self.keyboard.enabled && self.keyboard.repeat_key != .none {
+            deadline = .some(self.keyboard.repeat_at)
+        }
+        if self.mode & mode_mouse_disabled == 0 {
+            if let mouse = self.mouse.deadline() {
+                deadline = .some(if let previous = deadline { core.min(previous, mouse) } else { mouse })
+            }
+        }
+        return deadline
+    }
+    public mutating func take_machine_request() -> Optional<lifecycle.MachineRequest> {
+        let request = self.request
+        self.request = .none
+        return request
+    }
+}
+public func controller() -> Controller {
+    assert(Int(input.Key.right_meta.raw_value()) + 1 == key_count)
+    return Controller()
+}

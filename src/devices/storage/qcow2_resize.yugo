@@ -1,0 +1,397 @@
+import core
+import system
+
+// Publish references only after durable refcount increments; decrement only
+// after references are durably gone. Interrupted resize may leak clusters
+// but must not corrupt them, including v2 images without a dirty flag.
+// The guest size commit assumes an atomic header write of at most 24 bytes.
+
+// The measurement L1 limit and 16-bit qcow_refcount_entry_bytes are shared
+// with qcow2_create.yugo.
+
+// Number of L1 entries needed to map `bytes` of guest data.
+func qcow_l1_entries_for(_ cluster: u64, _ bytes: u64) -> u64 {
+    let bytes_per_l2_table = cluster * (cluster / qcow_table_entry_bytes)
+    return ceiling_divide(bytes, bytes_per_l2_table)
+}
+
+func qcow_resize(_ image: inout QcowImage, _ new_bytes: u64) -> Result<ResizeReport, EditFailure> {
+    // Reject a partial sector before checking any other resize conditions.
+    if new_bytes % sector_bytes != 0 { return .err(.error("The new size must be a multiple of 512")) }
+    if new_bytes < image.capacity { return qcow_shrink(&image, new_bytes) }
+    qcow_grow(&image, new_bytes)?
+    return .ok(ResizeReport())
+}
+
+// Autoclear features (version 3 header bytes 88..95) vouch for metadata that
+// only writers which understand it keep valid. Skopjemu supports none of
+// them, so it clears the bits before changing the image, as QcowImage.dirty
+// does before runtime writes.
+func qcow_clear_autoclear(_ image: inout QcowImage) -> Result<(), system.Error> {
+    if image.version == 2 { return .ok(()) }
+    let start = qcow_header_autoclear_offset
+    if image_be(image.header.span(), start, 8) == 0 { return .ok(()) }
+    image_put_be(&image.header, start, 8, 0)
+    let header_span = image.header.span()
+    image_write(&image.file, header_span[start..<start + 8], u64(start))?
+    return image_sync(image.file)
+}
+
+func qcow_write_size(_ image: inout QcowImage, _ new_bytes: u64) -> Result<(), system.Error> {
+    let start = qcow_header_virtual_bytes_offset
+    image_put_be(&image.header, start, 8, new_bytes)
+    let header_span = image.header.span()
+    image_write(&image.file, header_span[start..<start + 8], u64(start))?
+    return image_sync(image.file)
+}
+
+// Growing: a larger L1 table if the new size needs one, then the new size.
+func qcow_grow(_ image: inout QcowImage, _ new_bytes: u64) -> Result<(), EditFailure> {
+    let old_entries = u64(image.l1.count()) / qcow_table_entry_bytes
+    let entries = qcow_l1_entries_for(image.cluster, new_bytes)
+    if entries > old_entries {
+        if entries > qemu_maximum_l1_bytes / qcow_table_entry_bytes {
+            return .err(.error("Failed to grow the L1 table: File too large")) // The new L1 table exceeds the supported size.
+        }
+        if entries * qcow_table_entry_bytes > u64(qcow_max_table_bytes) {
+            return .err(.unsupported("the new size needs a QCOW2 L1 table above Skopjemu's 8 MiB limit"))
+        }
+    }
+    // Cover the new range with explicit zero clusters where the backing file
+    // would otherwise supply data.
+    var parent_bytes: u64 = 0
+    if let parent = borrow image.backing { parent_bytes = parent.pointee.capacity }
+    if new_bytes > image.capacity && parent_bytes > image.capacity {
+        return .err(.unsupported("growing an image whose backing file is larger than it (QEMU fills the new range with zero clusters)"))
+    }
+    if case .err(_) = qcow_clear_autoclear(&image) { return .err(.error("Failed to update the image header")) }
+    if new_bytes > image.capacity {
+        if case .err(_) = qcow_zero_stale_tail(&image) { return .err(.error("Failed to zero out the new area")) }
+    }
+    if entries > old_entries {
+        if case .err(_) = qcow_grow_l1(&image, entries, new_bytes) { return .err(.error("Failed to grow the L1 table")) }
+        return .ok(())
+    }
+    if case .err(_) = qcow_write_size(&image, new_bytes) { return .err(.error("Failed to update the image size")) }
+    return .ok(())
+}
+
+// A shrink can leave old data after the virtual end within the last
+// allocated cluster. Zero those bytes before growing the header so they
+// cannot reappear in the guest. Compressed clusters keep their bytes
+// because they cannot be edited in place. The local compressor zero-pads
+// the last cluster on write.
+func qcow_zero_stale_tail(_ image: inout QcowImage) -> Result<(), system.Error> {
+    let tail_start = image.capacity % image.cluster
+    if tail_start == 0 { return .ok(()) }
+    let entry = image.entry(image.capacity - 1)?
+    if entry & (qcow_compressed | qcow_zero) != 0 { return .ok(()) }
+    let host = image.data_offset(entry)
+    if host == 0 { return .ok(()) } // unallocated: reads as zeros beyond a no larger backing file
+    if image.refcount(host / image.cluster)? != 1 { return .ok(()) } // shared storage is never edited in place
+    let tail_bytes = image.cluster - tail_start
+    let tail = image_read(&image.file, host + tail_start, Int(tail_bytes))?
+    var stale = false
+    for byte in tail.span() {
+        if byte != 0 { stale = true }
+    }
+    if !stale { return .ok(()) }
+    image_zero(&image.file, host + tail_start, tail_bytes)?
+    return image_sync(image.file)
+}
+
+// Write an exactly sized copy of the L1 table in the first free clusters.
+// Activate it with one header write, then release the old table's clusters.
+func qcow_grow_l1(_ image: inout QcowImage, _ entries: u64, _ new_bytes: u64) -> Result<(), system.Error> {
+    let table_bytes = entries * qcow_table_entry_bytes
+    let table_clusters = ceiling_divide(table_bytes, image.cluster)
+    let offset = qcow_allocate_run(&image, table_clusters)?
+    var table = image_buffer(Int(table_bytes))?
+    for index in 0..<image.l1.count() { table[index] = image.l1[index] }
+    image_write(&image.file, table.span(), offset)?
+    image_sync(image.file)?
+    image.file_bytes = core.max(image.file_bytes, offset + table_bytes)
+    // Size, crypt_method, l1_size and l1_table_offset are adjacent (header
+    // bytes 24..47), so one write activates both the new table and size.
+    let old_offset = image.l1_offset
+    let old_bytes = u64(image.l1.count())
+    image_put_be(&image.header, qcow_header_virtual_bytes_offset, 8, new_bytes)
+    image_put_be(&image.header, qcow_header_l1_entries_offset, 4, entries)
+    image_put_be(&image.header, qcow_header_l1_offset, 8, offset)
+    let header_span = image.header.span()
+    let start = qcow_header_virtual_bytes_offset
+    image_write(&image.file, header_span[start..<qcow_header_refcount_table_offset], u64(start))?
+    image_sync(image.file)?
+    let first_old = old_offset / image.cluster
+    for cluster in first_old..<first_old + ceiling_divide(old_bytes, image.cluster) { image.change_ref(cluster, false)? }
+    return image_sync(image.file)
+}
+
+// Return the first run of `count` unreferenced clusters, scanning from
+// host cluster zero. Clusters without a refcount block count as free.
+func qcow_first_free_run(_ image: inout QcowImage, _ count: u64) -> Result<u64, system.Error> {
+    let per_block = image.cluster / qcow_refcount_entry_bytes
+    let table_entries = u64(image.refs.count()) / qcow_table_entry_bytes
+    var run_start: u64 = 0
+    var run_length: u64 = 0
+    for index in 0..<table_entries {
+        let block = image_be(image.refs.span(), Int(index * qcow_table_entry_bytes), 8)
+        if block == 0 {
+            run_length += per_block
+            if run_length >= count { return .ok(run_start) }
+            continue
+        }
+        let counts = image_read(&image.file, block, Int(image.cluster))?
+        for slot in 0..<per_block {
+            if image_be(counts.span(), Int(slot * qcow_refcount_entry_bytes), 2) != 0 {
+                run_start = index * per_block + slot + 1
+                run_length = 0
+                continue
+            }
+            run_length += 1
+            if run_length == count { return .ok(run_start) }
+        }
+    }
+    return .ok(run_start) // the run continues past the table, where every cluster is free
+}
+
+// True when existing refcount blocks describe clusters [first, first + count).
+func qcow_run_described(_ image: borrowing QcowImage, _ first: u64, _ count: u64) -> Bool {
+    let per_block = image.cluster / qcow_refcount_entry_bytes
+    let table_entries = u64(image.refs.count()) / qcow_table_entry_bytes
+    for index in first / per_block..<(first + count - 1) / per_block + 1 {
+        if index >= table_entries { return false }
+        if image_be(image.refs.span(), Int(index * qcow_table_entry_bytes), 8) == 0 { return false }
+    }
+    return true
+}
+
+// Allocate `count` contiguous clusters and return their host offset
+// after their refcounts are durable. Prefer the first free run when
+// existing refcount blocks cover it. Otherwise place the new metadata
+// and allocation at the end of the file.
+func qcow_allocate_run(_ image: inout QcowImage, _ count: u64) -> Result<u64, system.Error> {
+    let first = qcow_first_free_run(&image, count)?
+    if !qcow_run_described(image, first, count) { return qcow_append_run(&image, count) }
+    for cluster in first..<first + count { image.change_ref(cluster, true)? }
+    image_sync(image.file)?
+    return .ok(first * image.cluster)
+}
+
+// Appends a run of `count` clusters. Every refcount block the run needs is
+// added first, each as the next cluster at the end of the file (which moves
+// the run along), using the runtime's crash-ordered helpers; the refcount
+// table grows when it has too few entries. A table entry ahead of the end
+// of the file can only be missing after all the entries before it exist,
+// so each new block's own count lands in a block that already exists or in
+// itself.
+func qcow_append_run(_ image: inout QcowImage, _ count: u64) -> Result<u64, system.Error> {
+    let per_block = image.cluster / qcow_refcount_entry_bytes
+    while true {
+        let start = ceiling_divide(image.file_bytes, image.cluster)
+        let last = start + count - 1
+        if last / per_block >= u64(image.refs.count()) / qcow_table_entry_bytes {
+            image.grow_refs()?
+            continue
+        }
+        var missing: Optional<u64> = .none
+        var index = start / per_block
+        while index <= last / per_block {
+            if image_be(image.refs.span(), Int(index * qcow_table_entry_bytes), 8) == 0 {
+                missing = .some(index)
+                break
+            }
+            index += 1
+        }
+        if let block_index = missing {
+            image.add_refcount_block(block_index)?
+            continue
+        }
+        let offset = image.append_space(count)?
+        for cluster in start..<start + count { image.change_ref(cluster, true)? }
+        image_sync(image.file)?
+        return .ok(offset)
+    }
+}
+
+// Shrink in this order: mappings past the new end, L2 tables past the
+// new L1 end, refcount blocks left counting nothing, the free file tail,
+// and finally the size.
+func qcow_shrink(_ image: inout QcowImage, _ new_bytes: u64) -> Result<ResizeReport, EditFailure> {
+    if case .err(_) = qcow_clear_autoclear(&image) { return .err(.error("Failed to update the image header")) }
+    let kept_tables = qcow_l1_entries_for(image.cluster, new_bytes)
+    if case .err(_) = qcow_discard_tail(&image, new_bytes, kept_tables) { return .err(.error("Failed to discard cropped clusters")) }
+    if case .err(_) = qcow_drop_l2_tables(&image, kept_tables) { return .err(.error("Failed to reduce the number of L2 tables")) }
+    if case .err(_) = qcow_drop_refcount_blocks(&image) { return .err(.error("Failed to discard unused refblocks")) }
+    // A failure to truncate the free file tail is a warning because the
+    // image is already consistent and merely retains some unused space.
+    var tail_kept = false
+    if case .err(_) = qcow_truncate_free_tail(&image) { tail_kept = true }
+    if case .err(_) = qcow_write_size(&image, new_bytes) { return .err(.error("Failed to update the image size")) }
+    return .ok(ResizeReport(free_tail_kept: tail_kept))
+}
+
+// Drop the reference to a standard or preallocated zero cluster. For a
+// compressed entry, drop one reference to every host cluster its byte
+// range touches.
+func qcow_release_mapping(_ image: inout QcowImage, _ entry: u64) -> Result<(), system.Error> {
+    if entry & qcow_compressed != 0 {
+        let offset = image.compressed_offset(entry)
+        let first = (offset - offset % sector_bytes) / image.cluster
+        let last = (offset + image.compressed_bytes(entry) - 1) / image.cluster
+        for cluster in first..<last + 1 {
+            image.change_ref(cluster, false)?
+            qcow_clear_if_free(&image, cluster)?
+        }
+        return .ok(())
+    }
+    let host = image.data_offset(entry)
+    if host == 0 { return .ok(()) }
+    image.retire_data_ref(host / image.cluster)?
+    return qcow_clear_if_free(&image, host / image.cluster)
+}
+
+// Once the last reference to a discarded cluster is gone, zero its old
+// bytes so guest data does not linger. No guest mapping can see this
+// write, even if it is interrupted. L1 table clusters freed by growth
+// are left alone.
+func qcow_clear_if_free(_ image: inout QcowImage, _ host_cluster: u64) -> Result<(), system.Error> {
+    if image.refcount(host_cluster)? != 0 { return .ok(()) }
+    let start = host_cluster * image.cluster
+    if start >= image.file_bytes { return .ok(()) }
+    return image_zero(&image.file, start, core.min(image.cluster, image.file_bytes - start))
+}
+
+// Unmap whole guest clusters past the rounded-up new end. Edit the L2
+// tables that remain in the L1. Tables wholly past the new end are
+// removed by qcow_drop_l2_tables.
+func qcow_discard_tail(_ image: inout QcowImage, _ new_bytes: u64, _ kept_tables: u64) -> Result<(), system.Error> {
+    let per_table = image.cluster / qcow_table_entry_bytes
+    let first = ceiling_divide(new_bytes, image.cluster)
+    let end = ceiling_divide(image.capacity, image.cluster)
+    var table_index = first / per_table
+    while table_index < kept_tables && table_index * per_table < end {
+        let table_start = table_index * per_table
+        qcow_discard_in_table(&image, table_index, core.max(first, table_start), core.min(end, table_start + per_table))?
+        table_index += 1
+    }
+    return .ok(())
+}
+
+// Clears the entries for guest clusters [start, end) in one L2 table, then
+// releases what they mapped.
+func qcow_discard_in_table(_ image: inout QcowImage, _ table_index: u64, _ start: u64, _ end: u64) -> Result<(), system.Error> {
+    let per_table = image.cluster / qcow_table_entry_bytes
+    let l1_entry = image_be(image.l1.span(), Int(table_index * qcow_table_entry_bytes), 8)
+    if image.data_offset(l1_entry) == 0 { return qcow_add_empty_l2(&image, table_index) }
+    // A table shared by several L1 entries is copied before it is edited.
+    let table_offset = image.writable_l2(table_index * per_table * image.cluster)?
+    var table = image_read(&image.file, table_offset, Int(image.cluster))?
+    var released = core.buffer<u64>(capacity: Int(end - start))
+    for guest_cluster in start..<end {
+        let position = Int((guest_cluster - table_index * per_table) * qcow_table_entry_bytes)
+        let entry = image_be(table.span(), position, 8)
+        if entry == 0 { continue }
+        released.append(entry)
+        image_put_be(&table, position, 8, 0)
+    }
+    if released.count() == 0 { return .ok(()) }
+    image_write(&image.file, table.span(), table_offset)?
+    image_sync(image.file)?
+    for entry in released.span() { qcow_release_mapping(&image, entry)? }
+    return image_sync(image.file)
+}
+
+// Discard visits unallocated ranges too, allocating an empty L2 table
+// at the first free cluster where needed to preserve the expected disk
+// layout. Persist its refcount before filling the table, then persist
+// the table before publishing its L1 entry.
+func qcow_add_empty_l2(_ image: inout QcowImage, _ table_index: u64) -> Result<(), system.Error> {
+    let offset = qcow_allocate_run(&image, 1)?
+    image_zero(&image.file, offset, image.cluster)?
+    image_sync(image.file)?
+    image.file_bytes = core.max(image.file_bytes, offset + image.cluster)
+    let position = Int(table_index * qcow_table_entry_bytes)
+    image_put_be(&image.l1, position, 8, offset | qcow_copied)
+    let l1_span = image.l1.span()
+    image_write(&image.file, l1_span[position..<position + 8], image.l1_offset + u64(position))?
+    return image_sync(image.file)
+}
+
+// Clear L1 entries past the new end on disk
+// (the table keeps its length), then the L2 tables they named, and every
+// mapping in them, are released.
+func qcow_drop_l2_tables(_ image: inout QcowImage, _ kept_tables: u64) -> Result<(), system.Error> {
+    let entries = u64(image.l1.count()) / qcow_table_entry_bytes
+    if kept_tables >= entries { return .ok(()) }
+    var tables = core.buffer<u64>(capacity: Int(entries - kept_tables))
+    for index in kept_tables..<entries {
+        let position = Int(index * qcow_table_entry_bytes)
+        let table = image.data_offset(image_be(image.l1.span(), position, 8))
+        if table != 0 { tables.append(table) }
+        image_put_be(&image.l1, position, 8, 0)
+    }
+    let first_dropped = Int(kept_tables * qcow_table_entry_bytes)
+    let l1_span = image.l1.span()
+    image_write(&image.file, l1_span[first_dropped..<l1_span.count], image.l1_offset + u64(first_dropped))?
+    image_sync(image.file)?
+    let slots = Int(image.cluster / qcow_table_entry_bytes)
+    for table_offset in tables.span() {
+        let table = image_read(&image.file, table_offset, Int(image.cluster))?
+        for slot in 0..<slots {
+            let entry = image_be(table.span(), slot * Int(qcow_table_entry_bytes), 8)
+            if entry != 0 { qcow_release_mapping(&image, entry)? }
+        }
+        image.change_ref(table_offset / image.cluster, false)?
+        qcow_clear_if_free(&image, table_offset / image.cluster)?
+    }
+    return image_sync(image.file)
+}
+
+// Rewrite the refcount table without blocks that count nothing except
+// possibly themselves. If a remaining block counts a removed block,
+// release that reference as well. A block that counts itself takes its
+// own count with it.
+func qcow_drop_refcount_blocks(_ image: inout QcowImage) -> Result<(), system.Error> {
+    let per_block = image.cluster / qcow_refcount_entry_bytes
+    let table_entries = u64(image.refs.count()) / qcow_table_entry_bytes
+    var dropped = core.buffer<u64>(capacity: 4)
+    for index in 0..<table_entries {
+        let position = Int(index * qcow_table_entry_bytes)
+        let block = image_be(image.refs.span(), position, 8)
+        if block == 0 { continue }
+        let counts = image_read(&image.file, block, Int(image.cluster))?
+        let own_cluster = block / image.cluster
+        var unused = true
+        for slot in 0..<per_block {
+            if index * per_block + slot == own_cluster { continue }
+            if image_be(counts.span(), Int(slot * qcow_refcount_entry_bytes), 2) != 0 { unused = false }
+        }
+        if !unused { continue }
+        dropped.append(block)
+        image_put_be(&image.refs, position, 8, 0)
+    }
+    if dropped.count() == 0 { return .ok(()) }
+    image_write(&image.file, image.refs.span(), image.refs_offset)?
+    image_sync(image.file)?
+    for block in dropped.span() {
+        let counting_index = block / image.cluster / per_block
+        if counting_index >= table_entries { continue }
+        if image_be(image.refs.span(), Int(counting_index * qcow_table_entry_bytes), 8) == 0 { continue }
+        image.change_ref(block / image.cluster, false)?
+    }
+    for block in dropped.span() { qcow_clear_if_free(&image, block / image.cluster)? }
+    return image_sync(image.file)
+}
+
+// Truncate after the last cluster with a nonzero refcount. Interior free
+// clusters remain in place.
+func qcow_truncate_free_tail(_ image: inout QcowImage) -> Result<(), system.Error> {
+    var clusters = ceiling_divide(image.file_bytes, image.cluster)
+    while clusters > 0 && image.refcount(clusters - 1)? == 0 { clusters -= 1 }
+    let end = clusters * image.cluster
+    if end >= image.file_bytes { return .ok(()) }
+    image_resize(&image.file, end)?
+    image.file_bytes = end
+    return .ok(())
+}

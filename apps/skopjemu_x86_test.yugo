@@ -1,0 +1,326 @@
+import core
+import io
+import system
+import sync
+import base.memory
+import base.execution
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import base.json_wire
+import host.counters as host_counters
+import jit.profile as jit_profile
+import jit.runtime.policy as jit_policy
+import host.bytes as host_bytes
+
+const image_address: u64 = 2 * 1024 * 1024
+const stack_address: u64 = 4 * 1024 * 1024
+const ram_bytes: u64 = 16 * 1024 * 1024
+const maximum_image_bytes: Int = 1024 * 1024
+// Real-address fixtures use conventional RAM with all segment bases zero.
+// This is raw CPU entry, not a BIOS or disk loader. Keep the stack below code.
+const real_image_address: u64 = 0x7c00
+const real_stack_address: u64 = 0x7000
+const real_image_bytes: Int = 0x10000 - Int(real_image_address) // Fit the initial 64-KiB CS.
+// Bound timeout polling without paying a host/JIT transition every few dozen
+// short guest-loop iterations. Backend callers still choose their own budgets.
+const batch_instructions: Int = 16384
+const nanoseconds_per_millisecond: Int = 1000000
+const output_port: u64 = 0xe9 // Byte-wide debug console for raw CPU fixtures.
+const exit_port: u64 = 0xf4 // Fixture exit status port (isa-debug-exit).
+struct Options {
+    var image: Int = -1
+    var mode: x86.Mode = .long64
+    var jit: Bool = false
+    var fallback: execution.Fallback = .allow
+    var policy: jit_policy.Policy = .eager
+    var exceptions: x86.ExceptionPolicy = .exit
+    var instructions: u64 = 10000000
+    var timeout_ms: Int = 10000
+    var statistics: Bool = false
+    var help: Bool = false
+}
+func equal(_ value: ReadSpan<u8>, _ expected: StaticString) -> Bool { return host_bytes.equal(value, core.string_bytes(expected)) }
+func number(_ bytes: ReadSpan<u8>) -> Result<u64, StaticString> {
+    if bytes.count == 0 || bytes.count > 12 { return .err("expected a decimal number of at most twelve digits") }
+    var value: u64 = 0
+    for byte in bytes {
+        if byte < b'0' || byte > b'9' { return .err("invalid numeric option") }
+        value = value * 10 + u64(byte - b'0')
+    }
+    return .ok(value)
+}
+func parse(_ arguments: borrowing core.Array<core.Array<u8>>) -> Result<Options, StaticString> {
+    var options = Options()
+    var index = 1
+    while index < arguments.count() {
+        let argument = arguments[index].span()
+        if equal(argument, "--help") {
+            options.help = true
+            index += 1
+            continue
+        }
+        if equal(argument, "--jit-stats") {
+            options.statistics = true
+            index += 1
+            continue
+        }
+        if index + 1 >= arguments.count() { return .err("option requires a value") }
+        let value = arguments[index + 1].span()
+        if equal(argument, "--image") { options.image = index + 1 }
+        else if equal(argument, "--mode") {
+            if equal(value, "16") { options.mode = .real16 }
+            else if equal(value, "32") { options.mode = .protected32 }
+            else if equal(value, "64") { options.mode = .long64 }
+            else { return .err("--mode must be 16, 32 or 64") }
+        } else if equal(argument, "--backend") {
+            if equal(value, "jit") { options.jit = true }
+            else if equal(value, "interp") { options.jit = false }
+            else { return .err("x86 backend must be interp or jit") }
+        } else if equal(argument, "--jit-fallback") {
+            if equal(value, "allow") { options.fallback = .allow }
+            else if equal(value, "error") { options.fallback = .error }
+            else { return .err("--jit-fallback must be allow or error") }
+        } else if equal(argument, "--jit-policy") {
+            if equal(value, "eager") { options.policy = .eager }
+            else if equal(value, "adaptive") { options.policy = .adaptive }
+            else { return .err("--jit-policy must be eager or adaptive") }
+        } else if equal(argument, "--exceptions") {
+            if equal(value, "exit") { options.exceptions = .exit }
+            else if equal(value, "deliver") { options.exceptions = .deliver }
+            else { return .err("--exceptions must be exit or deliver") }
+        } else if equal(argument, "--max-instructions") { options.instructions = number(value)? }
+        else if equal(argument, "--timeout-ms") {
+            let timeout = number(value)?
+            if timeout > 3600000 { return .err("timeout exceeds one hour") }
+            options.timeout_ms = Int(timeout)
+        } else { return .err("unknown CPU test option; use skopjemu-x86 or skopjemu-x64 for PC boot") }
+        index += 2
+    }
+    if !options.help && options.image < 0 { return .err("--image is required") }
+    if options.instructions == 0 { return .err("instruction limit must be positive") }
+    return .ok(options)
+}
+func read_image(_ path: ReadSpan<u8>) -> Result<core.Array<u8>, StaticString> {
+    unsafe {
+        guard case .ok(var file) = system.os_files().open(path, mode: .read, allocator: core.allocator()) else { return .err("could not open x86 image") }
+        var bytes = core.buffer<u8>(capacity: 4096)
+        var chunk: [u8; 4096] = [0; 4096]
+        while true {
+            guard case .ok(let count) = file.read(inout chunk[0..<4096]) else { return .err("could not read x86 image") }
+            if count == 0 { break }
+            if count > maximum_image_bytes - bytes.count() { return .err("x86 image exceeds one MiB") }
+            for byte in chunk[0..<count] { bytes.append(byte) }
+        }
+        if bytes.count() == 0 { return .err("x86 image is empty") }
+        return .ok(core.freeze(consume bytes))
+    }
+}
+func output(_ value: u64) -> Result<(), StaticString> {
+    let bytes = [u8(truncating: value)]
+    unsafe {
+        guard case .ok(let count) = system.write(1, bytes[0..<1]) else { return .err("x86 output failed") }
+        if count != 1 { return .err("x86 output made no progress") }
+    }
+    return .ok(())
+}
+func write_stderr(_ bytes: ReadSpan<u8>) -> Result<(), StaticString> {
+    var written = 0
+    while written < bytes.count {
+        unsafe {
+            guard case .ok(let count) = system.write(2, bytes[written..<bytes.count]) else { return .err("x86 statistics output failed") }
+            if count <= 0 { return .err("x86 statistics output made no progress") }
+            written += count
+        }
+    }
+    return .ok(())
+}
+func field(_ bytes: inout core.Buffer<u8>, _ name: StaticString, _ value: u64) {
+    json_wire.text(&bytes, ",\"")
+    json_wire.text(&bytes, name)
+    json_wire.text(&bytes, "\":")
+    json_wire.number(&bytes, value)
+}
+// Version-1 record: every earlier key keeps its name and order. Later keys
+// add retirement causes, publication totals, native-return causes (only
+// classified with --jit-stats) and whole-process host counters.
+func statistics_record(status: Int, cpu: borrowing x86.Cpu, attempts: u64, statistics: borrowing x86_jit.Statistics,
+                       exception_entries: u64, elapsed: Int) -> core.Buffer<u8> {
+    var bytes = core.buffer<u8>(capacity: 4096)
+    json_wire.text(&bytes, "{\"version\":1")
+    field(&bytes, "exit_status", u64(status))
+    field(&bytes, "pc", cpu.rip)
+    field(&bytes, "rax", cpu.gpr[0])
+    field(&bytes, "rcx", cpu.gpr[1])
+    field(&bytes, "rflags", cpu.flags.read())
+    field(&bytes, "attempts", attempts)
+    field(&bytes, "retired", cpu.retired)
+    field(&bytes, "native", statistics.native_instructions)
+    field(&bytes, "native_string_iterations", statistics.native_string_iterations)
+    field(&bytes, "fallback", statistics.fallback_instructions)
+    field(&bytes, "compilations", statistics.compilations)
+    field(&bytes, "cache_hits", statistics.cache_hits)
+    field(&bytes, "source_revalidations", statistics.source_revalidations)
+    field(&bytes, "fetch_hits", statistics.fetch_hits)
+    field(&bytes, "fetch_misses", statistics.fetch_misses)
+    field(&bytes, "linked_blocks", statistics.linked_blocks)
+    field(&bytes, "native_entries", statistics.native_entries)
+    field(&bytes, "budget_tails", statistics.budget_tails)
+    field(&bytes, "native_memory", statistics.native_memory)
+    field(&bytes, "native_float", statistics.native_float)
+    field(&bytes, "memory_exits", statistics.memory_exits)
+    field(&bytes, "memory_helpers", statistics.memory_helpers)
+    field(&bytes, "predicate_helpers", statistics.predicate_helpers)
+    field(&bytes, "resume_helpers", statistics.resume_helpers)
+    field(&bytes, "shadow_helpers", statistics.shadow_helpers)
+    field(&bytes, "exception_helpers", statistics.exception_helpers)
+    field(&bytes, "system_helpers", statistics.system_helpers)
+    field(&bytes, "port_helpers", statistics.port_helpers)
+    field(&bytes, "context_changes", statistics.context_changes)
+    field(&bytes, "context_reuses", statistics.context_reuses)
+    field(&bytes, "context_evictions", statistics.context_evictions)
+    field(&bytes, "exception_entries", exception_entries)
+    json_wire.text(&bytes, if cpu.shutdown { ",\"shutdown\":true" } else { ",\"shutdown\":false" })
+    field(&bytes, "elapsed_ns", u64(elapsed))
+    field(&bytes, "retirements_context", statistics.retirements_context)
+    field(&bytes, "retirements_barrier", statistics.retirements_barrier)
+    field(&bytes, "retirements_interrupt", statistics.retirements_interrupt)
+    field(&bytes, "retirements_dependency", statistics.retirements_dependency)
+    field(&bytes, "retirements_registration", statistics.retirements_registration)
+    field(&bytes, "retirements_unobserved", statistics.retirements_unobserved)
+    field(&bytes, "retirements_masking", statistics.retirements_masking)
+    field(&bytes, "retirements_clear", statistics.retirements_clear)
+    field(&bytes, "retirements_wrap", statistics.retirements_wrap)
+    field(&bytes, "fetch_invalidations", statistics.fetch_invalidations)
+    field(&bytes, "cache_full_clears", statistics.cache_full_clears)
+    field(&bytes, "published_bytes", statistics.published_bytes)
+    json_wire.text(&bytes, ",\"native_returns\":{")
+    var first = true
+    for reason in [jit_profile.NativeReturn.memory, .predicate, .floating, .budget, .unpublished, .expired, .collision, .other] {
+        if !first { bytes.append(b',') }
+        first = false
+        bytes.append(b'"')
+        json_wire.text(&bytes, jit_profile.native_return_name(reason))
+        json_wire.text(&bytes, "\":")
+        json_wire.number(&bytes, statistics.native_returns.count(reason))
+    }
+    json_wire.text(&bytes, "},")
+    host_counters.append_json(&bytes, host_counters.sample())
+    json_wire.text(&bytes, "}\n")
+    return consume bytes
+}
+func run(_ image: ReadSpan<u8>, _ options: Options) -> Result<Int, StaticString> {
+    let ranges = [memory.Range(base: 0, bytes: ram_bytes)]
+    var ram = memory.allocate_ranges(ranges[0..<1])?
+    let entry = if options.mode == .real16 { real_image_address } else { image_address }
+    let stack = if options.mode == .real16 { real_stack_address } else { stack_address }
+    if options.mode == .real16 && image.count > real_image_bytes { return .err("real-mode image exceeds its initial code segment") }
+    ram.copy(image, at: entry)?
+    var interpreter = x86.interpreter(entry: entry, mode: options.mode, exceptions: options.exceptions)
+    interpreter.cpu.gpr[x86.stack_pointer] = stack
+    var jit: Optional<x86_jit.Jit> = .none
+    if options.jit {
+        jit = .some(x86_jit.create(x86.interpreter(entry: entry, mode: options.mode, exceptions: options.exceptions),
+            fallback: options.fallback, policy: options.policy)?)
+    }
+    if let engine = inout jit {
+        engine.pointee.machine.cpu.gpr[x86.stack_pointer] = stack
+        engine.pointee.profile = options.statistics // Measurement only; execution is unchanged.
+    }
+    var start: Int = 0
+    unsafe { start = sync.monotonic_nanoseconds() }
+    var attempts: u64 = 0
+    var status = 124
+    var event = execution.Exit(kind: .timeslice)
+    while attempts < options.instructions {
+        unsafe {
+            if options.timeout_ms != 0 && sync.monotonic_nanoseconds() - start >= options.timeout_ms * nanoseconds_per_millisecond { break }
+        }
+        let budget = Int(core.min(u64(batch_instructions), options.instructions - attempts))
+        if let engine = inout jit {
+            event = engine.pointee.run(&ram, budget: budget)
+            attempts = engine.pointee.machine.counter()
+        } else {
+            event = interpreter.run(&ram, budget: budget)
+            attempts = interpreter.counter()
+        }
+        if event.kind == .timeslice { continue }
+        if event.kind == .idle {
+            status = 0
+            break
+        }
+        if event.kind == .port_read && event.address == output_port {
+            // The default readback identifies the debug port.
+            // Keep this test-device convention byte-only, like its output.
+            if event.width != 1 { return .err("test debugcon only accepts byte reads") }
+            let debugcon_readback: u64 = 0xe9
+            if let engine = inout jit { engine.pointee.complete_with_ram(&ram,debugcon_readback)? }
+            else { interpreter.complete_with_ram(&ram,debugcon_readback)? }
+            continue
+        }
+        if event.kind == .port_write && (event.address == output_port || event.address == exit_port) {
+            if event.address == output_port {
+                if event.width != 1 { return .err("test debugcon only accepts byte writes") }
+                output(event.value)?
+            }
+            if let engine = inout jit { engine.pointee.machine.complete(0)? }
+            else { interpreter.complete(0)? }
+            if event.address == exit_port {
+                status = Int(event.value & 127)
+                break
+            }
+            continue
+        }
+        if event.kind == .fault || event.kind == .cpu_shutdown { io.eprint_line(event.detail) }
+        else { io.eprint_line("x86 freestanding runner received an unhandled guest exit") }
+        status = 1
+        break
+    }
+    var cpu = interpreter.cpu
+    var exception_entries = interpreter.exception_entries
+    var statistics = x86_jit.Statistics()
+    if let engine = borrow jit {
+        cpu = engine.pointee.machine.cpu
+        statistics = engine.pointee.statistics
+        exception_entries = engine.pointee.machine.exception_entries
+    }
+    var elapsed: Int = 0
+    unsafe { elapsed = sync.monotonic_nanoseconds() - start }
+    if options.statistics || status != 0 {
+        let record = statistics_record(status: status, cpu: cpu, attempts: attempts, statistics: statistics,
+                                       exception_entries: exception_entries, elapsed: elapsed)
+        write_stderr(record.span())?
+    }
+    if let engine = inout jit { engine.pointee.close()? }
+    return .ok(status)
+}
+func main() -> Int {
+    guard case .ok(let arguments) = system.Environment.arguments(allocator: core.allocator()) else { return 1 }
+    switch parse(arguments) {
+    case .err(let message):
+        io.eprint_line(message)
+        return 2
+    case .ok(let options):
+        if options.help {
+            print("skopjemu-x86-test --image RAW --mode 16|32|64 --backend interp|jit [--jit-policy eager|adaptive] [--jit-stats]")
+            print("Mode16: interpreter/JIT, raw code at 0000:7C00, stack at 0000:7000; no BIOS or disk boot.")
+            print("--jit-fallback allow|error --max-instructions N --timeout-ms N")
+            print("--exceptions exit|deliver (default exit); delivery uses the guest IVT or GDT/IDT and stack.")
+            print("Mode32/64: freestanding flat-memory runner, code at 2 MiB, stack at 4 MiB.")
+            print("Test ports: byte output 0xe9, exit status 0xf4; HLT ends the run.")
+            print("No PC machine, Linux boot, external interrupts, hardware task switching, x87 or SIMD yet.")
+            return 0
+        }
+        switch read_image(arguments[options.image].span()) {
+        case .err(let message):
+            io.eprint_line(message)
+            return 1
+        case .ok(let bytes):
+            switch run(bytes.span(), options) {
+            case .err(let message):
+                io.eprint_line(message)
+                return 1
+            case .ok(let status): return status
+            }
+        }
+    }
+}

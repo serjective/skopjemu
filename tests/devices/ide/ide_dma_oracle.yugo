@@ -1,0 +1,113 @@
+// CPU-free MacIO DMA fixture using the production file worker. Owners outlive
+// all controller ports, then join before this process returns to the reopen test.
+import core
+import system
+import sync
+import base.memory
+import devices.storage
+import devices.ide
+import machines.powermac
+
+const command_bytes: Int = 24 // LE address:u64, width:u32, operation:u32, value:u64.
+const maximum_commands: Int = 20000
+const drain_dma: u64 = 2 // Address is channel status; value is ATA alternate status address.
+const settle_ata: u64 = 3 // Address is ATA alternate status; wait for BSY to clear.
+const io_deadline_nanoseconds: Int = 5 * 1000 * 1000 * 1000
+const retry_nanoseconds: Int = 100000 // Give the real file worker host time; no guest timing assertion.
+const macio_base: u64 = 0x80000000
+func little(_ bytes: ReadSpan<u8>, _ offset: Int, _ width: Int) -> u64 {
+    var value: u64 = 0
+    for lane in 0..<width { value |= u64(bytes[offset + lane]) << u64(lane * 8) }
+    return value
+}
+func now() -> Int { unsafe { return sync.monotonic_nanoseconds() } }
+func settle(_ host: inout powermac.UniNorth, _ ram: inout memory.Ram,
+            _ address: u64, _ operation: u64, _ ata_status: u64) -> Result<(), StaticString> {
+    let deadline = now() + io_deadline_nanoseconds
+    while true {
+        host.poll(&memory.dma_mut(&ram).pointee)?
+        let status = host.access(address, width: if operation == drain_dma { 4 } else { 1 },
+            write: false, ram: memory.dma(ram).pointee)?
+        if operation == drain_dma {
+            let ata = host.access(ata_status, width: 1, write: false, ram: memory.dma(ram).pointee)?
+            // DBDMA ACTIVE and ATA BSY/DRQ are independent. Wait for both,
+            // including final stable writes/SCSI finish after DBDMA STOP.
+            if status & 0x400 == 0 && ata & 0x88 == 0 { return .ok(()) }
+        } else if status & 0x80 == 0 { return .ok(()) }
+        if now() >= deadline { return .err("MacIO DMA oracle completion timed out") }
+        unsafe { let _ = system.os_clock().sleep(seconds: 0, nanoseconds: retry_nanoseconds) }
+    }
+}
+func run(_ bytes: ReadSpan<u8>, disk_path: core.Array<u8>, optical_path: core.Array<u8>, mode: storage.Mode) -> Result<core.Array<u8>, StaticString> {
+    if bytes.count % command_bytes != 0 { return .err("incomplete MacIO DMA oracle command") }
+    let disk = storage.open(.some(storage.Options(path: sync.share_array(disk_path), mode: mode)))?
+    let optical = storage.open(.some(storage.Options(path: sync.share_array(optical_path), mode: .read_only)))?
+    guard let disk_port = disk.port() else { return .err("missing disk port") }
+    guard let optical_port = optical.port() else { return .err("missing optical port") }
+    let primary = ide.channel(ide.disk(Unique<any storage.Backend>(core.unique(disk_port)))?, ide.absent_drive())
+    let secondary = ide.channel(ide.optical(Unique<any storage.Backend>(core.unique(optical_port)))?, ide.absent_drive())
+    let regions = [memory.Range(base: 0, bytes: 1024 * 1024)]
+    var ram = memory.allocate_ranges(regions[0..<1])?
+    var host = powermac.uninorth()
+    host.bus.attach(powermac.macio_with_ide(powermac.serial_console(), consume primary, consume secondary))
+    host.bus.config_function(0x60, 0x10, 4, true, macio_base, memory.dma(ram).pointee)?
+    host.bus.config_function(0x60, 4, 2, true, 0x402, memory.dma(ram).pointee)? // Memory, no BME, INTx disabled.
+    var output = core.buffer<u8>(capacity: bytes.count / command_bytes * 8)
+    for index in 0..<(bytes.count / command_bytes) {
+        let start = index * command_bytes
+        let address = little(bytes, start, 8)
+        let width = Int(little(bytes, start + 8, 4))
+        let operation = little(bytes, start + 12, 4)
+        let value = little(bytes, start + 16, 8)
+        if width != 1 && width != 2 && width != 4 { return .err("invalid MacIO DMA oracle width") }
+        var reply: u64 = 0
+        if operation == drain_dma || operation == settle_ata {
+            if (operation == drain_dma && width != 4) || (operation == settle_ata && (width != 1 || value != 0)) {
+                return .err("invalid MacIO DMA oracle barrier")
+            }
+            settle(&host, &ram, address, operation, value)?
+        } else if operation <= 1 {
+            if ram.contains(address, u64(width)) {
+                if operation == 1 { ram.write(address, width, value)? }
+                else { reply = ram.read(address, width)? }
+            } else { reply = host.access(address, width: width, write: operation == 1, value: value, ram: memory.dma(ram).pointee)? }
+        } else { return .err("invalid MacIO DMA oracle operation") }
+        for lane in 0..<8 { output.append(u8(truncating: reply >> u64(lane * 8))) }
+    }
+    return .ok(core.freeze(consume output))
+}
+func main() -> Int {
+    guard case .ok(let args) = system.Environment.arguments(allocator: core.allocator()) else { return 1 }
+    if args.count() != 4 || args[3].count() != 1 { return 1 }
+    let mode: storage.Mode
+    switch args[3][0] {
+    case b'p': mode = .persistent
+    case b'e': mode = .ephemeral
+    case b'r': mode = .read_only
+    default: return 1
+    }
+    unsafe {
+        var input = core.buffer<u8>(capacity: 4096)
+        var chunk: [u8; 4096] = [0; 4096]
+        while true {
+            guard case .ok(let count) = system.read(0, inout chunk[0..<4096]) else { return 1 }
+            if count == 0 { break }
+            if count > maximum_commands * command_bytes - input.count() { return 1 }
+            for byte in chunk[0..<count] { input.append(byte) }
+        }
+        switch run(input.span(), disk_path: args[1], optical_path: args[2], mode: mode) {
+        case .err(let reason):
+            let _ = system.write(2, core.string_bytes(reason))
+            return 1
+        case .ok(let result):
+            var offset = 0
+            while offset < result.count() {
+                let bytes = result.span()
+                guard case .ok(let count) = system.write(1, bytes[offset..<bytes.count]) else { return 1 }
+                if count <= 0 { return 1 }
+                offset += count
+            }
+        }
+    }
+    return 0
+}

@@ -1,0 +1,318 @@
+import base.lifecycle
+import base.diagnostics
+import core
+import base.memory
+import base.checkpoint
+
+public struct Window {
+    public let base: u64
+    public let bytes: u64
+    public func contains(_ address: u64, _ count: u64) -> Bool {
+        return address >= self.base && count <= self.bytes && address - self.base <= self.bytes - count
+    }
+}
+public struct Bus {
+    public mutating func checkpoint(_ archive: inout checkpoint.Archive) -> Result<(), StaticString> {
+        self.invalidate_routes() // A restore replaces command and BAR state.
+        archive.expect(self.window.base)?
+        archive.expect(self.window.bytes)?
+        archive.expect(self.functions.count())?
+        archive.field(&self.message_cursor)?
+        if self.message_cursor < 0 || self.message_cursor >= core.max(1, self.functions.count()) {
+            return .err("invalid PCI checkpoint message cursor")
+        }
+        for index in 0..<self.functions.count() { self.functions[index].checkpoint(&archive)? }
+        return .ok(())
+    }
+    private var functions: core.Buffer<Endpoint>
+    private let window: Window
+    // fixed_access's decode windows, rebuilt from live command and BAR state
+    // once decode_generation has moved past routes_generation. Only attach,
+    // configuration writes and checkpoint restore change that state, and
+    // each calls invalidate_routes(). A port access then compares a short
+    // list instead of re-decoding every function's BARs for every byte lane.
+    private var routes: core.Buffer<FixedRoute>
+    private var message_cursor: Int = 0
+    private var decode_generation: u64 = 1
+    private var routes_generation: u64 = 0
+    public func capture_state(_ report: inout diagnostics.Report) {
+        for endpoint in borrow self.functions { endpoint.pointee.capture_state(&report) }
+    }
+
+    public mutating func attach(_ endpoint: Endpoint) {
+        for existing in borrow self.functions { assert(existing.pointee.bdf != endpoint.bdf) }
+        self.functions.append(consume endpoint)
+        self.invalidate_routes()
+    }
+    mutating func invalidate_routes() { self.decode_generation &+= 1 }
+    // Every enabled decode window, in fixed_access's scan order.
+    mutating func rebuild_routes() {
+        self.routes.clear()
+        for function in 0..<self.functions.count() {
+            for index in 0..<bar_count {
+                if let region = self.functions[function].decode(index, space: .io) {
+                    self.routes.append(FixedRoute(space: .io, base: region.base, bytes: region.bytes,
+                        endpoint: function, bar: .some(index)))
+                }
+            }
+            for index in 0..<self.functions[function].fixed_region_count() {
+                if let region = self.functions[function].fixed_region(index) {
+                    self.routes.append(FixedRoute(space: region.space, base: region.base, bytes: region.bytes,
+                        endpoint: function, region: index, maximum_access_bytes: region.maximum_access_bytes,
+                        unaligned: region.unaligned))
+                }
+            }
+        }
+        self.routes_generation = self.decode_generation
+    }
+    public mutating func config(_ offset: u64, _ width: Int, _ write: Bool, _ value: u64, _ ram: borrowing any memory.Dma) -> Result<u64, StaticString> {
+        // ECAM offsets: bus[27:20], device[19:15], function[14:12], byte[11:0].
+        if offset >= u64(1) << 28 || (width != 1 && width != 2 && width != 4) || offset % u64(width) != 0 {
+            return .err("invalid PCI ECAM access")
+        }
+        let bdf = u16(offset >> 12)
+        return self.config_function(bdf, offset & (config_bytes - 1), width, write, value, ram)
+    }
+    // Architecture-specific transports decode their selector into a BDF and
+    // register offset here. They need not manufacture an ECAM physical address.
+    public mutating func config_function(_ bdf: u16, _ offset: u64, _ width: Int,
+                                         _ write: Bool, _ value: u64,
+                                         _ ram: borrowing any memory.Dma) -> Result<u64, StaticString> {
+        if (width != 1 && width != 2 && width != 4) || offset % u64(width) != 0 || offset > config_bytes - u64(width) {
+            return .err("PCI config access must be aligned and within one function")
+        }
+        // Any write may change a command enable or BAR, even a rejected one.
+        if write { self.invalidate_routes() }
+        for i in 0..<self.functions.count() {
+            if self.functions[i].bdf == bdf { return self.functions[i].config(offset, width, write, value, ram) }
+        }
+        // No completion from an absent function: all ones on reads, writes
+        // discarded. Enumeration relies on this rather than a host failure.
+        return .ok(if write { 0 } else { (u64(1) << u64(width * 8)) - 1 })
+    }
+    public mutating func begin_retirement() {
+        for i in 0..<self.functions.count() { self.functions[i].begin_retirement() }
+    }
+    public mutating func take_machine_request() -> Optional<lifecycle.MachineRequest> {
+        // At most one request is consumed. Other endpoints retain theirs until
+        // the owner retires/resets the epoch; querying cannot discard them.
+        for index in 0..<self.functions.count() {
+            if let request = self.functions[index].take_machine_request() { return .some(request) }
+        }
+        return .none
+    }
+    public mutating func poll_retirement() -> Result<lifecycle.Retirement, StaticString> {
+        var state = lifecycle.Retirement.retired
+        for i in 0..<self.functions.count() {
+            if self.functions[i].poll_retirement()? == .pending { state = .pending }
+        }
+        return .ok(state)
+    }
+    public mutating func poll(_ ram: inout any memory.Dma) {
+        for i in 0..<self.functions.count() { self.functions[i].poll(&ram) }
+    }
+    public mutating func poll_integrated_dma(_ ram: inout any memory.Dma) -> Result<(), StaticString> {
+        for index in 0..<self.functions.count() { self.functions[index].poll_integrated_dma(&ram)? }
+        return .ok(())
+    }
+    public mutating func poll_background() -> Result<(), StaticString> {
+        for index in 0..<self.functions.count() { self.functions[index].poll_background()? }
+        return .ok(())
+    }
+    public mutating func tick(_ microseconds: u64) {
+        for index in 0..<self.functions.count() { self.functions[index].tick(microseconds) }
+    }
+    public func next_poll_microseconds() -> Optional<u64> {
+        var earliest: Optional<u64> = .none
+        for endpoint in borrow self.functions {
+            if let deadline = endpoint.pointee.next_poll_microseconds() {
+                if let previous = earliest { earliest = .some(core.min(previous, deadline)) }
+                else { earliest = .some(deadline) }
+            }
+        }
+        return earliest
+    }
+    public mutating func pause(_ paused: Bool) {
+        for index in 0..<self.functions.count() { self.functions[index].pause(paused) }
+    }
+    public mutating func idle_descriptors(_ descriptors: inout core.Buffer<i32>, limit: Int) {
+        for index in 0..<self.functions.count() {
+            if descriptors.count() == limit { return }
+            if let descriptor = self.functions[index].idle_descriptor() { descriptors.append(descriptor) }
+        }
+    }
+    public mutating func next_message() -> Optional<RequesterMessage> {
+        for _ in 0..<self.functions.count() {
+            let index = self.message_cursor
+            self.message_cursor = (index + 1) % self.functions.count()
+            if let message = self.functions[index].next_message() { return .some(message) }
+        }
+        return .none
+    }
+    public func irq(_ pin: Int) -> Bool {
+        for endpoint in borrow self.functions { if endpoint.pointee.pin == pin && endpoint.pointee.irq() { return true } }
+        return false
+    }
+    // Every root interrupt route at once, bit n = irq(n): one pass over the
+    // functions where a board would otherwise make one per route.
+    public func irq_routes() -> u8 {
+        var routes: u8 = 0
+        for endpoint in borrow self.functions {
+            // endpoint() bounds the route to 0...3.
+            if endpoint.pointee.irq() { routes |= u8(1) << u8(endpoint.pointee.pin) }
+        }
+        return routes
+    }
+    public func wired_irq(_ bdf: u16, output: Int) -> Bool {
+        for endpoint in borrow self.functions {
+            if endpoint.pointee.bdf == bdf { return endpoint.pointee.wired_irq(output) }
+        }
+        return false
+    }
+    // Outputs 0..<outputs of one function at once, bit n = wired_irq(bdf,
+    // output: n): one search where a board would otherwise make one per output.
+    public func wired_irqs(_ bdf: u16, outputs: Int) -> u8 {
+        assert(outputs >= 0 && outputs <= 8)
+        for endpoint in borrow self.functions {
+            if endpoint.pointee.bdf != bdf { continue }
+            var levels: u8 = 0
+            for output in 0..<outputs {
+                if endpoint.pointee.wired_irq(output) { levels |= u8(1) << u8(output) }
+            }
+            return levels
+        }
+        return 0
+    }
+    // Bridges use the same live decode for cross-bus conflict checks before
+    // dispatching any lane. A disabled BAR/fixed region is not an owner.
+    public func fixed_owners(_ space: FixedSpace, _ address: u64) -> Int {
+        var count = 0
+        for endpoint in borrow self.functions {
+            if space == .io {
+                for index in 0..<bar_count {
+                    if let region = endpoint.pointee.decode(index, space: .io) {
+                        if address >= region.base && address - region.base < region.bytes { count += 1 }
+                    }
+                }
+            }
+            for index in 0..<endpoint.pointee.fixed_region_count() {
+                if let region = endpoint.pointee.fixed_region(index) {
+                    if region.space == space && region.contains_start(address) { count += 1 }
+                }
+            }
+        }
+        return count
+    }
+    public mutating func fixed_access(_ space: FixedSpace, _ address: u64, _ width: Int,
+                                     _ write: Bool, _ value: u64, _ ram: borrowing any memory.Dma) -> Result<u64, StaticString> {
+        if (width != 1 && width != 2 && width != 4 && (space != .memory || width != 8)) ||
+            address > 0xffffffffffffffff - u64(width - 1) {
+            return .err("invalid PCI fixed-resource access width or range")
+        }
+        if self.routes_generation != self.decode_generation { self.rebuild_routes() }
+        if space == .io {
+            // Check every addressed lane, including a resource starting inside
+            // a wider BAR cycle. Checking only the starting address would let
+            // that overlap commit a write before discovering the second owner.
+            for lane in 0..<width {
+                let current = address + u64(lane)
+                var owners = 0
+                for route in borrow self.routes {
+                    if route.pointee.space == .io && route.pointee.contains(current) { owners += 1 }
+                }
+                if owners > 1 { return .err("overlapping enabled PCI I/O resources") }
+            }
+        }
+        // Resolve every bus cycle before dispatch. An overlap in a later cycle
+        // must not commit an earlier register write. At most eight byte cycles
+        // fit in the widest supported memory transfer; I/O is at most a dword.
+        var cycles: [FixedCycle; 8] = [FixedCycle(); 8]
+        var count = 0
+        var lane = 0
+        while lane < width {
+            let current = address + u64(lane)
+            var cycle = FixedCycle(lane: lane)
+            var maximum = 1 // Unassigned bytes must not hide a resource beginning in the next lane.
+            var unaligned = false // Unassigned I/O uses naturally aligned 1-, 2- or 4-byte cycles.
+            // I/O BARs share the port bus with fixed legacy decode. Resolve
+            // both before any callback so overlap never commits a prefix.
+            for route in borrow self.routes {
+                if route.pointee.space != space || !route.pointee.contains(current) { continue }
+                if let bar = route.pointee.bar {
+                    // PCI I/O BARs have 32-bit addresses. A board may expose
+                    // a narrower host bridge (PC port exits are 16-bit); that
+                    // restriction belongs to its transport.
+                    if cycle.endpoint != .none { return .err("overlapping enabled PCI I/O resources") }
+                    cycle.endpoint = .some(route.pointee.endpoint)
+                    cycle.bar = .some(bar)
+                    cycle.offset = current - route.pointee.base
+                    maximum = Int(core.min(u64(4), route.pointee.bytes - cycle.offset))
+                    unaligned = false
+                } else {
+                    if cycle.endpoint != .none { return .err("overlapping enabled PCI fixed resources") }
+                    cycle.endpoint = .some(route.pointee.endpoint)
+                    cycle.region = route.pointee.region
+                    cycle.offset = current - route.pointee.base
+                    maximum = route.pointee.maximum_access_bytes
+                    unaligned = route.pointee.unaligned
+                }
+            }
+            // Choose the callback width from the region at the cycle's start and
+            // its alignment. The cycle may extend past that region into a hole.
+            cycle.width = fixed_cycle_width(width - lane, current, maximum: maximum, unaligned: unaligned)
+            cycles[count] = cycle
+            count += 1
+            lane += cycle.width
+        }
+        var result: u64 = 0
+        for index in 0..<count {
+            let cycle = cycles[index]
+            let mask = (u64(1) << u64(cycle.width * 8)) - 1
+            let reply: u64
+            if let function = cycle.endpoint {
+                if let bar = cycle.bar {
+                    reply = self.functions[function].access(bar, cycle.offset, cycle.width,
+                        write, value >> u64(cycle.lane * 8), ram)?
+                } else {
+                    reply = self.functions[function].fixed_access(cycle.region, cycle.offset, cycle.width,
+                        write, value >> u64(cycle.lane * 8), ram)?
+                }
+            } else { reply = if write { 0 } else { mask } }
+            result |= (reply & mask) << u64(cycle.lane * 8)
+        }
+        return .ok(result)
+    }
+    public mutating func access(_ address: u64, _ width: Int, _ write: Bool, _ value: u64, _ ram: borrowing any memory.Dma) -> Result<u64, StaticString> {
+        if width != 1 && width != 2 && width != 4 && width != 8 { return .err("invalid PCI memory access width") }
+        if !self.window.contains(address, u64(width)) { return .err("PCI memory access outside aperture") }
+        var function = -1
+        var selected_bar = 0
+        var offset: u64 = 0
+        for i in 0..<self.functions.count() {
+            for bar in 0..<bar_count {
+                if let region = self.functions[i].decode(bar) {
+                    // Guest-programmed addresses are decoded only inside the
+                    // platform aperture; they never become host pointers.
+                    if !self.window.contains(region.base, region.bytes) { continue }
+                    let window = Window(base: region.base, bytes: region.bytes)
+                    if window.contains(address, u64(width)) {
+                        if function >= 0 { return .err("overlapping enabled PCI BARs") }
+                        function = i
+                        selected_bar = bar
+                        offset = address - region.base
+                    }
+                }
+            }
+        }
+        if function < 0 {
+            // An unclaimed PCI memory transaction reads as all ones. This is
+            // distinct from an address outside the root-complex aperture.
+            return .ok(if write { 0 } else if width == 8 { 0xffffffffffffffff } else { (u64(1) << u64(width * 8)) - 1 })
+        }
+        return self.functions[function].access(selected_bar, offset, width, write, value, ram)
+    }
+}
+public func bus(_ window: Window) -> Bus {
+    assert(window.bytes != 0 && window.base <= 0xffffffffffffffff - window.bytes)
+    return Bus(functions: core.buffer<Endpoint>(capacity: 8), window: window, routes: core.buffer<FixedRoute>(capacity: 16))
+}

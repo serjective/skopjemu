@@ -1,0 +1,144 @@
+import core
+import system
+import base.diagnostics
+import base.memory
+import host.bytes as host_bytes
+import sync
+const chunk_bytes: Int = 1024 * 1024 // bounded copy/write and cancellation interval
+const private_permissions: Int = 384 // POSIX 0600: guest RAM may contain secrets
+public struct Cancellation {
+    private let cancelled: sync.Shared<Mutex<Bool>>
+    public func cancel() { core.lock_mutex(self.cancelled.pointee).pointee = true }
+    public func check() -> Result<(), StaticString> {
+        if core.lock_mutex(self.cancelled.pointee).pointee { return .err("diagnostic capture cancelled") }
+        return .ok(())
+    }
+}
+public func cancellation() -> Cancellation { return Cancellation(cancelled: sync.shared(core.mutex(false))) }
+func path(_ prefix: ReadSpan<u8>, _ suffix: StaticString) -> core.Buffer<u8> {
+    var bytes = core.buffer<u8>(capacity: prefix.count + 16)
+    for byte in prefix { bytes.append(byte) }
+    for byte in core.string_bytes(suffix) { bytes.append(byte) }
+    return consume bytes
+}
+func create(_ path: ReadSpan<u8>) -> Result<system.File, StaticString> {
+    unsafe {
+        let options = system.OpenOptions(access: .write, creation: .create_new, permissions: private_permissions)
+        guard case .ok(let descriptor) = system.open_with(path, options: options, allocator: core.allocator()) else {
+            return .err("could not create diagnostic file (prefix must be unused)")
+        }
+        let file = system.adopt_descriptor(descriptor)
+        return .ok(consume file)
+    }
+}
+func write_all(_ file: inout system.File, _ bytes: ReadSpan<u8>) -> Result<(), StaticString> {
+    var offset = 0
+    while offset < bytes.count {
+        guard case .ok(let count) = file.write(bytes[offset..<bytes.count]) else { return .err("diagnostic write failed") }
+        if count == 0 { return .err("diagnostic write made no progress") }
+        offset += count
+    }
+    return .ok(())
+}
+func text(_ output: inout core.Buffer<u8>, _ value: StaticString) {
+    for byte in core.string_bytes(value) { output.append(byte) }
+}
+func hex(_ output: inout core.Buffer<u8>, _ value: u64) {
+    let digits = core.string_bytes("0123456789abcdef")
+    // Fixed sixteen nibbles encode a u64 independently of host byte order.
+    for index in 0..<16 { output.append(digits[Int((value >> u64((15 - index) * 4)) & 15)]) }
+}
+func write_records(_ file: inout system.File, _ report: borrowing diagnostics.Report, _ cancel: Cancellation) -> Result<(), StaticString> {
+    var row = core.buffer<u8>(capacity: 160)
+    for value in report.span() {
+        cancel.check()?
+        row.clear()
+        text(&row, value.section)
+        row.append(b'\t')
+        hex(&row, value.instance)
+        row.append(b'\t')
+        text(&row, value.name)
+        row.append(b'\t')
+        hex(&row, value.index)
+        row.append(b'\t')
+        hex(&row, value.value)
+        row.append(b'\n')
+        write_all(&file, row.span())?
+    }
+    return .ok(())
+}
+// Named records without RAM, suitable for immutable evidence retained after an
+// epoch has retired. A distinct header prevents readers from treating this as
+// a complete state/RAM pair. Creation is exclusive and private just like save().
+public func save_values(_ path: ReadSpan<u8>, _ report: borrowing diagnostics.Report,
+                        _ cancel: Cancellation) -> Result<(), StaticString> {
+    cancel.check()?
+    var file = create(path)?
+    write_all(&file, core.string_bytes("skopjemu-values-v1\n"))?
+    write_records(&file, report, cancel)?
+    cancel.check()?
+    write_all(&file, core.string_bytes("complete\n"))?
+    guard case .ok(_) = file.sync() else { return .err("diagnostic values sync failed") }
+    return .ok(())
+}
+public func save(_ prefix: ReadSpan<u8>, _ report: inout diagnostics.Report,
+                 _ ram: borrowing any memory.Dma, _ ranges: ReadSpan<memory.Range>, _ cancel: Cancellation) -> Result<(), StaticString> {
+    cancel.check()?
+    let state_path = path(prefix, ".state")
+    let ram_path = path(prefix, ".ram")
+    var state = create(state_path.span())?
+    var image = create(ram_path.span())?
+    var offset: u64 = 0
+    for index in 0..<ranges.count {
+        let range = ranges[index]
+        report.group("memory.region", u64(index))
+        report.value("gpa", range.base)
+        report.value("bytes", range.bytes)
+        report.value("file_offset", offset)
+        offset += range.bytes
+    }
+    write_all(&state, core.string_bytes("skopjemu-state-v1\n"))?
+    write_records(&state, report, cancel)?
+    // RAM ranges are concatenated, not indexed by GPA; holes and GPA zero work.
+    // Skipping zero chunks produces a sparse file. resize preserves a zero tail.
+    var chunk = core.buffer_repeating<u8>(0, count: chunk_bytes)
+    let zero = core.buffer_repeating<u8>(0, count: chunk_bytes)
+    var file_offset: Int = 0
+    for region in 0..<ranges.count {
+        let range = ranges[region]
+        var cursor: u64 = 0
+        while cursor < range.bytes {
+            cancel.check()?
+            let remaining = range.bytes - cursor
+            let count = if remaining < u64(chunk_bytes) { Int(remaining) } else { chunk_bytes }
+            {
+                let destination = chunk.mutable_span()
+                ram.read_into(range.base + cursor, inout destination[0..<count])?
+            }
+            let bytes = chunk.span()
+            let zeros = zero.span()
+            let is_zero = host_bytes.equal(bytes[0..<count], zeros[0..<count])
+            if !is_zero {
+                var written = 0
+                while written < count {
+                    cancel.check()?
+                    guard case .ok(let amount) = image.write_at(bytes[written..<count], offset: file_offset + written) else {
+                        return .err("diagnostic RAM write failed")
+                    }
+                    if amount == 0 { return .err("diagnostic RAM write made no progress") }
+                    written += amount
+                }
+            }
+            cursor += u64(count)
+            file_offset += count
+        }
+    }
+    guard case .ok(_) = image.resize(size: file_offset) else { return .err("diagnostic RAM resize failed") }
+    guard case .ok(_) = image.sync() else { return .err("diagnostic RAM sync failed") }
+    cancel.check()?
+    // A failed/cancelled capture keeps partial evidence but lacks this terminator.
+    // Readers must require it and validate every RAM region's file extent.
+    write_all(&state, core.string_bytes("complete\n"))?
+    guard case .ok(_) = state.sync() else { return .err("diagnostic state sync failed") }
+    return .ok(())
+}

@@ -1,0 +1,253 @@
+import core
+import base.diagnostics
+import devices.network
+
+const ncm_class_in: u8 = 0xa1
+const ncm_class_out: u8 = 0x21
+const ncm_set_packet_filter: u8 = 0x43
+const ncm_get_parameters: u8 = 0x80
+const ncm_get_format: u8 = 0x83
+const ncm_set_format: u8 = 0x84
+const ncm_get_input_size: u8 = 0x85
+const ncm_set_input_size: u8 = 0x86
+// CDC ECM SetEthernetPacketFilter bits, used by NCM's optional D0 capability.
+const ncm_filter_promiscuous: u16 = 1 << 0
+const ncm_filter_all_multicast: u16 = 1 << 1
+const ncm_filter_directed: u16 = 1 << 2
+const ncm_filter_broadcast: u16 = 1 << 3
+const ncm_filter_multicast: u16 = 1 << 4 // empty programmed table in this profile
+const ncm_filter_mask: u16 = ncm_filter_promiscuous | ncm_filter_all_multicast |
+    ncm_filter_directed | ncm_filter_broadcast | ncm_filter_multicast
+const ncm_default_filter: u16 = ncm_filter_directed | ncm_filter_broadcast | ncm_filter_all_multicast
+const ncm_notify_connection: u8 = 0
+const ncm_notify_speed: u8 = 0x2a
+// Virtual link rate, not a performance guarantee or a host-interface speed.
+const ncm_link_bits_per_second: u64 = 100000000
+enum NcmNotification { case none; case speed; case connection }
+
+public struct Ncm: Device {
+    private var backend: Unique<any network.Backend>
+    private let mac: network.MacAddress
+    private var data_alternate: u8 = 0
+    private var packet_filter: u16 = ncm_default_filter
+    private var input_size: Int = ncm_ntb_limit
+    private var sequence: u16 = 0
+    private var connected: Bool = false
+    private var notification: NcmNotification = .none
+    private var pending_input: Optional<core.Array<u8>>
+    private var input_cursor: Int = 0
+    private var paused: Bool = false
+    private var retired: Bool = false
+    private var failure: Optional<StaticString> = .none
+    private var discarded_blocks: u64 = 0
+
+    public func speed() -> Speed { return .high }
+    public func diagnostic() -> Optional<StaticString> { return self.failure }
+    public func capture_state(_ report: inout diagnostics.Report) {
+        report.group("usb.ncm", 0)
+        report.value("alternate", u64(self.data_alternate))
+        report.value("packet_filter", u64(self.packet_filter))
+        report.value("input_size", u64(self.input_size))
+        report.value("discarded_blocks", self.discarded_blocks)
+    }
+    public func descriptor(_ kind: u8, _ index: u8) -> Optional<core.Array<u8>> {
+        if index == 0 && (kind == descriptor_configuration || kind == 7) {
+            return .some(ncm_configuration(kind))
+        }
+        if kind == descriptor_device && index == 0 {
+            // USB IAD ECN: miscellaneous/common/IAD device identity EF/02/01.
+            return .some(device_descriptor(ncm_product, true, true, class_code: 0xef, subclass: 2, protocol_code: 1))
+        }
+        if kind == 6 && index == 0 { // DEVICE_QUALIFIER: matching other-speed class identity
+            let qualifier: [u8; 10] = [10, 6, 0, 2, 0xef, 2, 1, 64, 1, 0]
+            var bytes = core.buffer<u8>(capacity: 10) // USB2 device qualifier size
+            for byte in qualifier { bytes.append(byte) }
+            return .some(core.freeze(consume bytes))
+        }
+        if kind == descriptor_string && index == ncm_mac_string { return .some(ncm_address_descriptor(self.mac)) }
+        return common_descriptor(kind, index, ncm_product, "Skopjemu USB Ethernet", high_speed: true, serial: "000000000003")
+    }
+    public func alternate(_ interface: u16) -> Optional<u8> {
+        if interface == ncm_control_interface { return .some(0) }
+        if interface == ncm_data_interface { return .some(self.data_alternate) }
+        return .none
+    }
+    public mutating func select_alternate(_ interface: u16, _ alternate: u16) -> Bool {
+        if interface == ncm_control_interface { return alternate == 0 }
+        if interface != ncm_data_interface || alternate > 1 { return false }
+        // Alternate 0 resets negotiation; alternate 1 preserves negotiation done while idle.
+        if alternate == 0 { self.reset() }
+        else {
+            self.data_alternate = 1
+            self.connected = self.backend.pointee.link_up()
+            self.notification = if self.connected { .speed } else { .connection }
+        }
+        return true
+    }
+    public func endpoint(_ address: u8) -> Bool {
+        return address == ncm_notify_in || (self.data_alternate == 1 && (address == ncm_bulk_in || address == ncm_bulk_out))
+    }
+    public mutating func reset() {
+        self.backend.pointee.reset()
+        self.data_alternate = 0
+        self.packet_filter = ncm_default_filter
+        self.input_size = ncm_ntb_limit
+        self.sequence = 0
+        self.connected = false
+        self.notification = .none
+        self.pending_input = .none
+        self.input_cursor = 0
+        self.discarded_blocks = 0
+        // A guest reset cannot erase a latched host failure or restart a retired
+        // backend. A fresh machine epoch constructs a new device instead.
+    }
+    public mutating func pause(_ paused: Bool) {
+        self.paused = paused
+        self.backend.pointee.pause(paused)
+    }
+    public mutating func begin_retirement() {
+        self.retired = true
+        self.backend.pointee.pause(true)
+        self.pending_input = .none
+    }
+    public mutating func poll(_ milliseconds: u64) {
+        if self.paused || self.retired || core.is_some(self.failure) { return }
+        self.backend.pointee.poll_controls()
+        if case .err(let reason) = self.backend.pointee.poll() {
+            self.failure = .some(reason)
+            return
+        }
+        let connected = self.data_alternate == 1 && self.backend.pointee.link_up()
+        if connected != self.connected {
+            self.connected = connected
+            self.notification = if connected { .speed } else { .connection }
+            if !connected {
+                self.pending_input = .none
+                self.input_cursor = 0
+            }
+        }
+    }
+    public mutating func control(_ setup: Setup, _ output: ReadSpan<u8>) -> Transfer {
+        if setup.index != ncm_control_interface { return .stall }
+        if setup.request_type == ncm_class_in && setup.value == 0 && setup.length != 0 && output.count == 0 {
+            if setup.request == ncm_get_parameters { return data_prefix(ncm_parameters().span(), Int(setup.length)) }
+            var bytes = core.buffer<u8>(capacity: 4)
+            if setup.request == ncm_get_format { little(&bytes, 0, 2) } // NTB16
+            else if setup.request == ncm_get_input_size { little(&bytes, u64(self.input_size), 4) }
+            else { return .stall }
+            return data_prefix(bytes.span(), Int(setup.length))
+        }
+        if setup.request_type != ncm_class_out || output.count != Int(setup.length) { return .stall }
+        if setup.request == ncm_set_packet_filter && setup.length == 0 && setup.value & ~ncm_filter_mask == 0 {
+            self.packet_filter = setup.value
+            return .ack
+        }
+        if setup.request == ncm_set_format && setup.length == 0 && setup.value == 0 { return .ack }
+        if setup.request == ncm_set_input_size && setup.value == 0 && setup.length == 4 {
+            let size = number(output, 0, 4)
+            if size < u64(ncm_input_minimum) || size > u64(ncm_ntb_limit) { return .stall }
+            self.input_size = Int(size)
+            return .ack
+        }
+        return .stall
+    }
+    public mutating func transfer(_ address: u8, _ output: ReadSpan<u8>, maximum: Int) -> Transfer {
+        if !self.endpoint(address) || maximum < 0 { return .stall }
+        if self.paused || self.retired || core.is_some(self.failure) { return .nak }
+        if address == ncm_notify_in { return self.notify(maximum) }
+        if address == ncm_bulk_out { return self.transmit(output) }
+        return self.receive(maximum)
+    }
+    mutating func notify(_ maximum: Int) -> Transfer {
+        var bytes = core.buffer<u8>(capacity: 16)
+        switch self.notification {
+        case .none: return .nak
+        case .speed:
+            if maximum < 16 { return .nak } // retain the entire notification
+            bytes.append(ncm_class_in)
+            bytes.append(ncm_notify_speed)
+            little(&bytes, 0, 2)
+            little(&bytes, u64(ncm_control_interface), 2)
+            little(&bytes, 8, 2) // two u32 bit rates follow the notification header
+            little(&bytes, ncm_link_bits_per_second, 4)
+            little(&bytes, ncm_link_bits_per_second, 4)
+            self.notification = .connection // Speed notification must precede connection.
+        case .connection:
+            if maximum < 8 { return .nak }
+            bytes.append(ncm_class_in)
+            bytes.append(ncm_notify_connection)
+            little(&bytes, if self.connected { 1 } else { 0 }, 2)
+            little(&bytes, u64(ncm_control_interface), 2)
+            little(&bytes, 0, 2)
+            self.notification = .none
+        }
+        return .data(core.freeze(consume bytes))
+    }
+    mutating func transmit(_ bytes: ReadSpan<u8>) -> Transfer {
+        let frames = ncm_datagrams(bytes)
+        guard case .ok(let datagrams) = frames else {
+            self.discarded_blocks &+= 1
+            return .ack // malformed NTB discarded, no host frame was committed
+        }
+        if !self.connected { return .ack } // ordinary Ethernet loss with cable down
+        for frame in datagrams {
+            var owned = core.buffer<u8>(capacity: frame.length)
+            for byte in bytes[frame.offset..<frame.offset + frame.length] { owned.append(byte) }
+            if case .err(let reason) = self.backend.pointee.transmit(core.freeze(consume owned)) {
+                self.failure = .some(reason)
+                return .nak // controller observes diagnostic; never a USB success
+            }
+        }
+        return .ack
+    }
+    func accepts(_ frame: ReadSpan<u8>) -> Bool {
+        if frame.count < network.ethernet_header_bytes || frame.count > network.frame_limit { return false }
+        if self.packet_filter & ncm_filter_promiscuous != 0 { return true }
+        var broadcast = true
+        var directed = true
+        for index in 0..<network.mac_octets {
+            if frame[index] != 255 { broadcast = false }
+            if frame[index] != self.mac.octets[index] { directed = false }
+        }
+        if broadcast { return self.packet_filter & ncm_filter_broadcast != 0 }
+        if frame[0] & network.mac_group_bit != 0 { return self.packet_filter & ncm_filter_all_multicast != 0 }
+        return directed && self.packet_filter & ncm_filter_directed != 0
+    }
+    mutating func receive(_ maximum: Int) -> Transfer {
+        if !self.connected || maximum == 0 { return .nak }
+        if core.is_none(self.pending_input) {
+            // Bound rejected-frame draining as well as successful work. Backends
+            // own their bounded queues; this device retains at most one NTB.
+            for _ in 0..<ncm_datagram_limit {
+                switch self.backend.pointee.receive() {
+                case .err(let reason):
+                    self.failure = .some(reason)
+                    return .nak
+                case .ok(.none): return .nak
+                case .ok(.some(let frame)):
+                    if !self.accepts(frame.span()) { continue }
+                    let block = ncm_receive_block(frame.span(), self.sequence)
+                    assert(block.count() <= self.input_size)
+                    self.pending_input = .some(block)
+                    self.input_cursor = 0
+                    self.sequence &+= 1
+                    break
+                }
+            }
+        }
+        guard let block = self.pending_input else { return .nak }
+        let count = core.min(maximum, block.count() - self.input_cursor)
+        let bytes = block.span()
+        let reply = data_prefix(bytes[self.input_cursor..<self.input_cursor + count], count)
+        self.input_cursor += count
+        if self.input_cursor == block.count() {
+            self.pending_input = .none
+            self.input_cursor = 0
+        }
+        return reply
+    }
+}
+
+public func ncm(_ backend: Unique<any network.Backend>, mac: network.MacAddress = network.default_user_mac) -> Ncm {
+    return Ncm(backend: consume backend, mac: mac, pending_input: .none)
+}

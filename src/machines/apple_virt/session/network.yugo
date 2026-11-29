@@ -1,0 +1,145 @@
+import core
+import host.descriptor
+import host.entropy as host_entropy
+import host.network_select as network_select
+import devices.network
+import services.network_control
+import sync
+
+// Frames moved in each direction per pump iteration, so one busy direction
+// cannot starve the other or the control checks.
+const frames_per_iteration: Int = 64
+// The longest wait with nothing to do. Frames from VZ or from the backend
+// (its idle descriptor: the user network's service thread, or a datagram
+// link's socket) wake the pump at once; this bounds a datagram link's poll
+// interval and the control checks.
+const idle_wait_ms: Int = 1
+// Receive buffer for one datagram: the largest frame plus slack, so an
+// oversized frame is detected rather than silently truncated.
+const datagram_scratch_bytes: Int = 2 * network.frame_limit
+
+struct PumpControl {
+    var stop: Bool = false
+    var reset: Bool = false // a new machine instance: start from a fresh network state
+    var failure: Optional<StaticString> = .none
+}
+struct PumpJob {
+    let host: descriptor.Owned
+    let factory: Unique<any network.Factory>
+    let control: sync.Shared<Mutex<PumpControl>>
+}
+// Latch why the pump stopped for the launcher thread; returns the pump's exit code.
+func record_failure(_ control: sync.Shared<Mutex<PumpControl>>, _ reason: StaticString) -> Int {
+    let state = core.lock_mutex(control.pointee)
+    state.pointee.failure = .some(reason)
+    return 1
+}
+func pump(_ job: PumpJob) -> Int {
+    var net = switch job.factory.pointee.create() {
+    case .ok(let created): consume created
+    case .err(let reason): return record_failure(job.control, reason)
+    }
+    var scratch = core.buffer_repeating<u8>(0, count: datagram_scratch_bytes)
+    while true {
+        var reset = false
+        {
+            let state = core.lock_mutex(job.control.pointee)
+            if state.pointee.stop { return 0 }
+            reset = state.pointee.reset
+            state.pointee.reset = false
+        }
+        if reset { net.pointee.reset() }
+        // Guest to host.
+        var sent = 0
+        var more = true
+        while more && sent < frames_per_iteration {
+            switch job.host.read(scratch.mutable_span()) {
+            case .bytes(let count):
+                sent += 1
+                // Not a valid Ethernet frame: drop it, as a NIC would.
+                if count >= network.ethernet_header_bytes && count <= network.frame_limit {
+                    var frame = core.buffer<u8>(capacity: count)
+                    let bytes = scratch.span()
+                    // One bulk copy into reserved capacity, which cannot fail.
+                    let copied = core.try_append_bytes(&frame, bytes[0..<count])
+                    assert(copied)
+                    // Congestion drops, as on Ethernet; TCP retransmits.
+                    let _ = net.pointee.transmit(core.freeze(consume frame))
+                }
+            default: more = false
+            }
+        }
+        net.pointee.poll_controls()
+        if case .err(let reason) = net.pointee.poll() {
+            let state = core.lock_mutex(job.control.pointee)
+            state.pointee.failure = .some(reason)
+            return 1
+        }
+        // Host to guest. A full socket drops the frame.
+        var delivered = 0
+        while delivered < frames_per_iteration {
+            guard case .ok(let received) = net.pointee.receive() else { break }
+            guard let frame = received else { break }
+            let _ = job.host.write(frame.span())
+            delivered += 1
+        }
+        var descriptors: [i32; 2] = [job.host.lend(), job.host.lend()]
+        var count = 1
+        if let backend = net.pointee.idle_descriptor() {
+            descriptors[1] = backend
+            count = 2
+        }
+        let _ = descriptor.wait(descriptors[0..<count], timeout_ms: idle_wait_ms)
+    }
+}
+
+// Owner on the launcher thread. The guest end of the socket pair stays here
+// and is lent to each machine instance's configuration.
+struct HostNetwork {
+    let guest: descriptor.Owned
+    let channel: network_control.Channel
+    let control: sync.Shared<Mutex<PumpControl>>
+    var thread: core.Buffer<Thread<Int>>
+    deinit {
+        {
+            let state = core.lock_mutex(self.control.pointee)
+            state.pointee.stop = true
+        }
+        while let thread = self.thread.pop() { let _ = core.join(consume thread) }
+    }
+    // A cold restart is a new boot: drop frames queued for the old instance
+    // and close the old instance's connections, keeping forwarding rules.
+    func restart() {
+        self.guest.drain()
+        let state = core.lock_mutex(self.control.pointee)
+        state.pointee.reset = true
+    }
+    func failure() -> Optional<StaticString> { return core.lock_mutex(self.control.pointee).pointee.failure }
+}
+// `selection` carries the address already chosen for VZ, so status reports it.
+// A datagram link binds its local socket here, before the guest starts.
+func start_network(_ selection: network.Selection) -> Result<HostNetwork, StaticString> {
+    let pair = descriptor.socket_pair(.datagram)?
+    let descriptor.Pair(host: host, guest: guest) = consume pair
+    let channel = network_control.selected_channel(.some(selection))
+    let attachment = network_select.open(selection, channel)?
+    let network_select.Attachment(factory: factory, mac: _) = consume attachment
+    let control = sync.shared(core.mutex(PumpControl()))
+    let job = PumpJob(host: consume host, factory: consume factory, control: control)
+    var threads = core.buffer<Thread<Int>>(capacity: 1)
+    switch core.try_spawn(pump, consume job) {
+    case .err(_): return .err("could not start the user network thread")
+    case .ok(let thread): threads.append(consume thread)
+    }
+    return .ok(HostNetwork(guest: consume guest, channel: channel, control: control, thread: consume threads))
+}
+
+const locally_administered_bit: u8 = 1 << 1
+const group_bit: u8 = 1 << 0
+public func random_mac() -> Result<[u8; 6], StaticString> {
+    var octets: [u8; 6] = [0; 6]
+    var entropy = host_entropy.source()
+    guard case .ok(_) = entropy.pointee.fill(inout octets[0..<6]) else { return .err("could not generate a MAC address") }
+    octets[0] = (octets[0] | locally_administered_bit) & ~group_bit
+    return .ok(octets)
+}

@@ -1,0 +1,337 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import x86_page_fixture as paged
+import base.memory
+import test
+
+const data_address: u64 = 0x3000 // Aligned source, separate from code.
+const sentinel: u64 = 0x123456789abcdef0 // Preserved destination marker on faults.
+func ram() -> memory.Ram {
+    let regions = [memory.Range(base: 0, bytes: 16384)]
+    return test.expect_ok(memory.allocate_ranges(regions[0..<1]))
+}
+func same(_ a: x86.Xmm, _ b: x86.Xmm) { assert(a.low == b.low && a.high == b.high) }
+func flags_equal(_ a: x86.Flags, _ b: x86.Flags) -> Bool {
+    return a.stored == b.stored && a.operation == b.operation && a.width == b.width && a.left == b.left &&
+        a.right == b.right && a.result == b.result && a.carry == b.carry && a.changed == b.changed
+}
+func vector(_ lanes: [u64; 4], width: Int) -> x86.Xmm {
+    if width == 8 { return x86.Xmm(low: lanes[0], high: lanes[1]) }
+    return x86.Xmm(low: lanes[0] | (lanes[1] << 32), high: lanes[2] | (lanes[3] << 32))
+}
+func broadcast(_ bits: u64, width: Int, selection: u64) -> x86.Xmm {
+    var lanes: [u64; 4] = [0; 4]
+    for lane in 0..<(16 / width) { if selection & (u64(1) << u64(lane)) != 0 { lanes[lane] = bits } }
+    return vector(lanes, width: width)
+}
+func integer_bits(_ value: u64, width: Int) -> u64 {
+    // Exact positive integers <= 170. Construct IEEE bits independently of
+    // the emulator's floating-point helpers or host floating arithmetic.
+    if value == 0 { return 0 }
+    var exponent: u64 = 0
+    var remaining = value
+    while remaining > 1 {
+        remaining >>= 1
+        exponent += 1
+    }
+    let fraction: u64 = if width == 4 { 23 } else { 52 }
+    let bias: u64 = if width == 4 { 127 } else { 1023 }
+    return ((bias + exponent) << fraction) | ((value << (fraction - exponent)) & ((u64(1) << fraction) - 1))
+}
+func put_instruction(_ memory: inout memory.Ram, at: u64, width: Int, modrm: u8, selection: u8, rex: u8 = 0) -> u64 {
+    test.expect_ok(memory.write(at, 1, 0x66)) // Mandatory 66; REX.W never selects precision.
+    var pc = at + 1
+    if rex != 0 {
+        test.expect_ok(memory.write(pc, 1, u64(rex)))
+        pc += 1
+    }
+    let code: [u8; 5] = [0x0f,0x3a,if width == 4 { 0x40 } else { 0x41 },modrm,selection] // DPPS/DPPD /r ib.
+    test.expect_ok(memory.copy(code[0..<5], at: pc))
+    return pc + 5 - at
+}
+func check(_ width: Int, _ left: x86.Xmm, _ right: x86.Xmm, selection: u8, expected: x86.Xmm,
+           mxcsr: u64 = x86.mxcsr_reset, status: u64 = 0, source_form: Int = 0, mode: x86.Mode = .long64, os_exception: Bool = true, ordinary: Bool = false) {
+    var memory = ram()
+    // Source forms: 0 distinct XMM, 1 destination alias, 2 aligned m128.
+    let length = put_instruction(&memory, at: 0, width: width, modrm: if source_form == 2 { 0x03 } else { if source_form == 1 { 0xc0 } else { 0xc1 } }, selection: selection)
+    test.expect_ok(memory.write(data_address, 8, right.low))
+    test.expect_ok(memory.write(data_address + 8, 8, right.high))
+    var cpu = x86.interpreter(mode: mode)
+    cpu.cpu.controls = .some(x86.ControlRegisters(cr4: x86.cr4_osfxsr | (if os_exception { x86.cr4_osxmmexcpt } else { 0 })))
+    cpu.cpu.gpr[3] = data_address
+    cpu.cpu.xmm[0] = left
+    cpu.cpu.xmm[1] = right
+    cpu.cpu.mxcsr = mxcsr
+    cpu.cpu.flags.defer_arithmetic(x86.flags_subtract, width: 1, left: 0, right: 1, result: 255)
+    let old_flags = cpu.cpu.flags
+    var jit = test.expect_ok(x86_jit.create(x86.interpreter(mode: mode), fallback: .error))
+    jit.machine.cpu = cpu.cpu
+    let interpreted = cpu.run(&memory, budget: 1)
+    let compiled = jit.run(&memory, budget: 1)
+    let trapped = status & ~(mxcsr >> 7) != 0
+    if trapped {
+        let fault: u64 = if os_exception { 19 } else { 6 }
+        assert(interpreted.kind == .guest_trap && interpreted.value == fault && compiled.kind == .guest_trap && compiled.value == fault)
+    } else { assert(interpreted.kind == .timeslice && compiled.kind == .timeslice) }
+    for actual in [cpu.cpu,jit.machine.cpu] {
+        same(actual.xmm[0], if trapped { left } else { expected })
+        same(actual.xmm[1], right)
+        assert(actual.mxcsr == mxcsr | status && flags_equal(actual.flags, old_flags))
+        assert(actual.retired == (if trapped { 0 } else { 1 }) && actual.rip == (if trapped { 0 } else { length }))
+    }
+    assert(jit.statistics.fallback_instructions == 0)
+    if ordinary { assert(jit.statistics.native_instructions == 1 && jit.statistics.predicate_helpers == 0 && jit.statistics.memory_helpers == 0) }
+}
+
+@test func dot_product_decode_all_registers_masks_and_complete_instruction_length() {
+    for width in [4,8] {
+        for destination in 0..<16 {
+            for source in 0..<16 {
+                let rex: u8 = 0x48 | (if destination >= 8 { 4 } else { 0 }) | (if source >= 8 { 1 } else { 0 })
+                let code: [u8; 7] = [0x66,rex,0x0f,0x3a,if width == 4 { 0x40 } else { 0x41 },0xc0 | (u8(destination & 7) << 3) | u8(source & 7),0xff]
+                let decoded = test.expect_ok(x86.decode(code[0..<7]))
+                assert(decoded.operation == .float_dot_product && decoded.source.register == source && decoded.destination.register == destination)
+                assert(decoded.source.width == 16 && decoded.destination.width == 16 && decoded.vector_element_bytes == width && decoded.memory_alignment == 16)
+                assert(decoded.second_source.immediate == 255 && decoded.length == 7)
+            }
+        }
+        for mode in [x86.Mode.protected32,.long64] {
+            let code: [u8; 10] = [0x66,0x0f,0x3a,if width == 4 { 0x40 } else { 0x41 },0x05,0,0,0,0,0x33] // disp32 then imm8.
+            let decoded = test.expect_ok(x86.decode(code[0..<10], mode: mode))
+            assert(decoded.length == 10 && decoded.second_source.immediate == 0x33 && decoded.source.kind == .memory)
+            for length in 1..<10 { assert(test.expect_err(x86.decode(code[0..<length], mode: mode)) == .need_byte) }
+            assert(test.expect_err(x86.decode(code[1..<10], mode: mode)) == .unsupported)
+            for prefix in [u8(0xf2),0xf3,0xf0] {
+                let invalid: [u8; 7] = [prefix,0x66,0x0f,0x3a,if width == 4 { 0x40 } else { 0x41 },0xc1,0xff]
+                let error = test.expect_err(x86.decode(invalid[0..<7], mode: mode))
+                assert(error == (if prefix == 0xf0 { x86.DecodeError.invalid } else { x86.DecodeError.unsupported }))
+            }
+        }
+    }
+}
+@test func dot_product_all_immediates_ignore_unused_double_bits_and_select_exact_lanes() {
+    for width in [4,8] {
+        let left = vector([integer_bits(1,width: width),integer_bits(2,width: width),integer_bits(4,width: width),integer_bits(8,width: width)], width: width)
+        let right = vector([integer_bits(2,width: width),integer_bits(4,width: width),integer_bits(8,width: width),integer_bits(16,width: width)], width: width)
+        for mode in [x86.Mode.protected32,.long64] {
+            for selection in 0..<256 {
+                let source_form = selection % 3
+                var sum: u64 = 0
+                for lane in 0..<(16 / width) {
+                    if selection & (1 << (4 + lane)) != 0 { sum += (u64(1) << u64(lane * 2)) * (if source_form == 1 { 1 } else { 2 }) }
+                }
+                check(width,left,right,selection: u8(selection),expected: broadcast(integer_bits(sum,width: width),width: width,selection: u64(selection)),
+                    source_form: source_form,mode: mode,ordinary: true)
+            }
+        }
+    }
+}
+@test func dot_product_rounds_products_and_fixed_reduction_nodes_without_fusion() {
+    for width in [4,8] {
+        let fraction: u64 = if width == 4 { 23 } else { 52 }
+        let bias: u64 = if width == 4 { 127 } else { 1023 }
+        let sign: u64 = u64(1) << u64(width * 8 - 1)
+        let one = bias << fraction
+        // (1+2^-p)*(1-2^-p)-1: product rounding loses the 2^-2p
+        // term before addition. Fused or widened reduction yields wrong bits.
+        let left = vector([one + 1,sign | one,0,0],width: width)
+        let right = vector([one - 2,one,0,0],width: width)
+        for rounding in 0..<4 {
+            let negative = rounding == 1 || rounding == 3
+            let result = if negative { sign | ((bias - fraction - 1) << fraction) } else { 0 }
+            check(width,left,right,selection: 0x31,expected: broadcast(result,width: width,selection: 1),
+                mxcsr: x86.mxcsr_reset | (u64(rounding) << 13),status: x86.mxcsr_precision,ordinary: true)
+            check(width,left,right,selection: 0x30,expected: x86.Xmm(),
+                mxcsr: x86.mxcsr_reset | (u64(rounding) << 13),status: x86.mxcsr_precision,ordinary: true)
+        }
+        // Masked-off signaling NaNs/denormals are never numeric inputs.
+        let infinity = ((bias * 2 + 1) << fraction)
+        let exceptional = vector([infinity | 35,1,sign | infinity,sign | 1],width: width)
+        check(width,exceptional,exceptional,selection: 0x0f,expected: x86.Xmm(),mxcsr: 63,ordinary: true)
+        let zeros = broadcast(sign,width: width,selection: 15)
+        check(width,zeros,broadcast(one,width: width,selection: 15),selection: 0xf5,expected: broadcast(sign,width: width,selection: 5),ordinary: true)
+    }
+    // The pair tree differs from a left-to-right running sum at nearest RC:
+    // (2^24+1)+(-2^24-1) -> +0, not -1. Down/up give -2/+2.
+    let left = vector([0x4b800000,0x3f800000,0xcb800000,0xbf800000],width: 4)
+    let ones = broadcast(0x3f800000,width: 4,selection: 15)
+    for rounding in 0..<4 {
+        let result: u64 = if rounding == 1 { 0xc0000000 } else { if rounding == 2 { 0x40000000 } else { 0 } }
+        check(4,left,ones,selection: 0xff,expected: broadcast(result,width: 4,selection: 15),
+            mxcsr: x86.mxcsr_reset | (u64(rounding) << 13),status: x86.mxcsr_precision,ordinary: true)
+    }
+}
+@test func dot_product_staged_exceptions_keep_earlier_status_and_suppress_later_work() {
+    for width in [4,8] {
+        let fraction: u64 = if width == 4 { 23 } else { 52 }
+        let bias: u64 = if width == 4 { 127 } else { 1023 }
+        let one = bias << fraction
+        let infinity = (bias * 2 + 1) << fraction
+        let minimum = u64(1) << fraction
+        let left = vector([infinity | 35,one + 1,0,0],width: width)
+        let right = vector([one,one - 2,0,0],width: width)
+        for os_exception in [false,true] {
+            check(width,left,right,selection: 0x30,expected: x86.Xmm(),mxcsr: x86.mxcsr_reset & ~(x86.mxcsr_invalid << 7),
+                status: x86.mxcsr_invalid,os_exception: os_exception)
+        }
+        // An exact tiny product raises no masked UE; it becomes an input DE
+        // at the next stage. DAZ is applied again to that intermediate value.
+        let tiny = vector([minimum,0,0,0],width: width)
+        let half = vector([(bias - 1) << fraction,0,0,0],width: width)
+        check(width,tiny,half,selection: 0x11,expected: x86.Xmm(),mxcsr: x86.mxcsr_reset & ~(x86.mxcsr_denormal << 7),
+            status: x86.mxcsr_denormal)
+        check(width,tiny,half,selection: 0x11,expected: x86.Xmm(),mxcsr: x86.mxcsr_reset | x86.mxcsr_denormals_zero)
+        check(width,tiny,half,selection: 0x11,expected: x86.Xmm(),mxcsr: x86.mxcsr_reset & ~(x86.mxcsr_underflow << 7),
+            status: x86.mxcsr_underflow)
+    }
+    let one: u64 = 0x3f800000
+    let infinity: u64 = 0x7f800000
+    let ones = broadcast(one,width: 4,selection: 15)
+    // Low pair precision precedes high pair invalid. Products are exact.
+    let low_inexact = vector([one,0x33000000,infinity,0xff800000],width: 4) // 1 + 2^-25; +inf + -inf.
+    check(4,low_inexact,ones,selection: 0xff,expected: x86.Xmm(),mxcsr: x86.mxcsr_reset & ~((x86.mxcsr_precision | x86.mxcsr_invalid) << 7),
+        status: x86.mxcsr_precision)
+    check(4,low_inexact,ones,selection: 0xff,expected: x86.Xmm(),mxcsr: x86.mxcsr_reset & ~(x86.mxcsr_invalid << 7),
+        status: x86.mxcsr_precision | x86.mxcsr_invalid)
+    // Product precision precedes low-pair invalid, even with all output bits zero.
+    let product_inexact = vector([infinity,0xff800000,one + 1,0],width: 4)
+    let factors = vector([one,one,one - 2,0],width: 4)
+    check(4,product_inexact,factors,selection: 0xf0,expected: x86.Xmm(),mxcsr: x86.mxcsr_reset & ~((x86.mxcsr_precision | x86.mxcsr_invalid) << 7),
+        status: x86.mxcsr_precision)
+    check(4,product_inexact,factors,selection: 0xf0,expected: x86.Xmm(),mxcsr: x86.mxcsr_reset & ~(x86.mxcsr_invalid << 7),
+        status: x86.mxcsr_precision | x86.mxcsr_invalid)
+}
+
+@test func dot_product_zero_input_selection_still_checks_alignment_and_full_memory() {
+    for paging in [x86.PagingMode.legacy32,.pae32,.long64] {
+        for width in [4,8] {
+            for native in [false,true] {
+                var memory = paged.ram()
+                var cpu = paged.engine(&memory,paging)
+                cpu.cpu.controls = .some(x86.ControlRegisters(cr4: x86.cr4_osfxsr))
+                cpu.cpu.mxcsr = 63 // Old unmasked status must not itself trigger a numeric fault.
+                cpu.cpu.gpr[3] = paged.data_linear + paged.page_bytes - 8
+                cpu.cpu.xmm[0] = x86.Xmm(low: sentinel,high: ~sentinel)
+                let length = put_instruction(&memory,at: paged.code_physical,width: width,modrm: 0x03,selection: 0)
+                var jit = test.expect_ok(x86_jit.create(x86.interpreter(),fallback: .error))
+                jit.machine.cpu = cpu.cpu
+                let alignment = if native { jit.run(&memory,budget: 1) } else { cpu.run(&memory,budget: 1) }
+                assert(alignment.kind == .guest_trap && alignment.value == 13)
+                let missing = paged.data_linear + paged.page_bytes
+                if native { jit.machine.cpu.gpr[3] = missing } else { cpu.cpu.gpr[3] = missing }
+                let event = if native { jit.run(&memory,budget: 1) } else { cpu.run(&memory,budget: 1) }
+                let stopped = if native { jit.machine.cpu } else { cpu.cpu }
+                assert(event.kind == .guest_trap && event.value == 14 && stopped.retired == 0 && stopped.paging.cr2 == missing)
+                same(stopped.xmm[0],x86.Xmm(low: sentinel,high: ~sentinel))
+                assert(stopped.mxcsr == 63)
+                paged.map(&memory,paging,linear: missing,physical: paged.other_data)
+                let retry = if native { jit.run(&memory,budget: 1) } else { cpu.run(&memory,budget: 1) }
+                let actual = if native { jit.machine.cpu } else { cpu.cpu }
+                assert(retry.kind == .timeslice && actual.rip == paged.code_linear + length && actual.retired == 1 && actual.mxcsr == 63)
+                same(actual.xmm[0],x86.Xmm())
+                if native { assert(jit.statistics.native_float == 0 && jit.statistics.fallback_instructions == 0) }
+            }
+        }
+    }
+}
+@test func dot_product_dense_fs_sib_native_blocks_and_rounding_changes_fit_capacity() {
+    for mode in [x86.Mode.protected32,.long64] {
+        for width in [4,8] {
+            var memory = ram()
+            let ones = broadcast(integer_bits(1,width: width),width: width,selection: 15)
+            test.expect_ok(memory.write(data_address + 32,8,ones.low))
+            test.expect_ok(memory.write(data_address + 40,8,ones.high))
+            var cpu = x86.interpreter(mode: mode)
+            cpu.cpu.controls = .some(x86.ControlRegisters(cr4: x86.cr4_osfxsr))
+            cpu.cpu.fs.base = data_address
+            cpu.cpu.gpr[3] = 2
+            cpu.cpu.gpr[1] = 7
+            let registers = if mode == .long64 { 16 } else { 8 }
+            var pc: u64 = 0
+            for _ in 0..<4 {
+                for destination in 0..<registers {
+                    // MOVUPS and DPPS/DPPD both read FS:[BX+CX*2+16].
+                    for dot in [false,true] {
+                        test.expect_ok(memory.write(pc,1,0x64))
+                        pc += 1
+                        if dot {
+                            test.expect_ok(memory.write(pc,1,0x66))
+                            pc += 1
+                        }
+                        if mode == .long64 {
+                            let rex: u64 = 0x48 | (if destination >= 8 { 4 } else { 0 })
+                            test.expect_ok(memory.write(pc,1,rex))
+                            pc += 1
+                        }
+                        if dot {
+                            let opcode: [u8; 3] = [0x0f,0x3a,if width == 4 { 0x40 } else { 0x41 }]
+                            test.expect_ok(memory.copy(opcode[0..<3],at: pc))
+                            pc += 3
+                        } else {
+                            test.expect_ok(memory.write(pc,2,0x100f))
+                            pc += 2
+                        }
+                        let address: [u8; 3] = [0x44 | (u8(destination & 7) << 3),0x4b,16]
+                        test.expect_ok(memory.copy(address[0..<3],at: pc))
+                        pc += 3
+                        if dot {
+                            test.expect_ok(memory.write(pc,1,0xff))
+                            pc += 1
+                        }
+                    }
+                }
+            }
+            test.expect_ok(memory.write(pc,2,0x0b0f)) // UD2 bounds lookahead.
+            var jit = test.expect_ok(x86_jit.create(x86.interpreter(mode: mode),fallback: .error))
+            jit.machine.cpu = cpu.cpu
+            let count = registers * 8
+            for controls in [x86.mxcsr_reset,x86.mxcsr_reset | (u64(2) << 13)] {
+                jit.machine.cpu.rip = 0
+                jit.machine.cpu.mxcsr = controls
+                assert(jit.run(&memory,budget: count).kind == .timeslice && jit.machine.cpu.mxcsr == controls)
+                for index in 0..<registers { same(jit.machine.cpu.xmm[index],broadcast(integer_bits(u64(16 / width),width: width),width: width,selection: 15)) }
+            }
+            assert(jit.statistics.native_instructions == u64(count * 2) && jit.statistics.native_float == u64(count * (if width == 4 { 7 } else { 3 })))
+            assert(jit.statistics.compilations > 1 && jit.statistics.linked_blocks > 0)
+            assert(jit.statistics.predicate_helpers == 0 && jit.statistics.memory_helpers == 0 && jit.statistics.fallback_instructions == 0)
+        }
+    }
+}
+
+@test func dot_product_unmasked_precision_retry_preserves_integer_prefix_and_whole_destination() {
+    for width in [4,8] {
+        for native in [false,true] {
+            var memory = ram()
+            let fraction: u64 = if width == 4 { 23 } else { 52 }
+            let one: u64 = (if width == 4 { u64(127) } else { u64(1023) }) << fraction
+            let sign: u64 = u64(1) << u64(width * 8 - 1)
+            let left = vector([one + 1,sign | one,0,0],width: width)
+            let right = vector([one - 2,one,0,0],width: width)
+            test.expect_ok(memory.write(data_address,8,right.low))
+            test.expect_ok(memory.write(data_address + 8,8,right.high))
+            test.expect_ok(memory.write(0,2,0x01ff)) // INC dword [RCX] before the faulting dot product.
+            let length = put_instruction(&memory,at: 2,width: width,modrm: 0x03,selection: 0x31)
+            var cpu = x86.interpreter()
+            cpu.cpu.gpr[1] = data_address + 32
+            cpu.cpu.gpr[3] = data_address
+            cpu.cpu.xmm[0] = left
+            cpu.cpu.mxcsr = x86.mxcsr_reset & ~(x86.mxcsr_precision << 7)
+            var jit = test.expect_ok(x86_jit.create(x86.interpreter(),fallback: .error))
+            jit.machine.cpu = cpu.cpu
+            let event = if native { jit.run(&memory,budget: 2) } else { cpu.run(&memory,budget: 2) }
+            let stopped = if native { jit.machine.cpu } else { cpu.cpu }
+            assert(event.kind == .guest_trap && event.value == 19 && stopped.rip == 2 && stopped.retired == 1)
+            same(stopped.xmm[0],left)
+            assert(stopped.mxcsr == ((x86.mxcsr_reset & ~(x86.mxcsr_precision << 7)) | x86.mxcsr_precision))
+            assert(test.expect_ok(memory.read(data_address + 32,4)) == 1)
+            if native { jit.machine.cpu.mxcsr |= x86.mxcsr_precision << 7 } else { cpu.cpu.mxcsr |= x86.mxcsr_precision << 7 }
+            let retry = if native { jit.run(&memory,budget: 1) } else { cpu.run(&memory,budget: 1) }
+            let actual = if native { jit.machine.cpu } else { cpu.cpu }
+            assert(retry.kind == .timeslice && actual.rip == 2 + length && actual.retired == 2)
+            same(actual.xmm[0],x86.Xmm())
+            assert(actual.mxcsr == x86.mxcsr_reset | x86.mxcsr_precision && flags_equal(actual.flags,stopped.flags))
+            assert(test.expect_ok(memory.read(data_address + 32,4)) == 1)
+            if native { assert(jit.statistics.predicate_helpers == 1 && jit.statistics.fallback_instructions == 0) }
+        }
+    }
+}

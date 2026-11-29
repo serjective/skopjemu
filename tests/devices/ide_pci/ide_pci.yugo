@@ -1,0 +1,234 @@
+import core
+import devices.ide
+import ide_fixture
+import base.memory
+import machines.pc.board as pc_board
+import test
+import sync
+
+const ide_bdf: u16 = 8
+const dma_base: u16 = 0xc000
+const prd_table: u64 = 0x1000
+const data_base: u64 = 0x8000
+func ram() -> memory.Ram {
+    let ranges = [memory.Range(base: 0, bytes: 1024 * 1024)]
+    return test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+}
+func board(_ state: sync.Shared<Mutex<ide_fixture.State>>) -> pc_board.Board {
+    var board = pc_board.board()
+    let primary = ide.channel(test.expect_ok(ide.disk(ide_fixture.backend(state))), ide.absent_drive())
+    test.expect_ok(board.attach_ide(ide.legacy_ports(consume primary, ide.empty_channel())))
+    return consume board
+}
+func out(_ board: inout pc_board.Board, _ ram: borrowing memory.Ram, _ port: u16, _ value: u64, width: Int = 1) {
+    test.expect_ok(board.port(port, width: width, write: true, value: value, memory.dma(ram).pointee))
+}
+func read(_ board: inout pc_board.Board, _ ram: borrowing memory.Ram, _ port: u16, width: Int = 1) -> u64 {
+    return test.expect_ok(board.port(port, width: width, write: false, value: 0, memory.dma(ram).pointee))
+}
+func config(_ board: inout pc_board.Board, _ ram: borrowing memory.Ram, _ offset: u64, _ value: u64, width: Int = 2) {
+    test.expect_ok(board.pci.bus.config_function(ide_bdf, offset, width, true, value, memory.dma(ram).pointee))
+}
+func command(_ board: inout pc_board.Board, _ ram: borrowing memory.Ram, _ opcode: u8, sectors: u8 = 1) {
+    out(&board, ram, 0x1f6, 0xe0) // LBA28, master, LBA0.
+    out(&board, ram, 0x1f2, u64(sectors))
+    for port in [u16(0x1f3), u16(0x1f4), u16(0x1f5)] { out(&board, ram, port, 0) }
+    out(&board, ram, 0x1f7, u64(opcode))
+}
+func descriptor(_ ram: inout memory.Ram, _ at: u64, _ address: u64, _ count: u64, end: Bool) {
+    test.expect_ok(ram.write(at, 4, address))
+    test.expect_ok(ram.write(at + 4, 4, count | (if end { u64(1 << 31) } else { 0 })))
+}
+func poll(_ board: inout pc_board.Board, _ ram: inout memory.Ram, count: Int = 16) {
+    for _ in 0..<count { test.expect_ok(board.poll(&memory.dma_mut(&ram).pointee)) }
+}
+func start(_ board: inout pc_board.Board, _ ram: borrowing memory.Ram, reading: Bool = true, table: u64 = prd_table) {
+    out(&board, ram, dma_base + 4, table, width: 4)
+    out(&board, ram, dma_base, if reading { 9 } else { 1 }) // START + PCI memory-write direction.
+}
+
+@test func pci_ide_enumeration_decode_and_dma_gates_are_independent() {
+    let state = ide_fixture.state(4096)
+    var board = board(state)
+    var ram = ram()
+    let view = memory.dma(ram)
+    assert(test.expect_ok(board.pci.bus.config_function(ide_bdf, 0, 4, false, 0, view.pointee)) == 0x70108086)
+    assert(test.expect_ok(board.pci.bus.config_function(ide_bdf, 8, 4, false, 0, view.pointee)) == 0x01018000)
+    assert(test.expect_ok(board.pci.bus.config_function(ide_bdf, 0x3d, 1, false, 0, view.pointee)) == 0)
+    config(&board, ram, 0x40, 0) // IDETIM decode gate.
+    assert(read(&board, ram, 0x1f7) == 255)
+    config(&board, ram, 0x40, 0x8000)
+    assert(read(&board, ram, 0x1f7) == 0x50)
+    config(&board, ram, 4, 0)
+    assert(read(&board, ram, 0x1f7) == 255 && read(&board, ram, dma_base) == 255)
+    config(&board, ram, 4, 1)
+    descriptor(&ram, prd_table, data_base, 512, end: true)
+    command(&board, ram, 0xc8)
+    start(&board, ram)
+    poll(&board, &ram)
+    assert(read(&board, ram, dma_base + 2) == 1 && test.expect_ok(ram.read(data_base, 4)) == 0)
+    config(&board, ram, 4, 5)
+    poll(&board, &ram)
+    assert(read(&board, ram, dma_base + 2) == 4 && board.pci.bus.wired_irq(ide_bdf, output: 0))
+    out(&board, ram, dma_base + 2, 4) // W1C while the ATA wire is still high does not relatch.
+    poll(&board, &ram)
+    assert(read(&board, ram, dma_base + 2) == 0)
+    assert(read(&board, ram, 0x1f7) == 0x50 && !board.pci.bus.wired_irq(ide_bdf, output: 0))
+    let expected = core.lock_mutex(state.pointee)
+    for index in 0..<512 { assert(test.expect_ok(ram.read(data_base + u64(index), 1)) == u64(expected.pointee.bytes[index])) }
+}
+
+@test func scatter_dma_reads_exact_eot_short_and_long_region_lists() {
+    let state = ide_fixture.state(4096)
+    for bytes in [256, 512, 768] {
+        var board = board(state)
+        var ram = ram()
+        config(&board, ram, 4, 5)
+        descriptor(&ram, prd_table, data_base, 128, end: false)
+        descriptor(&ram, prd_table + 8, data_base + 1024, u64(bytes - 128), end: true)
+        command(&board, ram, 0xc8)
+        start(&board, ram)
+        poll(&board, &ram)
+        let expected_status: u64 = if bytes < 512 { 0 } else if bytes == 512 { 4 } else { 5 }
+        assert(read(&board, ram, dma_base + 2) == expected_status)
+        let expected = core.lock_mutex(state.pointee)
+        for index in 0..<core.min(bytes, 512) {
+            let address = if index < 128 { data_base + u64(index) } else { data_base + 1024 + u64(index - 128) }
+            assert(test.expect_ok(ram.read(address, 1)) == u64(expected.pointee.bytes[index]))
+        }
+        out(&board, ram, dma_base, 8)
+        assert(read(&board, ram, dma_base + 2) & 1 == 0)
+    }
+}
+
+@test func dma_write_completion_outlives_eot_and_bus_master_disable() {
+    let state = ide_fixture.state(4096)
+    core.lock_mutex(state.pointee).pointee.hold = true
+    var board = board(state)
+    var ram = ram()
+    config(&board, ram, 4, 5)
+    for index in 0..<512 { test.expect_ok(ram.write(data_base + u64(index), 1, 0x5a)) }
+    descriptor(&ram, prd_table, data_base, 512, end: true)
+    command(&board, ram, 0xca)
+    start(&board, ram, reading: false)
+    poll(&board, &ram)
+    assert(read(&board, ram, dma_base + 2) == 0 && !board.pci.bus.wired_irq(ide_bdf, output: 0))
+    assert(core.lock_mutex(state.pointee).pointee.submissions == 1)
+    config(&board, ram, 4, 1)
+    test.expect_ok(ram.write(data_base, 1, 0xff)) // Accepted storage bytes are owned, not retained RAM references.
+    core.lock_mutex(state.pointee).pointee.hold = false
+    poll(&board, &ram)
+    assert(read(&board, ram, dma_base + 2) == 4 && board.pci.bus.wired_irq(ide_bdf, output: 0))
+    let stored = core.lock_mutex(state.pointee)
+    assert(stored.pointee.stable_writes == 1)
+    for index in 0..<512 { assert(stored.pointee.bytes[index] == 0x5a) }
+}
+
+@test func dma_invalid_buffers_and_table_boundaries_fail_before_device_consumption() {
+    for address in [u64(0xff00), u64(1024 * 1024)] { // 64-KiB crossing, then unmapped RAM.
+        let state = ide_fixture.state(4096)
+        var board = board(state)
+        var ram = ram()
+        config(&board, ram, 4, 5)
+        descriptor(&ram, prd_table, address, 512, end: true)
+        command(&board, ram, 0xca)
+        start(&board, ram, reading: false)
+        poll(&board, &ram)
+        assert(read(&board, ram, dma_base + 2) == 2 && read(&board, ram, 0x1f2) == 1)
+        assert(core.lock_mutex(state.pointee).pointee.submissions == 0)
+    }
+    let state = ide_fixture.state(4096)
+    var board = board(state)
+    var ram = ram()
+    config(&board, ram, 4, 5)
+    descriptor(&ram, 0x1ff8, data_base, 2, end: false) // Next PRD would cross the table's 4-KiB page.
+    command(&board, ram, 0xca)
+    start(&board, ram, reading: false, table: 0x1ff8)
+    poll(&board, &ram)
+    assert(read(&board, ram, dma_base + 2) == 2)
+    assert(core.lock_mutex(state.pointee).pointee.submissions == 0)
+}
+
+@test func zero_count_means_64k_and_descriptor_address_zero_is_valid() {
+    let state = ide_fixture.state(65536)
+    var board = board(state)
+    var ram = ram()
+    config(&board, ram, 4, 5)
+    descriptor(&ram, 0, 0x10000, 0, end: true)
+    command(&board, ram, 0xc8, sectors: 128)
+    start(&board, ram, table: 0)
+    poll(&board, &ram, count: 400)
+    assert(read(&board, ram, dma_base + 2) == 4)
+    assert(read(&board, ram, 0x1f2) == 0)
+    let expected = core.lock_mutex(state.pointee)
+    for index in 0..<65536 {
+        assert(test.expect_ok(ram.read(0x10000 + u64(index), 1)) == u64(expected.pointee.bytes[index]))
+    }
+}
+
+@test func ata_failure_is_distinct_from_a_pci_dma_abort() {
+    let state = ide_fixture.state(4096)
+    core.lock_mutex(state.pointee).pointee.fail = true
+    var board = board(state)
+    var ram = ram()
+    config(&board, ram, 4, 5)
+    descriptor(&ram, prd_table, data_base, 512, end: true)
+    command(&board, ram, 0xc8)
+    start(&board, ram)
+    poll(&board, &ram)
+    assert(read(&board, ram, dma_base + 2) == 5) // IDE IRQ, still active; no PCI abort bit.
+    assert(read(&board, ram, 0x1f7) & 1 != 0)
+    assert(test.expect_ok(ram.read(data_base + 1, 1)) == 0)
+    out(&board, ram, dma_base, 8)
+    assert(read(&board, ram, dma_base + 2) == 4)
+}
+
+@test func secondary_atapi_dma_retains_odd_reply_length_and_its_own_interrupt() {
+    var board = pc_board.board()
+    test.expect_ok(board.attach_ide(ide.legacy_ports(ide.empty_channel(),
+        ide.channel(ide.empty_optical_drive(), ide.absent_drive()))))
+    var ram = ram()
+    config(&board, ram, 4, 5)
+    descriptor(&ram, prd_table, data_base, 36, end: true) // Inquiry returns 35 bytes; last byte must remain untouched.
+    test.expect_ok(ram.write(data_base + 35, 1, 0xa5))
+    out(&board, ram, 0x171, 1) // ATAPI Features.DMA.
+    out(&board, ram, 0x177, 0xa0) // PACKET command; CDB itself is PIO.
+    let inquiry: [u16; 6] = [0x12, 0, 35, 0, 0, 0] // INQUIRY, allocation length 35 in byte4.
+    for word in inquiry { out(&board, ram, 0x170, u64(word), width: 2) }
+    out(&board, ram, dma_base + 12, prd_table, width: 4)
+    out(&board, ram, dma_base + 8, 9)
+    poll(&board, &ram)
+    assert(read(&board, ram, dma_base + 10) == 5)
+    assert(read(&board, ram, dma_base + 2) == 0)
+    assert(board.pci.bus.wired_irq(ide_bdf, output: 1) && !board.pci.bus.wired_irq(ide_bdf, output: 0))
+    assert(test.expect_ok(ram.read(data_base, 1)) == 5) // SCSI peripheral type: CD/DVD.
+    assert(test.expect_ok(ram.read(data_base + 35, 1)) == 0xa5)
+}
+
+@test func stopping_dma_discards_the_descriptor_cursor_and_restart_refetches_the_table() {
+    let state = ide_fixture.state(4096)
+    var board = board(state)
+    var ram = ram()
+    config(&board, ram, 4, 5)
+    descriptor(&ram, prd_table, data_base, 128, end: false)
+    descriptor(&ram, prd_table + 8, data_base + 128, 384, end: true)
+    command(&board, ram, 0xc8)
+    start(&board, ram)
+    for _ in 0..<8 {
+        poll(&board, &ram, count: 1)
+        if test.expect_ok(ram.read(data_base + 1, 1)) != 0 { break }
+    }
+    assert(read(&board, ram, dma_base + 2) == 1)
+    test.expect_err(board.port(dma_base, width: 1, write: true, value: 1, memory.dma(ram).pointee))
+    assert(read(&board, ram, dma_base) == 9) // Invalid active direction change has no side effect.
+    out(&board, ram, dma_base, 0) // Simultaneous stop/direction change is safe; restart selects read again.
+    descriptor(&ram, prd_table, data_base + 1024, 384, end: true)
+    start(&board, ram)
+    poll(&board, &ram)
+    assert(read(&board, ram, dma_base + 2) == 4)
+    assert(test.expect_ok(ram.read(data_base + 129, 1)) == 0)
+    let expected = core.lock_mutex(state.pointee)
+    for index in 0..<384 {
+        assert(test.expect_ok(ram.read(data_base + 1024 + u64(index), 1)) == u64(expected.pointee.bytes[128 + index]))
+    }
+}

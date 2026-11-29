@@ -1,0 +1,427 @@
+import core
+import system
+import services.balloon_control
+import services.guest_agent
+import services.clipboard
+import devices.serial_port
+import services.shared_fs
+import base.diagnostics
+import frontend.display
+import base.execution
+import devices.ide
+import devices.ide_media
+import frontend.input
+import base.lifecycle
+import base.machine_clock
+import base.memory
+import devices.mc146818
+import jit.runtime.policy as jit_policy
+import devices.network
+import machines.pc
+import machines.pc.board as pc_board
+import machines.pc.boot as pc_boot
+import machines.pc.firmware as pc_firmware
+import machines.pc.chipset as pc_chipset
+import machines.pc.cpu_pacing as pc_cpu_pacing
+import machines.pc.tables as pc_tables
+import devices.pci
+import devices.storage
+import devices.virtio
+import devices.vga
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import devices.isa
+import sync
+
+public const maximum_slice_instructions: Int = 4096 // Cancellation bound, not a CPU timing claim.
+const maximum_idle_nanoseconds: u64 = 10000000 // Recheck external work at least every 10 ms.
+// A functional time scale, not a model of instruction latency. Cap device
+// deadline overshoot at 1 us; a full 4096-work-unit slice also fits within u64.
+public const maximum_deterministic_step_ns: u64 = 1000
+public enum Step {
+    case progress
+    case idle(Optional<u64>)
+    case transition(lifecycle.MachineRequest)
+}
+public struct Images {
+    public let kernel: sync.Array<u8>
+    public let initrd: sync.Array<u8>
+    public let command: sync.Array<u8>
+    public let bios: Optional<sync.Array<u8>> = .none
+    public let vga_bios: Optional<sync.Array<u8>> = .none
+}
+public struct Options {
+    public var profile: x86.Profile = .x64
+    public var boot_device: pc.BootDevice = .disk
+    public var primary_slave_large_translation: Bool = false
+    public var ram_mib: Int = pc.default_ram_mib
+    public var engine: execution.Engine = .interp
+    public var fallback: execution.Fallback = .allow
+    public var jit_policy: jit_policy.Policy = .eager
+    // --jit-stats: also classify native returns. Measurement only; execution,
+    // timing and guest-visible state are identical either way.
+    public var jit_statistics: Bool = false
+    public var clock: machine_clock.Mode = .realtime
+    public var deterministic_step_ns: u64 = 1 // Guest nanoseconds per attempted CPU work unit.
+    // The virtio-net adapter's address when a network backend is attached;
+    // the launcher sets it from --net (host.network_select).
+    public var network_mac: network.MacAddress = network.default_user_mac
+    public var cpu_max_mips: u64 = 0 // Optional realtime throughput ceiling; zero leaves execution unpaced.
+    public func validate_timing() -> Result<(), StaticString> {
+        pc_cpu_pacing.validate(self.cpu_max_mips)?
+        if self.cpu_max_mips != 0 && self.clock != .realtime {
+            return .err("CPU rate limit requires the realtime clock")
+        }
+        if self.deterministic_step_ns == 0 || self.deterministic_step_ns > maximum_deterministic_step_ns {
+            return .err("deterministic step duration must be 1..1000 nanoseconds")
+        }
+        if self.clock != .deterministic && self.deterministic_step_ns != 1 {
+            return .err("step duration requires the deterministic clock")
+        }
+        return .ok(())
+    }
+}
+// One CPU/RAM/device epoch, exclusively owned by a worker. File images,
+// presentation and host input remain outside it and survive reset if selected.
+public struct Epoch {
+    private let execution_profile: Optional<shared_fs.ExecutionProfile>
+    private let balloon: Optional<balloon_control.Channel>
+    private var cpu: x86_jit.Jit
+    private var ram: memory.Ram
+    private var board: pc_board.Board
+    private var clock: machine_clock.Clock
+    private var pacing: pc_cpu_pacing.Limiter
+    private let deterministic_step_ns: u64
+    private var retiring: Bool = false
+    private var failed: Bool = false
+    private var request: Optional<lifecycle.MachineRequest> = .none
+    // Complete board services, and post-slice services that cycle() left to
+    // the next cycle's entry because the realtime clock had not moved.
+    private var board_services: u64 = 0
+    private var deferred_board_services: u64 = 0
+    public var last_exit: execution.Exit = execution.Exit(kind: .timeslice)
+    public func pc() -> u64 { return self.cpu.pc() }
+    public func instructions() -> u64 { return self.cpu.counter() }
+    public func nanoseconds() -> u64 { return self.clock.now_nanoseconds() }
+    public func can_receive() -> Bool { return !self.retiring && !self.clock.is_paused() && self.board.legacy.can_receive() }
+    public mutating func receive(_ byte: u8) { self.board.legacy.receive(byte) }
+    public mutating func take_output() -> Optional<u8> { return self.board.legacy.take_output() }
+    public mutating func take_firmware_output() -> Optional<u8> { return self.board.take_firmware_output() }
+    public mutating func input_event(_ event: input.Event) -> Bool {
+        if self.retiring { return false }
+        return self.board.legacy.input_event(event)
+    }
+    public mutating func pause(_ paused: Bool, host_nanoseconds: u64) -> Result<(), StaticString> {
+        self.clock.pause(paused, host_nanoseconds: host_nanoseconds)?
+        self.board.pause(paused)
+        return self.cpu.pause(paused)
+    }
+    public mutating func capture_state(_ report: inout diagnostics.Report) -> Result<(), StaticString> {
+        self.cpu.capture_state(&report)?
+        self.board.capture_state(&report)
+        report.group("pc.machine")
+        report.value("nanoseconds", self.nanoseconds())
+        report.value("board_services", self.board_services)
+        report.value("deferred_board_services", self.deferred_board_services)
+        report.flag("retiring", self.retiring)
+        return .ok(())
+    }
+    // Final --jit-stats evidence for this epoch, captured on the owner before
+    // retirement. "x86.jit.work" counts attempted work units and architectural
+    // retirements, so host counters can be normalized per guest work unit.
+    public func capture_jit_statistics(_ report: inout diagnostics.Report, instance: u64) {
+        report.group("x86.jit.work", instance)
+        report.value("attempts", self.cpu.counter())
+        report.value("retired", self.cpu.machine.cpu.retired)
+        self.cpu.statistics.capture(&report, instance: instance)
+    }
+    mutating func service() -> Result<(), StaticString> {
+        self.board_services &+= 1
+        self.board.legacy.fpu_error(x86.external_fpu_error(self.cpu.machine.cpu))
+        self.cpu.machine.cpu.ignore_fpu_error = self.board.legacy.ignore_fpu_error()
+        let now = self.clock.now_nanoseconds()
+        self.cpu.machine.cpu.timestamp = now &+ self.cpu.machine.cpu.tsc_adjust
+        self.board.tick(now)?
+        self.board.poll(&memory.dma_mut(&self.ram).pointee)?
+        if let channel = self.balloon, let ranges = channel.take_discard() {
+            // This single worker owns CPU and DMA. Neither is running here;
+            // accepted inflate is completed only after all backing is replaced.
+            var discarded: u64 = 0
+            for range in ranges.span() {
+                self.cpu.discard_ram(&self.ram, range)?
+                discarded += range.bytes
+            }
+            channel.discarded(discarded)
+        }
+        var external = self.board.legacy.irq()
+        if let apic = inout self.cpu.machine.cpu.local_apic {
+            apic.pointee.tick(now)?
+            self.board.deliver_interrupts(&apic.pointee)?
+            external = external && apic.pointee.accepts_extint()
+        }
+        self.cpu.set_irq(external)
+        return .ok(())
+    }
+    func deadline() -> Optional<u64> {
+        var result = self.board.deadline()
+        if let apic = self.cpu.machine.cpu.local_apic {
+            if let timer = apic.deadline() {
+                result = .some(if let previous = result { core.min(previous, timer) } else { timer })
+            }
+        }
+        return result
+    }
+    mutating func cycle(_ host_nanoseconds: u64, budget: Int) -> Result<Step, StaticString> {
+        if self.retiring { return .err("PC epoch is retiring") }
+        if let request = self.request { return .ok(.transition(request)) }
+        if self.clock.is_paused() || budget <= 0 { return .ok(.progress) }
+        // Keep diagnostic bytes bounded and lossless even when the host stops
+        // draining stderr. The worker still checks pause/reset/stop each turn.
+        if self.board.firmware_output_pending() { return .ok(.idle(.none)) }
+        self.clock.sample(host_nanoseconds)?
+        self.service()?
+        let slice_start_ns = self.nanoseconds()
+        if let ready = self.pacing.deadline(slice_start_ns) {
+            // Devices keep following realtime while the CPU is paced. Wake at
+            // an earlier device deadline too, preserving DMA/IRQ/audio service
+            // and the worker's normal input, pause, reset and stop barriers.
+            let wake = if let device = self.deadline() { core.min(ready, device) } else { ready }
+            return .ok(.idle(.some(wake)))
+        }
+        var allowance = core.min(budget, maximum_slice_instructions)
+        if self.clock.mode == .deterministic {
+            if let deadline = self.deadline() {
+                let now = self.clock.now_nanoseconds()
+                if deadline > now {
+                    // Round up to the first work boundary at/after the device
+                    // deadline. Rounding down could produce a zero-work loop.
+                    let steps_until_deadline = (deadline - now - 1) / self.deterministic_step_ns + 1
+                    allowance = core.min(allowance, Int(core.min(u64(allowance), steps_until_deadline)))
+                }
+            }
+        }
+        let before = self.cpu.counter()
+        var execution_started: Int = 0
+        if let profile = self.execution_profile { execution_started = profile.start() }
+        let event = self.cpu.run(&self.ram, budget: allowance)
+        if let profile = self.execution_profile { profile.finish(execution_started) }
+        self.last_exit = event
+        let completed_work = self.cpu.counter() - before
+        self.pacing.account(start_ns: slice_start_ns, work: completed_work)?
+        if self.clock.mode == .deterministic {
+            self.clock.advance(completed_work * self.deterministic_step_ns)?
+        }
+        // Service the resulting CPU boundary before bus completion. In the
+        // deterministic domain this includes the slice's completed work; host
+        // realtime is sampled at the next bounded worker entry. Until then
+        // this cycle's realtime sample holds, so a service here would not
+        // move device time, and its polls and interrupt sampling would run
+        // before the bus completion below without observing it. The next
+        // cycle's entry service repeats them after that completion and before
+        // the next instruction, so these exits skip this one. Each port exit
+        // otherwise serviced the whole board twice in a row.
+        if self.clock.mode == .realtime && entry_service_suffices(event.kind) {
+            self.deferred_board_services &+= 1
+        } else {
+            self.service()?
+        }
+        switch event.kind {
+        case .timeslice, .cpu_local, .progress: {}
+        case .port_read, .port_write:
+            if event.address > 65535 { return .err("x86 backend produced an invalid port address") }
+            let value = self.board.port(u16(event.address), width: event.width, write: event.kind == .port_write,
+                value: event.value, memory.dma(self.ram).pointee)?
+            self.cpu.complete_with_ram(&self.ram, value)?
+            self.board.pci.apply_memory_routing(&self.ram)?
+            // Port completion commits the instruction before changing the
+            // physical bus view for its successor; DMA remains unmasked.
+            self.ram.mask_cpu_addresses(if self.board.legacy.a20_enabled() { ~u64(0) } else { ~pc.a20_address_line })
+        case .read, .write:
+            var value: u64 = 0
+            if event.address >= pc.lapic_base && event.address - pc.lapic_base < pc.apic_bytes {
+                guard let apic = inout self.cpu.machine.cpu.local_apic else { return .err("PC local APIC is absent") }
+                value = apic.pointee.access(event.address - pc.lapic_base, width: event.width,
+                    write: event.kind == .write, value: event.value)?
+            } else {
+                value = self.board.memory(event.address, width: event.width, write: event.kind == .write,
+                    value: event.value, memory.dma(self.ram).pointee)?
+            }
+            self.cpu.complete_with_ram(&self.ram, value)?
+        case .memory_exchange:
+            let old = self.board.exchange_memory(event.address, width: event.width, value: event.value,
+                memory.dma(self.ram).pointee)?
+            self.cpu.complete_with_ram(&self.ram, old)?
+        case .interrupt_acknowledge:
+            // Local-controller causes are acknowledged by the CPU completion;
+            // only an ExtINT/PIC cause consumes an external INTA transaction.
+            let vector = if event.interrupt_source == .external { self.board.legacy.acknowledge() } else { u8(0) }
+            self.cpu.complete_interrupt(&self.ram, vector: vector)?
+        case .idle:
+            let deadline = self.deadline()
+            if self.clock.mode == .deterministic {
+                if let next = deadline {
+                    let now = self.nanoseconds()
+                    let advance = core.min(maximum_idle_nanoseconds, if next > now { next - now } else { 0 })
+                    self.clock.advance(advance)?
+                    return .ok(.progress)
+                }
+            }
+            return .ok(.idle(deadline))
+        case .fault, .cpu_shutdown: return .err(event.detail)
+        default: return .err("unhandled PC backend exit")
+        }
+        // A reset/poweroff port instruction completes exactly once before the
+        // lifecycle transition. Never execute its following instruction.
+        if let request = self.board.take_machine_request() {
+            self.request = .some(request)
+            return .ok(.transition(request))
+        }
+        return .ok(.progress)
+    }
+    public mutating func step(host_nanoseconds: u64, budget: Int = maximum_slice_instructions) -> Result<Step, StaticString> {
+        if self.failed { return .err("PC epoch stopped after an earlier failure") }
+        let result = self.cycle(host_nanoseconds, budget: budget)
+        if case .err(_) = result { self.failed = true }
+        return result
+    }
+    public mutating func begin_retirement() {
+        if self.retiring { return }
+        self.retiring = true
+        self.board.begin_retirement()
+    }
+    public mutating func poll_retirement() -> Result<lifecycle.Retirement, StaticString> {
+        if !self.retiring { return .err("PC retirement was not started") }
+        if self.board.poll_retirement()? == .pending { return .ok(.pending) }
+        self.cpu.close()?
+        return .ok(.retired)
+    }
+}
+// Exits whose post-slice service the next cycle's entry service can replace
+// in realtime mode (Epoch.cycle). Legacy x87 boundaries (.progress) require
+// their board checkpoint now; idle, interrupt-acknowledge and failure exits
+// keep their deadline, controller and error ordering.
+func entry_service_suffices(_ kind: execution.Kind) -> Bool {
+    return kind == .timeslice || kind == .cpu_local || kind == .port_read || kind == .port_write ||
+        kind == .read || kind == .write || kind == .memory_exchange
+}
+public func validate_images(_ images: borrowing Images, options: Options) -> Result<(), StaticString> {
+    options.validate_timing()?
+    if let vga_bios = images.vga_bios {
+        if images.bios == .none { return .err("PC VGA option ROM requires BIOS boot") }
+        pc_firmware.inspect_vga(vga_bios.span())?
+    }
+    if let bios = images.bios {
+        if images.kernel.count() != 0 || images.initrd.count() != 0 || images.command.count() != 0 {
+            return .err("PC BIOS entry cannot be combined with direct Linux boot inputs")
+        }
+        pc_firmware.inspect(bios.span())?
+    } else {
+        if options.boot_device != .disk { return .err("PC boot-device selection requires BIOS entry") }
+        let _ = pc_boot.inspect(images.kernel.span(), initrd_bytes: images.initrd.count(), command: images.command.span(), ram_mib: options.ram_mib, profile: options.profile)?
+    }
+    let _ = pc.ram_ranges(options.ram_mib)?
+    return .ok(())
+}
+func load_cpu(_ images: borrowing Images, _ ram: inout memory.Ram, ram_mib: Int, profile: x86.Profile) -> Result<x86.Interpreter, StaticString> {
+    if let bios = images.bios { return pc_firmware.load(&ram, bios, profile: profile) }
+    // Direct entry supplies tables itself; firmware entry owns low RAM and
+    // must construct its own tables instead of inheriting these ones.
+    let rsdp = pc_tables.install(&ram)?
+    return pc_boot.load(&ram, images.kernel.span(), initrd: images.initrd.span(),
+        command: images.command.span(), ram_mib: ram_mib, rsdp: rsdp, profile: profile)
+}
+public func create(_ images: borrowing Images, options: Options, media: inout ide_media.Media,
+                   output: Optional<display.Port> = .none, host_nanoseconds: u64 = 0,
+                   block: Optional<storage.Port> = .none,
+                   net: Optional<Unique<any network.Backend>> = .none,
+                   isa_cards: Optional<isa.Bus> = .none, agent: Optional<guest_agent.Channel> = .none,
+                   entropy: Optional<Unique<any system.Entropy & Send>> = .none,
+                   balloon: Optional<balloon_control.Channel> = .none,
+                   clipboard clipboard_channel: Optional<clipboard.Channel> = .none,
+                   shares configured_shares: Optional<shared_fs.Attachments> = .none,
+                   execution_profile: Optional<shared_fs.ExecutionProfile> = .none,
+                   rtc_seconds: u64 = 0) -> Result<Epoch, StaticString> {
+    validate_images(images, options: options)?
+    let rtc = mc146818.rtc(unix_seconds: rtc_seconds)?
+    let pacing = pc_cpu_pacing.limiter(options.cpu_max_mips, burst_work: u64(maximum_slice_instructions))?
+    let ranges = pc.ram_ranges(options.ram_mib)?
+    var ram = memory.allocate_ranges(ranges[0..<2])?
+    var interpreter = load_cpu(images, &ram, ram_mib: options.ram_mib, profile: options.profile)?
+    interpreter.cpu.timestamp_work_scale = 0 // One shared clock drives TSC, PIT, APIC, RTC and PCI.
+    interpreter.cpu.legacy_fpu_connected = true
+    var cpu = x86_jit.create(consume interpreter, fallback: options.fallback, engine: options.engine,
+        policy: options.jit_policy)?
+    cpu.profile = options.jit_statistics
+    var board = pc_board.board(firmware_boot: images.bios != .none,
+        ram_mib: options.ram_mib, vga_bios: images.vga_bios, rtc: .some(rtc))
+    if images.bios != .none {
+        pc_chipset.initialize_cmos(&board.legacy, ram_mib: options.ram_mib, boot_device: options.boot_device,
+            primary_slave_large_translation: options.primary_slave_large_translation)?
+    }
+    let ide_media.Channels(primary: primary, secondary: secondary) = media.channels()?
+    board.attach_ide(ide.legacy_ports(consume primary, consume secondary))?
+    // Stable device 2/function 0 VGA identity. Software display has no input
+    // controller dependency; the existing presenter preserves guest pixels.
+    board.pci.bus.attach(vga.pci_endpoint(2 << 3, framebuffer_order: .little, output: output, kind: .primary, unaligned_vbe_data: true)?)
+    if var port = block {
+        port.reset() // New device epoch; accepted work from the old epoch was retired first.
+        let device = virtio.block(Unique<any storage.Backend>(core.unique(port)))
+        let transport = virtio.pci_transport(Unique<any virtio.Device>(core.unique(consume device)), msix: true)
+        // Device 3 INTA -> root route 3 -> GSI 19, matching the DSDT _PRT.
+        board.pci.bus.attach(pci.endpoint(3 << 3, pin: 3, Unique<any pci.Device>(core.unique(consume transport))))
+    }
+    if let backend = consume net {
+        board.attach_network(consume backend, mac: options.network_mac)?
+    }
+    if let source = consume entropy {
+        let device = virtio.rng(consume source)
+        let transport = virtio.pci_transport(Unique<any virtio.Device>(core.unique(consume device)), msix: true)
+        // Slots 2/3/4 are VGA/block/net on PC; reserve slot 5 for entropy.
+        let entropy_slot: Int = 5
+        board.pci.bus.attach(pci.endpoint(u16(entropy_slot << 3), pin: entropy_slot % 4,
+            Unique<any pci.Device>(core.unique(consume transport))))
+    }
+    if let channel = balloon {
+        let device = virtio.balloon(channel)
+        let transport = virtio.pci_transport(Unique<any virtio.Device>(core.unique(consume device)), msix: true)
+        let balloon_slot: Int = 8 // Shared stable balloon slot on Arm and PC.
+        board.pci.bus.attach(pci.endpoint(u16(balloon_slot << 3), pin: balloon_slot % 4,
+            Unique<any pci.Device>(core.unique(consume transport))))
+    }
+    if let channel = clipboard_channel {
+        let backend = clipboard.agent(channel)
+        let device = virtio.serial(clipboard.port_name(), Unique<any serial_port.Backend>(core.unique(consume backend)))
+        let transport = virtio.pci_transport(Unique<any virtio.Device>(core.unique(consume device)), msix: true)
+        let clipboard_slot: Int = 14 // Same independent named serial port on Arm and PC.
+        board.pci.bus.attach(pci.endpoint(u16(clipboard_slot << 3), pin: clipboard_slot % 4,
+            Unique<any pci.Device>(core.unique(consume transport))))
+    }
+    if let channel = agent {
+        let backend = guest_agent.agent(channel)
+        let serial = virtio.serial(guest_agent.port_name(), Unique<any serial_port.Backend>(core.unique(consume backend)))
+        let transport = virtio.pci_transport(Unique<any virtio.Device>(core.unique(consume serial)), msix: true)
+        // Match the Arm profile's stable serial slot; INTA swizzles to root
+        // route 1 (GSI 17) through the PC DSDT _PRT, independently of other devices.
+        let serial_slot: Int = 9
+        board.pci.bus.attach(pci.endpoint(u16(serial_slot << 3), pin: serial_slot % 4,
+            Unique<any pci.Device>(core.unique(consume transport))))
+    }
+    let shares = if let value = configured_shares { value } else { shared_fs.Attachments() }
+    for index in 0..<shared_fs.export_limit {
+        if let item = shares.at(index) {
+            item.port.reset()
+            let device = virtio.fs(item.tag, Unique<any shared_fs.Connection>(core.unique(item.port)))
+            let transport = virtio.pci_transport(Unique<any virtio.Device>(core.unique(consume device)), msix: true)
+            let slot = shared_fs.first_pci_slot + index
+            // Every endpoint advertises INTA; the board owns root swizzling.
+            board.pci.bus.attach(pci.endpoint(u16(slot << 3), pin: slot % 4,
+                Unique<any pci.Device>(core.unique(consume transport))))
+        }
+    }
+    if let cards = consume isa_cards { board.install_isa(consume cards)? }
+    board.route_isa_memory(&ram)?
+    return .ok(Epoch(execution_profile: execution_profile, balloon: balloon, cpu: consume cpu, ram: consume ram, board: consume board,
+        clock: machine_clock.clock(options.clock, host_nanoseconds: host_nanoseconds),
+        pacing: pacing,
+        deterministic_step_ns: options.deterministic_step_ns))
+}

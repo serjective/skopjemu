@@ -1,0 +1,346 @@
+import base.memory
+import cpu.powerpc
+import cpu.powerpc.jit as powerpc_jit
+import system
+import test
+
+const entry: u32 = 0x1000 // Separate code and data pages to exercise ordinary native stores.
+const data: u32 = 0x4000
+const ram_bytes: u32 = 1024 * 1024
+const table: u32 = 0x10000 // Minimum 64-KiB hashed page table.
+const effective: u32 = 0x20003000
+const group: u32 = table + ((u32(0x123) ^ 3) & 1023) * 64
+const tag: u32 = 0x80000000 | (0x123 << 7) // Valid, VSID0x123, primary hash, API0.
+func ram_fixture() -> memory.Ram {
+    let ranges = [memory.Range(base: 0, bytes: u64(ram_bytes))]
+    return test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+}
+func put(_ ram: inout memory.Ram, _ address: u32, _ value: u32) {
+    test.expect_ok(powerpc.write_big(&ram, physical: address, width: 4, value: u64(value)))
+}
+func get(_ ram: borrowing memory.Ram, _ address: u32) -> u32 {
+    return u32(test.expect_ok(powerpc.read_big(ram, physical: address, width: 4)))
+}
+func expect_cpu(_ actual: borrowing powerpc.Cpu, _ expected: borrowing powerpc.Cpu) {
+    for index in 0..<32 { assert(actual.gpr[index] == expected.gpr[index]) }
+    assert(actual.pc == expected.pc && actual.msr == expected.msr)
+    assert(actual.cr == expected.cr && actual.xer == expected.xer)
+    assert(actual.srr0 == expected.srr0 && actual.srr1 == expected.srr1)
+    assert(actual.dar == expected.dar && actual.dsisr == expected.dsisr)
+    assert(actual.reservation == expected.reservation)
+    assert(actual.timebase == expected.timebase && actual.decrementer == expected.decrementer)
+    assert(actual.decrementer_pending == expected.decrementer_pending)
+}
+func transfer_loop(_ jit: inout powerpc_jit.Jit, _ ram: inout memory.Ram, _ instruction: u32, offset: u32) {
+    put(&ram, entry, instruction)
+    put(&ram, entry + 4, 0x4bfffffc) // b to transfer; same EA on every iteration.
+    var reference = powerpc.interpreter(entry: entry)
+    reference.cpu.msr = 0
+    reference.cpu.gpr[3] = 0x81abcdef
+    reference.cpu.gpr[4] = data + offset
+    reference.cpu.gpr[5] = 0 // Indexed displacement, including update forms.
+    reference.cpu.reservation = .some(data)
+    jit.machine.cpu = reference.cpu
+    put(&ram, data + offset, 0x89abcdef)
+    assert(reference.run(&ram, budget: 64).kind == .timeslice)
+    let expected = get(ram, data + offset)
+    put(&ram, data + offset, 0x89abcdef)
+    let before = jit.statistics.native_memory
+    assert(jit.run(&ram, budget: 64).kind == .timeslice)
+    expect_cpu(jit.machine.cpu, reference.cpu)
+    assert(get(ram, data + offset) == expected)
+    assert(jit.statistics.native_memory >= before + 30)
+}
+@test func every_ordinary_gpr_transfer_runs_natively_with_endian_update_and_unaligned_semantics() {
+    var ram = ram_fixture()
+    var jit = test.expect_ok(powerpc_jit.create(powerpc.interpreter(entry: entry)))
+    for offset in [u32(0), 1, 3] {
+        for primary in 32..<46 {
+            // D-form RT/RS3, RA4, signed displacement zero.
+            transfer_loop(&jit, &ram, (u32(primary) << 26) | (3 << 21) | (4 << 16), offset: offset)
+        }
+        for xo in [u32(23), 55, 87, 119, 151, 183, 215, 247, 279, 311, 343, 375, 407, 439, 534, 790, 662, 918] {
+            // X-form RT/RS3, RA4, RB5, Rc reserved zero.
+            transfer_loop(&jit, &ram, (31 << 26) | (3 << 21) | (4 << 16) | (5 << 11) | (xo << 1), offset: offset)
+        }
+    }
+}
+@test func mixed_ram_blocks_preserve_every_budget_and_decrementer_boundary() {
+    var ram = ram_fixture()
+    let words: [u32; 5] = [0x80640000, 0x38630001, 0x90640000, 0x38a50001, 0x4bfffff0]
+    // lwz/addi/stw/addi/b, read and write permission must coexist in one window.
+    for index in 0..<5 { put(&ram, entry + u32(index * 4), words[index]) }
+    var jit = test.expect_ok(powerpc_jit.create(powerpc.interpreter(entry: entry)))
+    for budget in 0..<40 {
+        for interrupt in [false, true] {
+            var reference = powerpc.interpreter(entry: entry)
+            reference.cpu.msr = if interrupt { powerpc.msr_ee } else { 0 }
+            reference.cpu.decrementer = 13
+            reference.cpu.gpr[4] = data
+            reference.cpu.reservation = .some(data)
+            jit.machine.cpu = reference.cpu
+            put(&ram, data, 41)
+            let event = reference.run(&ram, budget: budget)
+            let expected = get(ram, data)
+            put(&ram, data, 41)
+            let attempts = jit.instruction_attempts()
+            let native = jit.statistics.native_instructions
+            let fallback = jit.statistics.fallback_instructions
+            assert(jit.run(&ram, budget: budget).kind == event.kind)
+            expect_cpu(jit.machine.cpu, reference.cpu)
+            assert(get(ram, data) == expected)
+            let charged = jit.instruction_attempts() - attempts
+            assert(charged == reference.instruction_attempts())
+            assert(charged == jit.statistics.native_instructions - native + jit.statistics.fallback_instructions - fallback)
+        }
+    }
+}
+@test func independent_big_endian_sign_extension_and_store_source_before_update() {
+    var ram = ram_fixture()
+    var jit = test.expect_ok(powerpc_jit.create(powerpc.interpreter(entry: entry)))
+    jit.machine.cpu.msr = 0
+    jit.machine.cpu.gpr[4] = data
+    put(&ram, data, 0x81abcdef)
+    put(&ram, entry, 0xa8640000) // lha r3,0(r4), signed 0x81ab.
+    put(&ram, entry + 4, 0x88a40001) // lbz r5,1(r4), byte0xab.
+    put(&ram, entry + 8, 0x4bfffff8) // b back.
+    assert(jit.run(&ram, budget: 30).kind == .timeslice)
+    assert(jit.machine.cpu.gpr[3] == 0xffff81ab && jit.machine.cpu.gpr[5] == 0xab)
+    assert(jit.statistics.native_memory > 0)
+    // stwu r4,4(r4): the stored source is the old base, before RA writeback.
+    put(&ram, entry, 0x94840004)
+    put(&ram, entry + 4, 0x4bfffffc)
+    jit.machine.cpu.pc = entry
+    assert(jit.run(&ram, budget: 8).kind == .timeslice)
+    assert(jit.machine.cpu.gpr[4] == data + 16)
+    for index in 1..<5 { assert(get(ram, data + u32(index * 4)) == data + u32((index - 1) * 4)) }
+}
+@test func cold_hashed_load_observes_its_pte_before_reference_commit_then_native_load_observes_it_after() {
+    var ram = ram_fixture()
+    put(&ram, group, tag)
+    put(&ram, group + 4, (group & 0xfffff000) | 2)
+    put(&ram, entry, 0x80640000) // lwz r3,0(r4).
+    put(&ram, entry + 4, 0x7c651b78) // mr r5,r3 captures the first pre-R value.
+    put(&ram, entry + 8, 0x80640000)
+    put(&ram, entry + 12, 0x4bfffffc) // Repeat only the later load.
+    var jit = test.expect_ok(powerpc_jit.create(powerpc.interpreter(entry: entry)))
+    jit.machine.cpu.msr = powerpc.msr_dr
+    jit.machine.cpu.sdr1 = table
+    jit.machine.cpu.segment[2] = 0x123
+    jit.machine.cpu.gpr[4] = effective + ((group + 4) & 4095)
+    assert(jit.run(&ram, budget: 32).kind == .timeslice)
+    assert(jit.machine.cpu.gpr[5] == ((group & 0xfffff000) | 2))
+    assert(jit.machine.cpu.gpr[3] == ((group & 0xfffff000) | 0x102))
+    assert(jit.statistics.native_memory > 10 && jit.statistics.memory_exits == 1)
+}
+@test func hashed_read_window_never_grants_store_permission_or_partial_update() {
+    var ram = ram_fixture()
+    put(&ram, group, tag)
+    put(&ram, group + 4, data | 3) // PP11 is read-only even for supervisor key zero.
+    put(&ram, data, 0x12345678)
+    put(&ram, entry, 0x80640000) // lwz; lwz; stwu r3,4(r4).
+    put(&ram, entry + 4, 0x80640000)
+    put(&ram, entry + 8, 0x94640004)
+    var jit = test.expect_ok(powerpc_jit.create(powerpc.interpreter(entry: entry)))
+    jit.machine.cpu.msr = powerpc.msr_dr
+    jit.machine.cpu.sdr1 = table
+    jit.machine.cpu.segment[2] = 0x123
+    jit.machine.cpu.gpr[4] = effective
+    assert(jit.run(&ram, budget: 3).kind == .progress)
+    assert(jit.machine.cpu.pc == 0x300 && jit.machine.cpu.srr0 == entry + 8)
+    assert(jit.machine.cpu.gpr[3] == 0x12345678 && jit.machine.cpu.gpr[4] == effective)
+    assert(jit.machine.cpu.dar == effective + 4 && jit.machine.cpu.dsisr == 0x0a000000)
+    assert(get(ram, group + 4) == (data | 0x103) && get(ram, data + 4) == 0)
+    assert(jit.statistics.native_memory == 1 && jit.instruction_attempts() == 3)
+}
+@test func cross_page_fault_keeps_native_prefix_but_never_partial_store_or_writeback() {
+    var ram = ram_fixture()
+    put(&ram, group, tag)
+    put(&ram, group + 4, data | 2)
+    put(&ram, data + 4092, 0x11223344)
+    put(&ram, entry, 0x38a50001) // addi r5,r5,1, then stwu r3,0(r4) across an absent page.
+    put(&ram, entry + 4, 0x94640000)
+    var jit = test.expect_ok(powerpc_jit.create(powerpc.interpreter(entry: entry)))
+    jit.machine.cpu.msr = powerpc.msr_dr
+    jit.machine.cpu.sdr1 = table
+    jit.machine.cpu.segment[2] = 0x123
+    jit.machine.cpu.gpr[3] = 0xaabbccdd
+    jit.machine.cpu.gpr[4] = effective + 4094
+    jit.machine.cpu.reservation = .some(data)
+    assert(jit.run(&ram, budget: 2).kind == .progress)
+    assert(jit.machine.cpu.gpr[5] == 1 && jit.machine.cpu.gpr[4] == effective + 4094)
+    assert(jit.machine.cpu.dar == effective + 4096 && jit.machine.cpu.dsisr == 0x42000000)
+    assert(get(ram, data + 4092) == 0x11223344 && get(ram, group + 4) == (data | 2))
+    // Canonical exception entry discards the reservation even though the store failed.
+    assert(jit.machine.cpu.reservation == .none && jit.instruction_attempts() == 2)
+}
+@test func watchpoint_and_trace_keep_precise_reference_precedence() {
+    var ram = ram_fixture()
+    put(&ram, entry, 0x80640000) // lwz r3,0(r4).
+    put(&ram, data, 0x12345678)
+    for trace in [false, true] {
+        var reference = powerpc.interpreter(entry: entry)
+        reference.cpu.msr = if trace { powerpc.msr_se } else { 0 }
+        reference.cpu.dabr = data | 1 // Read watchpoint, untranslated.
+        reference.cpu.gpr[3] = 99
+        reference.cpu.gpr[4] = data
+        var jit = test.expect_ok(powerpc_jit.create(powerpc.interpreter(entry: entry)))
+        jit.machine.cpu = reference.cpu
+        assert(jit.run(&ram, budget: 8).kind == reference.run(&ram, budget: 8).kind)
+        expect_cpu(jit.machine.cpu, reference.cpu)
+        assert(jit.machine.cpu.pc == 0x300 && jit.machine.cpu.gpr[3] == 99)
+        assert(jit.statistics.native_memory == 0)
+    }
+}
+@test func page_zero_is_valid_and_board_data_edits_are_visible_without_refilling() {
+    var ram = ram_fixture()
+    put(&ram, entry, 0x80600000) // lwz r3,0(0), real GPR0 must be ignored.
+    put(&ram, entry + 4, 0x4bfffffc)
+    put(&ram, 0, 0x12345678)
+    var jit = test.expect_ok(powerpc_jit.create(powerpc.interpreter(entry: entry)))
+    jit.machine.cpu.msr = 0
+    jit.machine.cpu.gpr[0] = 0xffffffff
+    assert(jit.run(&ram, budget: 20).kind == .timeslice)
+    assert(jit.machine.cpu.gpr[3] == 0x12345678 && jit.statistics.native_memory == 10)
+    put(&ram, 0, 0xabcdef98)
+    assert(jit.run(&ram, budget: 20).kind == .timeslice)
+    assert(jit.machine.cpu.gpr[3] == 0xabcdef98)
+    assert(jit.statistics.memory_exits == 0 && jit.statistics.memory_refills == 1)
+}
+
+@test func store_to_a_cached_pte_retires_windows_and_preserves_stale_tlb_mapping_until_invalidation() {
+    var ram = ram_fixture()
+    put(&ram, group, tag)
+    put(&ram, group + 4, data | 2)
+    put(&ram, data, 0x12345678)
+    put(&ram, data + 4096, 0xabcdef98)
+    // Two loads warm/use a native window; replace its PTE without tlbie;
+    // two more loads must still use the canonical TLB's old physical mapping.
+    let words: [u32; 5] = [0x80640000, 0x80a40000, 0x90c70000, 0x80640000, 0x80a40000]
+    for index in 0..<5 { put(&ram, entry + u32(index * 4), words[index]) }
+    var jit = test.expect_ok(powerpc_jit.create(powerpc.interpreter(entry: entry)))
+    jit.machine.cpu.msr = powerpc.msr_dr
+    jit.machine.cpu.sdr1 = table
+    jit.machine.cpu.segment[2] = 0x123
+    jit.machine.cpu.dbat[0] = powerpc.Bat(upper: 2, lower: 2) // Identity first128KiB, including PTE operand.
+    jit.machine.cpu.gpr[4] = effective
+    jit.machine.cpu.gpr[6] = (data + 4096) | 2
+    jit.machine.cpu.gpr[7] = group + 4
+    assert(jit.run(&ram, budget: 5).kind == .timeslice)
+    assert(jit.machine.cpu.gpr[3] == 0x12345678 && jit.machine.cpu.gpr[5] == 0x12345678)
+    assert(get(ram, group + 4) == ((data + 4096) | 0x102)) // R is merged into the live replacement PTE.
+    assert(jit.statistics.native_memory == 2 && jit.statistics.memory_exits == 3)
+    jit.machine.cpu.pc = entry // Board boundary invalidates the software TLB too.
+    assert(jit.run(&ram, budget: 2).kind == .timeslice)
+    assert(jit.machine.cpu.gpr[3] == 0xabcdef98 && jit.machine.cpu.gpr[5] == 0xabcdef98)
+}
+
+@test func code_page_store_guard_survives_a_warm_ram_window_and_physical_alias() {
+    var ram = ram_fixture()
+    // First warm a writable data window, then branch into that same physical
+    // page as code. Its store through a different effective alias must exit
+    // before replacing an instruction later in the current native block.
+    put(&ram, entry, 0x90c40000) // stw r6,0(r4), unrelated word in the future code page.
+    put(&ram, entry + 4, 0x48002ffc) // b data (0x4000).
+    put(&ram, data, 0x90a70000) // stw r5,0(r7), replace next instruction.
+    put(&ram, data + 4, 0x38600001) // Old li r3,1 must not execute.
+    var jit = test.expect_ok(powerpc_jit.create(powerpc.interpreter(entry: entry)))
+    jit.machine.cpu.msr = powerpc.msr_dr
+    jit.machine.cpu.dbat[0] = powerpc.Bat(upper: 0x20000002, lower: 2)
+    jit.machine.cpu.gpr[4] = 0x20004080
+    jit.machine.cpu.gpr[5] = 0x3860002a // Replacement li r3,42.
+    jit.machine.cpu.gpr[6] = 0x12345678
+    jit.machine.cpu.gpr[7] = 0x20004004
+    assert(jit.run(&ram, budget: 4).kind == .timeslice)
+    assert(jit.machine.cpu.gpr[3] == 42 && get(ram, data + 4) == 0x3860002a)
+    assert(jit.statistics.memory_exits == 1 && jit.statistics.native_memory == 1)
+}
+
+@test func cold_single_step_skips_compilation_but_longer_runs_refill_before_native_execution() {
+    var ram = ram_fixture()
+    put(&ram, data, 0x12345678)
+    var jit = test.expect_ok(powerpc_jit.create(powerpc.interpreter(entry: entry)))
+    jit.machine.cpu.msr = 0
+    jit.machine.cpu.gpr[4] = data
+    for index in 0..<64 {
+        let pc = entry + u32(index * 4)
+        // A new operand page guarantees a cold access independently of whether
+        // unrelated code/data edits can retain previously authorized mappings.
+        let operand = data + u32(index) * powerpc.code_page_bytes
+        put(&ram, operand, 0x12345678)
+        put(&ram, pc, 0x80640000) // lwz r3,0(r4).
+        jit.machine.cpu.gpr[4] = operand
+        jit.machine.cpu.pc = pc
+        assert(jit.run(&ram, budget: 1).kind == .timeslice)
+        assert(jit.machine.cpu.gpr[3] == 0x12345678)
+    }
+    assert(jit.statistics.compilations == 0 && jit.statistics.native_instructions == 0)
+    assert(jit.statistics.fallback_instructions == 64 && jit.statistics.memory_exits == 64)
+    put(&ram, entry + 4, 0x4bfffffc) // Same load becomes hot within a single run.
+    const new_data: u32 = 0x90000 // Outside the preceding 64-page operand set.
+    put(&ram, new_data, 0x12345678)
+    jit.machine.cpu.gpr[4] = new_data
+    jit.machine.cpu.pc = entry
+    assert(jit.run(&ram, budget: 64).kind == .timeslice)
+    assert(jit.statistics.native_memory == 32 && jit.instruction_attempts() == 128)
+}
+
+@test func warm_ram_blocks_link_with_exact_budget_and_completed_store_accounting() {
+    var ram = ram_fixture()
+    let words: [u32; 4] = [0x80640000, 0x38630001, 0x90640000, 0x4bfffff4] // lwz/addi/stw/b.
+    for index in 0..<4 { put(&ram, entry + u32(index * 4), words[index]) }
+    var jit = test.expect_ok(powerpc_jit.create(powerpc.interpreter(entry: entry)))
+    jit.machine.cpu.msr = 0
+    jit.machine.cpu.gpr[4] = data
+    jit.machine.cpu.reservation = .some(data)
+    assert(jit.run(&ram, budget: 256).kind == .timeslice)
+    assert(get(ram, data) == 64 && jit.machine.cpu.gpr[3] == 64)
+    assert(jit.machine.cpu.pc == entry && jit.machine.cpu.reservation == .none)
+    assert(jit.statistics.native_memory == 128 && jit.statistics.fallback_instructions == 0)
+    assert(jit.statistics.linked_blocks > 50 && jit.instruction_attempts() == 256)
+}
+
+@test func guard_exit_after_linked_ram_blocks_retires_the_whole_prefix_once() {
+    var ram = ram_fixture()
+    put(&ram, entry, 0x80640000) // lwz r3,0(r4); addi r4,r4,4; b back.
+    put(&ram, entry + 4, 0x38840004)
+    put(&ram, entry + 8, 0x4bfffff8)
+    for index in 0..<4 { put(&ram, ram_bytes - 16 + u32(index * 4), u32(index + 1)) }
+    var reference = powerpc.interpreter(entry: entry)
+    reference.cpu.msr = 0
+    reference.cpu.gpr[4] = ram_bytes - 16
+    var jit = test.expect_ok(powerpc_jit.create(powerpc.interpreter(entry: entry)))
+    jit.machine.cpu = reference.cpu
+    let expected = reference.run(&ram, budget: 64)
+    let actual = jit.run(&ram, budget: 64)
+    assert(actual.kind == expected.kind && actual.address == u64(ram_bytes) && actual.width == 4)
+    expect_cpu(jit.machine.cpu, reference.cpu)
+    assert(jit.statistics.native_memory == 4 && jit.statistics.linked_blocks >= 2)
+    assert(jit.instruction_attempts() == 13 && jit.statistics.native_instructions == 12)
+    assert(jit.statistics.fallback_instructions == 1 && jit.machine.cpu.gpr[3] == 4)
+    test.expect_ok(jit.complete(0x78563412)) // Bus order, one pending completion only.
+    assert(jit.machine.cpu.gpr[3] == 0x12345678 && jit.machine.cpu.pc == entry + 4)
+    test.expect_err(jit.complete(0))
+}
+
+@test func conservative_code_guard_collision_never_refills_into_an_unbounded_retry() {
+    // PowerPC's guard hash repeats every 256 MiB. Use sparse, host-aligned
+    // backing for the unrelated data page with the same protection slot. Two
+    // host pages cover its 4-KiB offset even when host pages are also 4 KiB.
+    const collision_base: u32 = 256 * 1024 * 1024
+    let collision_data = entry + collision_base
+    let ranges = [memory.Range(base: 0, bytes: u64(ram_bytes)),
+        memory.Range(base: u64(collision_base), bytes: u64(system.page_size()) * 2)]
+    var ram = test.expect_ok(memory.allocate_ranges(ranges[0..<2]))
+    put(&ram, entry, 0x38630001) // addi r3,r3,1
+    put(&ram, entry + 4, 0x90640000) // stw r3,0(r4)
+    put(&ram, entry + 8, 0x4bfffff8) // b entry
+    var jit = test.expect_ok(powerpc_jit.create(powerpc.interpreter(entry: entry), statistics: true))
+    jit.machine.cpu.msr = 0
+    jit.machine.cpu.gpr[4] = collision_data
+    assert(jit.run(&ram, budget: 96).kind == .timeslice)
+    assert(jit.machine.cpu.pc == entry && jit.machine.cpu.gpr[3] == 32 && get(ram, collision_data) == 32)
+    assert(jit.instruction_attempts() == 96 && jit.machine.cpu.timebase == 96)
+    assert(jit.statistics.memory_refills == 0 && jit.statistics.memory_exits == 32)
+    assert(jit.statistics.native_instructions == 64 && jit.statistics.fallback_instructions == 32)
+}

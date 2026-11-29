@@ -1,0 +1,274 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import x86_page_fixture as paged
+import base.memory
+import test
+
+const saved_frame: u64 = 0x8877665544332211 // Distinct bytes expose partial BP writes.
+const old_stack: u64 = 0xabcdef0000001234 // LEAVE must not read the discarded stack.
+const invalid_pointer: u64 = 0x0000800000000000 // First noncanonical 48-bit address.
+struct Encoding {
+    var bytes: [u8; 15] = [0; 15]
+    var count: Int = 0
+    var width: Int = 0
+}
+func leave_code(_ mode: x86.Mode, variant: Int, alternate: Bool = false) -> Encoding {
+    var result = Encoding()
+    result.bytes[0] = 0x64 // FS override is ignored: LEAVE always uses SS.
+    result.count = 1
+    if alternate {
+        result.bytes[result.count] = 0x67
+        result.count += 1
+    }
+    let prefixes: [[u8; 4]; 8] = [[0,0,0,0], [0x66,0,0,0], [0x4f,0,0,0], [0x66,0x47,0,0],
+        [0x66,0x4f,0,0], [0x4f,0x66,0,0], [0x4f,0x66,0x47,0], [0x66,0x4f,0x67,0]]
+    let counts: [Int; 8] = [0,1,1,2,2,2,3,3]
+    // A final REX.W overrides 66; a later legacy prefix cancels that REX.
+    let word = variant == 1 || variant == 3 || variant == 5 || variant == 6 || variant == 7
+    result.width = if word { 2 } else { if mode == .long64 { 8 } else { 4 } }
+    for index in 0..<counts[variant] {
+        result.bytes[result.count] = prefixes[variant][index]
+        result.count += 1
+    }
+    result.bytes[result.count] = 0xc9 // LEAVE has no ModR/M or immediate.
+    result.count += 1
+    return result
+}
+func ram_fixture() -> memory.Ram {
+    let ranges = [memory.Range(base: 0, bytes: 131072)] // Includes both sides of 16-bit SP wrap.
+    return test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+}
+@test func leave_decode_and_stack_prefix_precedence_follow_resolved_operand_size() {
+    for mode in [x86.Mode.protected32, .long64] {
+        let variants = if mode == .long64 { 8 } else { 2 }
+        for variant in 0..<variants {
+            for alternate in [false, true] {
+                let code = leave_code(mode, variant: variant, alternate: alternate)
+                let instruction = test.expect_ok(x86.decode(code.bytes[0..<code.count], mode: mode))
+                assert(instruction.operation == .leave_frame && instruction.destination.register == 5 && instruction.destination.width == code.width)
+                for length in 0..<code.count { assert(test.expect_err(x86.decode(code.bytes[0..<length], mode: mode)) == .need_byte) }
+                var locked: [u8; 15] = [0; 15]
+                locked[0] = 0xf0
+                for index in 0..<code.count { locked[index + 1] = code.bytes[index] }
+                assert(test.expect_err(x86.decode(locked[0..<(code.count + 1)], mode: mode)) == .invalid)
+                for opcode in [u8(0x50), 0x58, 0x9c] {
+                    var stack = code
+                    stack.bytes[stack.count - 1] = opcode
+                    let decoded = test.expect_ok(x86.decode(stack.bytes[0..<stack.count], mode: mode))
+                    let width = if opcode == 0x58 { decoded.destination.width } else { decoded.source.width }
+                    assert(width == code.width)
+                }
+            }
+        }
+    }
+}
+@test func leave_keeps_stack_address_width_independent_of_operand_prefixes_and_address_override() {
+    for mode in [x86.Mode.protected32, .long64] {
+        let variants = if mode == .long64 { 8 } else { 2 }
+        for stack16 in [false, true] {
+            if mode == .long64 && stack16 { continue }
+            for variant in 0..<variants {
+                for alternate in [false, true] {
+                    var ram = ram_fixture()
+                    let code = leave_code(mode, variant: variant, alternate: alternate)
+                    test.expect_ok(ram.copy(code.bytes[0..<code.count], at: 0))
+                    let offset: u64 = if stack16 { 0xfffe } else { 0x10003 }
+                    test.expect_ok(ram.write(offset, 8, saved_frame))
+                    var cpu = x86.interpreter(mode: mode)
+                    let frame = offset | (if mode == .long64 { u64(0) } else { if stack16 { 0x1234567800010000 } else { 0x1234567800000000 } })
+                    cpu.cpu.gpr[4] = old_stack
+                    cpu.cpu.gpr[5] = frame
+                    cpu.cpu.gpr[13] = invalid_pointer // REX.B must not redirect implicit BP to R13.
+                    cpu.cpu.fs.base = invalid_pointer
+                    cpu.cpu.ss.default32 = !stack16
+                    cpu.cpu.flags.defer_arithmetic(x86.flags_add, width: 1, left: 127, right: 1, result: 128)
+                    let flags = cpu.cpu.flags.read()
+                    var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+                    jit.machine.cpu = cpu.cpu
+                    assert(cpu.run(&ram, budget: 1).kind == .timeslice && jit.run(&ram, budget: 1).kind == .timeslice)
+                    let mask = x86.width_mask(code.width)
+                    let expected_frame = (saved_frame & mask) | (if code.width == 2 { frame & ~mask } else { 0 })
+                    let expected_stack = if stack16 { (old_stack & ~u64(65535)) | ((offset + u64(code.width)) & 65535) } else { offset + u64(code.width) }
+                    for actual in [cpu.cpu, jit.machine.cpu] {
+                        assert(actual.gpr[4] == expected_stack && actual.gpr[5] == expected_frame && actual.gpr[13] == invalid_pointer)
+                        assert(actual.flags.read() == flags && actual.flags.operation == x86.flags_add && actual.retired == 1)
+                        assert(actual.rip == u64(code.count))
+                    }
+                    // A dword read at 0xfffe spans guest pages and uses the
+                    // existing precise split-access helper in strict mode.
+                    let split = stack16 && code.width == 4
+                    assert(jit.statistics.native_instructions == (if split { 0 } else { 1 }))
+                    assert(jit.statistics.memory_helpers == (if split { 1 } else { 0 }) && jit.statistics.fallback_instructions == 0)
+                }
+            }
+        }
+    }
+}
+@test func leave_split_read_fault_preserves_both_pointers_before_repair() {
+    for paging in [x86.PagingMode.legacy32, .pae32, .long64] {
+        for narrow in [false, true] {
+            for native in [false, true] {
+                var ram = paged.ram()
+                var cpu = paged.engine(&ram, paging)
+                let code = leave_code(cpu.cpu.mode, variant: if narrow { 1 } else { 0 })
+                test.expect_ok(ram.copy(code.bytes[0..<code.count], at: paged.code_physical))
+                let offset = paged.data_linear + paged.page_bytes - 1
+                test.expect_ok(ram.write(paged.data_physical + paged.page_bytes - 1, 1, saved_frame & 255))
+                for byte in 1..<code.width { test.expect_ok(ram.write(paged.other_data + u64(byte - 1), 1, (saved_frame >> u64(byte * 8)) & 255)) }
+                cpu.cpu.gpr[4] = paged.data_linear + 64
+                cpu.cpu.gpr[5] = offset
+                cpu.cpu.flags.set(0xad7) // All arithmetic flags plus IF; fixed bit 1 remains set.
+                let original_stack = cpu.cpu.gpr[4]
+                var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+                jit.machine.cpu = cpu.cpu
+                let event = if native { jit.run(&ram, budget: 1) } else { cpu.run(&ram, budget: 1) }
+                let stopped = if native { jit.machine.cpu } else { cpu.cpu }
+                assert(event.kind == .guest_trap && event.value == 14 && stopped.rip == paged.code_linear && stopped.retired == 0)
+                assert(stopped.gpr[4] == original_stack && stopped.gpr[5] == offset && stopped.flags.read() == 0xad7)
+                assert(stopped.paging.cr2 == offset + 1)
+                paged.map(&ram, paging, linear: offset + 1, physical: paged.other_data, flags: paged.present | paged.user)
+                let retry = if native { jit.run(&ram, budget: 1) } else { cpu.run(&ram, budget: 1) }
+                let actual = if native { jit.machine.cpu } else { cpu.cpu }
+                let mask = x86.width_mask(code.width)
+                let expected = (saved_frame & mask) | (if narrow { offset & ~mask } else { 0 })
+                assert(retry.kind == .timeslice && actual.retired == 1 && actual.gpr[4] == offset + u64(code.width) && actual.gpr[5] == expected)
+                assert(actual.flags.read() == 0xad7)
+                if native { assert(jit.statistics.fallback_instructions == 0) }
+            }
+        }
+    }
+}
+@test func leave_noncanonical_or_segment_limit_fault_never_commits_stack_reset() {
+    for legacy in [false, true] {
+        for native in [false, true] {
+            var ram = ram_fixture()
+            test.expect_ok(ram.write(0, 1, 0xc9))
+            var cpu = x86.interpreter(mode: if legacy { .protected32 } else { .long64 })
+            cpu.cpu.gpr[4] = 0x8000
+            cpu.cpu.gpr[5] = if legacy { 0x100 } else { invalid_pointer }
+            if legacy {
+                cpu.cpu.ss.base = 0x2000
+                cpu.cpu.ss.limit = 0x102 // Dword pop's last byte lies beyond the inclusive limit.
+            }
+            let frame = cpu.cpu.gpr[5]
+            var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: if legacy { .allow } else { .error }))
+            jit.machine.cpu = cpu.cpu
+            let event = if native { jit.run(&ram, budget: 1) } else { cpu.run(&ram, budget: 1) }
+            let actual = if native { jit.machine.cpu } else { cpu.cpu }
+            assert(event.kind == .guest_trap && event.value == 12 && actual.retired == 0 && actual.rip == 0)
+            assert(actual.gpr[4] == 0x8000 && actual.gpr[5] == frame && actual.paging.cr2 == 0)
+        }
+    }
+}
+@test func native_prefix_before_faulting_leave_preserves_latest_bp_and_deferred_flags() {
+    for paging in [x86.PagingMode.legacy32, .pae32, .long64] {
+        var ram = paged.ram()
+        var cpu = paged.engine(&ram, paging)
+        // MOV EBP,EBX / MOV RBP,RBX; ADD AL,1; LEAVE.
+        let code: [u8; 6] = [0x48, 0x89, 0xdd, 0x04, 1, 0xc9]
+        let start = if paging == .long64 { 0 } else { 1 }
+        test.expect_ok(ram.copy(code[start..<6], at: paged.code_physical))
+        let new_frame = paged.data_linear + paged.page_bytes
+        cpu.cpu.gpr[0] = 127
+        cpu.cpu.gpr[3] = new_frame
+        cpu.cpu.gpr[4] = old_stack
+        cpu.cpu.gpr[5] = invalid_pointer
+        var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+        let fault = jit.run(&ram, budget: 3)
+        assert(fault.kind == .guest_trap && fault.value == 14 && jit.machine.cpu.retired == 2)
+        assert(jit.machine.cpu.rip == paged.code_linear + u64(5 - start) && jit.machine.cpu.gpr[5] == new_frame)
+        assert(jit.machine.cpu.gpr[4] == old_stack && jit.machine.cpu.gpr[0] == 128 && jit.machine.cpu.flags.operation == x86.flags_add)
+        assert(jit.machine.cpu.flags.read() & x86.arithmetic_flags == 0x890) // OF|SF|AF from 127+1.
+        paged.map(&ram, paging, linear: new_frame, physical: paged.other_data, flags: paged.present | paged.user | paged.accessed)
+        test.expect_ok(ram.write(paged.other_data, 8, saved_frame))
+        assert(jit.run(&ram, budget: 1).kind == .timeslice)
+        let width = if paging == .long64 { 8 } else { 4 }
+        assert(jit.machine.cpu.gpr[4] == new_frame + u64(width) && jit.machine.cpu.gpr[5] == saved_frame & x86.width_mask(width))
+        assert(jit.machine.cpu.retired == 3 && jit.statistics.native_instructions == 3 && jit.statistics.fallback_instructions == 0)
+    }
+}
+@test func changing_ss_b_recompiles_leave_with_the_new_frame_address_width() {
+    var ram = ram_fixture()
+    test.expect_ok(ram.write(0x8000, 1, 0xc9))
+    test.expect_ok(ram.write(3, 4, 73))
+    test.expect_ok(ram.write(0x10003, 4, 91))
+    var cpu = x86.interpreter(entry: 0x8000, mode: .protected32)
+    cpu.cpu.ss.default32 = false
+    cpu.cpu.gpr[4] = old_stack
+    cpu.cpu.gpr[5] = 0x10003
+    var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+    assert(jit.run(&ram, budget: 1).kind == .timeslice)
+    assert(jit.machine.cpu.gpr[5] == 73 && jit.machine.cpu.gpr[4] == (old_stack & ~u64(65535)) | 7)
+    jit.machine.cpu.rip = 0x8000
+    jit.machine.cpu.ss.default32 = true
+    jit.machine.cpu.gpr[4] = old_stack
+    jit.machine.cpu.gpr[5] = 0x10003
+    assert(jit.run(&ram, budget: 1).kind == .timeslice)
+    assert(jit.machine.cpu.gpr[5] == 91 && jit.machine.cpu.gpr[4] == 0x10007)
+    assert(jit.statistics.context_changes == 1 && jit.statistics.compilations == 2 && jit.statistics.native_instructions == 2)
+}
+@test func stack_operations_respect_rex_w_and_later_legacy_prefix_cancellation() {
+    for wide in [false, true] {
+        for opcode in [u8(0x50), 0x58, 0x6a, 0x68, 0xff, 0x9c] {
+            var code: [u8; 7] = [if wide { 0x66 } else { 0x48 }, if wide { 0x48 } else { 0x66 }, opcode, 0, 0, 0, 0]
+            let width = if wide { 8 } else { 2 }
+            var length = 3
+            var pushed = saved_frame & x86.width_mask(width)
+            if opcode == 0x6a {
+                code[3] = 0xff // Sign-extended immediate -1.
+                length = 4
+                pushed = x86.width_mask(width)
+            } else if opcode == 0x68 {
+                let immediate_bytes = if wide { 4 } else { 2 }
+                code[2 + immediate_bytes] = 0x80 // Most negative signed immediate at its encoding width.
+                length += immediate_bytes
+                pushed = if wide { 0xffffffff80000000 } else { 0x8000 }
+            } else if opcode == 0xff {
+                code[3] = 0xf0 // Group 5 /6 register source: PUSH RAX/AX.
+                length = 4
+            } else if opcode == 0x9c { pushed = 0xad7 }
+            var ram = ram_fixture()
+            test.expect_ok(ram.copy(code[0..<length], at: 0))
+            const initial_stack: u64 = 0x10000
+            test.expect_ok(ram.write(initial_stack, 8, saved_frame))
+            var cpu = x86.interpreter()
+            cpu.cpu.gpr[0] = saved_frame
+            cpu.cpu.gpr[4] = initial_stack
+            cpu.cpu.flags.set(0xad7)
+            var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+            jit.machine.cpu = cpu.cpu
+            assert(cpu.run(&ram, budget: 1).kind == .timeslice && jit.run(&ram, budget: 1).kind == .timeslice)
+            let expected_stack = if opcode == 0x58 { initial_stack + u64(width) } else { initial_stack - u64(width) }
+            for actual in [cpu.cpu, jit.machine.cpu] {
+                assert(actual.gpr[4] == expected_stack && actual.gpr[0] == saved_frame && actual.flags.read() == 0xad7)
+                assert(actual.rip == u64(length) && actual.retired == 1)
+            }
+            if opcode != 0x58 { assert(test.expect_ok(ram.read(expected_stack, width)) == pushed) }
+            assert(jit.statistics.native_instructions == 1 && jit.statistics.fallback_instructions == 0)
+        }
+    }
+}
+@test func native_leave_uses_ss_base_and_expand_down_limits() {
+    for expand_down in [false, true] {
+        var ram = ram_fixture()
+        let code: [u8; 3] = [0x64, 0x67, 0xc9] // FS and address-size overrides do not change the stack address.
+        test.expect_ok(ram.copy(code[0..<3], at: 0))
+        const segment_base: u64 = 0x2000
+        const frame_offset: u64 = 0x100
+        test.expect_ok(ram.write(segment_base + frame_offset, 4, 73))
+        var cpu = x86.interpreter(mode: .protected32)
+        cpu.cpu.ss.base = segment_base
+        cpu.cpu.ss.expand_down = expand_down
+        cpu.cpu.ss.limit = if expand_down { frame_offset - 1 } else { frame_offset + 3 }
+        cpu.cpu.fs.base = invalid_pointer
+        cpu.cpu.gpr[4] = old_stack
+        cpu.cpu.gpr[5] = frame_offset
+        var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+        jit.machine.cpu = cpu.cpu
+        assert(cpu.run(&ram, budget: 1).kind == .timeslice && jit.run(&ram, budget: 1).kind == .timeslice)
+        for actual in [cpu.cpu, jit.machine.cpu] {
+            assert(actual.gpr[4] == frame_offset + 4 && actual.gpr[5] == 73 && actual.retired == 1 && actual.rip == 3)
+        }
+        assert(jit.statistics.fallback_instructions == 0 && jit.statistics.native_instructions == 1)
+    }
+}

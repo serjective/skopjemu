@@ -1,0 +1,226 @@
+import core
+import base.memory
+import devices.pci
+import devices.ide
+import devices.dbdma
+import devices.dma_stream
+import base.diagnostics
+import frontend.input
+import base.lifecycle
+
+// KeyLargo MacIO PCI identity, aperture and routing. The main PCI bus
+// places this function at slot12; its BAR0 contains the on-board controllers.
+const macio_bdf: u16 = 12 << 3
+const macio_aperture_bytes: u64 = 0x80000 // 512 KiB, PCI memory BAR0.
+// Linux arch/powerpc/include/asm/keylargo.h: media-bay control and FCR0..FCR4.
+// FCR5 at 0x4c belongs to Pangea, not our KeyLargo device ID 0x22.
+const keylargo_features_offset: u64 = 0x34
+const keylargo_features_bytes: u64 = 6 * 4
+const dbdma_offset: u64 = 0x08000 // Channel register bank, handled by the shared DBDMA core.
+const primary_dma_channel: Int = 0x16 // KeyLargo's two IDE stream channels, independent of OpenPIC source numbers.
+const secondary_dma_channel: Int = 0x1a
+// OpenBIOS drivers/escc.c advertises RX-A at 0x8500 and RX-B at 0x8700.
+// The shared DBDMA core indexes 128-byte slots, so those are 10 and 14,
+// not the firmware's 256-byte bank numbers (5 and 7, also the PIC sources).
+const scc_a_receive_dma_channel: Int = 0x0a
+const scc_b_receive_dma_channel: Int = 0x0e
+// Generic backends need not supply a host completion signal. Keep a 1-ms
+// guest deadline as a functional polling fallback, including after DBDMA STOP.
+// A session storage wakeup rechecks readiness; it does not itself advance time.
+// This is a functional service deadline, not emulated ATA bus timing.
+const storage_poll_microseconds: u64 = 1000
+const scc_legacy_offset: u64 = 0x12000
+const scc_standard_offset: u64 = 0x13000
+const scc_port_window: u64 = 0x100
+const keylargo_timer_offset: u64 = 0x15000 // LE free-running counter page, separate from the VIA timers.
+const cuda_offset: u64 = 0x16000
+const ide_primary_offset: u64 = 0x20000 // MacIO IDE channel 0, the first channel OpenBIOS probes.
+const ide_secondary_offset: u64 = 0x21000 // MacIO IDE channel 1.
+const openpic_offset: u64 = 0x40000 // KeyLargo interrupt controller, LE registers.
+struct MacIO: pci.Device {
+    var serial: Scc
+    var cuda: Cuda
+    var primary: Ide
+    var secondary: Ide
+    var dma: dbdma.Controller
+    var timer: KeyLargoTimer
+    var now_microseconds: u64 = 0
+    let pic: InterruptController
+    func capture_state(_ report: inout diagnostics.Report, requester: u64) {
+        self.serial.capture_state(&report, requester: requester)
+        self.cuda.capture_state(&report, requester: requester)
+        self.dma.capture_state(&report, requester: requester)
+        self.timer.capture_state(&report, requester: requester)
+    }
+    func identity() -> pci.Identity {
+        return pci.Identity(vendor: 0x106b, device: 0x0022, class_code: 0xff0000,
+            subsystem_vendor: 0x1af4, subsystem_device: 0x1100) // Apple KeyLargo with virtual subsystem IDs.
+    }
+    func bar(_ index: Int) -> pci.BarDefinition {
+        return pci.BarDefinition(bytes: if index == 0 { macio_aperture_bytes } else { 0 })
+    }
+    func capabilities() -> core.Array<u8> { return core.freeze(core.buffer<u8>(capacity: 0)) }
+    func irq() -> Bool { return false } // Internal controller lines belong to OpenPIC, not PCI INTx.
+    mutating func take_machine_request() -> Optional<lifecycle.MachineRequest> {
+        return self.cuda.take_machine_request()
+    }
+    mutating func update_interrupts() {
+        // These fixed routes are all valid external sources (<64); sampling
+        // logical assertion preserves device-side interrupt masking/ack rules.
+        self.pic.device_inputs(cuda: self.cuda.irq(), primary_ide: self.primary.channel.irq(),
+            secondary_ide: self.secondary.channel.irq(), scc_b: self.serial.irq(.b), scc_a: self.serial.irq(.a),
+            primary_dma: self.primary.dma_interrupt, secondary_dma: self.secondary.dma_interrupt)
+    }
+    mutating func poll(_ ram: inout any memory.Dma) {} // MacIO engines are not PCI bus-master gated.
+    mutating func poll_integrated_dma(_ ram: inout any memory.Dma) -> Result<(), StaticString> {
+        // Storage retains its own request generation and stable-write barrier.
+        // Service it even after STOP or RUN clear, when no DMA channel is ready.
+        self.primary.channel.poll()
+        self.secondary.channel.poll()
+        let result = self.poll_dma_channels(&ram)
+        if self.dma.take_interrupt(primary_dma_channel) { self.primary.dma_interrupt = true }
+        if self.dma.take_interrupt(secondary_dma_channel) { self.secondary.dma_interrupt = true }
+        if self.dma.take_interrupt(scc_a_receive_dma_channel) { self.pic.scc_receive_dma_completed(.a) }
+        if self.dma.take_interrupt(scc_b_receive_dma_channel) { self.pic.scc_receive_dma_completed(.b) }
+        self.update_interrupts()
+        return result
+    }
+    mutating func poll_dma_channels(_ ram: inout any memory.Dma) -> Result<(), StaticString> {
+        var first = 0
+        while let index = self.dma.next_poll_channel(starting_at: first) {
+            if index == primary_dma_channel {
+                self.dma.poll_channel(index, &ram, &dma_stream.port(&self.primary.channel).pointee)?
+            } else if index == secondary_dma_channel {
+                self.dma.poll_channel(index, &ram, &dma_stream.port(&self.secondary.channel).pointee)?
+            } else if index == scc_a_receive_dma_channel {
+                self.dma.poll_channel(index, &ram, &self.serial.receive_dma_port(.a).pointee)?
+            } else if index == scc_b_receive_dma_channel {
+                self.dma.poll_channel(index, &ram, &self.serial.receive_dma_port(.b).pointee)?
+            } else { self.dma.poll_unattached_channel(index, &ram)? }
+            first = index + 1
+        }
+        return .ok(())
+    }
+    func next_tick_microseconds() -> Optional<u64> {
+        // Ready serial input/output needs a worker tick now. Disabled/full
+        // receivers and host-blocked transmitters must not cause an idle spin.
+        if self.serial.work_ready() || self.dma.work_ready() ||
+            self.dma.channel_ready(primary_dma_channel, dma_stream.view(self.primary.channel).pointee) ||
+            self.dma.channel_ready(secondary_dma_channel, dma_stream.view(self.secondary.channel).pointee) ||
+            self.dma.channel_ready_from_snapshot(scc_a_receive_dma_channel, self.serial.receive_dma_readiness(.a)) ||
+            self.dma.channel_ready_from_snapshot(scc_b_receive_dma_channel, self.serial.receive_dma_readiness(.b)) { return .some(0) }
+        let cuda = self.cuda.next_deadline_microseconds()
+        let pic = self.pic.next_timer_deadline_microseconds()
+        var earliest = cuda
+        if let deadline = pic {
+            earliest = .some(if let previous = earliest { core.min(previous, deadline) } else { deadline })
+        }
+        if self.primary.channel.needs_poll() || self.secondary.channel.needs_poll() {
+            let deadline = core.min(self.now_microseconds, 0xffffffffffffffff - storage_poll_microseconds) + storage_poll_microseconds
+            earliest = .some(if let previous = earliest { core.min(previous, deadline) } else { deadline })
+        }
+        return earliest
+    }
+    mutating func tick(_ microseconds: u64) {
+        self.now_microseconds = microseconds
+        self.timer.tick(microseconds)
+        self.cuda.tick(microseconds)
+        self.pic.tick(microseconds)
+        // Storage completion does not require PCI bus-master enable. The
+        // generic Device.poll hook is DMA-gated, so service these owned channels
+        // from the board tick, including CPU slices spent polling BSY.
+        self.primary.channel.poll()
+        self.secondary.channel.poll()
+        self.serial.poll()
+        self.update_interrupts()
+    }
+    mutating func reset() {
+        self.serial.reset()
+        self.cuda.reset()
+        self.primary.reset()
+        self.secondary.reset()
+        self.dma.reset()
+        self.timer.reset()
+        self.now_microseconds = 0
+        self.pic.reset()
+        self.update_interrupts()
+    }
+    mutating func access(_ bar: Int, _ offset: u64, _ width: Int, _ write: Bool,
+                         _ value: u64, _ ram: borrowing any memory.Dma) -> Result<u64, StaticString> {
+        let result = self.controller_access(bar, offset, width, write, value)
+        // Both device acknowledgments and controller EOI can change CPU INT.
+        // Publish before returning the MMIO completion to the CPU owner.
+        self.update_interrupts()
+        return result
+    }
+    mutating func controller_access(_ bar: Int, _ offset: u64, _ width: Int, _ write: Bool,
+                                    _ value: u64) -> Result<u64, StaticString> {
+        if bar != 0 { return .err("invalid MacIO BAR") }
+        if offset >= keylargo_features_offset && offset - keylargo_features_offset < keylargo_features_bytes {
+            if width != 4 || offset % 4 != 0 {
+                return .err("KeyLargo feature controls require aligned 32-bit accesses")
+            }
+            // MBCR and FCR0..4 are unassigned in this board profile. Reads return
+            // zero and writes have no effect on clocks, media-bay power or reset
+            // pins. Shared IDE and USB cores have no dependency on these registers.
+            return .ok(0)
+        }
+        if offset >= keylargo_timer_offset && offset - keylargo_timer_offset < keylargo_timer_bytes {
+            return self.timer.access(offset - keylargo_timer_offset, width: width, write: write, value: value)
+        }
+        if offset >= dbdma_offset && offset - dbdma_offset < dbdma.register_bytes {
+            return self.dma.access(offset - dbdma_offset, width: width, write: write, value: value)
+        }
+        if offset >= openpic_offset && offset - openpic_offset < openpic_window_bytes {
+            return self.pic.access(offset - openpic_offset, width: width, write: write, value: value)
+        }
+        if offset >= ide_primary_offset && offset - ide_primary_offset < ide_window_bytes {
+            return self.primary.access(offset - ide_primary_offset, width: width, write: write, value: value)
+        }
+        if offset >= ide_secondary_offset && offset - ide_secondary_offset < ide_window_bytes {
+            return self.secondary.access(offset - ide_secondary_offset, width: width, write: write, value: value)
+        }
+        if offset >= cuda_offset && offset - cuda_offset < cuda_window_bytes {
+            return self.cuda.access(offset - cuda_offset, width: width, write: write, value: value)
+        }
+        if offset >= scc_standard_offset && offset - scc_standard_offset < scc_port_window {
+            return self.serial.access(offset - scc_standard_offset, width: width, write: write, value: value)
+        }
+        if offset >= scc_legacy_offset && offset - scc_legacy_offset < scc_port_window {
+            // CHRP serial compatibility aliases change layout, not SCC state.
+            let legacy = offset - scc_legacy_offset
+            let translated: u64
+            switch legacy {
+            case 0: translated = 0 // B control.
+            case 2: translated = 0x20 // A control.
+            case 4: translated = 0x10 // B data.
+            case 6: translated = 0x30 // A data.
+            default: return .err("unsupported MacIO SCC enhancement register")
+            }
+            return self.serial.access(translated, width: width, write: write, value: value)
+        }
+        // Advertising a MacIO BAR must never make its missing controllers look
+        // functional: missing controllers stop here.
+        return .err("unimplemented MacIO controller register")
+    }
+}
+public func macio(_ console: SerialConsole, unix_seconds: u32 = 0,
+                  interrupts: Optional<InterruptController> = .none,
+                  input_source: Optional<input.Port> = .none) -> pci.Endpoint {
+    return macio_with_ide(console, ide.empty_channel(), ide.empty_channel(), unix_seconds: unix_seconds,
+        interrupts: interrupts, input_source: input_source)
+}
+public func macio_with_ide(_ console: SerialConsole, _ primary: ide.Channel, _ secondary: ide.Channel,
+                          unix_seconds: u32 = 0, interrupts: Optional<InterruptController> = .none,
+                          input_source: Optional<input.Port> = .none) -> pci.Endpoint {
+    let pic = if let controller = interrupts { controller } else { interrupt_controller() }
+    var primary_channel = consume primary
+    var secondary_channel = consume secondary
+    primary_channel.enable_dma()
+    secondary_channel.enable_dma()
+    let device = Unique<any pci.Device>(core.unique(MacIO(serial: scc(console), cuda: cuda(unix_seconds: unix_seconds, input_source: input_source),
+        primary: ide_controller(consume primary_channel), secondary: ide_controller(consume secondary_channel),
+        dma: dbdma.controller(), timer: keylargo_timer(), pic: pic)))
+    // The separate output is wired to CPU INT, never gated by PCI INTx disable.
+    return pci.endpoint(macio_bdf, pin: 0, consume device, device_pin: .none)
+}

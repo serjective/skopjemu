@@ -1,0 +1,115 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import x86_page_fixture as paged
+import base.memory
+import test
+
+const data_address: u64 = 0x3000
+const transferred: u64 = 0x0123456789abcdef
+const sticky_mxcsr: u64 = 0xffbf // Valid MXCSR state; fences do not access SIMD state.
+func ram() -> memory.Ram {
+    let ranges = [memory.Range(base: 0, bytes: 16384)]
+    return test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+}
+@test func fence_decode_ignores_rm_and_rex_fields_but_rejects_other_prefix_families() {
+    let operations = [x86.Operation.load_fence,.memory_fence,.store_fence]
+    for kind in 0..<3 {
+        for rm in 0..<8 {
+            // NP 0F AE /5,/6,/7 with mod=3: LFENCE, MFENCE, SFENCE.
+            let modrm = u8(0xc0 | ((kind + 5) << 3) | rm)
+            let code: [u8; 4] = [0x4f,0x0f,0xae,modrm] // Every REX bit ignored.
+            let decoded = test.expect_ok(x86.decode(code[0..<4]))
+            assert(decoded.operation == operations[kind] && decoded.length == 4)
+            assert(decoded.destination.kind == .none && decoded.source.kind == .none)
+            for count in 0..<4 { assert(test.expect_err(x86.decode(code[0..<count])) == .need_byte) }
+            assert(test.expect_ok(x86.decode(code[1..<4], mode: .protected32)).operation == operations[kind])
+            for prefix in [u8(0x66),u8(0xf2),u8(0xf3),u8(0xf0)] {
+                let invalid: [u8; 4] = [prefix,0x0f,0xae,modrm]
+                assert(test.expect_err(x86.decode(invalid[0..<4])) == (if prefix == 0xf0 || (prefix == 0x66 && kind >= 1) { .invalid } else { .unsupported }))
+            }
+        }
+        // Memory /5 selects XRSTOR, /6 selects XSAVEOPT, and
+        // /7 selects CLFLUSH; none is a fence.
+        let memory_form: [u8; 3] = [0x0f,0xae,u8(((kind + 5) << 3) | 3)]
+        if kind == 2 { assert(test.expect_ok(x86.decode(memory_form[0..<3])).operation == .flush_cache_line) }
+        else if kind == 0 { assert(test.expect_ok(x86.decode(memory_form[0..<3])).operation == .restore_extended_state) }
+        else { assert(test.expect_ok(x86.decode(memory_form[0..<3])).operation == .save_extended_state_optimized) }
+    }
+}
+@test func fences_need_no_xmm_enable_and_preserve_all_guest_state_except_retirement() {
+    for mode in [x86.Mode.protected32,.long64] {
+        for native in [false,true] {
+            var memory = ram()
+            // Exercise all 24 r/m aliases in one native block.
+            for kind in 0..<3 {
+                for rm in 0..<8 {
+                    let code: [u8; 3] = [0x0f,0xae,u8(0xc0 | ((kind + 5) << 3) | rm)]
+                    test.expect_ok(memory.copy(code[0..<3], at: u64((kind * 8 + rm) * 3)))
+                }
+            }
+            var cpu = x86.interpreter(mode: mode)
+            if let old = cpu.cpu.controls {
+                var controls = old
+                controls.cr0 |= x86.cr0_em | x86.cr0_ts
+                controls.cr4 &= ~x86.cr4_osfxsr
+                cpu.cpu.controls = .some(controls)
+            }
+            cpu.cpu.mxcsr = sticky_mxcsr
+            for index in 0..<16 {
+                cpu.cpu.gpr[index] = transferred + u64(index)
+                cpu.cpu.xmm[index] = x86.Xmm(low: transferred + u64(index), high: ~transferred)
+            }
+            cpu.cpu.flags.defer_arithmetic(x86.flags_add, width: 1, left: 127, right: 1, result: 128)
+            let old = cpu.cpu
+            var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+            jit.machine.cpu = old
+            let event = if native { jit.run(&memory, budget: 24) } else { cpu.run(&memory, budget: 24) }
+            let actual = if native { jit.machine.cpu } else { cpu.cpu }
+            assert(event.kind == .timeslice && actual.retired == 24 && actual.rip == 72)
+            for index in 0..<16 {
+                assert(actual.gpr[index] == old.gpr[index])
+                assert(actual.xmm[index].low == old.xmm[index].low && actual.xmm[index].high == old.xmm[index].high)
+            }
+            assert(actual.mxcsr == sticky_mxcsr && actual.flags.operation == x86.flags_add && actual.flags.read() == old.flags.read())
+            if native { assert(jit.statistics.native_instructions == 24 && jit.statistics.fallback_instructions == 0 && jit.statistics.predicate_helpers == 0) }
+        }
+    }
+}
+@test func fence_store_load_order_and_fault_recovery_preserve_completed_prefix() {
+    for fence in [u8(0xe8),u8(0xf0),u8(0xf8)] {
+        var memory = paged.ram()
+        var cpu = paged.engine(&memory, .long64)
+        // MOV [RBX],RAX; fence; MOV RCX,[RBX]; fence; MOV RAX,[RDX] faults.
+        let code: [u8; 15] = [0x48,0x89,0x03,0x0f,0xae,fence,0x48,0x8b,0x0b,
+            0x0f,0xae,fence,0x48,0x8b,0x02]
+        test.expect_ok(memory.copy(code[0..<15], at: paged.code_physical))
+        cpu.cpu.gpr[0] = transferred
+        cpu.cpu.gpr[2] = paged.data_linear + paged.page_bytes
+        cpu.cpu.flags.defer_arithmetic(x86.flags_add, width: 1, left: 127, right: 1, result: 128)
+        var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+        let fault = jit.run(&memory, budget: 5)
+        assert(fault.kind == .guest_trap && fault.value == 14 && jit.machine.cpu.retired == 4)
+        assert(jit.machine.cpu.rip == paged.code_linear + 12 && jit.machine.cpu.gpr[1] == transferred)
+        assert(test.expect_ok(memory.read(paged.data_physical, 8)) == transferred)
+        // Fault handler edits RAX and points the failed load at the prior store.
+        // Replaying the completed prefix would overwrite that store with zero.
+        jit.machine.cpu.gpr[0] = 0
+        jit.machine.cpu.gpr[2] = paged.data_linear
+        assert(jit.run(&memory, budget: 1).kind == .timeslice && jit.machine.cpu.retired == 5)
+        assert(jit.machine.cpu.gpr[0] == transferred && jit.machine.cpu.gpr[1] == transferred)
+        assert(jit.machine.cpu.flags.operation == x86.flags_add && jit.statistics.fallback_instructions == 0)
+    }
+}
+@test func dense_fences_retain_budget_and_native_block_boundaries() {
+    var memory = ram()
+    let count = 192
+    for index in 0..<count {
+        let code: [u8; 3] = [0x0f,0xae,u8(0xe8 + (index % 3) * 8)]
+        test.expect_ok(memory.copy(code[0..<3], at: u64(index * 3)))
+    }
+    var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+    assert(jit.run(&memory, budget: count).kind == .timeslice)
+    assert(jit.machine.cpu.retired == u64(count) && jit.machine.cpu.rip == u64(count * 3))
+    assert(jit.statistics.native_instructions == u64(count) && jit.statistics.compilations >= 3)
+    assert(jit.statistics.fallback_instructions == 0 && jit.statistics.predicate_helpers == 0)
+}

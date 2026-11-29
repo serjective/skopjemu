@@ -1,0 +1,267 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import base.memory
+import test
+import x86_exception_fixture as fixture
+import x86_page_fixture as paged
+
+const target_selector: u16 = 24 // GDT slot 3; current code and stack use slots 1/2.
+const local_table: u64 = 0x3000
+const frame_pointer: u64 = 0x7003 // Unaligned, separated from descriptor and code pages.
+const present: u64 = 1<<47 // Descriptor access-byte P.
+const application: u64 = 1<<44 // S=1 for code/data.
+const executable: u64 = 1<<43 // Code type bit 3.
+const conforming: u64 = 1<<42 // Code type bit 2.
+const readable: u64 = 1<<41 // Code type bit 1.
+const accessed: u64 = 1<<40 // Descriptor type bit 0.
+const default32: u64 = 1<<54 // CS.D / SS.B.
+const long_code: u64 = 1<<53 // CS.L, requiring D=0 in IA-32e.
+const granularity: u64 = 1<<55 // G scales the 20-bit limit in pages.
+const full_limit: u64 = (15<<48) | 65535 // Split twenty-bit descriptor limit.
+const descriptor_dpl: u64 = 3<<45 // Descriptor DPL bits 46:45.
+const padding: u64 = 0xa55a987654320000 // Selector slots ignore all bits above bit 15.
+const pointer_high: u64 = 0xa55a0000 // Preserved ESP high word when SS.B=0.
+const noncanonical: u64 = 0x0000800000000000 // First noncanonical 48-bit address.
+
+func code_descriptor(_ mode: x86.Mode, privilege: u8, conform: Bool = false) -> u64 {
+    return present | application | executable | readable | granularity | full_limit |
+        (if mode == .long64 { long_code } else { default32 }) |
+        (u64(privilege)<<45) | (if conform { conforming } else { 0 })
+}
+func seed_flags(_ cpu: inout x86.Cpu) {
+    cpu.flags.set(x86.interrupt_flag | x86.direction_flag | x86.nested_task_flag | x86.iopl_flags)
+    cpu.flags.defer_arithmetic(x86.flags_subtract,width: 1,left: 0,right: 1,result: 255)
+}
+func same_flags(_ actual: x86.Flags, _ expected: x86.Flags) {
+    assert(actual.read() == expected.read() && actual.stored == expected.stored && actual.operation == expected.operation)
+    assert(actual.width == expected.width && actual.left == expected.left && actual.right == expected.right)
+    assert(actual.result == expected.result && actual.carry == expected.carry && actual.changed == expected.changed)
+}
+func unchanged(_ cpu: x86.Cpu, _ old: x86.Cpu) {
+    assert(cpu.rip == old.rip && cpu.retired == old.retired && cpu.mode == old.mode && cpu.privilege == old.privilege)
+    assert(cpu.cs.selector == old.cs.selector && cpu.cs.base == old.cs.base && cpu.cs.limit == old.cs.limit)
+    assert(cpu.ss.selector == old.ss.selector && cpu.ss.base == old.ss.base && cpu.ss.default32 == old.ss.default32)
+    assert(cpu.ss_inhibit == old.ss_inhibit && cpu.sti_inhibit == old.sti_inhibit)
+    for register in 0..<16 { assert(cpu.gpr[register] == old.gpr[register]) }
+    same_flags(cpu.flags,old.flags)
+}
+
+const pointer_address: u64 = 0x6000 // Explicit far pointer, outside code/stack/table regions.
+struct Encoding {
+    var bytes: [u8;16] = [0;16]
+    var length: Int = 0
+}
+func encoding(_ width: Int, mode: x86.Mode, immediate: Bool = false, selector: u16 = target_selector) -> Encoding {
+    var result = Encoding()
+    if (width == 2 && mode != .real16) || (width == 4 && mode == .real16) {
+        result.bytes[0] = 0x66
+        result.length = 1
+    } else if width == 8 {
+        result.bytes[0] = 0x48
+        result.length = 1
+    }
+    let opcode = result.length
+    result.bytes[opcode] = if immediate { 0xea } else { 0xff }
+    if immediate {
+        // The independent target is fixture.handler (0x9000), within IP16.
+        result.bytes[opcode+1] = 0
+        result.bytes[opcode+2] = 0x90
+        result.bytes[opcode+1+width] = u8(truncating: selector)
+        result.bytes[opcode+2+width] = u8(truncating: selector>>8)
+        result.length += width+3
+    } else {
+        result.bytes[opcode+1] = 0x2b // FF /5, memory [EBX/RBX], never a register form.
+        result.length += 2
+    }
+    return result
+}
+func store_pointer(_ ram: inout memory.Ram, width: Int, selector: u16, address: u64 = pointer_address, target: u64 = fixture.handler) {
+    test.expect_ok(ram.write(address,width,target))
+    test.expect_ok(ram.write(address+u64(width),2,u64(selector)))
+}
+
+@test func strict_jit_far_jumps_preserve_stack_flags_and_retire_mode_changes_once() {
+    for source_mode in [x86.Mode.protected32,.long64] {
+        for target_mode in [x86.Mode.protected32,.long64] {
+            for width in [2,4,8] {
+                if source_mode != .long64 && width == 8 { continue }
+                for privilege in [u8(0),3] {
+                    for local in [false,true] {
+                        for conform in [false,true] {
+                            for immediate in [false,true] {
+                                if source_mode == .long64 && immediate { continue }
+                                var ram = fixture.ram()
+                                var engine = x86.interpreter()
+                                engine.cpu = fixture.cpu(&ram,mode: source_mode,privilege: privilege)
+                                engine.cpu.controls = .some(x86.ControlRegisters(efer: x86.efer_lma))
+                                engine.cpu.gdtr.limit = 31
+                                engine.cpu.ldtr = x86.LocalDescriptorTable(base: local_table,limit: 7,valid: true)
+                                engine.cpu.gpr[3] = pointer_address
+                                engine.cpu.gpr[4] = noncanonical // JMP must never touch the stack.
+                                seed_flags(&engine.cpu)
+                                let selector = (if local { u16(4) } else { target_selector }) | (if conform { 3 } else { u16(privilege) })
+                                let descriptor = code_descriptor(target_mode,privilege: if conform { 0 } else { privilege },conform: conform)
+                                let address = if local { local_table } else { fixture.gdt+u64(target_selector) }
+                                test.expect_ok(ram.write(address,8,descriptor))
+                                store_pointer(&ram,width: width,selector: selector)
+                                let bytes = encoding(width,mode: source_mode,immediate: immediate,selector: selector)
+                                test.expect_ok(ram.copy(bytes.bytes[0..<bytes.length],at: fixture.entry))
+                                test.expect_ok(ram.write(fixture.handler,2,0x9048)) // CS32 DEC;NOP versus CS64 REX.W NOP.
+                                let old = engine.cpu
+                                var jit = test.expect_ok(x86_jit.create(consume engine,fallback: .error))
+                                assert(jit.run(&ram,budget: 1).kind == .timeslice)
+                                assert(jit.machine.cpu.rip == fixture.handler && jit.machine.cpu.mode == target_mode)
+                                assert(jit.machine.cpu.privilege == privilege && jit.machine.cpu.cs.selector == (selector & ~u16(3)) | u16(privilege))
+                                for register in 0..<16 { assert(jit.machine.cpu.gpr[register] == old.gpr[register]) }
+                                same_flags(jit.machine.cpu.flags,old.flags)
+                                assert(test.expect_ok(ram.read(address,8)) == descriptor | accessed)
+                                assert(jit.run(&ram,budget: 1).kind == .timeslice)
+                                assert(jit.machine.cpu.gpr[0] == (if target_mode == .long64 { 0 } else { x86.width_mask(4) }))
+                                assert(jit.statistics.system_helpers == 1 && jit.statistics.native_instructions == 1 && jit.statistics.fallback_instructions == 0)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+@test func strict_far_jump_faults_retry_after_committed_native_prefix_with_no_replay() {
+    for paging in [x86.PagingMode.legacy32,.pae32,.long64] {
+        let mode: x86.Mode = if paging == .long64 { .long64 } else { .protected32 }
+        let width = if mode == .long64 { 8 } else { 4 }
+        for fault_kind in 0..<3 {
+            var ram = paged.ram()
+            var engine = paged.engine(&ram,paging)
+            engine.cpu.controls = .some(x86.ControlRegisters(efer: if mode == .long64 { x86.efer_lma } else { 0 }))
+            engine.cpu.gdtr = x86.DescriptorTable(base: paged.code_linear+paged.page_bytes,limit: 31)
+            engine.cpu.gpr[4] = noncanonical
+            let descriptor = code_descriptor(mode,privilege: 0) & (if fault_kind == 1 { ~present } else { ~u64(0) })
+            test.expect_ok(ram.write(paged.other_data+u64(target_selector),8,descriptor))
+            paged.map(&ram,paging,linear: engine.cpu.gdtr.base,physical: paged.other_data,
+                flags: if fault_kind == 2 { paged.present } else { paged.present | paged.writable })
+            store_pointer(&ram,width: width,selector: target_selector,address: paged.data_physical,target: paged.code_linear+128)
+            if fault_kind == 0 { paged.map(&ram,paging,linear: paged.data_linear,physical: paged.data_physical,flags: 0) }
+            let bytes = encoding(width,mode: mode)
+            test.expect_ok(ram.write(paged.code_physical,2,0x0104)) // Native ADD AL,1.
+            test.expect_ok(ram.copy(bytes.bytes[0..<bytes.length],at: paged.code_physical+2))
+            test.expect_ok(ram.write(paged.code_physical+128,1,0x90))
+            engine.cpu.gpr[0] = 127
+            var jit = test.expect_ok(x86_jit.create(consume engine,fallback: .error))
+            let event = jit.run(&ram,budget: 8)
+            assert(event.kind == .guest_trap && event.value == (if fault_kind == 1 { 11 } else { 14 }))
+            assert(event.argument2 == (if fault_kind == 1 { u64(target_selector) } else { if fault_kind == 2 { 3 } else { 0 } }))
+            assert(jit.machine.cpu.rip == paged.code_linear+2 && jit.machine.cpu.retired == 1)
+            assert(jit.machine.cpu.gpr[0] == 128 && jit.machine.cpu.gpr[4] == noncanonical && jit.machine.cpu.flags.read() == 0x892)
+            paged.map(&ram,paging,linear: paged.data_linear,physical: paged.data_physical)
+            paged.map(&ram,paging,linear: jit.machine.cpu.gdtr.base,physical: paged.other_data)
+            test.expect_ok(ram.write(paged.other_data+u64(target_selector),8,descriptor | present))
+            assert(jit.run(&ram,budget: 2).kind == .timeslice)
+            assert(jit.machine.cpu.retired == 3 && jit.machine.cpu.rip == paged.code_linear+129 && jit.machine.cpu.gpr[0] == 128)
+            assert(jit.statistics.system_helpers == 2 && jit.statistics.native_instructions == 2 && jit.statistics.fallback_instructions == 0)
+        }
+    }
+}
+@test func strict_far_jump_invalidates_descriptor_code_alias_before_native_target_dispatch() {
+    var ram = fixture.ram()
+    var engine = x86.interpreter()
+    engine.cpu = fixture.cpu(&ram,mode: .long64,privilege: 1)
+    engine.cpu.gdtr.limit = 31
+    let descriptor = code_descriptor(.long64,privilege: 1)
+    let address = fixture.gdt+u64(target_selector)
+    test.expect_ok(ram.write(address,8,descriptor))
+    test.expect_ok(ram.write(address+8,4,0))
+    // Descriptor access byte BA is MOV EDX,imm32. Its A write changes BA
+    // to BB (MOV EBX,imm32), independently checking implicit-store invalidation.
+    let target = address+5
+    let immediate = (descriptor>>48) & 65535
+    engine.cpu.rip = target
+    var jit = test.expect_ok(x86_jit.create(consume engine,fallback: .error))
+    assert(jit.run(&ram,budget: 1).kind == .timeslice && jit.machine.cpu.gpr[2] == immediate)
+    jit.machine.cpu.rip = fixture.entry
+    jit.machine.cpu.gpr[2] = 0
+    jit.machine.cpu.gpr[3] = pointer_address
+    let bytes = encoding(8,mode: .long64)
+    test.expect_ok(ram.copy(bytes.bytes[0..<bytes.length],at: fixture.entry))
+    store_pointer(&ram,width: 8,selector: target_selector | 1,target: target)
+    assert(jit.run(&ram,budget: 2).kind == .timeslice)
+    assert(jit.machine.cpu.gpr[2] == 0 && jit.machine.cpu.gpr[3] == immediate)
+    assert(jit.machine.cpu.rip == target+5 && jit.statistics.system_helpers == 1)
+    assert(jit.statistics.native_instructions == 2 && jit.statistics.fallback_instructions == 0)
+}
+@test func strict_far_jump_runs_a_nonflat_target_only_through_guarded_segmented_code() {
+    var ram = fixture.ram()
+    var engine = x86.interpreter()
+    engine.cpu = fixture.cpu(&ram,mode: .protected32)
+    engine.cpu.gdtr.limit = 31
+    engine.cpu.gpr[3] = pointer_address
+    let base: u64 = 0xa000 // Guest code offset 0 maps to this non-flat segment base.
+    let descriptor = present | application | executable | readable | default32 | (base<<16) | 4095
+    test.expect_ok(ram.write(fixture.gdt+u64(target_selector),8,descriptor))
+    test.expect_ok(ram.write(base,1,0x90))
+    test.expect_ok(ram.write(0,1,0xf4)) // HLT witness at offset 0 under the old flat base.
+    let bytes = encoding(4,mode: .protected32)
+    test.expect_ok(ram.copy(bytes.bytes[0..<bytes.length],at: fixture.entry))
+    store_pointer(&ram,width: 4,selector: target_selector,target: 0)
+    var jit = test.expect_ok(x86_jit.create(consume engine,fallback: .error))
+    assert(jit.run(&ram,budget: 1).kind == .timeslice)
+    assert(jit.machine.cpu.rip == 0 && jit.machine.cpu.cs.base == base && jit.machine.cpu.retired == 1)
+    // The NOP is a guarded segmented lowering (jit/segmented.yugo), so strict
+    // mode runs it natively. It must come from the new base, not offset 0 flat.
+    assert(jit.run(&ram,budget: 1).kind == .timeslice)
+    assert(jit.machine.cpu.rip == 1 && jit.machine.cpu.retired == 2 && jit.statistics.system_helpers == 1)
+    assert(jit.statistics.native_instructions == 1 && jit.statistics.fallback_instructions == 0)
+}
+// One half of the selector-alias loop below: PUSH CS; POP EAX; ADD EDX,EAX;
+// INC ESI; JMP FAR ptr16:32 (EA, offset32, selector16) to the other half.
+const alias_body_bytes: u64 = 6 // PUSH CS through the EA opcode.
+const alias_half_bytes: u64 = 12 // Body, offset32 and selector16.
+func store_alias_half(_ ram: inout memory.Ram, at address: u64, target: u64, selector: u16) {
+    let body: [u8; 6] = [0x0e, 0x58, 0x01, 0xc2, 0x46, 0xea]
+    test.expect_ok(ram.copy(body[0..<6], at: address))
+    test.expect_ok(ram.write(address + alias_body_bytes, 4, target))
+    test.expect_ok(ram.write(address + alias_body_bytes + 4, 2, u64(selector)))
+}
+func alias_ram(_ second: u64) -> memory.Ram {
+    var ram = fixture.ram()
+    store_alias_half(&ram, at: fixture.entry, target: second, selector: target_selector)
+    store_alias_half(&ram, at: second, target: fixture.entry, selector: fixture.code_selector)
+    return consume ram
+}
+func alias_engine(_ ram: inout memory.Ram) -> x86.Interpreter {
+    var engine = x86.interpreter()
+    engine.cpu = fixture.cpu(&ram, mode: .protected32)
+    engine.cpu.gdtr.limit = 31
+    // Slot 3 decodes to the same flat 32-bit ring-0 CS cache as the
+    // fixture's slot 1, so only the selector differs between the halves.
+    test.expect_ok(ram.write(fixture.gdt + u64(target_selector), 8, code_descriptor(.protected32, privilege: 0)))
+    return consume engine
+}
+@test func far_jumps_between_identical_code_descriptors_keep_the_context_and_push_the_live_selector() {
+    // The halves jump to each other through selectors 08h and 18h. CS base,
+    // limit and D never change, so the translation context, its links and
+    // windows and the decoded fetches all survive every jump. PUSH CS is
+    // native and must still read the selector loaded by the latest jump.
+    let second = fixture.entry + 2 * alias_half_bytes // Separate from the first half, on the same page.
+    const round_trips: Int = 8
+    const instructions_per_round_trip: Int = 10
+    let budget = round_trips * instructions_per_round_trip
+    var reference_ram = alias_ram(second)
+    var reference = alias_engine(&reference_ram)
+    var ram = alias_ram(second)
+    let engine = alias_engine(&ram)
+    var jit = test.expect_ok(x86_jit.create(consume engine, fallback: .error))
+    assert(reference.run(&reference_ram, budget: budget).kind == .timeslice)
+    assert(jit.run(&ram, budget: budget).kind == .timeslice)
+    let expected_sum = u64(round_trips) * u64(fixture.code_selector + target_selector)
+    assert(reference.cpu.gpr[2] == expected_sum && jit.machine.cpu.gpr[2] == expected_sum)
+    assert(jit.machine.cpu.gpr[6] == u64(2 * round_trips) && jit.machine.cpu.rip == fixture.entry)
+    assert(jit.machine.cpu.cs.selector == fixture.code_selector && jit.machine.cpu.gpr[4] == fixture.stack_top)
+    assert(jit.statistics.retirements_barrier == 0 && jit.statistics.fetch_invalidations == 0)
+    // One context throughout. Each of the four sites (two block entries and
+    // two JMP FAR helpers) is decoded once; a far jump used to empty the
+    // fetch cache, so every half decoded both of its sites again. All four
+    // non-jump instructions of each half run natively.
+    assert(jit.statistics.context_changes == 0 && jit.statistics.fetch_misses == 4)
+    assert(jit.statistics.native_instructions == u64(8 * round_trips) && jit.statistics.system_helpers == u64(2 * round_trips))
+}

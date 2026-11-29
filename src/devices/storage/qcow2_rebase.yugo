@@ -1,0 +1,191 @@
+import core
+import system
+import host.bytes as host_bytes
+
+// Copy changed inherited ranges before switching the backing name so the guest view survives every partial update.
+
+const rebase_chunk_bytes: u64 = 2 * 1024 * 1024 // Maximum guest bytes compared per rebase iteration.
+
+// Report progress once per compared chunk. Skip ranges mapped by
+// the image without advancing progress.
+public protocol RebaseProgress {
+    mutating func rebase_chunk_done()
+}
+
+public enum RebaseFailure {
+    case metadata // Error while reading image metadata.
+    case old_backing // "error while reading from old backing file"
+    case new_backing // "error while reading from new backing file"
+    case write // "Error while writing to COW image"
+    case header(BackingChangeFailure) // the final switch to the new backing file
+}
+
+// Report whether [offset, offset + limit) is mapped in this layer
+// (as data, compressed data or an explicit zero) and the byte count
+// for which the result holds. An unmapped run ends at the L2 boundary.
+struct LayerRun {
+    let allocated: Bool
+    let bytes: u64
+}
+func qcow_layer_run(_ image: inout QcowImage, _ offset: u64, _ limit: u64) -> Result<LayerRun, system.Error> {
+    let cluster = image.cluster
+    let first_entry = image.entry(offset)?
+    let cluster_end = offset - offset % cluster + cluster
+    if first_entry != 0 { return .ok(LayerRun(allocated: true, bytes: core.min(limit, cluster_end - offset))) }
+    let table_end = image.table_end(offset)
+    let end = core.min(offset + limit, table_end)
+    var position = cluster_end
+    while position < end {
+        if image.entry(position)? != 0 { break }
+        position += cluster
+    }
+    return .ok(LayerRun(allocated: false, bytes: core.min(position, end) - offset))
+}
+
+// Report whether the first 512-byte sector differs and how
+// many bytes from the start compare the same way.
+struct SectorRun {
+    let differs: Bool
+    let bytes: Int
+}
+func compare_sectors(_ left: ReadSpan<u8>, _ right: ReadSpan<u8>) -> SectorRun {
+    let sector = Int(sector_bytes)
+    let first = core.min(left.count, sector)
+    let differs = !host_bytes.equal(left[0..<first], right[0..<first])
+    var position = first
+    while position < left.count {
+        let end = core.min(left.count, position + sector)
+        if !host_bytes.equal(left[position..<end], right[position..<end]) != differs { break }
+        position = end
+    }
+    return SectorRun(differs: differs, bytes: position)
+}
+
+func rebase_buffer() -> Result<core.Buffer<u8>, RebaseFailure> {
+    switch image_buffer(Int(rebase_chunk_bytes)) {
+    case .ok(let buffer): return .ok(consume buffer)
+    case .err(_): return .err(.metadata)
+    }
+}
+
+// Reads guest bytes, looping over decoder-bounded transfers.
+func read_guest(_ image: inout OpenedImage, _ destination: WriteSpan<u8>, _ offset: u64) -> Result<(), system.Error> {
+    var done = 0
+    while done < destination.count {
+        switch image.image.pointee.read_at(inout destination[done..<destination.count], offset: Int(offset) + done) {
+        case .err(let error):
+            if error.kind == .interrupted { continue }
+            return .err(error)
+        case .ok(let count):
+            if count <= 0 { return .err(image_error(.other)) }
+            done += count
+        }
+    }
+    return .ok(())
+}
+func write_guest(_ image: inout QcowImage, _ source: ReadSpan<u8>, _ offset: u64) -> Result<(), system.Error> {
+    var done = 0
+    while done < source.count {
+        let count = image.write_at(source[done..<source.count], offset: Int(offset) + done)?
+        if count <= 0 { return .err(image_error(.other)) }
+        done += count
+    }
+    return .ok(())
+}
+
+// `new_backing` is the opened new backing image (.none rebases onto nothing);
+// `prefix_depth` is its depth in the image's current chain when it is part
+// of it (chain_depth). `reference` is what the header will name. Check
+// for a missing format when switching the header after copying.
+public func rebase_image<P: RebaseProgress>(_ image: EditableImage, _ new_backing: Optional<OpenedImage>,
+                                            prefix_depth: Optional<u32>, _ reference: Optional<BackingReference>,
+                                            _ progress: inout P) -> Result<(), RebaseFailure> {
+    let EditableImage(target: target, capacity: _capacity, format: _format, chain: _chain) = consume image
+    switch consume target {
+    case .qcow2(let opened):
+        var qcow = consume opened
+        var backing = consume new_backing
+        qcow_copy_differences(&qcow, &backing, prefix_depth, &progress)?
+        if let named = reference {
+            if case .none = named.format { return .err(.header(.format_required)) }
+        }
+        if case .err(let failure) = qcow_change_backing(&qcow, reference) { return .err(.header(failure)) }
+        return .ok(())
+    default: return .err(.header(.not_supported))
+    }
+}
+
+func qcow_copy_differences<P: RebaseProgress>(_ image: inout QcowImage, _ new_backing: inout Optional<OpenedImage>,
+                                              _ prefix_depth: Optional<u32>, _ progress: inout P) -> Result<(), RebaseFailure> {
+    let size = image.capacity
+    var old_size: u64 = 0
+    if let parent = borrow image.backing { old_size = parent.pointee.capacity }
+    var new_size: u64 = 0
+    if let opened = borrow new_backing { new_size = u64(opened.pointee.capacity) }
+    var old_bytes = rebase_buffer()?
+    var new_bytes = rebase_buffer()?
+    let zeros = rebase_buffer()?
+    var offset: u64 = 0
+    while offset < size {
+        var count = core.min(rebase_chunk_bytes, size - offset)
+        guard case .ok(let run) = qcow_layer_run(&image, offset, count) else { return .err(.metadata) }
+        count = run.bytes
+        if run.allocated {
+            offset += count
+            continue
+        }
+        // When the new backing file is part of the old chain, nothing in the
+        // layers above it changed ranges they do not map, so skip those ranges
+        // without comparing (or reporting progress). Past the end of the old
+        // backing file it compares, so that zeros read there are kept.
+        if let prefix = prefix_depth {
+            if offset < old_size {
+                var above = false
+                if let parent = inout image.backing {
+                    guard case .ok(let status) = parent.pointee.block_status(offset, count) else { return .err(.metadata) }
+                    count = status.bytes
+                    above = status.present && status.depth < prefix
+                }
+                if !above {
+                    offset += count
+                    continue
+                }
+            }
+        }
+        // Backing files may be smaller than the image: past their end they
+        // read as zeros, and a chunk that reaches their end is cut there.
+        let old_is_zero = offset >= old_size
+        if !old_is_zero {
+            if offset + count > old_size { count = old_size - offset }
+            let window = old_bytes.mutable_span()
+            if let parent = inout image.backing {
+                if case .err(_) = parent.pointee.read_into(inout window[0..<Int(count)], offset) { return .err(.old_backing) }
+            }
+        }
+        let new_is_zero = offset >= new_size
+        if !new_is_zero {
+            if offset + count > new_size { count = new_size - offset }
+            let window = new_bytes.mutable_span()
+            if let opened = inout new_backing {
+                if case .err(_) = read_guest(&opened.pointee, inout window[0..<Int(count)], offset) { return .err(.new_backing) }
+            }
+        }
+        let old_view = if old_is_zero { zeros.span() } else { old_bytes.span() }
+        let new_view = if new_is_zero { zeros.span() } else { new_bytes.span() }
+        var written = 0
+        while written < Int(count) {
+            let compared = compare_sectors(old_view[written..<Int(count)], new_view[written..<Int(count)])
+            if compared.differs {
+                // The runtime writer stores zero ranges as ordinary data.
+                if case .err(_) = write_guest(&image, old_view[written..<written + compared.bytes], offset + u64(written)) {
+                    return .err(.write)
+                }
+            }
+            written += compared.bytes
+        }
+        progress.rebase_chunk_done()
+        offset += count
+    }
+    if case .err(_) = image.sync() { return .err(.write) }
+    return .ok(())
+}

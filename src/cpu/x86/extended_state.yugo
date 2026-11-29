@@ -1,0 +1,106 @@
+import base.memory
+
+public const xstate_alignment: Int = 64
+public const xstate_bytes: Int = 576 // 512-byte legacy region plus the 64-byte XSAVE header.
+const xstate_header_offset: Int = 512
+const xstate_checked_header_bytes: Int = 24 // XSTATE_BV, XCOMP_BV and the first reserved qword.
+
+public func extended_state_operation(_ operation: Operation) -> Bool {
+    return extended_state_save(operation) || operation == .restore_extended_state
+}
+public func extended_state_save(_ operation: Operation) -> Bool {
+    return operation == .save_extended_state || operation == .save_extended_state_optimized
+}
+struct ExtendedImageAccess {
+    var fpu: Optional<FpuImageAccess> = .none
+    var sse: Optional<SseImageAccess> = .none
+}
+func resolve_extended_region(_ cpu: inout Cpu, _ ram: inout memory.Ram, _ operand: Operand,
+                             next: u64, offset: Int, width: Int, access: Access) -> Result<ResolvedAccess, CpuError> {
+    let base = effective_address(cpu,operand.address,next_rip: next,segment: false)
+    let segment = selected_segment(operand.address)
+    if u64(offset) > ~u64(0)-base {
+        let vector: u64 = if segment == .ss { 12 } else { 13 } // #SS(0) for stack addressing, otherwise #GP(0).
+        return .err(.guest(GuestFault(vector: vector,error_code: .some(0))))
+    }
+    let linear = segment_linear(cpu,segment: segment,offset: base+u64(offset),bytes: width,access: access)?
+    return resolve_range(&cpu.paging,&ram,linear: linear,width: width,access: access,user: cpu.privilege == 3)
+}
+func prepare_extended_components(_ cpu: inout Cpu, _ ram: inout memory.Ram, _ operand: Operand,
+                                 next: u64, requested: u64, access: Access) -> Result<ExtendedImageAccess, CpuError> {
+    var image = ExtendedImageAccess()
+    if requested & xstate_x87 != 0 {
+        let environment = resolve_extended_region(&cpu,&ram,operand,next: next,
+            offset: fx_environment_offset,width: fx_environment_bytes,access: access)?
+        let registers = resolve_extended_region(&cpu,&ram,operand,next: next,
+            offset: fx_fpu_offset,width: fx_fpu_bytes,access: access)?
+        image.fpu = .some(FpuImageAccess(environment: environment,registers: registers))
+    }
+    if requested & xstate_sse != 0 {
+        let control = resolve_extended_region(&cpu,&ram,operand,next: next,
+            offset: fx_mxcsr_offset,width: 8,access: access)?
+        let registers = resolve_extended_region(&cpu,&ram,operand,next: next,
+            offset: fx_xmm_offset,width: fx_xmm_bytes,access: access)?
+        // Full-component access is allowed outside 64-bit mode, though only XMM0..7 are transferred.
+        image.sse = .some(SseImageAccess(control: control,registers: registers))
+    }
+    return .ok(image)
+}
+func restore_extended_components(_ cpu: inout Cpu, _ ram: borrowing memory.Ram, _ image: ExtendedImageAccess,
+                                 present: u64, wide_pointers: Bool) -> Result<(), CpuError> {
+    var fpu = cpu.fpu
+    var xmm = cpu.xmm
+    var mxcsr = cpu.mxcsr
+    if let sse_access = image.sse {
+        // Standard XRSTOR always restores requested MXCSR, including when
+        // XSTATE_BV[1]=0 initializes the XMM registers. Validate it first.
+        mxcsr = read_fx_mxcsr(ram,sse_access)?
+        if present & xstate_sse != 0 { xmm = read_fx_vectors(cpu,ram,sse_access)? }
+        else {
+            let count = if cpu.mode == .long64 { 16 } else { 8 }
+            for index in 0..<count { xmm[index] = Xmm() }
+        }
+    }
+    if let fpu_access = image.fpu {
+        if present & xstate_x87 != 0 { fpu = read_fx_fpu(ram,fpu_access,wide_pointers: wide_pointers)? }
+        else { fpu = FpuState() }
+    }
+    // This profile stages every selected component before publication.
+    // Failed reads/validation preserve all registers, even if an earlier
+    // component was valid. Page-walk A/D side effects may already be visible.
+    cpu.fpu = fpu
+    cpu.xmm = xmm
+    cpu.mxcsr = mxcsr
+    return .ok(())
+}
+func execute_extended_state(_ cpu: inout Cpu, _ ram: inout memory.Ram, _ instruction: Instruction, next: u64) -> Result<(), CpuError> {
+    let controls = extended_state_controls(cpu)?
+    // XSAVE-family #NM depends on TS, not EM; CR4.OSFXSR does not select
+    // its components. Disabled OSXSAVE was checked before TS or addressing.
+    if controls.cr0 & cr0_ts != 0 { return .err(.guest(GuestFault(vector: 7))) }
+    let saving = extended_state_save(instruction.operation)
+    let operand = if saving { instruction.destination } else { instruction.source }
+    let access: Access = if saving { .write } else { .read }
+    let linear = operand_address(cpu,operand,next: next,access: access)?
+    if linear & u64(xstate_alignment-1) != 0 { return .err(protection_fault()) }
+    let low = cpu.read_register(accumulator,width: 4)
+    let high = cpu.read_register(data_register,width: 4)
+    let requested = (low | (high << 32)) & cpu.xcr0
+    let header = resolve_extended_region(&cpu,&ram,operand,next: next,offset: xstate_header_offset,
+        width: if saving { 8 } else { xstate_checked_header_bytes },access: access)?
+    let present = read_fx_word(ram,header,offset: 0)?
+    if !saving {
+        // Validate even for a zero request mask. Standard XRSTOR does not require header bytes 24..63 to be zero.
+        let compact = read_fx_word(ram,header,offset: 8)?
+        let reserved = read_fx_word(ram,header,offset: 16)?
+        if present & ~cpu.xcr0 != 0 || compact != 0 || reserved != 0 { return .err(protection_fault()) }
+    }
+    let image = prepare_extended_components(&cpu,&ram,operand,next: next,requested: requested,access: access)?
+    if saving {
+        if let fpu_access = image.fpu { save_fx_fpu(cpu,&ram,fpu_access,wide_pointers: instruction.wide_state_pointers)? }
+        if let sse_access = image.sse { save_fx_sse(cpu,&ram,sse_access)? }
+        write_fx_word(&ram,header,offset: 0,value: present | requested)?
+        return .ok(())
+    }
+    return restore_extended_components(&cpu,ram,image,present: present,wide_pointers: instruction.wide_state_pointers)
+}

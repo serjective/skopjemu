@@ -1,0 +1,638 @@
+import base.diagnostics
+import core
+import raw
+import host.ram as host_ram
+import hv
+import arm64
+import base.execution
+import base.memory
+import cpu.aarch64
+import host.debug as host_debug
+import host.exception as host_exception
+import devices.arm as devices
+import base.mapped_memory
+import cpu.aarch64.pmu as aarch64_pmu
+import base.performance
+import host.hvf.hvf_run
+import cpu.aarch64.pair as aarch64_pair
+import base.checkpoint
+import host.hvf.state as host_hvf_state
+
+public func cancel_token() -> hvf_run.Token { return hvf_run.token() }
+public func kick(_ token: hvf_run.Token) { token.kick() }
+public func memory_failure(_ event: execution.Exit, _ message: StaticString) -> execution.Exit {
+    var failure = event
+    failure.kind = .fault
+    failure.detail = message
+    return failure
+}
+func checked(_ code: i32, _ operation: StaticString) -> Result<(), StaticString> {
+    if code == hv.HV_SUCCESS { return .ok(()) }
+    return .err(operation)
+}
+public func timer_clock() -> u64 {
+    // CNTVCT = mach_absolute_time() - offset. Host CNTVCT_EL0 can have a different
+    // origin despite the same tick rate, so all epoch accounting uses Mach time.
+    unsafe { return hv.mach_absolute_time() }
+}
+const abort_valid: u64 = 1 << 24
+const abort_sign_extend: u64 = 1 << 21
+const abort_register_64: u64 = 1 << 15
+const abort_table_walk: u64 = 1 << 7
+const abort_status_mask: u64 = 63 // DFSC[5:0]
+const abort_translation_first: u64 = 4 // translation fault at level 0
+const abort_translation_last: u64 = 7 // translation fault at level 3
+const abort_permission_first: u64 = 12 // stage-2 permission fault, levels 0..3
+const abort_permission_last: u64 = 15
+struct ReadOnlyMapping { let base: u64; let size: u64 }
+public struct Hvf: execution.Backend {
+    public mutating func checkpoint(_ archive: inout checkpoint.Archive) -> Result<(), StaticString> {
+        if !self.paused { return .err("HVF checkpoint requires a paused CPU") }
+        archive.expect(self.frequency())?
+        var guest_ticks = self.counter()
+        archive.field(&guest_ticks)?
+        self.checkpoint_cpu(&archive)?
+        if archive.restoring() {
+            self.paused_at = timer_clock()
+            self.synchronize_clock(self.paused_at &- guest_ticks)?
+        }
+        return .ok(())
+    }
+    public mutating func checkpoint_cpu(_ archive: inout checkpoint.Archive) -> Result<(), StaticString> {
+        if !self.made { return .err("cannot checkpoint a closed HVF CPU") }
+        // A routed pair is committed by the pause barrier. Unrouted ISV=0
+        // exits retain decode_memory and are decoded normally after restoration.
+        if let _ = self.pair { return .err("HVF pair completion is still pending") }
+        archive.expect(self.affinity)?
+        archive.expect(self.elapsed_cycles)?
+        host_hvf_state.context(self.id, &archive)?
+        archive.field(&self.irq)?
+        archive.field(&self.timer_high)?
+        archive.field(&self.pmu)?
+        archive.field(&self.pmu_at)?
+        archive.field(&self.pending)?
+        archive.field(&self.decode_memory)?
+        archive.field(&self.destination)?
+        archive.field(&self.bits)?
+        archive.field(&self.extend)?
+        if self.destination < 0 || self.destination > 31 || (self.bits != 32 && self.bits != 64) ||
+            (self.extend != 0 && self.extend != 8 && self.extend != 16 && self.extend != 32) {
+            return .err("invalid HVF checkpoint completion")
+        }
+        return .ok(())
+    }
+    public mutating func discard_ram(_ ram: inout memory.Ram, _ range: memory.Range) -> Result<(), StaticString> {
+        unsafe {
+            let pointer = ram.discard_pointer(range)?
+            checked(hv.hv_vm_unmap(range.base, range.bytes), "unmap ballooned HVF RAM")?
+            host_ram.discard(pointer, bytes: range.bytes)?
+            let flags = u64(hv.HV_MEMORY_READ | hv.HV_MEMORY_WRITE | hv.HV_MEMORY_EXEC)
+            checked(hv.hv_vm_map(raw.erase(pointer), range.base, range.bytes, flags), "remap ballooned HVF RAM")?
+        }
+        return .ok(())
+    }
+
+    private var regions: core.Buffer<ReadOnlyMapping>
+    private var ram_mappings: core.Buffer<memory.Range>
+    private let token: hvf_run.Token
+    private var vm: Bool = false
+    private var made: Bool = false
+    private var id: u64 = 0
+    private var affinity: u64 = 0
+    private var exit: *mut hv.hv_vcpu_exit_t
+    private var offset: u64 = 0
+    private var paused_at: u64 = 0
+    private var paused: Bool = false
+    private var irq: Bool = false
+    private var timer_high: Bool = false
+    private let elapsed_cycles: Bool
+    private var pmu: aarch64_pmu.State
+    private var pmu_at: u64 = 0 // last sample in the VM's pause-adjusted counter ticks
+    private var pending: Bool = false
+    private var decode_memory: Bool = false
+    private var pair: Optional<aarch64_pair.Plan> = .none
+    private var destination: Int = 31 // XZR: write completions discard the result
+    private var bits: Int = 64
+    private var extend: Int = 0
+    deinit { let _ = self.close() }
+    public func capabilities() -> execution.Capabilities {
+        return execution.Capabilities(precise_instructions: false, deterministic_time: false,
+            performance_mode: if self.elapsed_cycles { .cycles } else { .none })
+    }
+    public func performance_interrupt(_ cpu: Int) -> Bool {
+        assert(cpu == 0) // the pool translates its logical CPU to this local state
+        return self.elapsed_cycles && self.pmu.irq()
+    }
+    mutating func update_pmu() {
+        if !self.elapsed_cycles { return }
+        let now = self.counter()
+        // Compatibility clock, not active execution time: WFI and scheduling
+        // gaps count, pause does not. Filtering is rejected by this profile, so
+        // the unknown EL mix of a hardware run is never reported as precise.
+        self.pmu.observe(performance.Sample(privilege: .kernel, cycles: now &- self.pmu_at))
+        self.pmu_at = now
+    }
+    public mutating func capture_state(_ report: inout diagnostics.Report) -> Result<(), StaticString> {
+        if !self.made { return .err("cannot capture a closed HVF CPU") }
+        if self.vm { self.token.capture_state(&report) }
+        report.group("aarch64.cpu", self.affinity)
+        unsafe {
+            // SDK HV_REG_X0..X30 are consecutive; no host register context is used.
+            for index in 0..<31 {
+                var value: u64 = 0
+                checked(hv.hv_vcpu_get_reg(self.id, u32(index), &value), "capture HVF X register")?
+                report.value("X", value, index: u64(index))
+            }
+            var value: u64 = 0
+            checked(hv.hv_vcpu_get_reg(self.id, hv.HV_REG_PC, &value), "capture HVF PC")?
+            report.value("PC", value)
+            checked(hv.hv_vcpu_get_reg(self.id, hv.HV_REG_CPSR, &value), "capture HVF PSTATE")?
+            report.value("PSTATE", value)
+            checked(hv.hv_vcpu_get_sys_reg(self.id, hv.HV_SYS_REG_MPIDR_EL1, &value), "capture HVF MPIDR_EL1")?
+            report.value("MPIDR_EL1", value)
+            checked(hv.hv_vcpu_get_sys_reg(self.id, hv.HV_SYS_REG_SP_EL0, &value), "capture HVF SP_EL0")?
+            report.value("SP_EL0", value)
+            checked(hv.hv_vcpu_get_sys_reg(self.id, hv.HV_SYS_REG_SP_EL1, &value), "capture HVF SP_EL1")?
+            report.value("SP_EL1", value)
+            checked(hv.hv_vcpu_get_sys_reg(self.id, hv.HV_SYS_REG_ESR_EL1, &value), "capture HVF ESR_EL1")?
+            report.value("ESR_EL1", value)
+            checked(hv.hv_vcpu_get_sys_reg(self.id, hv.HV_SYS_REG_ELR_EL1, &value), "capture HVF ELR_EL1")?
+            report.value("ELR_EL1", value)
+            checked(hv.hv_vcpu_get_sys_reg(self.id, hv.HV_SYS_REG_FAR_EL1, &value), "capture HVF FAR_EL1")?
+            report.value("FAR_EL1", value)
+            checked(hv.hv_vcpu_get_sys_reg(self.id, hv.HV_SYS_REG_VBAR_EL1, &value), "capture HVF VBAR_EL1")?
+            report.value("VBAR_EL1", value)
+            checked(hv.hv_vcpu_get_sys_reg(self.id, hv.HV_SYS_REG_SPSR_EL1, &value), "capture HVF SPSR_EL1")?
+            report.value("SPSR_EL1", value)
+            checked(hv.hv_vcpu_get_sys_reg(self.id, hv.HV_SYS_REG_SCTLR_EL1, &value), "capture HVF SCTLR_EL1")?
+            report.value("SCTLR_EL1", value)
+            checked(hv.hv_vcpu_get_sys_reg(self.id, hv.HV_SYS_REG_TCR_EL1, &value), "capture HVF TCR_EL1")?
+            report.value("TCR_EL1", value)
+            checked(hv.hv_vcpu_get_sys_reg(self.id, hv.HV_SYS_REG_TTBR0_EL1, &value), "capture HVF TTBR0_EL1")?
+            report.value("TTBR0_EL1", value)
+            checked(hv.hv_vcpu_get_sys_reg(self.id, hv.HV_SYS_REG_TTBR1_EL1, &value), "capture HVF TTBR1_EL1")?
+            report.value("TTBR1_EL1", value)
+            checked(hv.hv_vcpu_get_sys_reg(self.id, hv.HV_SYS_REG_MAIR_EL1, &value), "capture HVF MAIR_EL1")?
+            report.value("MAIR_EL1", value)
+            checked(hv.hv_vcpu_get_sys_reg(self.id, hv.HV_SYS_REG_TPIDR_EL0, &value), "capture HVF TPIDR_EL0")?
+            report.value("TPIDR_EL0", value)
+            checked(hv.hv_vcpu_get_sys_reg(self.id, hv.HV_SYS_REG_TPIDRRO_EL0, &value), "capture HVF TPIDRRO_EL0")?
+            report.value("TPIDRRO_EL0", value)
+            checked(hv.hv_vcpu_get_sys_reg(self.id, hv.HV_SYS_REG_TPIDR_EL1, &value), "capture HVF TPIDR_EL1")?
+            report.value("TPIDR_EL1", value)
+            checked(hv.hv_vcpu_get_sys_reg(self.id, hv.HV_SYS_REG_CONTEXTIDR_EL1, &value), "capture HVF CONTEXTIDR_EL1")?
+            report.value("CONTEXTIDR_EL1", value)
+            checked(hv.hv_vcpu_get_sys_reg(self.id, hv.HV_SYS_REG_CNTKCTL_EL1, &value), "capture HVF CNTKCTL_EL1")?
+            report.value("CNTKCTL_EL1", value)
+            checked(hv.hv_vcpu_get_sys_reg(self.id, hv.HV_SYS_REG_CNTV_CTL_EL0, &value), "capture HVF CNTV_CTL_EL0")?
+            report.value("CNTV_CTL_EL0", value)
+            checked(hv.hv_vcpu_get_sys_reg(self.id, hv.HV_SYS_REG_CNTV_CVAL_EL0, &value), "capture HVF CNTV_CVAL_EL0")?
+            report.value("CNTV_CVAL_EL0", value)
+            var masked = false
+            checked(hv.hv_vcpu_get_vtimer_mask(self.id, &masked), "capture HVF timer mask")?
+            report.flag("hvf_timer_masked", masked)
+        }
+        report.value("clock_offset_ticks", self.offset)
+        report.flag("irq", self.irq)
+        report.flag("virtual_timer_high", self.timer_high)
+        report.flag("pending_completion", self.pending)
+        report.flag("pending_memory_decode", self.decode_memory)
+        report.flag("pending_pair", if let _ = self.pair { true } else { false })
+        self.pmu.capture_state(&report, self.affinity)
+        return .ok(())
+    }
+
+    public func frequency() -> u64 { return arm64.counter_frequency() }
+    public func counter() -> u64 {
+        let host_ticks = if self.paused { self.paused_at } else { timer_clock() }
+        return host_ticks &- self.offset
+    }
+    public func pc() -> u64 {
+        var value: u64 = 0
+        if self.made { unsafe { let _ = hv.hv_vcpu_get_reg(self.id, hv.HV_REG_PC, &value) } }
+        return value
+    }
+    public mutating func set_irq(_ asserted: Bool) { self.irq = asserted }
+    public mutating func advance_idle(_ deadline: u64) {}
+    public mutating func pause(_ enabled: Bool) -> Result<(), StaticString> {
+        if enabled == self.paused { return .ok(()) }
+        unsafe {
+            if enabled { self.paused_at = timer_clock() }
+            else { self.offset &+= timer_clock() &- self.paused_at; checked(hv.hv_vcpu_set_vtimer_offset(self.id, self.offset), "set virtual timer offset")? }
+        }
+        self.paused = enabled
+        self.update_pmu()
+        return .ok(())
+    }
+    public mutating func close() -> Result<(), StaticString> {
+        var failed = false
+        unsafe {
+            if self.made {
+                // run_cpu unregisters before returning. The pool joins every
+                // owner before releasing VM mappings, so no run can race close.
+                failed = hv.hv_vcpu_destroy(self.id) != 0
+                self.made = false
+            }
+            while let region = self.regions.pop() {
+                if self.vm && hv.hv_vm_unmap(region.base, region.size) != 0 { failed = true }
+            }
+            while let range = self.ram_mappings.pop() {
+                if hv.hv_vm_unmap(range.base, range.bytes) != 0 { failed = true }
+            }
+            if self.vm { if hv.hv_vm_destroy() != 0 { failed = true }; self.vm = false }
+        }
+        if failed { return .err("HVF cleanup failed") }
+        return .ok(())
+    }
+    public mutating func map_readonly(_ region: borrowing mapped_memory.Region, executable: Bool) -> Result<(), StaticString> {
+        let flags = u64(hv.HV_MEMORY_READ | (if executable { hv.HV_MEMORY_EXEC } else { 0 }))
+        unsafe { checked(hv.hv_vm_map(raw.erase(region.host_pointer()), region.base, region.size, flags), "map firmware region")? }
+        self.regions.append(ReadOnlyMapping(base: region.base, size: region.size))
+        return .ok(())
+    }
+    public mutating func unmap_readonly(_ base: u64, _ size: u64) -> Result<(), StaticString> {
+        // At most ROM and one flash window today. Retain the generic region
+        // list so future firmware/architecture mappings use the same lifetime.
+        var found = false
+        for region in self.regions.span() { if region.base == base && region.size == size { found = true } }
+        if !found { return .err("firmware region is not mapped") }
+        unsafe { checked(hv.hv_vm_unmap(base, size), "unmap firmware region")? }
+        var remaining = core.buffer<ReadOnlyMapping>(capacity: self.regions.count())
+        for region in self.regions.span() { if region.base != base { remaining.append(region) } }
+        self.regions = consume remaining
+        return .ok(())
+    }
+    public func clock_offset() -> u64 { return self.offset }
+    public mutating func synchronize_clock(_ offset: u64) -> Result<(), StaticString> {
+        unsafe { checked(hv.hv_vcpu_set_vtimer_offset(self.id, offset), "synchronize vCPU clock")? }
+        self.offset = offset
+        return .ok(())
+    }
+    public mutating func restart(_ start: execution.CpuStart, _ offset: u64, stack: u64 = 0) -> Result<(), StaticString> {
+        unsafe { return initialize(&self, start.entry, stack, start.context, offset) }
+    }
+    // Only metadata crosses threads. The primary owns the actual VM mappings;
+    // each vCPU needs the same regions to classify write-permission exits.
+    public mutating func remember_readonly(_ range: memory.Range) {
+        assert(!self.vm)
+        self.regions.append(ReadOnlyMapping(base: range.base, size: range.bytes))
+    }
+    public mutating func forget_readonly(_ base: u64) {
+        assert(!self.vm)
+        var remaining = core.buffer<ReadOnlyMapping>(capacity: self.regions.count())
+        for region in self.regions.span() { if region.base != base { remaining.append(region) } }
+        self.regions = consume remaining
+    }
+    public mutating func complete(_ value: u64) -> Result<(), StaticString> {
+        if !self.pending { return .err("HVF completion without pending exit") }
+        if let _ = self.pair { return .err("scalar completion of HVF paired access") }
+        unsafe {
+            if self.destination != 31 {
+                let extended = if self.extend > 0 { aarch64.sext(value, self.extend) } else { value }
+                checked(hv.hv_vcpu_set_reg(self.id, u32(self.destination), extended & aarch64.mask(self.bits)), "complete HVF register")?
+            }
+            checked(hv.hv_vcpu_set_reg(self.id, hv.HV_REG_PC, self.pc() &+ 4), "complete HVF PC")?
+        }
+        self.pending = false
+        return .ok(())
+    }
+    public func needs_memory_decode() -> Bool { return self.decode_memory }
+    // Apple requires all register API calls on the vCPU owner. Only this value
+    // snapshot crosses to the coordinator; it contains no RAM/native aliases.
+    public func memory_context() -> Result<aarch64.Cpu, StaticString> {
+        if !self.decode_memory { return .err("HVF context without deferred memory exit") }
+        var cpu = aarch64.Cpu()
+        unsafe {
+            for index in 0..<31 {
+                var value: u64 = 0
+                checked(hv.hv_vcpu_get_reg(self.id, u32(index), &value), "read HVF pair register")?
+                cpu.x[index] = value
+            }
+            checked(hv.hv_vcpu_get_reg(self.id, hv.HV_REG_PC, &cpu.pc), "read HVF pair PC")?
+            checked(hv.hv_vcpu_get_reg(self.id, hv.HV_REG_CPSR, &cpu.pstate), "read HVF pair PSTATE")?
+            checked(hv.hv_vcpu_get_sys_reg(self.id, hv.HV_SYS_REG_SP_EL0, &cpu.sp0), "read HVF pair SP_EL0")?
+            checked(hv.hv_vcpu_get_sys_reg(self.id, hv.HV_SYS_REG_SP_EL1, &cpu.sp), "read HVF pair SP_EL1")?
+            checked(hv.hv_vcpu_get_sys_reg(self.id, hv.HV_SYS_REG_SCTLR_EL1, &cpu.sctlr), "read HVF pair SCTLR")?
+            checked(hv.hv_vcpu_get_sys_reg(self.id, hv.HV_SYS_REG_TCR_EL1, &cpu.tcr), "read HVF pair TCR")?
+            checked(hv.hv_vcpu_get_sys_reg(self.id, hv.HV_SYS_REG_TTBR0_EL1, &cpu.ttbr0), "read HVF pair TTBR0")?
+            checked(hv.hv_vcpu_get_sys_reg(self.id, hv.HV_SYS_REG_TTBR1_EL1, &cpu.ttbr1), "read HVF pair TTBR1")?
+        }
+        return .ok(cpu)
+    }
+    public mutating func prepare_pair(_ plan: aarch64_pair.Plan) -> Result<(), StaticString> {
+        if !self.decode_memory || self.pending || self.pc() != plan.event.pc {
+            return .err("HVF paired access does not match deferred exit")
+        }
+        self.pair = .some(plan)
+        self.pending = true
+        self.decode_memory = false
+        return .ok(())
+    }
+    public mutating func complete_pair(_ first: u64, _ second: u64) -> Result<(), StaticString> {
+        if !self.pending { return .err("HVF paired completion without pending exit") }
+        guard let plan = self.pair else { return .err("HVF paired completion of scalar access") }
+        // Both bus accesses have succeeded. ZR discards data; W writes zero the
+        // upper half. Base/SP writeback follows destinations; PC is committed
+        // last. A host API error is fatal and never resumes a partial context.
+        unsafe {
+            let mask = aarch64.mask(plan.bits)
+            if plan.first_register != 31 {
+                checked(hv.hv_vcpu_set_reg(self.id, u32(plan.first_register), first & mask), "complete HVF first pair register")?
+            }
+            if plan.second_register != 31 {
+                checked(hv.hv_vcpu_set_reg(self.id, u32(plan.second_register), second & mask), "complete HVF second pair register")?
+            }
+            if plan.writeback {
+                if plan.base_register == 31 {
+                    let bank = if plan.stack_el1 { hv.HV_SYS_REG_SP_EL1 } else { hv.HV_SYS_REG_SP_EL0 }
+                    checked(hv.hv_vcpu_set_sys_reg(self.id, bank, plan.updated_base), "complete HVF pair stack writeback")?
+                } else {
+                    checked(hv.hv_vcpu_set_reg(self.id, u32(plan.base_register), plan.updated_base), "complete HVF pair base writeback")?
+                }
+            }
+            checked(hv.hv_vcpu_set_reg(self.id, hv.HV_REG_PC, plan.event.pc &+ 4), "complete HVF pair PC")?
+        }
+        self.pair = .none
+        self.pending = false
+        return .ok(())
+    }
+    mutating func prepare_timer() -> Result<Bool, StaticString> {
+        if !self.timer_high { return .ok(false) }
+        var control: u64 = 0
+        unsafe {
+            checked(hv.hv_vcpu_get_sys_reg(self.id, hv.HV_SYS_REG_CNTV_CTL_EL0, &control), "read virtual timer control")?
+            // Re-arm host notifications only after the guest deasserts the timer.
+            if control & (devices.timer_enable | devices.timer_mask | devices.timer_status) != (devices.timer_enable | devices.timer_status) {
+                checked(hv.hv_vcpu_set_vtimer_mask(self.id, false), "unmask HVF virtual timer")?
+                self.timer_high = false; return .ok(true)
+            }
+        }
+        return .ok(false)
+    }
+    public mutating func run(_ ram: inout memory.Ram, budget: Int) -> execution.Exit {
+        let event = self.run_cpu()
+        if !self.decode_memory { return event }
+        // Single-CPU execution also resolves instructions only outside native
+        // execution, while this method owns the RAM borrow.
+        switch self.resolve_pair(event, ram) {
+        case .ok(let result): return result
+        case .err(let message): return memory_failure(event, message)
+        }
+    }
+    mutating func resolve_pair(_ event: execution.Exit, _ ram: borrowing memory.Ram) -> Result<execution.Exit, StaticString> {
+        let context = self.memory_context()?
+        let plan = aarch64_pair.prepare(context, event, ram)?
+        self.prepare_pair(plan)?
+        return .ok(plan.event)
+    }
+    // Only the owning vCPU thread calls this. RAM is mapped for the VM lifetime.
+    // Legacy callers stop peers before ordinary RAM access; independent pools
+    // retain a mapping lease and perform concurrent DMA through memory.Dma.
+    public mutating func run_cpu() -> execution.Exit {
+        if self.token.failed() { return execution.fault(self.pc(), 0, "HVF cancellation failed") }
+        if self.pending { return execution.fault(self.pc(), 0, "uncompleted HVF exit") }
+        if self.decode_memory { return execution.fault(self.pc(), 0, "unresolved HVF memory exit") }
+        let performance_irq = self.pmu.irq()
+        self.update_pmu()
+        if self.pmu.irq() != performance_irq {
+            // Publish a newly elapsed overflow to the board before entering
+            // hardware. The GIC must see the PPI before IRQ injection/IAR.
+            return execution.Exit(kind: .progress)
+        }
+        switch self.prepare_timer() {
+        case .err(let message): return execution.fault(self.pc(), 0, message)
+        case .ok(let changed): if changed { return execution.Exit(kind: .timer, value: 0) }
+        }
+        unsafe {
+            let injected = hv.hv_vcpu_set_pending_interrupt(self.id, hv.HV_INTERRUPT_TYPE_IRQ, self.irq)
+            if injected != 0 { return execution.fault(self.pc(), 0, "HVF interrupt injection failed") }
+            // Closing a parallel batch also prevents an owner that has not yet
+            // entered HVF from racing the coordinator's next device checkpoint.
+            if !self.token.enter(Int(self.affinity), self.id) { return execution.Exit(kind: .timeslice) }
+            let code = hv.hv_vcpu_run(self.id)
+            self.token.leave(Int(self.affinity))
+            if code != 0 { return execution.fault(self.pc(), 0, "hv_vcpu_run failed") }
+            self.update_pmu()
+            let event = self.exit.pointee
+            if event.reason == hv.HV_EXIT_REASON_CANCELED { return execution.Exit(kind: .timeslice) }
+            if event.reason == hv.HV_EXIT_REASON_VTIMER_ACTIVATED {
+                self.timer_high = true
+                return execution.Exit(kind: .timer, value: 1)
+            }
+            if event.reason == hv.HV_EXIT_REASON_EXCEPTION {
+                return self.exception(event.exception.syndrome, event.exception.physical_address, event.exception.virtual_address)
+            }
+            return execution.fault(self.pc(), 0, "unknown HVF exit reason")
+        }
+    }
+    mutating func exception(_ syndrome: u64, _ address: u64, _ virtual: u64) -> execution.Exit {
+        let ec = syndrome >> 26 // ESR_EL2.EC[31:26]
+        if ec == aarch64.ec_wfx || ec == aarch64.ec_system_trap || ec == aarch64.ec_smc || ec == aarch64.ec_data_abort_lower {
+            switch host_debug.validate_emulation(self.id, memory_access: ec == aarch64.ec_data_abort_lower) {
+            case .ok(_): {}
+            case .err(let message): return execution.fault(self.pc(), u32(truncating: syndrome), message)
+            }
+        }
+        if ec == aarch64.ec_wfx {
+            unsafe { if hv.hv_vcpu_set_reg(self.id, hv.HV_REG_PC, self.pc() &+ 4) != 0 { return execution.fault(self.pc(), 0, "HVF WFx completion failed") } }
+            // WFx ISS.TI[0]: 0=WFI (idle), 1=WFE (may complete spuriously).
+            return execution.Exit(kind: if syndrome & 1 == 0 { .idle } else { .timeslice })
+        }
+        if ec == aarch64.ec_data_abort_lower { return self.mmio_exit(syndrome, address, virtual) }
+        if ec == aarch64.ec_system_trap { return self.sys_exit(syndrome) }
+        if ec == aarch64.ec_smc {
+            var call: u64 = 0
+            var argument: u64 = 0
+            var argument2: u64 = 0
+            var argument3: u64 = 0
+            unsafe {
+                if hv.hv_vcpu_get_reg(self.id, hv.HV_REG_X0, &call) != 0 || hv.hv_vcpu_get_reg(self.id, hv.HV_REG_X1, &argument) != 0 { return execution.fault(self.pc(), 0, "HVF firmware register read failed") }
+                if hv.hv_vcpu_get_reg(self.id, hv.HV_REG_X2, &argument2) != 0 || hv.hv_vcpu_get_reg(self.id, hv.HV_REG_X3, &argument3) != 0 { return execution.fault(self.pc(), 0, "HVF firmware register read failed") }
+            }
+            self.pending = true; self.destination = 0; self.bits = 64; self.extend = 0
+            return execution.Exit(kind: .firmware, address: call, value: argument, argument2: argument2, argument3: argument3, pc: self.pc())
+        }
+        return execution.fault(self.pc(), u32(truncating: syndrome), "unsupported HVF exception syndrome")
+    }
+    mutating func mmio_exit(_ syndrome: u64, _ address: u64, _ virtual: u64) -> execution.Exit {
+        let dfsc = syndrome & abort_status_mask
+        // Decode scalar stage-2 translation faults and writes to registered
+        // read-only device mappings. Stage-1 table walks and unrelated permission
+        // faults must never become device I/O.
+        var mapped_readonly_write = false
+        if syndrome & aarch64.iss_write != 0 && dfsc >= abort_permission_first && dfsc <= abort_permission_last {
+            for region in self.regions.span() { if address >= region.base && address - region.base < region.size { mapped_readonly_write = true } }
+        }
+        let translation = dfsc >= abort_translation_first && dfsc <= abort_translation_last
+        if syndrome & aarch64.esr_instruction_32 == 0 || syndrome & abort_table_walk != 0 || (!translation && !mapped_readonly_write) {
+            return execution.fault(self.pc(), u32(truncating: syndrome), "unsupported HVF data abort")
+        }
+        if syndrome & abort_valid == 0 {
+            // ISV=0 has no usable SAS/SRT fields. Only unmapped stage-2
+            // translation faults enter the decoder; ROM permission faults do
+            // not establish a wholly unmapped page for both pair transfers.
+            if !translation { return execution.fault(self.pc(), u32(truncating: syndrome), "unsupported HVF paired permission fault") }
+            self.decode_memory = true
+            return execution.Exit(kind: .fault, address: address, virtual_address: .some(virtual),
+                pc: self.pc(), instruction: u32(truncating: syndrome), detail: "unresolved HVF memory exit")
+        }
+        let rt = Int((syndrome >> 16) & 31) // SRT; 31 denotes XZR/WZR
+        let write = syndrome & aarch64.iss_write != 0
+        let width = 1 << Int((syndrome >> 22) & 3) // SAS: log2(access bytes)
+        var value: u64 = 0
+        if write && rt != 31 { unsafe { if hv.hv_vcpu_get_reg(self.id, u32(rt), &value) != 0 { return execution.fault(self.pc(), 0, "HVF MMIO source read failed") } } }
+        self.pending = true; self.destination = if write { 31 } else { rt }
+        self.bits = if syndrome & abort_register_64 != 0 { 64 } else { 32 }
+        self.extend = if syndrome & abort_sign_extend != 0 { width * 8 } else { 0 }
+        return execution.Exit(kind: if write { .write } else { .read }, address: address, virtual_address: .some(virtual),
+            value: value & aarch64.mask(width * 8), width: width, pc: self.pc())
+    }
+    mutating func sys_exit(_ syndrome: u64) -> execution.Exit {
+        let read = syndrome & 1 != 0; let rt = Int((syndrome >> 5) & 31)
+        // ESR's trapped-system-register ISS rearranges the A64 selector fields.
+        let op0 = (syndrome >> 20) & 3
+        let op1 = (syndrome >> 14) & 7
+        let crn = (syndrome >> 10) & 15
+        let crm = (syndrome >> 1) & 15
+        let op2 = (syndrome >> 17) & 7
+        let reg = (op0 << 14) | (op1 << 11) | (crn << 7) | (crm << 3) | op2
+        var value: u64 = 0
+        if !read && rt != 31 { unsafe { if hv.hv_vcpu_get_reg(self.id, u32(rt), &value) != 0 { return execution.fault(self.pc(), 0, "HVF system source read failed") } } }
+        if aarch64.pmu_register(reg) {
+            if self.elapsed_cycles { return self.pmu_access(reg, read, rt, value, syndrome) }
+            switch host_exception.absent_pmu(self.id, pc: self.pc()) {
+            case .ok(_): return execution.Exit(kind: .cpu_local)
+            case .err(let message): return execution.fault(self.pc(), u32(reg), message)
+            }
+        }
+        self.pending = true; self.destination = if read { rt } else { 31 }; self.bits = 64; self.extend = 0
+        if host_debug.handles(reg) {
+            switch host_debug.access(self.id, reg, read, value) {
+            case .err(let message): return execution.fault(self.pc(), u32(reg), message)
+            case .ok(let result):
+                switch self.complete(result) {
+                case .err(let message): return execution.fault(self.pc(), u32(reg), message)
+                case .ok(_): return execution.Exit(kind: .cpu_local)
+                }
+            }
+        }
+        return execution.Exit(kind: if read { .sys_read } else { .sys_write }, address: reg, value: value, width: 8, pc: self.pc())
+    }
+    mutating func pmu_access(_ reg: u64, _ read: Bool, _ rt: Int, _ value: u64, _ syndrome: u64) -> execution.Exit {
+        var saved: u64 = 0
+        unsafe {
+            if hv.hv_vcpu_get_reg(self.id, hv.HV_REG_CPSR, &saved) != 0 {
+                return execution.fault(self.pc(), u32(reg), "read HVF PMU access privilege")
+            }
+        }
+        let privilege: performance.Privilege = if saved & 15 == 0 { .user } else { .kernel }
+        self.update_pmu() // include host handling up to the register access
+        var exception = aarch64.esr_instruction_32 // Unknown/UNDEFINED, IL=1
+        switch self.pmu.access(reg, read: read, value: value, privilege: privilege) {
+        case .value(let result):
+            self.pending = true
+            self.destination = if read { rt } else { 31 }
+            self.bits = 64
+            self.extend = 0
+            switch self.complete(result) {
+            // Register completion touches only this owner's CPU/PMU state. The
+            // pool still checks its interrupt level before continuing; an
+            // overflow assertion/clear must reach the GIC before native entry.
+            case .ok(_): return execution.Exit(kind: .cpu_local)
+            case .err(let message): return execution.fault(self.pc(), u32(reg), message)
+            }
+        case .unsupported(let message): return execution.fault(self.pc(), u32(reg), message)
+        case .trapped:
+            let iss_mask: u64 = (1 << 25) - 1 // ESR.ISS[24:0], retains original MRS/MSR fields
+            exception |= (aarch64.ec_system_trap << 26) | (syndrome & iss_mask)
+        case .undefined: {}
+        }
+        switch host_exception.synchronous(self.id, pc: self.pc(), syndrome: exception) {
+        case .ok(_): return execution.Exit(kind: .cpu_local)
+        case .err(let message): return execution.fault(self.pc(), u32(reg), message)
+        }
+    }
+}
+// The worker must close/drop the backend before dropping the RAM owner.
+public unsafe func create(_ ram: borrowing memory.Ram, entry: u64, stack: u64,
+                           token: hvf_run.Token, dtb_address: u64 = memory.ram_base, cycles: Bool = false) -> Result<Hvf, StaticString> {
+    var backend = Hvf(regions: core.buffer<ReadOnlyMapping>(capacity: 2),
+        ram_mappings: core.buffer<memory.Range>(capacity: ram.region_count()), token: token, exit: nil,
+        elapsed_cycles: cycles, pmu: aarch64_pmu.state(.elapsed_cycles))
+    // Query the configured IPA width before creating the VM or mapping any RAM.
+    // Eight GiB above the virt board's 1 GiB base needs 34 IPA bits. Apple's
+    // default normally exceeds this; reject unsupported layouts explicitly.
+    var ipa_bits: u32 = 0
+    checked(hv.hv_vm_config_get_default_ipa_size(&ipa_bits), "query HVF IPA size")?
+    if ipa_bits == 0 || ipa_bits > 63 { return .err("unsupported HVF IPA width") }
+    let ipa_limit = u64(1) << u64(ipa_bits)
+    for index in 0..<ram.region_count() {
+        let range = ram.region_range(index)
+        if range.base >= ipa_limit || range.bytes > ipa_limit - range.base {
+            return .err("guest RAM exceeds the host HVF IPA address space")
+        }
+    }
+    checked(hv.hv_vm_create(nil), "hv_vm_create failed (check hypervisor entitlement)")?
+    backend.vm = true
+    let protection = u64(hv.HV_MEMORY_READ | hv.HV_MEMORY_WRITE | hv.HV_MEMORY_EXEC)
+    for index in 0..<ram.region_count() {
+        let range = ram.region_range(index)
+        checked(hv.hv_vm_map(raw.erase(ram.host_pointer(index)), range.base, range.bytes, protection), "hv_vm_map failed")?
+        backend.ram_mappings.append(range)
+    }
+    checked(hv.hv_vcpu_create(&backend.id, &backend.exit, nil), "hv_vcpu_create failed")?
+    backend.made = true
+    initialize(&backend, entry, stack, dtb_address, timer_clock())?
+    return .ok(consume backend)
+}
+
+// Secondary vCPUs borrow the already-created VM but own their thread-affine
+// handle. They must be closed/joined before the primary releases VM mappings.
+public unsafe func create_secondary(_ cpu: Int, _ token: hvf_run.Token, _ clock_offset: u64, cycles: Bool = false) -> Result<Hvf, StaticString> {
+    var backend = Hvf(regions: core.buffer<ReadOnlyMapping>(capacity: 2),
+        ram_mappings: core.buffer<memory.Range>(capacity: 0), token: token, affinity: u64(cpu), exit: nil,
+        elapsed_cycles: cycles, pmu: aarch64_pmu.state(.elapsed_cycles))
+    checked(hv.hv_vcpu_create(&backend.id, &backend.exit, nil), "create secondary HVF vCPU")?
+    backend.made = true
+    initialize(&backend, 0, 0, 0, clock_offset)?
+    return .ok(consume backend)
+}
+unsafe func initialize(_ backend: inout Hvf, _ entry: u64, _ stack: u64, _ dtb_address: u64, _ clock_offset: u64) -> Result<(), StaticString> {
+    host_debug.initialize(backend.id)?
+    for index in 0..<31 { checked(hv.hv_vcpu_set_reg(backend.id, u32(index), 0), "initialize general registers")? }
+    checked(hv.hv_vcpu_set_sys_reg(backend.id, hv.HV_SYS_REG_VBAR_EL1, 0), "initialize vectors")?
+    checked(hv.hv_vcpu_set_sys_reg(backend.id, hv.HV_SYS_REG_SP_EL0, 0), "initialize SP_EL0")?
+    checked(hv.hv_vcpu_set_sys_reg(backend.id, hv.HV_SYS_REG_TTBR0_EL1, 0), "initialize TTBR0_EL1")?
+    checked(hv.hv_vcpu_set_sys_reg(backend.id, hv.HV_SYS_REG_TTBR1_EL1, 0), "initialize TTBR1_EL1")?
+    checked(hv.hv_vcpu_set_sys_reg(backend.id, hv.HV_SYS_REG_TCR_EL1, 0), "initialize TCR_EL1")?
+    checked(hv.hv_vcpu_set_sys_reg(backend.id, hv.HV_SYS_REG_MAIR_EL1, 0), "initialize MAIR_EL1")?
+    checked(hv.hv_vcpu_set_sys_reg(backend.id, hv.HV_SYS_REG_ESR_EL1, 0), "initialize ESR_EL1")?
+    checked(hv.hv_vcpu_set_sys_reg(backend.id, hv.HV_SYS_REG_FAR_EL1, 0), "initialize FAR_EL1")?
+    checked(hv.hv_vcpu_set_sys_reg(backend.id, hv.HV_SYS_REG_ELR_EL1, 0), "initialize ELR_EL1")?
+    checked(hv.hv_vcpu_set_sys_reg(backend.id, hv.HV_SYS_REG_SPSR_EL1, 0), "initialize SPSR_EL1")?
+    checked(hv.hv_vcpu_set_sys_reg(backend.id, hv.HV_SYS_REG_CNTKCTL_EL1, 0), "initialize CNTKCTL_EL1")?
+    checked(hv.hv_vcpu_set_reg(backend.id, hv.HV_REG_PC, entry), "initialize PC")?
+    checked(hv.hv_vcpu_set_reg(backend.id, hv.HV_REG_CPSR, aarch64.pstate_reset), "initialize PSTATE")?
+    checked(hv.hv_vcpu_set_reg(backend.id, hv.HV_REG_X0, dtb_address), "initialize DTB argument")?
+    checked(hv.hv_vcpu_set_sys_reg(backend.id, hv.HV_SYS_REG_SP_EL1, stack), "initialize stack")?
+    checked(hv.hv_vcpu_set_sys_reg(backend.id, hv.HV_SYS_REG_MPIDR_EL1, aarch64.mpidr_affinity_zero | backend.affinity), "initialize affinity")?
+    checked(hv.hv_vcpu_set_sys_reg(backend.id, hv.HV_SYS_REG_SCTLR_EL1, aarch64.sctlr_res1), "initialize SCTLR")?
+    checked(hv.hv_vcpu_set_sys_reg(backend.id, hv.HV_SYS_REG_CNTV_CTL_EL0, 0), "initialize virtual timer")?
+    backend.offset = clock_offset
+    checked(hv.hv_vcpu_set_vtimer_offset(backend.id, backend.offset), "initialize virtual timer offset")?
+    backend.pmu.reset()
+    backend.pmu_at = backend.counter()
+    if backend.elapsed_cycles {
+        var features: u64 = 0
+        checked(hv.hv_vcpu_get_sys_reg(backend.id, hv.HV_SYS_REG_ID_AA64DFR0_EL1, &features), "read HVF PMU identity")?
+        let pmu_version_mask: u64 = 15 << 8 // ID_AA64DFR0_EL1.PMUVer[11:8]
+        checked(hv.hv_vcpu_set_sys_reg(backend.id, hv.HV_SYS_REG_ID_AA64DFR0_EL1, features & ~pmu_version_mask), "hide full PMU for elapsed-cycle mode")?
+    }
+    backend.pending = false
+    backend.decode_memory = false
+    backend.pair = .none
+    backend.timer_high = false
+    backend.irq = false
+    checked(hv.hv_vcpu_set_vtimer_mask(backend.id, false), "reset HVF virtual timer mask")?
+    return .ok(())
+}

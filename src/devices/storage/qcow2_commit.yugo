@@ -1,0 +1,148 @@
+import core
+import system
+
+const commit_chunk_bytes: u64 = 512 * 1024 // Maximum bytes copied per iteration of commit.
+
+// Reports bytes of the top's guest range handled so far, for "-p".
+public protocol CommitProgress {
+    mutating func commit_progress(_ done: u64, _ total: u64)
+}
+public enum CommitFailure {
+    case read_top
+    case write_base
+    case flush_base
+}
+
+// Copy every range mapped above `base_depth` from the top's guest view into
+// `base`. The runtime writers store zero ranges as data. Return the top
+// image so the caller can empty it.
+public func commit_into<P: CommitProgress>(_ top: EditableImage, _ base: inout OpenedImage, base_depth: u32,
+                                           _ progress: inout P) -> Result<EditableImage, CommitFailure> {
+    let EditableImage(target: target, capacity: capacity, format: format, chain: chain) = consume top
+    switch consume target {
+    case .qcow2(let opened):
+        var image = consume opened
+        qcow_commit(&image, &base, base_depth, &progress)?
+        return .ok(EditableImage(target: .qcow2(consume image), capacity: capacity, format: format, chain: consume chain))
+    default: return .err(.read_top)
+    }
+}
+
+func qcow_commit<P: CommitProgress>(_ image: inout QcowImage, _ base: inout OpenedImage, _ base_depth: u32,
+                                    _ progress: inout P) -> Result<(), CommitFailure> {
+    let capacity = image.capacity
+    var buffer: core.Buffer<u8>
+    switch image_buffer(Int(commit_chunk_bytes)) {
+    case .err(_): return .err(.read_top)
+    case .ok(let allocated): buffer = consume allocated
+    }
+    var offset: u64 = 0
+    while offset < capacity {
+        let limit = core.min(commit_chunk_bytes, capacity - offset)
+        guard case .ok(let status) = image.block_status(offset, limit) else { return .err(.read_top) }
+        let count = status.bytes
+        if status.present && status.depth < base_depth {
+            let window = buffer.mutable_span()
+            var read = 0
+            while read < Int(count) {
+                switch image.read_at(inout window[read..<Int(count)], offset: Int(offset) + read) {
+                case .err(let error): if error.kind != .interrupted { return .err(.read_top) }
+                case .ok(let amount):
+                    if amount <= 0 { return .err(.read_top) }
+                    read += amount
+                }
+            }
+            let bytes = buffer.span()
+            var written = 0
+            while written < Int(count) {
+                switch base.image.pointee.write_at(bytes[written..<Int(count)], offset: Int(offset) + written) {
+                case .err(let error): if error.kind != .interrupted { return .err(.write_base) }
+                case .ok(let amount):
+                    if amount <= 0 { return .err(.write_base) }
+                    written += amount
+                }
+            }
+        }
+        offset += count
+        progress.commit_progress(offset, capacity)
+    }
+    if case .err(_) = base.image.pointee.sync() { return .err(.flush_base) }
+    return .ok(())
+}
+
+// How the top is emptied.
+public enum EmptiedTop {
+    // Replace the top file with the compact empty layout:
+    // header (cluster 0), refcount table (1), its one refcount block (2) and
+    // a zeroed L1 table (from 3), each cluster counted once.
+    case replacement(core.Buffer<u8>)
+    // Discarded every mapping in place.
+    case emptied_in_place
+}
+
+// Use atomic replacement for version 3 when one refcount block can cover the
+// L1 table plus the three preceding metadata clusters. Otherwise discard all
+// mappings in place.
+public func empty_top(_ top: EditableImage) -> Result<EmptiedTop, EditFailure> {
+    let EditableImage(target: target, capacity: _capacity, format: _format, chain: _chain) = consume top
+    switch consume target {
+    case .qcow2(let opened):
+        var image = consume opened
+        let l1_clusters = ceiling_divide(u64(image.l1.count()), image.cluster)
+        let entries_per_block = image.cluster / qcow_refcount_entry_bytes
+        let metadata_clusters = 3 + l1_clusters // header, refcount table, refcount block, L1
+        if image.version == 3 && metadata_clusters <= entries_per_block {
+            return qcow_completely_empty(&image, metadata_clusters)
+        }
+        if case .err(_) = qcow_discard_everything(&image) { return .err(.error("Failed to empty the image")) }
+        return .ok(.emptied_in_place)
+    default: return .err(.error("Image does not have a backing file"))
+    }
+}
+
+func qcow_completely_empty(_ image: inout QcowImage, _ metadata_clusters: u64) -> Result<EmptiedTop, EditFailure> {
+    let cluster = image.cluster
+    let refcount_table_offset = cluster
+    let refcount_block_offset = 2 * cluster
+    let l1_offset = 3 * cluster
+    var extras: QcowHeaderExtras
+    switch qcow_read_header_extras(&image) {
+    case .err(_): return .err(.error("Failed to update the image header"))
+    case .ok(let found): extras = consume found
+    }
+    image_put_be(&image.header, qcow_header_l1_offset, 8, l1_offset)
+    image_put_be(&image.header, qcow_header_refcount_table_offset, 8, refcount_table_offset)
+    image_put_be(&image.header, qcow_header_refcount_table_clusters_offset, 4, 1)
+    var values = qcow_current_values(image)
+    values.incompatible &= ~qcow_dirty
+    var area: core.Buffer<u8>
+    switch qcow_updated_header_area(image, values, extras, .none) {
+    case .err(_): return .err(.error("Failed to update the image header: No space left on device"))
+    case .ok(let built): area = consume built
+    }
+    var file: core.Buffer<u8>
+    switch image_buffer(Int(metadata_clusters * cluster)) {
+    case .err(_): return .err(.error("could not allocate the emptied image"))
+    case .ok(let zeroed): file = consume zeroed
+    }
+    for index in 0..<area.count() { file[index] = area[index] }
+    image_put_be(&file, Int(refcount_table_offset), 8, refcount_block_offset)
+    for counted in 0..<metadata_clusters {
+        image_put_be(&file, Int(refcount_block_offset + counted * qcow_refcount_entry_bytes), Int(qcow_refcount_entry_bytes), 1)
+    }
+    return .ok(.replacement(consume file))
+}
+
+// Clear each L2 entry and release its mapping without shrinking the file.
+// As with a resize discard, an unallocated L1 entry gets an empty L2 table.
+func qcow_discard_everything(_ image: inout QcowImage) -> Result<(), system.Error> {
+    let per_table = image.cluster / qcow_table_entry_bytes
+    let end = ceiling_divide(image.capacity, image.cluster)
+    var table_index: u64 = 0
+    while table_index * per_table < end {
+        let table_start = table_index * per_table
+        qcow_discard_in_table(&image, table_index, table_start, core.min(end, table_start + per_table))?
+        table_index += 1
+    }
+    return .ok(())
+}

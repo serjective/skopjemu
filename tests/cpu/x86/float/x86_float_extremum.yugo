@@ -1,0 +1,237 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import x86_page_fixture as paged
+import base.memory
+import test
+
+const data_address: u64 = 0x2003 // Scalar sources have no special alignment requirement.
+const reset_mxcsr: u64 = 0x1f80
+const daz: u64 = 1 << 6
+const invalid_mask: u64 = 1 << 7
+const denormal_mask: u64 = 1 << 8
+const sentinel: u64 = 0xa5a5a5a55a5a5a5a
+func ram() -> memory.Ram {
+    let ranges = [memory.Range(base: 0, bytes: 16384)]
+    return test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+}
+func enable(_ cpu: inout x86.Cpu) {
+    if let old = cpu.controls {
+        var controls = old
+        controls.cr4 |= x86.cr4_osfxsr | x86.cr4_osxmmexcpt
+        cpu.controls = .some(controls)
+    }
+}
+func values(_ width: Int) -> [u64; 10] {
+    // Explicit order: -inf, -1, negative min-subnormal, -0, +0,
+    // positive min-subnormal, +1, +inf, QNaN, SNaN.
+    if width == 4 { return [0xff800000,0xbf800000,0x80000001,0x80000000,0,1,0x3f800000,0x7f800000,0x7fc12345,0x7f812345] }
+    return [0xfff0000000000000,0xbff0000000000000,0x8000000000000001,0x8000000000000000,
+        0,1,0x3ff0000000000000,0x7ff0000000000000,0x7ff8123456789abc,0x7ff0123456789abc]
+}
+@test func scalar_minmax_decode_uses_mandatory_precision_and_extended_registers() {
+    for width in [4,8] {
+        for maximum in [false,true] {
+            for memory_source in [false,true] {
+                let bytes: [u8; 6] = [if width == 4 { 0xf3 } else { 0xf2 },0x67,0x4d,0x0f,
+                    if maximum { 0x5f } else { 0x5d },if memory_source { 0x03 } else { 0xc1 }]
+                let instruction = test.expect_ok(x86.decode(bytes[0..<6]))
+                assert(instruction.operation == (if maximum { x86.Operation.float_maximum } else { .float_minimum }))
+                assert(instruction.destination.register == 8 && instruction.destination.width == width && instruction.source.width == width)
+                if memory_source { assert(instruction.source.address.base == 11 && instruction.source.address.width == 4) }
+                else { assert(instruction.source.kind == .vector_register && instruction.source.register == 9) }
+                for count in 0..<6 { assert(test.expect_err(x86.decode(bytes[0..<count])) == .need_byte) }
+            }
+        }
+    }
+    let locked: [u8; 5] = [0xf0,0xf3,0x0f,0x5d,0xc1]
+    let conflicting: [u8; 5] = [0x66,0xf3,0x0f,0x5d,0xc1]
+    assert(test.expect_err(x86.decode(locked[0..<5])) == .invalid)
+    assert(test.expect_err(x86.decode(conflicting[0..<5])) == .unsupported)
+}
+@test func scalar_minmax_selects_source_two_for_zeros_and_nans_and_applies_daz_before_selection() {
+    let ranks: [Int; 10] = [-3,-2,-1,0,0,1,2,3,0,0]
+    for mode in [x86.Mode.protected32,.long64] {
+        for width in [4,8] {
+            let samples = values(width)
+            let lane_mask: u64 = if width == 4 { 0xffffffff } else { 0xffffffffffffffff }
+            let sign: u64 = if width == 4 { 0x80000000 } else { 0x8000000000000000 }
+            for maximum in [false,true] {
+                for memory_source in [false,true] {
+                    var memory = ram()
+                    // Repeat the same mandatory prefix in protected32. In
+                    // long64 REX.W is ignored and R/B extend the operands.
+                    let extended = mode == .long64
+                    let bytes: [u8; 5] = [if width == 4 { 0xf3 } else { 0xf2 },if extended { 0x4d } else { if width == 4 { 0xf3 } else { 0xf2 } },0x0f,
+                        if maximum { 0x5f } else { 0x5d },if memory_source { 0x03 } else { 0xc1 }]
+                    test.expect_ok(memory.copy(bytes[0..<5], at: 0))
+                    let destination = if extended { 8 } else { 0 }
+                    let source = if extended { 9 } else { 1 }
+                    var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+                    for flush in [false,true] {
+                        for left in 0..<10 {
+                            for right in 0..<10 {
+                                var cpu = x86.interpreter(mode: mode)
+                                enable(&cpu.cpu)
+                                cpu.cpu.mxcsr = reset_mxcsr | (if flush { daz } else { 0 }) | 0xe020 // RC/FZ and old PE preserved.
+                                cpu.cpu.gpr[if extended { 11 } else { 3 }] = data_address
+                                cpu.cpu.xmm[destination] = x86.Xmm(low: samples[left] | (sentinel & ~lane_mask), high: sentinel)
+                                cpu.cpu.xmm[source] = x86.Xmm(low: samples[right], high: ~sentinel)
+                                cpu.cpu.flags.defer_arithmetic(x86.flags_add, width: 1, left: 127, right: 1, result: 128)
+                                test.expect_ok(memory.write(data_address, width, samples[right]))
+                                let old = cpu.cpu
+                                jit.machine.cpu = old
+                                assert(cpu.run(&memory, budget: 1).kind == .timeslice && jit.run(&memory, budget: 1).kind == .timeslice)
+                                let unordered = left >= 8 || right >= 8
+                                let left_denormal = left == 2 || left == 5
+                                let right_denormal = right == 2 || right == 5
+                                let left_rank = if flush && left_denormal { 0 } else { ranks[left] }
+                                let right_rank = if flush && right_denormal { 0 } else { ranks[right] }
+                                let choose_left = !unordered && (if maximum { left_rank > right_rank } else { left_rank < right_rank })
+                                let selected = if choose_left { left } else { right }
+                                let selected_denormal = selected == 2 || selected == 5
+                                let value = if flush && selected_denormal { samples[selected] & sign } else { samples[selected] }
+                                let expected = (old.xmm[destination].low & ~lane_mask) | value
+                                let status: u64 = if unordered { 1 } else { if !flush && (left_denormal || right_denormal) { 2 } else { 0 } }
+                                for actual in [cpu.cpu,jit.machine.cpu] {
+                                    assert(actual.xmm[destination].low == expected && actual.xmm[destination].high == sentinel)
+                                    assert(actual.xmm[source].low == old.xmm[source].low && actual.xmm[source].high == ~sentinel)
+                                    assert(actual.mxcsr == old.mxcsr | status && actual.retired == 1 && actual.rip == 5)
+                                    assert(actual.flags.read() == old.flags.read() && actual.flags.operation == x86.flags_add)
+                                    for index in 0..<16 { assert(actual.gpr[index] == old.gpr[index]) }
+                                }
+                            }
+                        }
+                    }
+                    assert(jit.statistics.native_instructions == 200 && jit.statistics.compilations == 1 && jit.statistics.fallback_instructions == 0)
+                }
+            }
+        }
+    }
+}
+@test func scalar_minmax_unmasked_exceptions_preserve_destination_and_daz_suppresses_denormal_faults() {
+    for width in [4,8] {
+        let samples = values(width)
+        for maximum in [false,true] {
+            for sample in [5,8,9] {
+                for flush in [false,true] {
+                    for native in [false,true] {
+                        var memory = ram()
+                        let bytes: [u8; 4] = [if width == 4 { 0xf3 } else { 0xf2 },0x0f,if maximum { 0x5f } else { 0x5d },0xc1]
+                        test.expect_ok(memory.copy(bytes[0..<4], at: 0))
+                        var cpu = x86.interpreter()
+                        cpu.cpu.mxcsr = (reset_mxcsr & ~(invalid_mask | denormal_mask)) | (if flush { daz } else { 0 })
+                        cpu.cpu.xmm[0] = x86.Xmm(low: samples[sample], high: sentinel)
+                        cpu.cpu.xmm[1].low = samples[6]
+                        cpu.cpu.flags.defer_arithmetic(x86.flags_subtract, width: 4, left: 0, right: 1, result: 0xffffffff)
+                        let old = cpu.cpu
+                        var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+                        jit.machine.cpu = old
+                        let outcome = if native { jit.run(&memory, budget: 1) } else { cpu.run(&memory, budget: 1) }
+                        let actual = if native { jit.machine.cpu } else { cpu.cpu }
+                        assert(actual.flags.read() == old.flags.read() && actual.flags.operation == x86.flags_subtract)
+                        if sample == 5 && flush {
+                            assert(outcome.kind == .timeslice && actual.retired == 1 && actual.mxcsr == old.mxcsr)
+                            assert(actual.xmm[0].low == (if maximum { samples[6] } else { 0 }))
+                        } else {
+                            assert(outcome.kind == .guest_trap && outcome.value == 19 && actual.retired == 0 && actual.rip == 0)
+                            assert(actual.xmm[0].low == old.xmm[0].low && actual.xmm[0].high == sentinel)
+                            assert(actual.mxcsr == old.mxcsr | (if sample == 5 { 2 } else { 1 }))
+                        }
+                        if native { assert(jit.statistics.fallback_instructions == 0) }
+                    }
+                }
+            }
+        }
+    }
+}
+@test func scalar_minmax_memory_faults_preserve_destination_and_precede_numeric_status() {
+    for paging in [x86.PagingMode.legacy32,.pae32,.long64] {
+        for width in [4,8] {
+            for native in [false,true] {
+                var memory = paged.ram()
+                var cpu = paged.engine(&memory, paging)
+                enable(&cpu.cpu)
+                // MINSS/D XMM0,[RBX] signals invalid for any NaN.
+                let bytes: [u8; 4] = [if width == 4 { 0xf3 } else { 0xf2 },0x0f,0x5d,0x03]
+                test.expect_ok(memory.copy(bytes[0..<4], at: paged.code_physical))
+                cpu.cpu.gpr[3] = paged.data_linear + paged.page_bytes - u64(width) + 1
+                let samples = values(width)
+                cpu.cpu.xmm[0] = x86.Xmm(low: samples[8], high: sentinel)
+                cpu.cpu.mxcsr = reset_mxcsr & ~invalid_mask
+                cpu.cpu.flags.defer_arithmetic(x86.flags_add, width: 1, left: 127, right: 1, result: 128)
+                let old = cpu.cpu
+                var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+                jit.machine.cpu = old
+                let fault = if native { jit.run(&memory, budget: 1) } else { cpu.run(&memory, budget: 1) }
+                var stopped = if native { jit.machine.cpu } else { cpu.cpu }
+                assert(fault.kind == .guest_trap && fault.value == 14 && stopped.paging.cr2 == paged.data_linear + paged.page_bytes)
+                assert(stopped.mxcsr == old.mxcsr && stopped.retired == 0 && stopped.rip == paged.code_linear)
+                assert(stopped.xmm[0].low == old.xmm[0].low && stopped.xmm[0].high == sentinel)
+                // Move back one byte: the scalar fits, while a packed read
+                // would cross the absent page. Invalid now takes precedence.
+                stopped.gpr[3] -= 1
+                if native { jit.machine.cpu = stopped } else { cpu.cpu = stopped }
+                let numeric = if native { jit.run(&memory, budget: 1) } else { cpu.run(&memory, budget: 1) }
+                var trapped = if native { jit.machine.cpu } else { cpu.cpu }
+                assert(numeric.kind == .guest_trap && numeric.value == 19 && trapped.mxcsr == old.mxcsr | 1)
+                assert(trapped.xmm[0].low == old.xmm[0].low && trapped.xmm[0].high == sentinel && trapped.retired == 0)
+                trapped.mxcsr |= invalid_mask
+                if native { jit.machine.cpu = trapped } else { cpu.cpu = trapped }
+                let retry = if native { jit.run(&memory, budget: 1) } else { cpu.run(&memory, budget: 1) }
+                let actual = if native { jit.machine.cpu } else { cpu.cpu }
+                assert(retry.kind == .timeslice && actual.retired == 1 && actual.xmm[0].low == 0 && actual.xmm[0].high == sentinel)
+                assert(actual.flags.read() == old.flags.read() && actual.flags.operation == x86.flags_add)
+                if native { assert(jit.statistics.fallback_instructions == 0) }
+            }
+        }
+    }
+}
+@test func native_minmax_aliases_keep_nan_encodings_and_convert_denormal_inputs_to_signed_zero() {
+    for width in [4,8] {
+        let samples = values(width)
+        let sign: u64 = if width == 4 { 0x80000000 } else { 0x8000000000000000 }
+        for maximum in [false,true] {
+            var memory = ram()
+            let bytes: [u8; 4] = [if width == 4 { 0xf3 } else { 0xf2 },0x0f,if maximum { 0x5f } else { 0x5d },0xc0]
+            test.expect_ok(memory.copy(bytes[0..<4], at: 0))
+            var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+            for index in 0..<10 {
+                let initial = x86.interpreter()
+                jit.machine.cpu = initial.cpu
+                jit.machine.cpu.mxcsr = reset_mxcsr | daz
+                jit.machine.cpu.xmm[0] = x86.Xmm(low: samples[index], high: sentinel)
+                assert(jit.run(&memory, budget: 1).kind == .timeslice)
+                let expected = if index == 2 || index == 5 { samples[index] & sign } else { samples[index] }
+                assert(jit.machine.cpu.xmm[0].low == expected && jit.machine.cpu.xmm[0].high == sentinel)
+                assert(jit.machine.cpu.mxcsr == reset_mxcsr | daz | (if index >= 8 { 1 } else { 0 }))
+            }
+            assert(jit.statistics.native_instructions == 10 && jit.statistics.compilations == 1 && jit.statistics.fallback_instructions == 0)
+        }
+    }
+}
+@test func later_numeric_fault_keeps_the_snan_forwarded_by_a_completed_native_minimum() {
+    // MINSS XMM0,XMM1; LDMXCSR [RBX]; COMISS XMM0,XMM2. Source two's
+    // SNaN must remain signaling, so unmasking invalid makes COMISS fault.
+    let bytes: [u8; 10] = [0xf3,0x0f,0x5d,0xc1,0x0f,0xae,0x13,0x0f,0x2f,0xc2]
+    for mode in [x86.Mode.protected32,.long64] {
+        var memory = ram()
+        test.expect_ok(memory.copy(bytes[0..<10], at: 0))
+        test.expect_ok(memory.write(data_address, 4, reset_mxcsr & ~invalid_mask))
+        var cpu = x86.interpreter(mode: mode)
+        enable(&cpu.cpu)
+        cpu.cpu.gpr[3] = data_address
+        cpu.cpu.xmm[0] = x86.Xmm(low: 0x123456783f800000, high: sentinel)
+        cpu.cpu.xmm[1].low = 0xff812345 // Negative SNaN payload must not become quiet or lose sign.
+        cpu.cpu.flags.defer_arithmetic(x86.flags_add, width: 1, left: 127, right: 1, result: 128)
+        var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+        let fault = jit.run(&memory, budget: 3)
+        assert(fault.kind == .guest_trap && fault.value == 19 && jit.machine.cpu.retired == 2 && jit.machine.cpu.rip == 7)
+        assert(jit.machine.cpu.xmm[0].low == 0x12345678ff812345 && jit.machine.cpu.xmm[0].high == sentinel)
+        assert(jit.machine.cpu.flags.operation == x86.flags_add && jit.machine.cpu.flags.read() & x86.arithmetic_flags == 0x890)
+        assert(jit.machine.cpu.mxcsr == (reset_mxcsr & ~invalid_mask) | 1)
+        assert(jit.statistics.native_instructions == 2 && jit.statistics.fallback_instructions == 0)
+        jit.machine.cpu.mxcsr |= invalid_mask
+        assert(jit.run(&memory, budget: 1).kind == .timeslice && jit.machine.cpu.retired == 3)
+        assert(jit.machine.cpu.flags.read() & x86.arithmetic_flags == 0x45)
+    }
+}

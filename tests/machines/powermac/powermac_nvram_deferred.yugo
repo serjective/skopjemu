@@ -1,0 +1,173 @@
+import core
+import machines.powermac
+import devices.storage
+import test
+import base.wake_signal
+import writeback_fixture as fixture
+import sync
+
+const base: u64 = 0xffe00000 // Independent PowerMac NVRAM physical aperture.
+const capacity: Int = 8192
+const window_bytes: u64 = 16384 // Byte lanes alias pairs of cells.
+const wire_value: u64 = 0x44332211 // Odd-address store yields cells 0x11, 0x33, 0x44.
+func device(_ control: sync.Shared<fixture.Control>) -> powermac.Nvram {
+    return test.expect_ok(powermac.deferred_nvram(test.expect_ok(powermac.backed_nvram(fixture.image(control)))))
+}
+func pending(_ result: Result<powermac.NvramAccess, StaticString>) {
+    guard case .pending = test.expect_ok(result) else { assert(false); return }
+}
+func ready(_ result: Result<powermac.NvramAccess, StaticString>) -> u64 {
+    guard case .ready(let value) = test.expect_ok(result) else { assert(false); return 0 }
+    return value
+}
+func stable(_ device: inout powermac.Nvram) {
+    let deadline = fixture.now() + fixture.deadline_ns
+    while test.expect_ok(device.poll_durability()) == .pending {
+        assert(fixture.now() < deadline)
+        fixture.pause()
+    }
+}
+
+@test func staged_cells_are_published_only_after_sync_and_cpu_consumes_once() {
+    let control = fixture.control(capacity)
+    var nvram = device(control)
+    assert(ready(nvram.access_step(base, width: 4, write: false)) == 0)
+    test.expect_err(nvram.access(base, width: 4, write: true, value: wire_value))
+    pending(nvram.access_step(base + 1, width: 4, write: true, value: wire_value))
+    fixture.wait_calls(control, 1)
+    test.expect_err(nvram.snapshot())
+    for _ in 0..<8 { pending(nvram.access_step(base + 1, width: 4, write: true, value: wire_value)) }
+    test.expect_err(nvram.access_step(base, width: 4, write: false))
+    test.expect_err(nvram.access_step(base + 1, width: 4, write: true, value: 0))
+    fixture.allow(control, 1)
+    fixture.wait_calls(control, 2)
+    assert(test.expect_ok(nvram.poll_durability()) == .pending)
+    test.expect_err(nvram.snapshot())
+    fixture.allow(control, 2)
+    stable(&nvram)
+    test.expect_err(nvram.snapshot()) // Durable but CPU completion still unresolved.
+    assert(ready(nvram.access_step(base + 1, width: 4, write: true, value: wire_value)) == 0)
+    assert(ready(nvram.access_step(base, width: 4, write: false)) == 0x33331111)
+    assert(ready(nvram.access_step(base + 4, width: 2, write: false)) == 0x4444)
+    let snapshot = test.expect_ok(nvram.snapshot())
+    assert(snapshot[0] == 0x11 && snapshot[1] == 0x33 && snapshot[2] == 0x44 && snapshot[3] == 0)
+    assert(core.lock_mutex(control.pointee.state).pointee.calls.count() == 2)
+}
+
+@test func reset_detaches_cpu_but_preserves_old_durability_before_new_access() {
+    let control = fixture.control(capacity)
+    var nvram = device(control)
+    pending(nvram.access_step(base + 1, width: 4, write: true, value: wire_value))
+    fixture.wait_calls(control, 1)
+    test.expect_ok(nvram.reset())
+    test.expect_ok(nvram.reset()) // Idempotent while the old host write is blocked.
+    pending(nvram.access_step(base + 8, width: 1, write: true, value: 0xa7))
+    fixture.allow(control, 1)
+    fixture.wait_calls(control, 2)
+    pending(nvram.access_step(base, width: 4, write: false))
+    fixture.allow(control, 2)
+    stable(&nvram) // May retire without retaining the old CPU or board.
+    let old = test.expect_ok(nvram.snapshot())
+    assert(old[0] == 0x11 && old[1] == 0x33 && old[2] == 0x44)
+    // The new request waiting behind reset was not yet accepted and has not
+    // changed its cell. Only its own retry starts a new durable transaction.
+    assert(old[4] == 0)
+    pending(nvram.access_step(base + 8, width: 1, write: true, value: 0xa7))
+    fixture.wait_calls(control, 3)
+    fixture.allow(control, 3)
+    fixture.wait_calls(control, 4)
+    pending(nvram.access_step(base + 8, width: 1, write: true, value: 0xa7))
+    fixture.allow(control, 4)
+    stable(&nvram)
+    assert(ready(nvram.access_step(base + 8, width: 1, write: true, value: 0xa7)) == 0)
+    let after = test.expect_ok(nvram.snapshot())
+    assert(after[4] == 0xa7 && old[4] == 0)
+    assert(core.lock_mutex(control.pointee.state).pointee.calls.count() == 4)
+}
+
+@test func canceled_write_failure_remains_fatal_after_reset() {
+    for fail_sync in [false, true] {
+        let control = fixture.control(capacity)
+        core.lock_mutex(control.pointee.state).pointee.fail_write = !fail_sync
+        core.lock_mutex(control.pointee.state).pointee.fail_sync = fail_sync
+        var nvram = device(control)
+        pending(nvram.access_step(base, width: 1, write: true, value: 0xa7))
+        fixture.wait_calls(control, 1)
+        test.expect_ok(nvram.reset())
+        fixture.allow(control, 2)
+        let deadline = fixture.now() + fixture.deadline_ns
+        while true {
+            switch nvram.poll_durability() {
+            case .err(_): break
+            case .ok(let progress):
+                assert(progress == .pending)
+                assert(fixture.now() < deadline)
+                fixture.pause()
+                continue
+            }
+        }
+        test.expect_err(nvram.reset())
+        test.expect_err(nvram.snapshot())
+        test.expect_err(nvram.access_step(base, width: 1, write: false))
+        test.expect_err(nvram.access_step(base, width: 1, write: true, value: 0))
+        test.expect_err(nvram.poll_durability())
+        let state = core.lock_mutex(control.pointee.state)
+        assert(state.pointee.calls.count() == (if fail_sync { 2 } else { 1 }))
+        assert(state.pointee.bytes[0] == (if fail_sync { 0xa7 } else { 0 }))
+    }
+}
+
+@test func conversion_keeps_ownership_and_deferred_access_rejects_synchronous_backing() {
+    let control = fixture.control(capacity)
+    var synchronous = test.expect_ok(powermac.backed_nvram(fixture.image(control)))
+    test.expect_err(synchronous.access_step(base, width: 1, write: true, value: 0x91))
+    assert(core.lock_mutex(control.pointee.state).pointee.calls.count() == 0)
+    var deferred = test.expect_ok(powermac.deferred_nvram(consume synchronous))
+    deferred = test.expect_ok(powermac.deferred_nvram(consume deferred))
+    assert(!core.lock_mutex(control.pointee.state).pointee.destroyed)
+    for width in [-1, 0, 3, 8] { test.expect_err(deferred.access_step(base, width: width, write: true)) }
+    test.expect_err(deferred.access_step(base + window_bytes - 1, width: 2, write: true))
+    test.expect_err(deferred.access_step(base - 1, width: 1, write: true))
+    test.expect_err(deferred.access_step(0xffffffffffffffff, width: 1, write: true))
+    assert(core.lock_mutex(control.pointee.state).pointee.calls.count() == 0)
+    let captured = test.expect_ok(deferred.snapshot())
+    assert(captured[0] == 0)
+}
+
+@test func durable_completion_can_be_detached_before_consumption_and_volatile_access_is_immediate() {
+    let control = fixture.control(capacity, permits: 2)
+    var nvram = device(control)
+    let _ = test.expect_ok(nvram.access_step(base + window_bytes - 1, width: 1, write: true, value: 0xb8))
+    stable(&nvram)
+    test.expect_ok(nvram.reset())
+    assert(ready(nvram.access_step(base + window_bytes - 2, width: 2, write: false)) == 0xb8b8)
+    assert(test.expect_ok(nvram.snapshot())[capacity - 1] == 0xb8)
+    var volatile = test.expect_ok(powermac.deferred_nvram(powermac.nvram()))
+    assert(ready(volatile.access_step(base, width: 4, write: true, value: wire_value)) == 0)
+    assert(ready(volatile.access_step(base, width: 4, write: false)) == 0x44442222)
+    assert(test.expect_ok(volatile.poll_durability()) == .stable)
+    test.expect_ok(volatile.reset())
+    assert(test.expect_ok(volatile.snapshot())[0] == 0x22)
+}
+
+@test func deferred_nvram_notifies_shared_worker_signal_after_durability_and_can_rebind_it() {
+    let control = fixture.control(capacity)
+    let old = wake_signal.signal()
+    var nvram = test.expect_ok(powermac.deferred_nvram(test.expect_ok(powermac.backed_nvram(fixture.image(control))),
+        wakeup: .some(old)))
+    let observed = old.observe()
+    pending(nvram.access_step(base, width: 1, write: true, value: 0xa7))
+    fixture.wait_calls(control, 1)
+    fixture.allow(control, 1)
+    fixture.wait_calls(control, 2)
+    assert(old.observe() == observed) // Host write alone does not signal durable completion.
+    let next = wake_signal.signal()
+    nvram = test.expect_ok(powermac.deferred_nvram(consume nvram, wakeup: .some(next)))
+    let next_observed = next.observe()
+    fixture.allow(control, 2)
+    let deadline = fixture.now() + fixture.deadline_ns
+    while !next.wait(next_observed, nanoseconds: 100000000) { assert(fixture.now() < deadline) }
+    assert(old.observe() == observed)
+    assert(ready(nvram.access_step(base, width: 1, write: true, value: 0xa7)) == 0)
+    assert(test.expect_ok(nvram.snapshot())[0] == 0xa7)
+}

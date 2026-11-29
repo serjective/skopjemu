@@ -1,0 +1,156 @@
+import core
+import base.diagnostics
+import frontend.display
+import devices.ide_media
+import devices.ohci
+import machines.powermac.boot as powerpc_boot
+import machines.powermac.machine as powerpc_machine
+import machines.powermac
+import ppc_boot_fixture as elf
+import devices.storage
+import test
+import writeback_fixture as image_fixture
+import sync
+
+const mib: u64 = 1024 * 1024
+const ram_bytes: u64 = 128 * mib // Smallest v1 board; sparse host mappings avoid eagerly touching its extent.
+const reset_vector: u32 = 0xfff00100
+func firmware(_ words: ReadSpan<u32>) -> core.Buffer<u8> {
+    return elf.executable(words, virtual: reset_vector, physical: reset_vector, entry: reset_vector)
+}
+func empty_media() -> ide_media.Media {
+    return ide_media.media(primary_master: ide_media.absent(), primary_slave: ide_media.absent(),
+        secondary_master: ide_media.absent(), secondary_slave: ide_media.absent())
+}
+func ports() -> powermac.BoardPorts {
+    return powermac.BoardPorts(console: powermac.serial_console(), interrupt: powermac.interrupt_line())
+}
+func field(_ epoch: inout powerpc_machine.Epoch, _ name: StaticString, index: u64 = 0) -> u64 {
+    var report = diagnostics.report()
+    test.expect_ok(epoch.capture_state(&report))
+    for value in report.span() { if value.name == name && value.index == index { return value.value } }
+    test.fail("missing epoch diagnostic")
+}
+func stop(_ epoch: inout powerpc_machine.Epoch, _ nvram: inout powermac.Nvram) {
+    for _ in 0..<64 { // More than the synthetic instruction/MMIO count; detects an accidental loop.
+        switch epoch.step(&nvram, budget: 256) {
+        case .progress: {}
+        case .failed(let failure):
+            assert(failure.stage == .backend && failure.event.instruction == elf.stop_instruction)
+            return
+        default: test.fail("unexpected synthetic boot outcome")
+        }
+    }
+    test.fail("synthetic firmware did not stop")
+}
+func retire(_ epoch: inout powerpc_machine.Epoch) {
+    epoch.begin_retirement()
+    assert(test.expect_ok(epoch.poll_retirement()) == .retired)
+}
+func generation(_ port: borrowing storage.Port) -> u64 {
+    var report = diagnostics.report()
+    port.capture_state(&report, "fixture")
+    for value in report.span() { if value.name == "generation" { return value.value } }
+    test.fail("missing storage generation")
+}
+
+@test func prepared_firmware_is_owned_and_each_epoch_receives_zeroed_ram() {
+    let words: [u32; 5] = [
+        0x38a0002a, // li r5,42: ROM snapshot marker.
+        0x80600200, 0x3880005a, 0x90800200, // lwz r3,0x200(0); li r4,0x5a; stw r4,0x200(0).
+        elf.stop_instruction,
+    ]
+    var image = firmware(words[0..<5])
+    let prepared = test.expect_ok(powerpc_boot.prepare(image.span(),
+        options: powerpc_boot.Options(ram_bytes: ram_bytes), kernel: .none))
+    elf.put(&image, elf.payload_offset, 4, 0x38a00063) // li r5,99 must not change prepared ROM.
+    var media = empty_media()
+    let shared_ports = ports()
+    var nvram = powermac.nvram()
+    for _ in 0..<3 {
+        var epoch = test.expect_ok(prepared.epoch(&media, ports: shared_ports, usb: ohci.controller(), unix_seconds: 0))
+        assert(epoch.pc() == u64(reset_vector) && epoch.instruction_attempts() == 0)
+        stop(&epoch, &nvram)
+        assert(field(&epoch, "GPR", index: 3) == 0 && field(&epoch, "GPR", index: 4) == 0x5a)
+        assert(field(&epoch, "GPR", index: 5) == 42 && epoch.instruction_attempts() == 5)
+        retire(&epoch)
+    }
+}
+
+@test func every_epoch_reloads_kernel_bss_initrd_command_and_matching_firmware_metadata() {
+    let kernel_word: u32 = 0x3a80002a // li r20,42; observed as loaded data, never executed here.
+    let kernel_words = [kernel_word]
+    let kernel = elf.executable(kernel_words[0..<1], virtual: 0xc0000000, physical: 0,
+        entry: 0xc0000000, bss_bytes: 12)
+    let initrd = core.freeze(core.buffer_repeating<u8>(0xa7, count: 3))
+    let command = core.freeze(core.buffer_repeating<u8>(b'x', count: 1))
+    let inputs = powerpc_boot.KernelImages(kernel: sync.freeze(consume kernel), initrd: sync.share_array(initrd), command_line: sync.share_array(command))
+    let words: [u32; 24] = [
+        0x3c800100, 0x80640000, 0x80c40008, // lis r4,0x0100; lwz r3,0(r4); lwz r6,8(r4) (BSS).
+        0x38a00055, 0x90a40000, 0x90a40008, // li r5,0x55; overwrite both loaded word and BSS.
+        0x3ce00110, 0x60e71000, 0x89070000, // r7=0x01101000 (aligned initrd); lbz r8,0(r7).
+        0x3d200110, 0x61292000, 0x89490000, // r9=0x01102000 (command page); lbz r10,0(r9).
+        0x3d60f000, 0x616b0510, // r11=0xf0000510, fw_cfg selector (data at +2).
+        0x39800007, 0xb18b0000, // li r12,7; sth r12,0(r11): kernel address key, BE selector.
+        0x89ab0002, 0x89ab0002, 0x89ab0002, 0x89cb0002, // Consume LE address bytes; final byte in r14 is 1.
+        0x3980000c, 0xb18b0000, // Select boot-device key12; the preloaded-kernel path uses 'm'.
+        0x89eb0002, // lbz r15,2(r11).
+        elf.stop_instruction,
+    ]
+    let image = firmware(words[0..<24])
+    let prepared = test.expect_ok(powerpc_boot.prepare(image.span(),
+        options: powerpc_boot.Options(ram_bytes: ram_bytes, boot_device: .optical), kernel: .some(inputs)))
+    var media = empty_media()
+    let shared_ports = ports()
+    var nvram = powermac.nvram()
+    for _ in 0..<2 {
+        var epoch = test.expect_ok(prepared.epoch(&media, ports: shared_ports, usb: ohci.controller(), unix_seconds: 0))
+        stop(&epoch, &nvram)
+        assert(field(&epoch, "GPR", index: 3) == u64(kernel_word) && field(&epoch, "GPR", index: 6) == 0)
+        assert(field(&epoch, "GPR", index: 8) == 0xa7 && field(&epoch, "GPR", index: 10) == u64(b'x'))
+        assert(field(&epoch, "GPR", index: 14) == 1 && field(&epoch, "GPR", index: 15) == u64(b'm'))
+        retire(&epoch)
+    }
+}
+
+@test func rejected_kernel_does_not_reset_media_or_publish_new_serial_generation() {
+    let words = [elf.stop_instruction]
+    let image = firmware(words[0..<1])
+    let bad_kernel = core.freeze(core.buffer_repeating<u8>(0, count: 64)) // No ELF magic; never accept as raw code.
+    let empty = storage.empty_bytes()
+    let inputs = powerpc_boot.KernelImages(kernel: sync.share_array(bad_kernel), initrd: sync.share_array(empty), command_line: sync.share_array(empty))
+    let prepared = test.expect_ok(powerpc_boot.prepare(image.span(),
+        options: powerpc_boot.Options(ram_bytes: ram_bytes), kernel: .some(inputs)))
+    let control = image_fixture.control()
+    let disk = image_fixture.disk(control)
+    let port = test.expect_some(disk.port())
+    var media = ide_media.media(primary_master: test.expect_ok(ide_media.disk(consume disk)),
+        primary_slave: ide_media.absent(), secondary_master: ide_media.absent(), secondary_slave: ide_media.absent())
+    let shared_ports = ports()
+    let sender = shared_ports.console.input(.a)
+    let serial_generation = sender.generation()
+    let disk_generation = generation(port)
+    test.expect_err(prepared.epoch(&media, ports: shared_ports, usb: ohci.controller(), unix_seconds: 0))
+    assert(sender.generation() == serial_generation && generation(port) == disk_generation)
+    assert(core.lock_mutex(control.pointee.state).pointee.calls.count() == 0)
+}
+
+@test func preparation_checks_profile_and_rom_and_rejects_output_without_video_before_media_reset() {
+    let words = [elf.stop_instruction]
+    let image = firmware(words[0..<1])
+    for bytes in [u64(0), 127 * mib, 128 * mib + 1, 1025 * mib] {
+        test.expect_err(powerpc_boot.prepare(image.span(), options: powerpc_boot.Options(ram_bytes: bytes), kernel: .none))
+    }
+    test.expect_err(powerpc_boot.prepare(core.static_bytes(b"not ELF"),
+        options: powerpc_boot.Options(ram_bytes: ram_bytes), kernel: .none))
+    let prepared = test.expect_ok(powerpc_boot.prepare(image.span(),
+        options: powerpc_boot.Options(ram_bytes: ram_bytes), kernel: .none))
+    let console = powermac.serial_console()
+    let sender = console.input(.a)
+    let before = sender.generation()
+    let output = display.port()
+    let shared_ports = powermac.BoardPorts(console: console, interrupt: powermac.interrupt_line(), display_output: .some(output))
+    var media = empty_media()
+    test.expect_err(prepared.epoch(&media, ports: shared_ports, usb: ohci.controller(), unix_seconds: 0))
+    assert(sender.generation() == before)
+}

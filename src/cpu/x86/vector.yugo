@@ -1,0 +1,238 @@
+import base.memory
+
+const device_not_available_vector: u64 = 7 // #NM: CR0.TS requires restoring the guest FP/SIMD context.
+
+public func scalar_vector_operation(_ operation: Operation) -> Bool {
+    return operation == .vector_move_low || operation == .vector_merge_scalar
+}
+public func vector_operation(_ operation: Operation) -> Bool {
+    if vector_field_operation(operation) { return true }
+    if packed_string_operation(operation) { return true }
+    if operation == .vector_sha1_rounds || sha1_prepare_operation(operation) || operation == .vector_sha256_rounds || sha256_schedule_operation(operation) { return true }
+    if operation == .vector_aes_inverse_mix || operation == .vector_aes_key_assist || aes_round_operation(operation) { return true }
+    return operation == .vector_carryless_multiply || float_estimate_operation(operation) || float_arithmetic_operation(operation) || float_round_operation(operation) || vector_blend_operation(operation) || packed_widen_operation(operation) || float_precision_operation(operation) ||
+           float_integer_operation(operation) || float_compare_operation(operation) || mxcsr_operation(operation) ||
+           scalar_vector_operation(operation) || vector_lane_operation(operation) || vector_shift_operation(operation) ||
+           vector_shuffle_operation(operation) || packed_integer_operation(operation) ||
+           operation == .vector_test || operation == .vector_mask || operation == .vector_mask_store || operation == .vector_move_part || operation == .vector_duplicate_qword || operation == .vector_move ||
+           operation == .vector_and || operation == .vector_and_not || operation == .vector_or || operation == .vector_xor
+}
+public func check_vector_access(_ cpu: borrowing Cpu) -> Result<(), CpuError> {
+    // SSE #UD precedes #NM, and both precede operand access; raw fixtures explicitly permit the supported XMM subset.
+    if let controls = cpu.controls {
+        if controls.cr0 & cr0_em != 0 || controls.cr4 & cr4_osfxsr == 0 {
+            return .err(.guest(GuestFault(vector: invalid_opcode)))
+        }
+        if controls.cr0 & cr0_ts != 0 { return .err(.guest(GuestFault(vector: device_not_available_vector))) }
+    }
+    return .ok(())
+}
+public func vector_access_enabled(_ cpu: borrowing Cpu) -> Bool {
+    switch check_vector_access(cpu) {
+    case .ok(_): return true
+    case .err(_): return false
+    }
+}
+func vector_address(_ cpu: borrowing Cpu, _ operand: Operand, next: u64, alignment: Int, access: Access) -> Result<u64, CpuError> {
+    let linear = operand_address(cpu, operand, next: next, access: access)?
+    // Aligned legacy moves and logical memory operands require 16-byte linear
+    // alignment, independently of CR0.AM/RFLAGS.AC. Check before page walks.
+    if linear & u64(alignment - 1) != 0 {
+        return .err(.guest(GuestFault(vector: general_protection_vector, error_code: .some(0))))
+    }
+    return .ok(linear)
+}
+func read_vector(_ cpu: inout Cpu, _ ram: inout memory.Ram, _ operand: Operand, next: u64, alignment: Int) -> Result<Xmm, CpuError> {
+    if operand.kind == .vector_register { return .ok(cpu.xmm[operand.register]) }
+    if operand.kind != .memory { return .err(.host("invalid x86 vector source")) }
+    let linear = vector_address(cpu, operand, next: next, alignment: alignment, access: .read)?
+    let resolved = resolve_data_range(&cpu, &ram, linear: linear, width: 16, access: .read, alignment: 8)?
+    var value = Xmm()
+    for index in 0..<16 {
+        let byte = physical_read(ram, resolved_physical_byte(resolved, index), width: 1)?
+        if index < 8 { value.low |= byte << u64(index * 8) }
+        else { value.high |= byte << u64((index - 8) * 8) }
+    }
+    return .ok(value)
+}
+func write_vector(_ cpu: inout Cpu, _ ram: inout memory.Ram, _ operand: Operand, value: Xmm, next: u64, alignment: Int) -> Result<(), CpuError> {
+    if operand.kind == .vector_register {
+        cpu.xmm[operand.register] = value
+        return .ok(())
+    }
+    if operand.kind != .memory { return .err(.host("invalid x86 vector destination")) }
+    let linear = vector_address(cpu, operand, next: next, alignment: alignment, access: .write)?
+    // Preflight the complete 16-byte transfer before the first data store.
+    // A/D writes may occur before a later fault, but no vector data may leak.
+    let resolved = resolve_data_range(&cpu, &ram, linear: linear, width: 16, access: .write, alignment: 8)?
+    for index in 0..<16 {
+        let half = if index < 8 { value.low } else { value.high }
+        let shift = u64((index % 8) * 8)
+        switch ram.cpu_write(resolved_physical_byte(resolved, index), 1, (half >> shift) & 255) {
+        case .ok(_): {}
+        case .err(let message): return .err(.host(message))
+        }
+    }
+    return .ok(())
+}
+func execute_scalar_vector(_ cpu: inout Cpu, _ ram: inout memory.Ram, _ instruction: Instruction, next: u64) -> Result<(), CpuError> {
+    let source = instruction.source
+    let destination = instruction.destination
+    let lane_mask = width_mask(source.width)
+    let value = if source.kind == .vector_register { cpu.xmm[source.register].low & lane_mask }
+        else { read_operand(&cpu, &ram, source, next: next)? }
+    if destination.kind != .vector_register {
+        return write_operand(&cpu, &ram, destination, next: next, value: value)
+    }
+    var result = Xmm(low: value)
+    if instruction.operation == .vector_merge_scalar && source.kind == .vector_register {
+        // Legacy MOVSS/MOVSD register copies preserve every upper XMM bit;
+        // memory loads clear those bits. MOVD/MOVQ always clear them.
+        let old = cpu.xmm[destination.register]
+        result.low |= old.low & ~lane_mask
+        result.high = old.high
+    }
+    cpu.xmm[destination.register] = result
+    return .ok(())
+}
+func execute_vector(_ cpu: inout Cpu, _ ram: inout memory.Ram, _ instruction: Instruction, next: u64) -> Result<(), CpuError> {
+    check_vector_access(cpu)?
+    if vector_field_operation(instruction.operation) {
+        execute_vector_field(&cpu,instruction)
+        return .ok(())
+    }
+    if float_estimate_operation(instruction.operation) { return execute_float_estimate(&cpu, &ram, instruction, next: next) }
+    if float_arithmetic_operation(instruction.operation) { return execute_float_arithmetic(&cpu, &ram, instruction, next: next) }
+    if float_round_operation(instruction.operation) { return execute_float_round(&cpu, &ram, instruction, next: next) }
+    if packed_widen_operation(instruction.operation) { return execute_integer_widen(&cpu, &ram, instruction, next: next) }
+    if float_precision_operation(instruction.operation) { return execute_float_precision(&cpu, &ram, instruction, next: next) }
+    if float_integer_operation(instruction.operation) { return execute_float_integer(&cpu, &ram, instruction, next: next) }
+    if float_compare_operation(instruction.operation) { return execute_float_compare(&cpu, &ram, instruction, next: next) }
+    if mxcsr_operation(instruction.operation) { return execute_mxcsr(&cpu, &ram, instruction, next: next) }
+    if instruction.operation == .vector_duplicate_qword { return execute_duplicate_qword(&cpu, &ram, instruction, next: next) }
+    if instruction.operation == .vector_move_part { return execute_vector_part(&cpu, &ram, instruction, next: next) }
+    if vector_lane_operation(instruction.operation) { return execute_vector_lane(&cpu, &ram, instruction, next: next) }
+    if vector_shift_operation(instruction.operation) { return execute_vector_shift(&cpu, &ram, instruction, next: next) }
+    if scalar_vector_operation(instruction.operation) { return execute_scalar_vector(&cpu, &ram, instruction, next: next) }
+    if instruction.operation == .vector_mask_store {
+        let data = cpu.xmm[instruction.source.register]
+        let mask = cpu.xmm[instruction.second_source.register]
+        return write_masked_bytes(&cpu,&ram,instruction.destination,next: next,value: data,mask: mask)
+    }
+    let source = read_vector(&cpu, &ram, instruction.source, next: next, alignment: instruction.memory_alignment)?
+    if packed_string_operation(instruction.operation) {
+        let first = cpu.xmm[instruction.destination.register]
+        // The explicit operands are inputs. The result goes to ECX or XMM0;
+        // snapshot both inputs before a possible XMM0 alias is overwritten.
+        var lengths: Optional<PackedStringLengths> = .none
+        if explicit_string_operation(instruction.operation) {
+            let count = 16/instruction.vector_element_bytes
+            let first_length = explicit_string_length(cpu.gpr[0],bytes: instruction.string_length_bytes,count: count)
+            let second_length = explicit_string_length(cpu.gpr[2],bytes: instruction.string_length_bytes,count: count)
+            lengths = .some(PackedStringLengths(first: first_length,second: second_length))
+        }
+        commit_packed_string(&cpu,instruction,compare_packed_string(first,source,instruction.second_source.immediate,lengths: lengths))
+        return .ok(())
+    }
+    if instruction.operation == .vector_sha1_rounds {
+        let old = cpu.xmm[instruction.destination.register]
+        cpu.xmm[instruction.destination.register] = sha1_rounds(old,source,instruction.second_source.immediate)
+        return .ok(())
+    }
+    if sha1_prepare_operation(instruction.operation) {
+        let old = cpu.xmm[instruction.destination.register]
+        cpu.xmm[instruction.destination.register] = sha1_prepare(old,source,instruction.operation)
+        return .ok(())
+    }
+    if instruction.operation == .vector_sha256_rounds {
+        // XMM0 may alias either explicit operand. Snapshot the round words
+        // and both state halves before the single architectural commit.
+        let old = cpu.xmm[instruction.destination.register]
+        let round_words = cpu.xmm[0].low
+        cpu.xmm[instruction.destination.register] = sha256_rounds(old,source,round_words)
+        return .ok(())
+    }
+    if sha256_schedule_operation(instruction.operation) {
+        let old = cpu.xmm[instruction.destination.register]
+        cpu.xmm[instruction.destination.register] = sha256_message_schedule(old,source,second: instruction.operation == .vector_sha256_message_second)
+        return .ok(())
+    }
+    if instruction.operation == .vector_aes_key_assist {
+        let substituted = aes_substitute_bytes(source,inverse: false)
+        let round_constant = instruction.second_source.immediate
+        cpu.xmm[instruction.destination.register] = Xmm(
+            low: aes_key_pair(substituted.low,round_constant: round_constant),
+            high: aes_key_pair(substituted.high,round_constant: round_constant))
+        return .ok(())
+    }
+    if aes_round_operation(instruction.operation) {
+        let inverse = instruction.operation == .vector_aes_decrypt || instruction.operation == .vector_aes_decrypt_last
+        let last = instruction.operation == .vector_aes_encrypt_last || instruction.operation == .vector_aes_decrypt_last
+        let old = cpu.xmm[instruction.destination.register]
+        cpu.xmm[instruction.destination.register] = aes_round(old,source,inverse: inverse,last: last)
+        return .ok(())
+    }
+    if instruction.operation == .vector_aes_inverse_mix {
+        // Type 4 preflights the complete aligned m128 source. No old DEST,
+        // MXCSR, integer flags or x87 state participates in AESIMC.
+        cpu.xmm[instruction.destination.register] = Xmm(low: aes_inverse_mix_columns(source.low), high: aes_inverse_mix_columns(source.high))
+        return .ok(())
+    }
+    if instruction.operation == .vector_carryless_multiply {
+        // Type 4 requires the complete aligned m128 access before selecting
+        // either qword or committing the result, even for a zero product.
+        let old = cpu.xmm[instruction.destination.register]
+        cpu.xmm[instruction.destination.register] = carryless_product(old, source, selector: instruction.second_source.immediate)
+        return .ok(())
+    }
+    if vector_blend_operation(instruction.operation) {
+        let old = cpu.xmm[instruction.destination.register]
+        let control = cpu.xmm[0] // Snapshot the implicit mask before an XMM0 destination changes.
+        cpu.xmm[instruction.destination.register] = blend_vector(old, source, control: control, instruction)
+        return .ok(())
+    }
+    if instruction.operation == .vector_test {
+        let destination = cpu.xmm[instruction.destination.register]
+        let intersection = (source.low & destination.low) | (source.high & destination.high)
+        let outside = (source.low & ~destination.low) | (source.high & ~destination.high)
+        var flags = cpu.flags.stored & ~arithmetic_flags
+        if intersection == 0 { flags |= zero_flag }
+        if outside == 0 { flags |= carry_flag }
+        cpu.flags.set(flags)
+        return .ok(())
+    }
+    if instruction.operation == .vector_mask {
+        let element_bits = instruction.vector_element_bytes * 8
+        var mask: u64 = 0
+        for index in 0..<(16 / instruction.vector_element_bytes) {
+            let bit = (index + 1) * element_bits - 1
+            let half = if bit < 64 { source.low } else { source.high }
+            mask |= ((half >> u64(bit % 64)) & 1) << u64(index)
+        }
+        cpu.write_register(instruction.destination.register, width: 4, value: mask)
+        return .ok(())
+    }
+    if vector_shuffle_operation(instruction.operation) {
+        cpu.xmm[instruction.destination.register] = shuffle_vector(cpu.xmm[instruction.destination.register], source, instruction)
+        return .ok(())
+    }
+    if packed_integer_operation(instruction.operation) {
+        let old = cpu.xmm[instruction.destination.register]
+        cpu.xmm[instruction.destination.register] = packed_integer(old, source, instruction)
+        return .ok(())
+    }
+    var result = source
+    if instruction.operation != .vector_move {
+        let old = cpu.xmm[instruction.destination.register]
+        switch instruction.operation {
+        case .vector_and: result = Xmm(low: old.low & source.low, high: old.high & source.high)
+        case .vector_and_not: result = Xmm(low: ~old.low & source.low, high: ~old.high & source.high)
+        case .vector_or: result = Xmm(low: old.low | source.low, high: old.high | source.high)
+        case .vector_xor: result = Xmm(low: old.low ^ source.low, high: old.high ^ source.high)
+        default: return .err(.host("invalid x86 vector operation"))
+        }
+    }
+    // These packed moves/logical operations neither inspect nor modify floating
+    // point status, and preserve all integer flags, including deferred tuples.
+    return write_vector(&cpu, &ram, instruction.destination, value: result, next: next, alignment: instruction.memory_alignment)
+}

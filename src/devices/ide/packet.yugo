@@ -1,0 +1,128 @@
+import core
+import devices.storage
+import devices.scsi
+import sync
+
+func packet_failed(_ drive: inout Drive) {
+    var key: u8 = 0
+    if let target = borrow drive.target { key = target.pointee.command_sense_key() }
+    drive.task.count = reason_command | reason_input
+    drive.fail(key << 4) // ATAPI Error[7:4] is the SCSI sense key; CHK is Status.ERR.
+    drive.task.status = status_ready | status_error // No outstanding overlapped command: SERV remains clear.
+}
+func poll_packet(_ drive: inout Drive) {
+    if drive.phase == .packet_start {
+        guard let target = inout drive.target else { drive.fail(error_aborted); return }
+        let plan = target.pointee.command(drive.data.span())
+        drive.packet_left = plan.bytes
+        if plan.direction == .output || (drive.dma_command == .none && plan.bytes != 0 && (drive.packet_limit == 0 ||
+            (drive.packet_limit == 1 && plan.bytes > 1))) {
+            let _ = target.pointee.reject_invalid_field()
+        }
+        let failed = target.pointee.command_failed()
+        if failed { packet_failed(&drive); return }
+        drive.phase = if plan.direction == .input { .packet_wait } else { .packet_finish }
+    }
+    if drive.phase == .packet_wait {
+        let limit = if drive.dma_command == .none { drive.packet_limit } else { packet_dma_chunk_bytes }
+        var maximum = core.min(u64(limit), drive.packet_left)
+        // Every intermediate DRQ phase is even. The final odd byte is in the
+        // low lane of its last word; the high lane is padding, not media data.
+        if maximum < drive.packet_left { maximum &= ~u64(1) }
+        let reply: scsi.Read
+        if let target = inout drive.target { reply = target.pointee.read(Int(maximum)) }
+        else { drive.fail(error_aborted); return }
+        switch consume reply {
+        case .waiting: return
+        case .failed: packet_failed(&drive)
+        case .data(let bytes):
+            if bytes.count() == 0 || u64(bytes.count()) > maximum {
+                // The shared target is an internal trusted producer. Never
+                // publish a DRQ which could read beyond its owned payload.
+                if let target = inout drive.target { let _ = target.pointee.reject_invalid_field() }
+                packet_failed(&drive)
+                return
+            }
+            let count = bytes.count()
+            drive.task.count = reason_input
+            drive.task.cylinder_low = u8(truncating: count)
+            drive.task.cylinder_high = u8(truncating: count >> 8)
+            // The target's reply chunk has no other handle; it changes family in place.
+            drive.present_data(sync.share_array(consume bytes), phase: .packet_data)
+        }
+        return
+    }
+    if drive.phase == .packet_finish {
+        let progress: scsi.Progress
+        if let target = inout drive.target { progress = target.pointee.finish() }
+        else { drive.fail(error_aborted); return }
+        switch progress {
+        case .waiting: return
+        case .failed: packet_failed(&drive)
+        case .done:
+            drive.task.count = reason_command | reason_input
+            drive.done()
+        }
+    }
+}
+func read_data(_ drive: inout Drive, _ width: Int) -> Result<u64, StaticString> {
+    if drive.dma_command != .none && drive.phase != .idle { return .err("IDE DMA data is not available through the PIO register") }
+    if drive.phase != .identify && drive.phase != .read_data && drive.phase != .packet_data {
+        // An idle/disconnected data bus reads all ones. Wrong-direction data
+        // accesses during an active transfer are unsupported, not consumption.
+        if drive.phase != .idle { return .err("IDE data read outside an input phase") }
+        return .ok(if width == 2 { 0xffff } else { 0xffffffff })
+    }
+    let remaining = drive.data.count() - drive.cursor
+    let wire_bytes = (remaining + 1) & ~1
+    if width > wire_bytes { return .err("IDE data read crosses a PIO phase boundary") }
+    var value: u64 = 0
+    let count = core.min(remaining, width)
+    for index in 0..<count { value |= u64(drive.data[drive.cursor + index]) << u64(index * 8) }
+    drive.cursor += count
+    finish_input_phase(&drive)
+    return .ok(value)
+}
+func finish_input_phase(_ drive: inout Drive) {
+    if drive.cursor == drive.data.count() {
+        let phase = drive.phase
+        let completed_bytes = drive.data.count()
+        drive.data = storage.empty_payload()
+        drive.cursor = 0
+        drive.task.status = ready_status
+        if phase == .identify { drive.phase = .idle }
+        else if phase == .read_data {
+            drive.advance_sector()
+            drive.phase = if drive.sectors_left == 0 { .idle } else { .read_wait }
+            if drive.sectors_left != 0 {
+                drive.task.status = if drive.dma_command == .none { status_ready | status_busy } else { ready_status | status_drq }
+            } else if drive.dma_command != .none { drive.done() }
+        } else {
+            drive.packet_left -= u64(completed_bytes)
+            drive.phase = if drive.packet_left == 0 { .packet_finish } else { .packet_wait }
+            drive.task.status = status_ready | status_busy
+        }
+    }
+}
+func write_data(_ drive: inout Drive, _ width: Int, _ value: u64) -> Result<(), StaticString> {
+    if drive.phase == .idle { return .ok(()) } // No device is requesting data; no media side effects.
+    if drive.dma_command != .none && drive.phase != .packet_command { return .err("IDE DMA output is not a PIO data phase") }
+    if drive.phase != .write_data && drive.phase != .packet_command { return .err("IDE data write outside an output phase") }
+    let count = if drive.phase == .packet_command { packet_bytes } else { sector_bytes }
+    if width > count - drive.output.count() { return .err("IDE data write crosses a PIO phase boundary") }
+    for index in 0..<width { drive.output.append(u8(truncating: value >> u64(index * 8))) }
+    finish_output_phase(&drive)
+    return .ok(())
+}
+func finish_output_phase(_ drive: inout Drive) {
+    let count = if drive.phase == .packet_command { packet_bytes } else { sector_bytes }
+    if drive.output.count() == count {
+        let completed = core.replace(&drive.output, core.buffer<u8>(capacity: 0))
+        drive.data = sync.freeze(consume completed)
+        drive.phase = if drive.phase == .packet_command { .packet_start } else { .write_wait }
+        drive.submitted = false
+        drive.task.status = if drive.phase == .write_wait && drive.dma_command != .none {
+            ready_status | status_drq
+        } else { status_ready | status_busy }
+    }
+}

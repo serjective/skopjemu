@@ -1,0 +1,201 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import x86_page_fixture as paged
+import base.memory
+import test
+
+const aligned_data: u64 = 0x3000
+const pending_mxcsr: u64 = 0x8041 // FZ/DAZ and old IE; all numeric exceptions unmasked.
+const low_value: u64 = 0x7f80000180000000 // SNaN and negative-zero words: copied as raw bits.
+const high_value: u64 = 0x000000017fc12345 // Subnormal and QNaN words.
+func ram() -> memory.Ram {
+    let ranges = [memory.Range(base: 0, bytes: 16384)]
+    return test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+}
+func enable(_ cpu: inout x86.Cpu) {
+    if let old = cpu.controls {
+        var controls = old
+        controls.cr4 |= x86.cr4_osfxsr
+        cpu.controls = .some(controls)
+    }
+}
+// Kinds 0..3 are MOVDDUP, MOVSLDUP, MOVSHDUP and LDDQU. These raw
+// encodings independently exercise mandatory prefixes and ignored REX.W.
+func prefix(_ kind: Int) -> u8 { return if kind == 0 || kind == 3 { 0xf2 } else { 0xf3 } }
+func opcode(_ kind: Int) -> u8 { return if kind == 3 { 0xf0 } else { if kind == 2 { 0x16 } else { 0x12 } } }
+func expected(_ kind: Int) -> x86.Xmm {
+    if kind == 0 { return x86.Xmm(low: low_value, high: low_value) }
+    if kind == 1 { return x86.Xmm(low: 0x8000000080000000, high: 0x7fc123457fc12345) }
+    if kind == 2 { return x86.Xmm(low: 0x7f8000017f800001, high: 0x0000000100000001) }
+    return x86.Xmm(low: low_value, high: high_value)
+}
+@test func duplicate_load_decode_preserves_exact_source_width_and_alignment() {
+    for kind in 0..<4 {
+        for memory_source in [false,true] {
+            let bytes: [u8; 5] = [prefix(kind),0x4d,0x0f,opcode(kind),if memory_source { 0x03 } else { 0xc1 }]
+            if kind == 3 && !memory_source {
+                assert(test.expect_err(x86.decode(bytes[0..<5])) == .invalid) // LDDQU is memory-only.
+            } else {
+                let decoded = test.expect_ok(x86.decode(bytes[0..<5]))
+                assert(decoded.destination.kind == .vector_register && decoded.destination.register == 8 && decoded.destination.width == 16)
+                assert(decoded.source.width == (if kind == 0 { 8 } else { 16 }))
+                assert(decoded.memory_alignment == (if kind == 0 || kind == 3 { 1 } else { 16 }))
+                if memory_source { assert(decoded.source.kind == .memory && decoded.source.address.base == 11) }
+                else { assert(decoded.source.kind == .vector_register && decoded.source.register == 9) }
+                for count in 0..<5 { assert(test.expect_err(x86.decode(bytes[0..<count])) == .need_byte) }
+            }
+        }
+        let conflicting: [u8; 5] = [0x66,prefix(kind),0x0f,opcode(kind),0x03]
+        let locked: [u8; 5] = [0xf0,prefix(kind),0x0f,opcode(kind),0x03]
+        assert(test.expect_err(x86.decode(conflicting[0..<5])) == .unsupported)
+        assert(test.expect_err(x86.decode(locked[0..<5])) == .invalid)
+    }
+}
+@test func duplicate_moves_copy_bits_alias_safely_and_ignore_pending_numeric_status() {
+    for kind in 0..<4 {
+        for form in 0..<3 {
+            let memory_source = form == 2 || kind == 3
+            let source = if form == 1 { 8 } else { 9 }
+            let address = aligned_data + (if kind == 0 || kind == 3 { 3 } else { 0 })
+            var memory = ram()
+            let bytes: [u8; 5] = [prefix(kind),0x4d,0x0f,opcode(kind),if memory_source { 0x03 } else { u8(0xc0 | (source & 7)) }]
+            test.expect_ok(memory.copy(bytes[0..<5], at: 0))
+            test.expect_ok(memory.write(address, 8, low_value))
+            test.expect_ok(memory.write(address + 8, 8, high_value))
+            var cpu = x86.interpreter()
+            cpu.cpu.mxcsr = pending_mxcsr
+            cpu.cpu.xmm[8] = x86.Xmm(low: 99, high: 73)
+            cpu.cpu.xmm[source] = x86.Xmm(low: low_value, high: high_value)
+            cpu.cpu.gpr[11] = address
+            cpu.cpu.flags.defer_arithmetic(x86.flags_add, width: 1, left: 127, right: 1, result: 128)
+            let old = cpu.cpu
+            var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+            jit.machine.cpu = old
+            assert(cpu.run(&memory, budget: 1).kind == .timeslice && jit.run(&memory, budget: 1).kind == .timeslice)
+            let want = expected(kind)
+            for actual in [cpu.cpu,jit.machine.cpu] {
+                assert(actual.xmm[8].low == want.low && actual.xmm[8].high == want.high)
+                assert(actual.mxcsr == pending_mxcsr && actual.retired == 1 && actual.rip == 5)
+                assert(actual.flags.read() == old.flags.read() && actual.flags.operation == x86.flags_add)
+                if source != 8 { assert(actual.xmm[source].low == low_value && actual.xmm[source].high == high_value) }
+            }
+            assert(jit.statistics.native_instructions == 1 && jit.statistics.fallback_instructions == 0 && jit.statistics.predicate_helpers == 0)
+        }
+    }
+}
+@test func duplicate_memory_preflight_respects_exact_m64_m128_and_alignment() {
+    for kind in 0..<4 {
+        for paging in [x86.PagingMode.legacy32,.pae32,.long64] {
+            for native in [false,true] {
+                var memory = paged.ram()
+                var cpu = paged.engine(&memory, paging)
+                enable(&cpu.cpu)
+                let bytes: [u8; 4] = [prefix(kind),0x0f,opcode(kind),0x03]
+                test.expect_ok(memory.copy(bytes[0..<4], at: paged.code_physical))
+                let width = if kind == 0 { 8 } else { 16 }
+                let address = paged.data_linear + paged.page_bytes - u64(width)
+                let physical = paged.data_physical + paged.page_bytes - u64(width)
+                test.expect_ok(memory.write(physical, 8, low_value))
+                if width == 16 { test.expect_ok(memory.write(physical + 8, 8, high_value)) }
+                cpu.cpu.gpr[3] = address + 1
+                cpu.cpu.xmm[0] = x86.Xmm(low: 99, high: 73)
+                cpu.cpu.mxcsr = pending_mxcsr
+                var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+                jit.machine.cpu = cpu.cpu
+                let old_cr2 = cpu.cpu.paging.cr2
+                let fault = if native { jit.run(&memory, budget: 1) } else { cpu.run(&memory, budget: 1) }
+                var stopped = if native { jit.machine.cpu } else { cpu.cpu }
+                let aligned = kind == 1 || kind == 2
+                assert(fault.kind == .guest_trap && fault.value == (if aligned { 13 } else { 14 }))
+                assert(stopped.paging.cr2 == (if aligned { old_cr2 } else { paged.data_linear + paged.page_bytes }))
+                assert(stopped.xmm[0].low == 99 && stopped.xmm[0].high == 73 && stopped.retired == 0 && stopped.mxcsr == pending_mxcsr)
+                stopped.gpr[3] = address
+                if native { jit.machine.cpu = stopped } else { cpu.cpu = stopped }
+                assert((if native { jit.run(&memory, budget: 1) } else { cpu.run(&memory, budget: 1) }).kind == .timeslice)
+                let actual = if native { jit.machine.cpu } else { cpu.cpu }
+                let want = expected(kind)
+                assert(actual.xmm[0].low == want.low && actual.xmm[0].high == want.high && actual.retired == 1)
+                if native { assert(jit.statistics.fallback_instructions == 0) }
+            }
+        }
+    }
+}
+@test func duplicate_control_faults_precede_memory_and_cached_control_changes() {
+    for kind in 0..<4 {
+        var memory = ram()
+        let bytes: [u8; 4] = [prefix(kind),0x0f,opcode(kind),0x03]
+        test.expect_ok(memory.copy(bytes[0..<4], at: 0))
+        var cpu = x86.interpreter(mode: .protected32)
+        enable(&cpu.cpu)
+        cpu.cpu.gpr[3] = aligned_data
+        cpu.cpu.mxcsr = pending_mxcsr
+        cpu.cpu.xmm[0] = x86.Xmm(low: 99, high: 73)
+        var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+        assert(jit.run(&memory, budget: 1).kind == .timeslice)
+        for stage in 0..<3 {
+            jit.machine.cpu.rip = 0
+            jit.machine.cpu.xmm[0] = x86.Xmm(low: 99, high: 73)
+            jit.machine.cpu.gpr[3] = 0x5001 // Unbacked and unaligned.
+            var controls = test.expect_some(jit.machine.cpu.controls)
+            controls.cr0 |= x86.cr0_ts
+            if stage == 0 { controls.cr0 |= x86.cr0_em }
+            else { controls.cr0 &= ~x86.cr0_em }
+            if stage == 1 { controls.cr4 &= ~x86.cr4_osfxsr }
+            else { controls.cr4 |= x86.cr4_osfxsr }
+            jit.machine.cpu.controls = .some(controls)
+            let fault = jit.run(&memory, budget: 1)
+            assert(fault.kind == .guest_trap && fault.value == (if stage < 2 { 6 } else { 7 }))
+            assert(jit.machine.cpu.xmm[0].low == 99 && jit.machine.cpu.xmm[0].high == 73)
+            assert(jit.machine.cpu.mxcsr == pending_mxcsr && jit.machine.cpu.retired == 1)
+        }
+        assert(jit.statistics.fallback_instructions == 0)
+    }
+}
+@test func dense_duplicate_loads_use_native_bit_routing_without_helpers() {
+    var memory = ram()
+    let instructions = 128 // Exceeds the native block instruction-count limit.
+    for index in 0..<instructions {
+        let kind = index % 4
+        let bytes: [u8; 4] = [prefix(kind),0x0f,opcode(kind),if kind == 3 { 0x03 } else { 0xc1 }]
+        test.expect_ok(memory.copy(bytes[0..<4], at: u64(index * 4)))
+    }
+    test.expect_ok(memory.write(aligned_data + 3, 8, low_value))
+    test.expect_ok(memory.write(aligned_data + 11, 8, high_value))
+    var cpu = x86.interpreter()
+    cpu.cpu.xmm[1] = x86.Xmm(low: low_value, high: high_value)
+    cpu.cpu.gpr[3] = aligned_data + 3
+    cpu.cpu.mxcsr = pending_mxcsr
+    var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+    assert(jit.run(&memory, budget: instructions).kind == .timeslice)
+    assert(jit.machine.cpu.xmm[0].low == low_value && jit.machine.cpu.xmm[0].high == high_value)
+    assert(jit.machine.cpu.mxcsr == pending_mxcsr && jit.machine.cpu.retired == u64(instructions))
+    assert(jit.statistics.native_instructions == u64(instructions) && jit.statistics.compilations > 1)
+    assert(jit.statistics.fallback_instructions == 0 && jit.statistics.predicate_helpers == 0 && jit.statistics.memory_helpers == 0)
+}
+@test func completed_duplicate_survives_later_store_fault_and_retry() {
+    var memory = paged.ram()
+    var cpu = paged.engine(&memory, .long64)
+    enable(&cpu.cpu)
+    // ADD CL,1; MOVDDUP XMM0,XMM1; MOVUPS [RBX],XMM0.
+    let bytes: [u8; 10] = [0x80,0xc1,1,0xf2,0x0f,0x12,0xc1,0x0f,0x11,0x03]
+    test.expect_ok(memory.copy(bytes[0..<10], at: paged.code_physical))
+    cpu.cpu.gpr[1] = 127
+    cpu.cpu.gpr[3] = paged.data_linear + paged.page_bytes - 8
+    cpu.cpu.xmm[1] = x86.Xmm(low: low_value, high: high_value)
+    cpu.cpu.mxcsr = pending_mxcsr
+    test.expect_ok(memory.write(paged.data_physical + paged.page_bytes - 8, 8, 99))
+    var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+    let fault = jit.run(&memory, budget: 3)
+    assert(fault.kind == .guest_trap && fault.value == 14 && jit.machine.cpu.retired == 2)
+    assert(jit.machine.cpu.rip == paged.code_linear + 7)
+    assert(jit.machine.cpu.xmm[0].low == low_value && jit.machine.cpu.xmm[0].high == low_value)
+    assert(jit.machine.cpu.mxcsr == pending_mxcsr && jit.machine.cpu.gpr[1] == 128)
+    assert(jit.machine.cpu.flags.operation == x86.flags_add && jit.machine.cpu.flags.read() & x86.arithmetic_flags == 0x890)
+    assert(test.expect_ok(memory.read(paged.data_physical + paged.page_bytes - 8, 8)) == 99)
+    jit.machine.cpu.gpr[3] -= 8
+    jit.machine.cpu.xmm[1] = x86.Xmm() // Retry only MOVUPS, not the completed duplicate.
+    assert(jit.run(&memory, budget: 1).kind == .timeslice && jit.machine.cpu.retired == 3)
+    assert(test.expect_ok(memory.read(paged.data_physical + paged.page_bytes - 16, 8)) == low_value)
+    assert(test.expect_ok(memory.read(paged.data_physical + paged.page_bytes - 8, 8)) == low_value)
+    assert(jit.statistics.native_instructions >= 2 && jit.statistics.fallback_instructions == 0)
+}

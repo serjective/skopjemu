@@ -1,0 +1,286 @@
+import core
+import test
+import services.guest_agent
+import devices.serial_port
+import base.json_wire
+import host.clock as host_clock
+
+func bytes(_ text: StaticString) -> core.Array<u8> {
+    var result = core.buffer<u8>(capacity: 128)
+    for byte in core.string_bytes(text) { result.append(byte) }
+    return core.freeze(consume result)
+}
+func receive(_ agent: inout guest_agent.Agent, _ text: StaticString, sentinel: Bool = false) {
+    if sentinel {
+        let marker = [u8(255)]
+        agent.receive(marker[0..<1])
+    }
+    for byte in core.string_bytes(text) {
+        let chunk = [byte]
+        agent.receive(chunk[0..<1]) // deliberately split every JSON token and UTF-8 byte
+    }
+}
+func connected(_ channel: guest_agent.Channel) -> guest_agent.Agent {
+    var agent = guest_agent.agent(channel)
+    agent.connection(driver_ready: true, open: true)
+    agent.poll_at(1)
+    return consume agent
+}
+func heartbeat(_ agent: inout guest_agent.Agent) {
+    let count = agent.output().count
+    assert(count > 0 && agent.output()[0] == 255)
+    agent.consumed(count)
+    receive(&agent, "{\"id\":1,\"return\":1}\n", sentinel: true)
+    agent.consumed(agent.output().count)
+    receive(&agent, "{\"id\":2,\"return\":{}}\n")
+}
+@test func synchronization_ignores_stale_frames_and_tracks_readiness() {
+    let channel = guest_agent.channel(enabled: true)
+    var agent = connected(channel)
+    receive(&agent, "garbage\n{\"id\":1,\"return\":1}\n") // no delimiter: cannot synchronize
+    assert(!channel.status().ready)
+    receive(&agent, "{\"id\":999,\"return\":999}\n", sentinel: true)
+    assert(!channel.status().ready)
+    heartbeat(&agent)
+    assert(channel.status().ready && channel.status().connected && channel.status().driver_ready)
+    assert(agent.output().count == 0)
+}
+@test func network_query_is_correlated_and_retains_validated_owned_json() {
+    let channel = guest_agent.channel(enabled: true)
+    var agent = connected(channel)
+    heartbeat(&agent)
+    assert(channel.request(.network, now: 10))
+    assert(!channel.request(.ping, now: 10))
+    agent.poll_at(10)
+    agent.consumed(agent.output().count)
+    receive(&agent, "{\"return\":3,\"id\":3}\n", sentinel: true)
+    agent.consumed(agent.output().count)
+    receive(&agent, "{\"return\":[],\"id\":2}\n") // previous transaction must not complete this request
+    assert(channel.status().phase == .pending)
+    receive(&agent, "{\"return\":[{\"name\":\"eth0\",\"ip-addresses\":[{\"ip-address\":\"10.0.2.15\",\"ip-address-type\":\"ipv4\",\"prefix\":24}]}],\"id\":4}\n")
+    assert(channel.status().phase == .complete && channel.status().ready)
+    let result = test.expect_some(channel.status().interfaces)
+    assert(result[0] == b'[' && result.count() > 80)
+    agent.connection(driver_ready: true, open: false)
+    assert(!channel.status().connected && !channel.status().ready)
+    if let _ = channel.status().interfaces { test.fail("disconnect retained old network information") }
+    assert(result[0] == b'[') // an already-published snapshot stays immutable
+}
+@test func timeout_pause_expiry_and_reopen_retire_old_commands() {
+    let channel = guest_agent.channel(enabled: true)
+    var agent = connected(channel)
+    heartbeat(&agent)
+    assert(channel.request(.ping, now: 10))
+    agent.poll_at(10)
+    channel.expire(guest_agent.request_timeout_ns + 10) // frontend can expire a paused VM
+    assert(channel.status().phase == .failed && !channel.status().ready)
+    agent.poll_at(guest_agent.request_timeout_ns + 11)
+    assert(agent.output().count == 0)
+    agent.connection(driver_ready: true, open: false)
+    agent.connection(driver_ready: true, open: true)
+    agent.poll_at(guest_agent.request_timeout_ns + 12)
+    receive(&agent, "{\"id\":1,\"return\":1}\n", sentinel: true)
+    assert(!channel.status().ready) // identifiers survive reconnect/reset
+    agent.reset()
+    assert(!channel.status().driver_ready && agent.output().count == 0)
+}
+@test func guest_errors_and_oversized_streams_are_bounded_and_recoverable() {
+    let channel = guest_agent.channel(enabled: true)
+    var agent = connected(channel)
+    heartbeat(&agent)
+    assert(channel.request(.network, now: 10))
+    agent.poll_at(10)
+    receive(&agent, "{\"id\":3,\"return\":3}\n", sentinel: true)
+    receive(&agent, "{\"id\":4,\"error\":{\"class\":\"CommandDisabled\",\"desc\":\"disabled\"}}\n")
+    assert(channel.status().phase == .failed)
+    let _ = test.expect_some(channel.status().error)
+    assert(channel.request(.ping, now: 20))
+    agent.poll_at(20)
+    let marker = [u8(255)]
+    agent.receive(marker[0..<1])
+    let junk = core.buffer_repeating<u8>(b'x', count: guest_agent.maximum_reply_bytes + 1)
+    agent.receive(junk.span())
+    assert(channel.status().phase == .failed && agent.output().count == 0)
+}
+@test func json_rejects_invalid_ambiguous_or_excessive_replies() {
+    for text in ["{\"id\":1,\"id\":2,\"return\":{}}", "{\"id\":1,\"return\":{},\"error\":{}}",
+                 "{\"id\":01,\"return\":{}}", "{\"id\":1,\"return\":[01]}",
+                 "{\"id\":1,\"return\":[1.]}", "{\"id\":1,\"return\":[1e]}",
+                 "{\"id\":1,\"return\":[true,]}", "{\"id\":1,\"return\":\"\\ud800\"}",
+                 "{\"id\":1,\"return\":{}}trailing", "{\"return\":{}}"] {
+        let _ = test.expect_err(guest_agent.reply(bytes(text)))
+    }
+    let valid = test.expect_ok(guest_agent.reply(bytes("{\"id\":7,\"return\":[null,true,false,-12.5e+2,\"\\ud83c\\uddf2\"]}")))
+    assert(valid.id == 7 && !valid.failed)
+    var nested = core.buffer<u8>(capacity: 100)
+    json_wire.text(&nested, "{\"id\":1,\"return\":")
+    for _ in 0..<18 { nested.append(b'[') }
+    for _ in 0..<18 { nested.append(b']') }
+    nested.append(b'}')
+    let _ = test.expect_err(guest_agent.reply(core.freeze(consume nested)))
+}
+@test func reset_cancels_an_accepted_request_and_preserves_its_generation() {
+    let channel = guest_agent.channel(enabled: true)
+    var agent = connected(channel)
+    heartbeat(&agent)
+    assert(channel.request(.network, now: 10))
+    agent.poll_at(10)
+    let generation = channel.status().generation
+    agent.reset()
+    assert(channel.status().phase == .failed && channel.status().generation == generation)
+    assert(agent.output().count == 0 && !channel.status().connected)
+    assert(!channel.request(.ping, now: 20))
+}
+
+// Independent QGA schema fixture: shutdown has NO success response, while
+// time-setting returns an empty object. State-changing requests query this
+// afresh; an earlier cached enabled flag is never permission for a later call.
+const enabled_information: StaticString = "{\"id\":4,\"return\":{\"version\":\"10.0.0\",\"supported_commands\":[{\"name\":\"guest-shutdown\",\"enabled\":true,\"success-response\":false},{\"name\":\"guest-set-time\",\"enabled\":true,\"success-response\":true}]}}\n"
+func begin_control(_ agent: inout guest_agent.Agent, _ channel: guest_agent.Channel, _ operation: guest_agent.Operation) {
+    heartbeat(&agent)
+    assert(channel.request(operation, now: 10))
+    agent.poll_at(10)
+    agent.consumed(agent.output().count)
+    receive(&agent, "{\"id\":3,\"return\":3}\n", sentinel: true)
+    agent.consumed(agent.output().count)
+}
+func assert_bytes(_ actual: ReadSpan<u8>, _ expected: StaticString) {
+    let wanted = core.string_bytes(expected)
+    assert(actual.count == wanted.count)
+    for index in 0..<wanted.count { assert(actual[index] == wanted[index]) }
+}
+@test func information_validates_capability_schema_and_response_semantics() {
+    let valid = test.expect_ok(guest_agent.reply(bytes(enabled_information)))
+    let supported = test.expect_ok(guest_agent.capabilities(valid.value))
+    assert(supported.shutdown && supported.set_time)
+    let disabled = test.expect_ok(guest_agent.capabilities(bytes("{\"version\":\"1\",\"supported_commands\":[{\"name\":\"guest-shutdown\",\"enabled\":false,\"success-response\":false},{\"name\":\"guest-set-time\",\"enabled\":true,\"success-response\":false}]}")))
+    assert(!disabled.shutdown && !disabled.set_time)
+    for text in ["[]", "{}", "{\"version\":1,\"supported_commands\":[]}",
+        "{\"version\":\"1\",\"supported_commands\":[{\"name\":\"x\",\"enabled\":1}]}",
+        "{\"version\":\"1\",\"supported_commands\":[{\"name\":\"x\",\"enabled\":true,\"enabled\":false}]}",
+        "{\"version\":\"1\",\"supported_commands\":[{\"name\":\"x\",\"enabled\":true},{\"name\":\"x\",\"enabled\":false}]}",
+        "{\"version\":\"1\",\"supported_commands\":[],\"supported_commands\":[]}"] {
+        test.expect_err(guest_agent.capabilities(bytes(text)))
+    }
+    let channel = guest_agent.channel(enabled: true)
+    var agent = connected(channel)
+    begin_control(&agent, channel, .info)
+    receive(&agent, enabled_information)
+    assert(channel.status().phase == .complete)
+    let _ = test.expect_some(channel.status().information)
+    assert(agent.output().count == 0)
+}
+@test func disabled_capabilities_send_no_mutating_command() {
+    for operation in [guest_agent.Operation.shutdown, .reboot, .time_sync] {
+        let channel = guest_agent.channel(enabled: true)
+        var agent = connected(channel)
+        begin_control(&agent, channel, operation)
+        receive(&agent, "{\"id\":4,\"return\":{\"version\":\"10\",\"supported_commands\":[]}}\n")
+        assert(channel.status().phase == .failed && agent.output().count == 0)
+        let _ = test.expect_some(channel.status().information)
+    }
+}
+@test func expired_capability_reply_cannot_start_a_state_change() {
+    for operation in [guest_agent.Operation.shutdown, .time_sync] {
+        let channel = guest_agent.channel(enabled: true)
+        var agent = connected(channel)
+        begin_control(&agent, channel, operation)
+        channel.expire(guest_agent.request_timeout_ns + 10)
+        // Frontend expiry can race with an already-running device checkpoint.
+        // Do not require another poll before suppressing command bytes.
+        assert(agent.output().count == 0)
+        receive(&agent, enabled_information)
+        assert(agent.output().count == 0 && channel.status().phase == .failed)
+        assert(channel.status().information == .none)
+    }
+}
+@test func power_delivery_is_not_completion_and_reconnect_does_not_retry() {
+    let channel = guest_agent.channel(enabled: true)
+    var agent = connected(channel)
+    begin_control(&agent, channel, .shutdown)
+    receive(&agent, enabled_information)
+    assert_bytes(agent.output(), "{\"execute\":\"guest-shutdown\",\"id\":5,\"arguments\":{\"mode\":\"powerdown\"}}\n")
+    let size = agent.output().count
+    agent.consumed(size - 1)
+    assert(channel.status().power_phase == .requested)
+    agent.consumed(1)
+    assert(channel.status().phase == .pending && channel.status().power_phase == .delivered)
+    agent.connection(driver_ready: true, open: false)
+    agent.connection(driver_ready: true, open: true)
+    agent.poll_at(20)
+    assert(agent.output().count == 0 && channel.status().phase == .pending)
+    channel.retire(.shutdown, now: 30)
+    agent.reset()
+    assert(channel.status().phase == .complete && channel.status().power_phase == .shutdown)
+}
+@test func reboot_requires_guest_reset_and_host_retirement_cancels() {
+    for transition in [guest_agent.Transition.reboot, .stopped, .shutdown] {
+        let channel = guest_agent.channel(enabled: true)
+        var agent = connected(channel)
+        begin_control(&agent, channel, .reboot)
+        receive(&agent, enabled_information)
+        assert_bytes(agent.output(), "{\"execute\":\"guest-shutdown\",\"id\":5,\"arguments\":{\"mode\":\"reboot\"}}\n")
+        agent.consumed(agent.output().count)
+        agent.reset() // devices retire before the session publishes the reason
+        channel.retire(transition, now: 20)
+        channel.reset() // next epoch must retain the monitor's completion result
+        assert(channel.status().phase == (if transition == .reboot { .complete } else { .failed }))
+        assert(channel.status().power_phase == (if transition == .reboot { .rebooted } else { .cancelled }))
+    }
+}
+@test func undelivered_power_cancellation_errors_and_deadlines_never_succeed() {
+    let cancelled = guest_agent.channel(enabled: true)
+    var first = connected(cancelled)
+    begin_control(&first, cancelled, .shutdown)
+    receive(&first, enabled_information)
+    first.consumed(first.output().count - 1)
+    first.reset()
+    cancelled.retire(.shutdown, now: 20)
+    assert(cancelled.status().phase == .failed && cancelled.status().power_phase == .cancelled)
+    let channel = guest_agent.channel(enabled: true)
+    var agent = connected(channel)
+    begin_control(&agent, channel, .shutdown)
+    receive(&agent, enabled_information)
+    agent.consumed(agent.output().count)
+    receive(&agent, "{\"id\":5,\"error\":{\"class\":\"GenericError\",\"desc\":\"denied\"}}\n")
+    assert(channel.status().phase == .failed && channel.status().power_phase == .failed)
+    let expired = guest_agent.channel(enabled: true)
+    var waiting = connected(expired)
+    begin_control(&waiting, expired, .reboot)
+    receive(&waiting, enabled_information)
+    waiting.consumed(waiting.output().count)
+    waiting.poll_at(guest_agent.power_timeout_ns + 10)
+    assert(expired.status().phase == .failed && expired.status().power_phase == .timed_out)
+    assert(waiting.output().count == 0)
+    expired.retire(.reboot, now: guest_agent.power_timeout_ns + 11)
+    assert(expired.status().phase == .failed) // late reset cannot rewrite a timed-out result
+}
+@test func time_sync_samples_host_after_capabilities_and_requires_acknowledgement() {
+    let channel = guest_agent.channel(enabled: true)
+    var agent = connected(channel)
+    begin_control(&agent, channel, .time_sync)
+    let before = test.expect_ok(host_clock.timestamp())
+    receive(&agent, enabled_information)
+    let after = test.expect_ok(host_clock.timestamp())
+    var output = core.buffer<u8>(capacity: agent.output().count)
+    for byte in agent.output() { output.append(byte) }
+    var reader = json_wire.Reader(bytes: core.freeze(consume output))
+    assert(reader.take(b'{'))
+    assert_bytes(test.expect_ok(reader.string()).span(), "execute")
+    assert(reader.take(b':'))
+    assert_bytes(test.expect_ok(reader.string()).span(), "guest-set-time")
+    assert(reader.take(b','))
+    assert_bytes(test.expect_ok(reader.string()).span(), "id")
+    assert(reader.take(b':') && test.expect_ok(reader.unsigned()) == 5 && reader.take(b','))
+    assert_bytes(test.expect_ok(reader.string()).span(), "arguments")
+    assert(reader.take(b':') && reader.take(b'{'))
+    assert_bytes(test.expect_ok(reader.string()).span(), "time")
+    assert(reader.take(b':'))
+    let timestamp = test.expect_ok(reader.unsigned())
+    assert(timestamp >= before && timestamp <= after)
+    assert(reader.take(b'}') && reader.take(b'}'))
+    assert(channel.status().synced_time_ns == .none)
+    agent.consumed(agent.output().count)
+    receive(&agent, "{\"id\":5,\"return\":{}}\n")
+    assert(channel.status().phase == .complete && channel.status().synced_time_ns == .some(timestamp))
+}

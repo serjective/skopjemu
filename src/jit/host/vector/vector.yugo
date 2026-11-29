@@ -1,0 +1,189 @@
+import core
+import jit.vector as jit_vector
+import jit.vector.shift as jit_vector_shift
+import jit.host.vector.shift as host_jit_vector_shift
+import jit.dispatch as jit_dispatch
+import raw
+
+// The guest context is only 8-byte aligned; Q loads need computed addresses
+// rather than rounded 16-byte-scaled offsets.
+const load_q: u32 = 0x3dc00000 // LDR Qt,[Xn,#0]
+const store_q: u32 = 0x3d800000 // STR Qt,[Xn,#0]
+const add_address: u32 = 0x9100000b // ADD X11,X0,#imm12
+const load_x: u32 = 0xf9400000 // LDR Xt,[Xn,#imm12*8]
+const store_x: u32 = 0xf9000000 // STR Xt,[Xn,#imm12*8]
+
+func vector_memory(_ words: inout core.Buffer<u32>, _ opcode: u32, _ register: u32, _ offset: Int) {
+    words.append(add_address | (u32(offset) << 10))
+    words.append(opcode | (11 << 5) | register)
+}
+func integer_opcode(_ operation: jit_vector.Operation, _ signed: Bool) -> u32 {
+    switch operation {
+    case .add: return 0x0e208400
+    case .subtract: return 0x2e208400
+    case .multiply: return 0x0e209c00
+    case .multiply_add: return 0x0e209400
+    case .multiply_subtract: return 0x2e209400
+    case .saturated_add: return if signed { 0x0e200c00 } else { 0x2e200c00 }
+    case .saturated_subtract: return if signed { 0x0e202c00 } else { 0x2e202c00 }
+    case .and_bits: return 0x0e201c00
+    case .bic: return 0x0e601c00
+    case .or_bits: return 0x0ea01c00
+    case .orn: return 0x0ee01c00
+    case .xor_bits: return 0x2e201c00
+    case .select_bits: return 0x2e601c00
+    case .insert_bits: return 0x2ea01c00
+    case .insert_false_bits: return 0x2ee01c00
+    case .equal: return 0x2e208c00
+    case .test: return 0x0e208c00
+    case .greater: return if signed { 0x0e203400 } else { 0x2e203400 }
+    case .greater_equal: return if signed { 0x0e203c00 } else { 0x2e203c00 }
+    case .maximum: return if signed { 0x0e206400 } else { 0x2e206400 }
+    case .minimum: return if signed { 0x0e206c00 } else { 0x2e206c00 }
+    case .floating, .floating_multiply_add, .floating_multiply_subtract, .floating_difference,
+         .floating_equal, .floating_greater, .floating_greater_equal,
+         .floating_absolute_greater, .floating_absolute_greater_equal,
+         .floating_reciprocal_step, .floating_rsqrt_step: return 0
+    }
+}
+func floating_opcode(_ d: jit_vector.Shape) -> u32 {
+    // FMLS negates before fused rounding; FABD takes absolute value after rounding.
+    // Ordered comparisons signal any NaN, while FCMEQ signals only signaling NaNs.
+    switch d.operation {
+    case .floating_multiply_add: return 0x0e20cc00
+    case .floating_multiply_subtract: return 0x0ea0cc00
+    case .floating_difference: return 0x2ea0d400
+    case .floating_equal: return 0x0e20e400
+    case .floating_greater_equal: return 0x2e20e400
+    case .floating_greater: return 0x2ea0e400
+    case .floating_absolute_greater_equal: return 0x2e20ec00
+    case .floating_absolute_greater: return 0x2ea0ec00
+    // FRECPS/FRSQRTS are fused refinements, with architectural zero*infinity
+    // special results 2 and 1.5. Ordinary multiply/subtract would be incorrect.
+    case .floating_reciprocal_step: return 0x0e20fc00
+    case .floating_rsqrt_step: return 0x0ea0fc00
+    default: {}
+    }
+    assert(d.operation == .floating)
+    switch d.floating {
+    case .add: return 0x0e20d400
+    case .subtract: return 0x0ea0d400
+    case .multiply: return 0x2e20dc00
+    case .multiply_extended: return 0x0e20dc00
+    case .divide: return 0x2e20fc00
+    case .maximum: return 0x0e20f400
+    case .minimum: return 0x0ea0f400
+    case .maximum_number: return 0x0e20c400
+    case .minimum_number: return 0x0ea0c400
+    }
+}
+func indexed_floating_opcode(_ d: jit_vector.Shape) -> u32 {
+    // S selects H:L at bits 11 and 21; D selects H and requires L=0.
+    // Broadcast only the selected lane: unrelated NaNs must not affect FPSR.
+    var opcode: u32 = 0x0f801000 // FMLA; size[22], Q[30] and register fields are clear.
+    if d.operation == .floating_multiply_subtract { opcode = 0x0f805000 }
+    else if d.operation == .floating {
+        opcode = if d.floating == .multiply_extended { 0x2f809000 } else { 0x0f809000 }
+    }
+    let lane = u32(d.right_lane)
+    if d.element_bits == 32 {
+        opcode |= (lane >> 1) << 11 // H is the upper source-lane bit.
+        opcode |= (lane & 1) << 21 // L is the lower source-lane bit.
+    } else { opcode |= lane << 11 }
+    return opcode
+}
+func operation_opcode(_ d: jit_vector.Shape) -> u32 {
+    let scalar = d.lanes == 1
+    var opcode = integer_opcode(d.operation, d.signed)
+    if jit_vector.floating_lanes(d.operation) {
+        opcode = if d.right_lane >= 0 { indexed_floating_opcode(d) } else { floating_opcode(d) }
+        if d.element_bits == 64 { opcode |= 1 << 22 }
+    } else if !jit_vector.bitwise(d.operation) {
+        let size = if d.element_bits == 8 { 0 } else { if d.element_bits == 16 { 1 } else { if d.element_bits == 32 { 2 } else { 3 } } }
+        opcode |= u32(size) << 22
+    }
+    if scalar { opcode |= 0x50000000 } // scalar SIMD has bits 30 and 28 set
+    else if d.element_bits * d.lanes == 128 { opcode |= 1 << 30 }
+    return opcode
+}
+public func linked(_ words: inout core.Buffer<u32>, descriptor: u64, destination: u32,
+                   left: u32, right: u32, accumulator: u32) {
+    guard let shape = jit_vector.decode(descriptor) else {
+        assert(false)
+        return
+    }
+    // MLA/MLS/BSL/BIT/BIF/FMLA/FMLS read their old destination. Compute these in
+    // scratch V2: the allocator may reuse a dying left/right input as the result,
+    // and copying the accumulator there first would destroy that input.
+    let target = if jit_vector.accumulating(shape.operation) { u32(2) } else { destination }
+    if jit_vector.accumulating(shape.operation) && accumulator != target {
+        words.append(0x4ea01c00 | (accumulator << 16) | (accumulator << 5) | target) // MOV Vt.16B,Va.16B
+    }
+    words.append(operation_opcode(shape) | (right << 16) | (left << 5) | target)
+    if target != destination {
+        words.append(0x4ea01c00 | (target << 16) | (target << 5) | destination)
+    }
+    count_completed(&words)
+}
+public func count_completed(_ words: inout core.Buffer<u32>) {
+    // Frame X1; integer X9 is reserved scratch. Count emitted SIMD operations,
+    // including scalar encodings. Eliminated pure moves still retire through
+    // the block's architectural work count, but emit no native vector work.
+    let offset = u32(raw.offset_of<jit_dispatch.Frame>("native_vector") / 8) << 10
+    words.append(0xf9400029 | offset) // LDR X9,[X1,#offset]
+    words.append(0x91000529) // ADD X9,X9,#1
+    words.append(0xf9000029 | offset) // STR X9,[X1,#offset]
+}
+public func emit(_ d: jit_vector.Binary, state_bytes: Int) -> Result<core.Buffer<u32>, StaticString> {
+    guard let _ = jit_vector.descriptor(d.shape()) else { return .err("invalid native vector shape or operation") }
+    let context = Context(left: d.left, right: d.right, destination: d.destination,
+        control: d.control, status: d.status, pc: d.pc)
+    // Rm[20:16]=V1, Rn[9:5]=V0, Rd[4:0]=V2.
+    return standalone(operation_opcode(d.shape()) | (1 << 16) | 2, context, state_bytes: state_bytes)
+}
+// Canonical vector/FP/PC byte offsets for the shared standalone entry boundary.
+// Contexts can be eight-byte aligned; vector_memory computes each Q address.
+public struct Context {
+    public let left: Int
+    public let right: Int
+    public let destination: Int
+    public let control: Int
+    public let status: Int
+    public let pc: Int
+}
+public func emit_shift(_ shape: jit_vector_shift.Shape, context: Context, state_bytes: Int) -> Result<core.Buffer<u32>, StaticString> {
+    guard let _ = jit_vector_shift.descriptor(shape) else { return .err("invalid native vector shift") }
+    // Immediate fields occupy Rm's position. Only variable shifts encode V1.
+    // Destructive immediate operations already have the old destination in V2.
+    let right: u32 = if shape.operation == .variable { 1 << 16 } else { 0 }
+    return standalone(host_jit_vector_shift.opcode(shape) | right | 2, context, state_bytes: state_bytes)
+}
+func standalone(_ instruction: u32, _ d: Context, state_bytes: Int) -> Result<core.Buffer<u32>, StaticString> {
+    for offset in [d.left, d.right, d.destination] {
+        if offset < 0 || offset > 4095 || state_bytes < 16 || offset > state_bytes - 16 { return .err("native vector access outside context") }
+    }
+    for offset in [d.control, d.status, d.pc] {
+        if offset < 0 || offset % 8 != 0 || offset / 8 >= 4096 || state_bytes < 8 || offset > state_bytes - 8 { return .err("native vector control outside context") }
+    }
+    var words = core.buffer<u32>(capacity: 24)
+    words.append(0xd53b440d) // MRS X13,FPCR
+    words.append(0xd53b442e) // MRS X14,FPSR
+    words.append(load_x | (u32(d.control / 8) << 10) | 9)
+    words.append(load_x | (u32(d.status / 8) << 10) | 10)
+    words.append(0xd51b4409) // MSR FPCR,X9
+    words.append(0xd51b442a) // MSR FPSR,X10
+    vector_memory(&words, load_q, 0, d.left)
+    vector_memory(&words, load_q, 1, d.right)
+    vector_memory(&words, load_q, 2, d.destination)
+    words.append(instruction)
+    vector_memory(&words, store_q, 2, d.destination)
+    words.append(0xd53b4429) // MRS X9,FPSR
+    words.append(store_x | (u32(d.status / 8) << 10) | 9)
+    words.append(0xd51b440d) // MSR FPCR,X13
+    words.append(0xd51b442e) // MSR FPSR,X14
+    words.append(load_x | (u32(d.pc / 8) << 10) | 9)
+    words.append(0x91001129) // ADD X9,X9,#4
+    words.append(store_x | (u32(d.pc / 8) << 10) | 9)
+    words.append(0xd65f03c0) // RET X30
+    return .ok(consume words)
+}

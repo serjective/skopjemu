@@ -1,0 +1,520 @@
+import devices.audio
+import core
+import base.diagnostics
+import devices.isa
+import base.lifecycle
+import devices.opl
+
+const nanoseconds_per_second: u64 = 1000000000
+const service_interval_ns: u64 = 1000000 // Idle/silence service at 1 ms, independent of CPU speed.
+const reply_capacity: Int = 256 // Bounded DSP read queue, including copyright response.
+
+func frames_at(_ nanoseconds: u64) -> u64 {
+    // Divide first so even a full u64 nanosecond clock cannot overflow.
+    return (nanoseconds / nanoseconds_per_second) * u64(audio.sample_rate) +
+        (nanoseconds % nanoseconds_per_second) * u64(audio.sample_rate) / nanoseconds_per_second
+}
+func decode_sample(_ bits: u64, word: Bool, signed: Bool) -> i64 {
+    let midpoint: i64 = if word { 32768 } else { 128 }
+    let value = i64(bits & u64(midpoint * 2 - 1))
+    let sample = if signed { if value >= midpoint { value - midpoint * 2 } else { value } } else { value - midpoint }
+    return sample * (if word { i64(1) } else { 256 })
+}
+
+public struct Device: isa.Device {
+    private var backend: Unique<any audio.Backend>
+    private var mixer: Mixer
+    private var music: Music
+    private var waiting_since: Optional<u64> = .none
+    private var dma_requested: Bool = false
+    private var dac_start: u64 = 0
+    private var missing_frames: u64 = 0
+    private var last_poll_transfers: u64 = 0
+    private var packet: core.Buffer<u8>
+    private var replies: [u8; reply_capacity] = [0; reply_capacity]
+    private var reply_head: Int = 0
+    private var reply_count: Int = 0
+    private var last_reply: u8 = 0xff
+    private var command: u8 = 0
+    private var parameters: [u8; 3] = [0; 3]
+    private var parameter_count: Int = 0
+    private var parameter_needed: Int = 0
+    private var test_register: u8 = 0
+    private var reset_asserted: Bool = false
+    private var reset_ready: Optional<u64> = .none
+    private var pending: u8 = 0
+    private var speaker: Bool = false
+    private var rate: Int = default_rate_hz
+    private var recording_rate: Int = default_rate_hz
+    private var legacy_timing: Bool = false
+    private var transfer_rate: Int = default_rate_hz
+    private var legacy_count: Int = 65536
+    private var remaining: Int = 0
+    private var reload: Int = 0
+    private var automatic: Bool = false
+    private var active: Bool = false
+    private var dma_paused: Bool = false
+    private var word: Bool = false
+    private var signed: Bool = false
+    private var stereo: Bool = false
+    private var high_speed: Bool = false
+    private var direct: Bool = false
+    private var silence_until: Optional<u64> = .none
+    private var left_pending: Bool = false
+    private var sample_ready: Bool = false
+    private var left: i64 = 0
+    private var right: i64 = 0
+    private var phase: Int = 0
+    private var now: u64 = 0
+    private var cursor: u64 = 0
+    private var streaming: Bool = false
+    private var paused: Bool = false
+    private var retiring: Bool = false
+    private var transfers: u64 = 0
+    private var blocks: u64 = 0
+    private var rendered: u64 = 0
+
+    public func regions() -> core.Array<isa.Region> {
+        var result = core.buffer<isa.Region>(capacity: 7)
+        // Preserve the DSP region indices; all FM aliases share one chip latch.
+        for pair in [[u64(4), 3], [u64(10), 1], [u64(12), 1], [u64(14), 2]] {
+            result.append(isa.Region(space: .io, base: base_port + pair[0], bytes: pair[1]))
+        }
+        result.append(isa.Region(space: .io, base: base_port, bytes: 4)) // 220..223: both banks.
+        result.append(isa.Region(space: .io, base: base_port + 8, bytes: 2)) // 228/229: bank0.
+        result.append(isa.Region(space: .io, base: 0x388, bytes: 4)) // Standalone AdLib/OPL3 alias.
+        return core.freeze(consume result)
+    }
+    public func interrupts() -> core.Array<Int> {
+        var result = core.buffer<Int>(capacity: 1)
+        result.append(irq_line)
+        return core.freeze(consume result)
+    }
+    public func dma_routes() -> core.Array<Int> {
+        var result = core.buffer<Int>(capacity: 2)
+        result.append(byte_dma)
+        result.append(word_dma)
+        return core.freeze(consume result)
+    }
+    public func irq(_ output: Int) -> Bool { return !self.retiring && output == 0 && self.pending != 0 }
+    public func dreq(_ output: Int) -> Bool {
+        let route = if self.word { 1 } else { 0 }
+        return !self.retiring && !self.paused && self.active && !self.dma_paused && output == route &&
+            !self.sample_ready && (self.dma_requested || self.cursor < frames_at(self.now))
+    }
+    mutating func reply(_ byte: u8) -> Result<(), StaticString> {
+        if self.reply_count == reply_capacity { return .err("SB16 DSP reply queue overflow") }
+        self.replies[(self.reply_head + self.reply_count) % reply_capacity] = byte
+        self.reply_count += 1
+        return .ok(())
+    }
+    mutating func read_reply() -> u8 {
+        if self.reply_count > 0 {
+            self.last_reply = self.replies[self.reply_head]
+            self.reply_head = (self.reply_head + 1) % reply_capacity
+            self.reply_count -= 1
+        }
+        return self.last_reply
+    }
+    mutating func enable_stream() {
+        if self.streaming { return }
+        self.streaming = true
+        self.cursor = frames_at(self.now)
+        self.backend.pointee.stream(true)
+    }
+    mutating func begin_dma(word: Bool, signed: Bool, stereo: Bool, automatic: Bool, count: Int, high_speed: Bool = false) -> Result<(), StaticString> {
+        let rate = if stereo && self.command < 0xb0 { self.rate / 2 } else { self.rate }
+        // 48 kHz is an explicit extension to the guide's 5..44.1 kHz SB16 range.
+        if rate < 5000 || rate > audio.sample_rate { return .err("SB16 playback rate must be 5000..48000 Hz") }
+        self.enable_stream()
+        self.word = word
+        self.signed = signed
+        self.stereo = stereo
+        self.automatic = automatic
+        self.remaining = count
+        self.reload = count
+        self.transfer_rate = rate
+        self.legacy_timing = self.command < 0xb0
+        self.active = true
+        self.dma_paused = false
+        self.high_speed = high_speed
+        self.direct = false
+        self.silence_until = .none
+        // Creative specifies FIFO reinitialization on a new I/O command.
+        // Already rendered host PCM stays queued; unread native samples do not.
+        self.sample_ready = false
+        self.left_pending = false
+        self.phase = 0
+        // A stalled/masked previous transfer cannot make a new command fetch
+        // an unbounded backlog belonging to the old program's buffer.
+        if !self.music.started { self.cursor = frames_at(self.now) }
+        self.dac_start = frames_at(self.now)
+        self.dma_requested = false
+        self.waiting_since = .none
+        return .ok(())
+    }
+    mutating func set_rate(_ rate: Int) -> Result<(), StaticString> {
+        let playback_rate = if self.legacy_timing && self.stereo { rate / 2 } else { rate }
+        if self.active {
+            if playback_rate < 5000 || playback_rate > audio.sample_rate {
+                return .err("SB16 playback rate must be 5000..48000 Hz")
+            }
+            self.transfer_rate = playback_rate
+        }
+        self.rate = rate
+        return .ok(())
+    }
+    mutating func execute() -> Result<(), StaticString> {
+        let command = self.command
+        switch dsp_command(command).response {
+        case .execute: {}
+        // Absent hardware changes no DSP, mixer, DMA or IRQ state and keeps
+        // any reply already queued ahead of its own.
+        case .absent: return .ok(())
+        case .absent_reply(let byte): return self.reply(byte)
+        }
+        let count = Int(self.parameters[0]) + (Int(self.parameters[1]) << 8) + 1
+        if command >= 0xb0 && command <= 0xcf {
+            if command & (dma_capture | 1) != 0 { return .err("SB16 ADC or reserved DMA command is not implemented") }
+            let format = self.parameters[0]
+            if format & ~(format_signed | format_stereo) != 0 { return .err("reserved SB16 DMA format bits") }
+            let samples = Int(self.parameters[1]) + (Int(self.parameters[2]) << 8) + 1
+            return self.begin_dma(word: command < 0xc0, signed: format & format_signed != 0,
+                stereo: format & format_stereo != 0, automatic: command & dma_auto != 0, count: samples)
+        }
+        switch command {
+        case direct_dac:
+            self.enable_stream()
+            self.active = false
+            self.direct = true
+            self.dac_start = frames_at(self.now)
+            self.left = decode_sample(u64(self.parameters[0]), word: false, signed: false)
+            self.right = self.left
+        case legacy_single:
+            return self.begin_dma(word: false, signed: false, stereo: false, automatic: false, count: count)
+        case legacy_auto, high_auto, high_single:
+            return self.begin_dma(word: false, signed: false, stereo: self.mixer.registers[legacy_output] & legacy_stereo != 0,
+                automatic: command != high_single, count: self.legacy_count, high_speed: command != legacy_auto)
+        case time_constant: self.set_rate(time_constant_clock_hz / (256 - Int(self.parameters[0])))?
+        case output_rate: self.set_rate((Int(self.parameters[0]) << 8) | Int(self.parameters[1]))?
+        case input_rate: self.recording_rate = (Int(self.parameters[0]) << 8) | Int(self.parameters[1])
+        case block_size: self.legacy_count = count
+        case silence:
+            if self.rate < 5000 || self.rate > audio.sample_rate { return .err("SB16 silence rate must be 5000..48000 Hz") }
+            self.enable_stream()
+            self.active = false
+            self.direct = false
+            self.sample_ready = false
+            self.silence_until = .some(self.now + u64(count) * nanoseconds_per_second / u64(self.rate))
+        case pause_byte, pause_word:
+            if self.word == (command == pause_word) { self.dma_paused = true }
+        case resume_byte, resume_word:
+            if self.word == (command == resume_word) { self.dma_paused = false }
+        case exit_byte, exit_word:
+            if self.word == (command == exit_word) { self.automatic = false }
+        case speaker_on: self.speaker = true
+        case speaker_off: self.speaker = false // DSP4.xx: flag only, does not disconnect the DAC.
+        case speaker_status: self.reply(if self.speaker { 0xff } else { 0 })?
+        case identify: self.reply(~self.parameters[0])?
+        case version:
+            self.reply(4)? // DSP4.05 command personality, major before minor.
+            self.reply(5)?
+        case copyright:
+            for byte in core.string_bytes("COPYRIGHT (C) CREATIVE TECHNOLOGY LTD, 1992.") { self.reply(byte)? }
+            self.reply(0)?
+        case write_test: self.test_register = self.parameters[0]
+        case read_test: self.reply(self.test_register)?
+        case trigger_byte: self.pending |= irq_byte
+        case trigger_word: self.pending |= irq_word
+        default: return .err("SB16 DSP command is not implemented")
+        }
+        return .ok(())
+    }
+    mutating func write_command(_ byte: u8) -> Result<(), StaticString> {
+        if self.reset_asserted || self.reset_ready != .none || self.high_speed { return .ok(()) } // Write buffer busy.
+        if self.parameter_needed == 0 {
+            self.command = byte
+            self.parameter_count = 0
+            self.parameter_needed = dsp_command(byte).parameter_bytes
+            if self.parameter_needed == 0 { self.execute()? }
+        } else {
+            self.parameters[self.parameter_count] = byte
+            if self.parameter_count + 1 == self.parameter_needed {
+                self.execute()?
+                self.parameter_needed = 0
+                self.parameter_count = 0
+            } else { self.parameter_count += 1 }
+        }
+        return .ok(())
+    }
+    public mutating func access(_ region: Int, offset: u64, width: Int, write: Bool, value: u64) -> Result<u64, StaticString> {
+        let starts: [u64; 4] = [mixer_index_port, read_port, command_port, ack_byte_port]
+        if region < 0 || region >= 7 || width != 1 { return .err("invalid SB16 port cycle") }
+        if region >= 4 {
+            let bytes: u64 = if region == 5 { 2 } else { 4 }
+            if offset >= bytes { return .err("invalid SB16 FM port offset") }
+            let bank = Int(offset / 2)
+            let data = offset & 1 != 0
+            if !write { return .ok(u64(self.music.control.read(bank: bank, data: data))) }
+            self.music.write(bank: bank, data: data, value: u8(truncating: value), frame: frames_at(self.now))?
+            if self.music.started { self.enable_stream() }
+            return .ok(0)
+        }
+        let port = starts[region] + offset
+        let byte = u8(truncating: value)
+        if write {
+            switch port {
+            case mixer_index_port: self.mixer.index = Int(byte)
+            case mixer_data_port:
+                self.music.space()?
+                self.mixer.write(byte)?
+                self.music.enqueue(MusicEvent(frame: frames_at(self.now), mixer: true, address: self.mixer.index, value: byte))
+            case reset_port:
+                if byte & 1 != 0 {
+                    self.reset_dsp()
+                    self.reset_asserted = true
+                } else if self.reset_asserted {
+                    self.reset_asserted = false
+                    self.reset_ready = .some(self.now + reset_delay_ns)
+                }
+            case command_port: self.write_command(byte)?
+            default: return .ok(0) // Writes to read-only DSP ports have no effect.
+            }
+            return .ok(0)
+        }
+        switch port {
+        case mixer_index_port: return .ok(u64(self.mixer.index))
+        case mixer_data_port: return .ok(u64(self.mixer.read(self.pending)))
+        case read_port: return .ok(u64(self.read_reply()))
+        case command_port: return .ok(if self.reset_asserted || self.reset_ready != .none || self.high_speed { u64(status_bit) } else { 0 })
+        case ack_byte_port:
+            self.pending &= ~irq_byte
+            return .ok(if self.reply_count != 0 { u64(status_bit) } else { 0 })
+        case ack_word_port:
+            self.pending &= ~irq_word
+            return .ok(0xff)
+        default: return .ok(0xff)
+        }
+    }
+    mutating func append_sample(_ sample: i64) {
+        let bits = u16(if sample < 0 { sample + 65536 } else { sample })
+        self.packet.append(u8(truncating: bits))
+        self.packet.append(u8(bits >> 8))
+    }
+    mutating func render() -> Result<(), StaticString> {
+        if !self.streaming || self.paused || self.retiring { return .ok(()) }
+        let target = frames_at(self.now)
+        // Bound work even after a host scheduling gap. DMA supplies at most one
+        // native frame at a time; every DACK may resume this renderer. Neither
+        // a host callback nor a PCM queue can advance guest DMA or raise IRQs.
+        for _ in 0..<audio.block_frames {
+            if self.cursor >= target { break }
+            let dac_due = self.cursor >= self.dac_start
+            if dac_due && !self.direct && !self.sample_ready && self.active && !self.dma_paused {
+                self.dma_requested = true
+                // ISA polls devices before servicing DMA. Give the controller
+                // one millisecond to supply a frame; a masked channel must not
+                // freeze FM. Keep DREQ asserted after rendering missing PCM as
+                // silence: no bytes or completion IRQs are fabricated.
+                if let waiting = self.waiting_since {
+                    if !self.music.started || self.now - waiting < service_interval_ns { break }
+                } else {
+                    self.waiting_since = .some(self.now)
+                    break
+                }
+                self.missing_frames += 1
+            }
+            self.music.apply(self.cursor)?
+            let fm = if self.music.started { self.music.synth.next_48k() } else { opl.Frame() }
+            let sounding = dac_due && (self.direct || (self.sample_ready && !self.dma_paused))
+            // YMF262 A/C feed the left mixer input, B/D the right. Sum sources
+            // before master/output gain and saturate only at the final DAC.
+            let left = self.music.mixer.sample(if sounding { self.left } else { 0 }, fm: fm.a + fm.c, channel: 0)
+            let right = self.music.mixer.sample(if sounding { self.right } else { 0 }, fm: fm.b + fm.d, channel: 1)
+            self.append_sample(left)
+            self.append_sample(right)
+            self.cursor += 1
+            self.rendered += 1
+            if dac_due && self.sample_ready && !self.direct && !self.dma_paused {
+                // Rational zero-order hold resampling. Its remainder survives
+                // auto-init boundaries so 11025/22050/44100 Hz do not drift.
+                self.phase += self.transfer_rate
+                if self.phase >= audio.sample_rate {
+                    self.phase -= audio.sample_rate
+                    self.sample_ready = false
+                }
+            }
+            if self.packet.count() == audio.block_frames * audio.frame_bytes {
+                let packet = core.replace(&self.packet, core.buffer<u8>(capacity: audio.block_frames * audio.frame_bytes))
+                self.backend.pointee.submit(core.freeze(consume packet))
+            }
+        }
+        return .ok(())
+    }
+    public mutating func dma_write(_ output: Int, width: Int, value: u64) -> Result<(), StaticString> {
+        if !self.dreq(output) || width != (if self.word { 2 } else { 1 }) { return .err("unexpected SB16 DMA write") }
+        let sample = decode_sample(value, word: self.word, signed: self.signed)
+        if self.stereo && !self.left_pending {
+            self.left = sample
+            self.left_pending = true
+        } else {
+            self.right = sample
+            if !self.stereo { self.left = sample }
+            self.left_pending = false
+            self.sample_ready = true
+        }
+        if self.sample_ready {
+            self.dma_requested = false
+            self.waiting_since = .none
+        }
+        self.transfers += 1
+        self.remaining -= 1
+        if self.remaining == 0 {
+            self.pending |= if self.word { irq_word } else { irq_byte }
+            self.blocks += 1
+            if self.automatic { self.remaining = self.reload }
+            else {
+                self.active = false
+                self.high_speed = false
+                // An odd stereo single-cycle ends after its left sample. The
+                // right DAC retains its previous value; no invented DMA read.
+                if self.left_pending {
+                    self.sample_ready = true
+                    self.left_pending = false
+                }
+            }
+        }
+        self.render()?
+        return .ok(())
+    }
+    public mutating func tick(_ nanoseconds: u64) -> Result<(), StaticString> {
+        if nanoseconds < self.now { return .err("SB16 clock moved backwards") }
+        if self.paused || self.retiring { return .ok(()) }
+        self.now = nanoseconds
+        self.music.control.tick(nanoseconds)?
+        if let ready = self.reset_ready {
+            if self.now >= ready {
+                self.reply(reset_reply)?
+                self.reset_ready = .none
+            }
+        }
+        if let end = self.silence_until {
+            if self.now >= end {
+                self.pending |= irq_byte
+                self.silence_until = .none
+            }
+        }
+        return .ok(())
+    }
+    public func deadline() -> Optional<u64> {
+        if self.paused || self.retiring { return .none }
+        var result = self.reset_ready
+        if let timer = self.music.control.deadline() {
+            result = .some(if let previous = result { core.min(previous, timer) } else { timer })
+        }
+        if let end = self.silence_until { result = .some(if let previous = result { core.min(previous, end) } else { end }) }
+        if self.streaming {
+            let next = self.now + service_interval_ns
+            result = .some(if let previous = result { core.min(previous, next) } else { next })
+        }
+        return result
+    }
+    public mutating func poll() -> Result<(), StaticString> {
+        // A previous poll's bounded DMA service may have made progress after
+        // it last called this renderer. Give that live source another service
+        // opportunity even after a host scheduling gap. Only a source with no
+        // progress for the entire grace interval may contribute missing PCM.
+        if self.transfers != self.last_poll_transfers {
+            self.last_poll_transfers = self.transfers
+            self.waiting_since = .none
+        }
+        self.render()?
+        return .ok(())
+    }
+    public mutating func pause(_ paused: Bool) {
+        self.paused = paused
+        self.backend.pointee.pause(paused)
+    }
+    mutating func reset_dsp() {
+        // The DSP reset pin is independent of YMF262. Preserve the host stream
+        // and queued music when a program resets digital sound during a song.
+        if !self.music.started {
+            self.backend.pointee.stream(false)
+            self.packet.clear()
+            self.streaming = false
+        }
+        self.dma_requested = false
+        self.waiting_since = .none
+        self.active = false
+        self.direct = false
+        self.high_speed = false
+        self.dma_paused = false
+        self.sample_ready = false
+        self.left_pending = false
+        self.silence_until = .none
+        self.reset_ready = .none
+        self.reply_head = 0
+        self.reply_count = 0
+        self.last_reply = 0xff
+        self.parameter_needed = 0
+        self.parameter_count = 0
+        self.pending = 0
+        self.speaker = false
+        self.rate = default_rate_hz
+        self.recording_rate = default_rate_hz
+        self.transfer_rate = default_rate_hz
+        self.word = false
+        self.signed = false
+        self.stereo = false
+        self.left = 0
+        self.right = 0
+        self.legacy_count = 65536
+        self.remaining = 0
+        self.test_register = 0
+        self.phase = 0
+        if !self.music.started { self.cursor = frames_at(self.now) }
+    }
+    public mutating func reset() {
+        self.music.reset()
+        self.reset_dsp()
+        self.reset_asserted = false
+        self.mixer.reset()
+    }
+    public mutating func begin_retirement() {
+        if self.retiring { return }
+        self.retiring = true
+        self.active = false
+        self.pending = 0
+        self.packet.clear()
+        self.backend.pointee.begin_retirement()
+    }
+    public mutating func poll_retirement() -> Result<lifecycle.Retirement, StaticString> { return self.backend.pointee.poll_retirement() }
+    public func capture_state(_ report: inout diagnostics.Report, slot: Int) {
+        report.group("isa.sb16", u64(slot))
+        report.value("base_port", base_port)
+        report.value("dsp_command", u64(self.command))
+        report.value("irq_status", u64(self.pending))
+        report.flag("dma_active", self.active)
+        report.flag("dma_paused", self.dma_paused)
+        report.flag("sixteen_bit", self.word)
+        report.flag("stereo", self.stereo)
+        report.value("rate_hz", u64(self.transfer_rate))
+        report.value("recording_rate_hz", u64(self.recording_rate))
+        report.value("remaining_samples", u64(self.remaining))
+        report.value("dma_transfers", self.transfers)
+        report.value("completed_blocks", self.blocks)
+        report.value("rendered_frames", self.rendered)
+        report.value("missing_pcm_frames", self.missing_frames)
+        report.flag("opl3", self.music.control.extended())
+        report.value("opl_status", u64(self.music.control.status()))
+        report.value("opl_native_samples", self.music.synth.samples_generated())
+        report.value("audio_register_events", u64(self.music.count))
+        audio.capture(self.backend.pointee.status(), &report)
+    }
+}
+public func device(_ backend: Unique<any audio.Backend>) -> Device {
+    return Device(backend: consume backend, mixer: mixer(), music: music(), packet: core.buffer<u8>(capacity: audio.block_frames * audio.frame_bytes))
+}
+public func card(_ backend: Unique<any audio.Backend>) -> Result<isa.Endpoint, StaticString> {
+    return isa.endpoint(Unique<any isa.Device>(core.unique(device(consume backend))))
+}

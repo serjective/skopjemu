@@ -1,0 +1,104 @@
+import cpu.aarch64
+import core
+import jit.memory as jit_memory
+import jit.runtime.ram as jit_ram
+import base.memory
+
+// AArch64 policy over the shared RAM-window tables (jit.runtime.ram): one
+// bank with the default guard layout. Host pointers are guarded native
+// pointers, so writable windows are never granted to watched pages and the
+// engine reports completed native stores (memory.Ram.native_stores_completed).
+struct RamCache {
+    var windows: jit_ram.RamWindows
+    mutating func clear() { self.windows.clear() }
+    mutating func protect_page(_ physical_page: u64, _ epoch: u64) {
+        self.windows.protect(physical_page, epoch: epoch)
+    }
+    mutating func protect_tables(_ tables: aarch64.TranslationTables, _ epoch: u64) {
+        for index in 0..<tables.count { self.protect_page(tables.pages[index], epoch) }
+    }
+    mutating func protect_code(_ cpu: aarch64.Cpu, _ ram: borrowing memory.Ram, _ epoch: u64) -> Result<(), StaticString> {
+        var tables = aarch64.TranslationTables()
+        guard case .ok(let translated) = aarch64.translate_observed(cpu, ram, cpu.pc, .fetch, &tables) else {
+            return .err("JIT code translation changed during publication")
+        }
+        // A block never leaves its 4-KiB guest page. Physical-page guards also
+        // cover aliases and every cached block sharing these backing bytes.
+        self.protect_page(translated.address >> 12, epoch)
+        self.protect_tables(tables, epoch)
+        return .ok(())
+    }
+    mutating func fill(_ cpu: aarch64.Cpu, _ ram: borrowing memory.Ram, _ address: u64, _ instruction: u32, _ epoch: u64) -> Bool {
+        guard let operation = decode_block_memory(instruction) else { return false }
+        let decoded = operation.transfer
+        let width = u64(decoded.access.width)
+        let bytes = width * (if decoded.pair { 2 } else { 1 })
+        let offset = address & (jit_memory.page_bytes - 1)
+        if offset + bytes > jit_memory.page_bytes { return false }
+        if decoded.addressing != .literal && decoded.rn == 31 && cpu.reg(31, sp: true) & aarch64.stack_alignment_mask(cpu) != 0 { return false }
+        let kind: aarch64.AccessKind = if decoded.access.load { .read } else { .write }
+        let permission: memory.Access = if decoded.access.load { .read } else { .write }
+        if cpu.user_environment {
+            if case .err(_) = ram.authorize(address, count: bytes, access: permission) { return false }
+        }
+        var tables = aarch64.TranslationTables()
+        guard case .ok(let translated) = aarch64.translate_observed(cpu, ram, address, kind, &tables) else { return false }
+        let alignment: u64 = if aarch64.data_alignment_required(cpu, device: translated.device) { 1 } else { 0 }
+        if alignment != 0 && address & (width - 1) != 0 { return false }
+        let physical_base = translated.address & ~(jit_memory.page_bytes - 1)
+        // Retain a pointer only for a wholly backed page. MMIO, holes and
+        // partial backing remain on the reference preflight path.
+        if !ram.contains(physical_base, jit_memory.page_bytes) { return false }
+        // guarded_native_pointer contract: a watched page's first store must
+        // use Ram.write so its generation retires. No writable window for it.
+        let watched = ram.page_watched(physical_base)
+        if !decoded.access.load && watched { return false }
+        let virtual_base = address & ~(jit_memory.page_bytes - 1)
+        var first: u64 = 0
+        var end = jit_memory.page_bytes
+        if cpu.user_environment {
+            guard case .ok(let window) = ram.authorized_window(address, count: bytes, access: permission,
+                within: memory.Range(base: virtual_base, bytes: jit_memory.page_bytes)) else { return false }
+            first = window.base - virtual_base
+            end = first + window.bytes
+        }
+        var permissions = if decoded.access.load { jit_memory.readable } else { jit_memory.writable }
+        let other_kind: aarch64.AccessKind = if decoded.access.load { .write } else { .read }
+        let other_permission: memory.Access = if decoded.access.load { .write } else { .read }
+        var other_allowed = true
+        var other_first: u64 = 0
+        var other_end = jit_memory.page_bytes
+        if cpu.user_environment {
+            switch ram.authorized_window(address, count: bytes, access: other_permission,
+                within: memory.Range(base: virtual_base, bytes: jit_memory.page_bytes)) {
+            case .ok(let window):
+                other_first = window.base - virtual_base
+                other_end = other_first + window.bytes
+            case .err(_): other_allowed = false
+            }
+        }
+        if other_allowed {
+            switch aarch64.translate(cpu, ram, address, other_kind) {
+            case .ok(let other):
+                if other.address == translated.address && other.device == translated.device &&
+                   !(decoded.access.load && watched) {
+                    permissions |= if decoded.access.load { jit_memory.writable } else { jit_memory.readable }
+                    // One entry has one range for both access kinds. Intersect
+                    // their proven windows: a read-only neighbor must neither
+                    // inherit write permission nor evict writes to this RW span.
+                    if other_first > first { first = other_first }
+                    if other_end < end { end = other_end }
+                }
+            case .err(_): {}
+            }
+        }
+        self.protect_tables(tables, epoch)
+        if !self.windows.install(ram, virtual_page: address >> 12, physical_page: physical_base >> 12,
+                                 permissions: permissions, first_byte: first, end_byte: end,
+                                 alignment: alignment, epoch: epoch) { return false }
+        // Completing a protected store through the helper must end this
+        // window. Ordinary reads/stores can retain the validated mappings.
+        return decoded.access.load || !self.windows.guarded(physical_base >> 12, epoch: epoch)
+    }
+}
+func ram_cache() -> RamCache { return RamCache(windows: jit_ram.ram_windows()) }

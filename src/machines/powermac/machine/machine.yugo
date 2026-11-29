@@ -1,0 +1,278 @@
+import core
+import base.diagnostics
+import base.execution
+import devices.ide
+import base.lifecycle
+import base.mapped_memory
+import base.memory
+import devices.ohci
+import cpu.powerpc
+import cpu.powerpc.jit as powerpc_jit
+import jit.runtime.policy as jit_policy
+import machines.powermac
+
+// Scheduling limits, not ISA timing: return to the session between bounded CPU
+// batches and bounded idle advances so control/input commands remain serviceable.
+// At one tick per attempt this cap spans at most 163.84 us of functional board
+// time. Actual device deadlines shorten it; host command latency remains
+// bounded by this instruction count, not by a promise about host execution speed.
+public const maximum_slice_instructions: Int = 4096
+public const maximum_idle_ticks: u64 = u64(powermac.timebase_hz) / 100 // 10 ms of functional board time.
+const ticks_per_microsecond: u64 = u64(powermac.timebase_hz) / 1000000
+
+public enum FailureStage: core.Equatable { case control; case backend; case memory; case board }
+public struct Failure {
+    public let stage: FailureStage
+    public let event: execution.Exit // Preserve physical/effective addresses and both bus words.
+    public let message: StaticString
+}
+public enum Step {
+    case progress
+    case waiting // Host-backed MMIO pending; retry without another instruction attempt or tick charge.
+    case idle(Optional<u64>) // Earliest functional tick; none needs external activity.
+    case transition(lifecycle.MachineRequest)
+    case failed(Failure)
+    case retiring
+}
+
+// One worker-owned CPU/RAM/device epoch. Host threads, terminal/window policy,
+// media workers and persistent NVRAM remain with the enclosing session. The
+// owner retires this epoch before reconstructing it, retaining those resources.
+public struct Epoch: lifecycle.Retirable {
+    private var cpu: powerpc_jit.Jit
+    private var ram: memory.Ram
+    private var board: powermac.BoardBus
+    private let interrupt: powermac.InterruptLine
+    private var terminal: Optional<Step>
+    private var pending: Optional<powermac.BusTransaction>
+    private var idle: Bool = false
+    private var idle_limit: Optional<u64> = .none
+    private var retiring: Bool = false
+    private var closed: Bool = false
+    private var board_services: u64 = 0
+    private var deferred_board_services: u64 = 0
+    private var last_board_poll_tick: u64 = 0 // Monotonic backend clock, never guest-writable TB.
+    private var cpu_slices: u64 = 0
+    private var deadline_limited_slices: u64 = 0
+    private var ready_work_slices: u64 = 0
+    private var largest_cpu_budget: Int = 0
+
+    public func pc() -> u64 { return self.cpu.pc() }
+    public func counter() -> u64 { return self.cpu.counter() }
+    public func instruction_attempts() -> u64 { return self.cpu.instruction_attempts() }
+    public func pending_memory() -> Optional<execution.Exit> {
+        return if let pending = self.pending { .some(pending.event) } else { .none }
+    }
+    public mutating func capture_state(_ report: inout diagnostics.Report) -> Result<(), StaticString> {
+        self.cpu.capture_state(&report)?
+        self.board.capture_state(&report)
+        report.group("powerpc.machine")
+        report.value("board_services", self.board_services)
+        report.value("deferred_board_services", self.deferred_board_services)
+        report.value("cpu_slices", self.cpu_slices)
+        report.value("deadline_limited_slices", self.deadline_limited_slices)
+        report.value("ready_work_slices", self.ready_work_slices)
+        report.value("largest_cpu_budget", u64(self.largest_cpu_budget))
+        if let pending = self.pending {
+            report.flag("pending_memory", true)
+            report.value("pending_pc", pending.event.pc)
+            report.value("pending_physical", pending.event.address)
+            report.value("pending_width", u64(pending.event.width))
+            report.flag("pending_write", pending.event.kind == .write)
+            if let effective = pending.event.virtual_address { report.value("pending_effective", effective) }
+            if let second = pending.event.second {
+                report.value("pending_physical", second.address, index: 1)
+                report.value("pending_width", u64(second.width), index: 1)
+            }
+        } else { report.flag("pending_memory", false) }
+        return .ok(())
+    }
+    mutating func fail(_ stage: FailureStage, _ event: execution.Exit, _ message: StaticString) -> Step {
+        let result = Step.failed(Failure(stage: stage, event: event, message: message))
+        self.terminal = .some(result) // Never retry a partially issued bus operation or run past a failure.
+        self.idle = false
+        return result
+    }
+    mutating func service_board() -> Result<(), StaticString> {
+        // This clock cannot rewind when the guest writes TB. Background work
+        // is serviced at due deadlines or the bounded periodic fallback, even
+        // when the CPU executes only RAM or repeatedly enters exceptions.
+        self.board_services += 1
+        self.board.tick(self.cpu.counter() / ticks_per_microsecond)
+        self.board.poll(&memory.dma_mut(&self.ram).pointee)?
+        self.last_board_poll_tick = self.counter()
+        self.cpu.set_irq(self.interrupt.asserted())
+        return .ok(())
+    }
+    func cpu_budget(_ requested: Int) -> Int {
+        let now = self.counter()
+        if now < self.last_board_poll_tick { return 0 } // Rebase before subtracting if an owner clock ever resets.
+        let elapsed = now - self.last_board_poll_tick
+        let service_interval = u64(maximum_slice_instructions) // One monotonic tick per PPC instruction attempt.
+        if elapsed >= service_interval { return 0 }
+        // Short caller budgets and CPU exception exits cannot restart this
+        // interval. Devices without a deadline still receive bounded service.
+        let periodic_budget = core.min(requested, Int(service_interval - elapsed))
+        return powermac.active_budget(now_ticks: now, requested: periodic_budget,
+            board_microseconds: self.board.next_poll_microseconds())
+    }
+    mutating func completed() -> Step {
+        if let request = self.board.take_machine_request() {
+            let result = Step.transition(request)
+            self.terminal = .some(result) // Completion happened; the following instruction must not execute.
+            return result
+        }
+        return .progress
+    }
+    mutating func complete_pending(_ nvram: inout powermac.Nvram) -> Step {
+        guard let pending = inout self.pending else {
+            return self.fail(.control, execution.Exit(kind: .fault, pc: self.pc()), "PowerMac memory transaction is missing")
+        }
+        let event = pending.pointee.event
+        switch pending.pointee.poll(&self.cpu, board: &self.board, nvram: &nvram,
+            ram: memory.dma(self.ram).pointee, interrupt: self.interrupt) {
+        case .err(let message): return self.fail(.memory, event, message)
+        case .ok(let completion):
+            switch completion {
+            case .unmapped: return self.fail(.memory, event, "unmapped PowerMac memory access")
+            case .pending: return .waiting
+            case .completed: self.pending = .none
+            }
+        }
+        return self.completed()
+    }
+    public mutating func step(_ nvram: inout powermac.Nvram, budget: Int) -> Step {
+        if self.retiring { return .retiring }
+        if let terminal = self.terminal { return terminal }
+        if budget <= 0 { return .progress } // A zero work allowance has no CPU/device side effects.
+        self.idle = false
+        if let pending = self.pending {
+            // Poll board work/input while storage is pending, without another
+            // CPU run, instruction attempt or fabricated idle-time advance.
+            switch self.service_board() {
+            case .err(let message): return self.fail(.board, pending.event, message)
+            case .ok(_): return self.complete_pending(&nvram)
+            }
+        }
+        let requested = core.min(budget, maximum_slice_instructions)
+        var allowance = self.cpu_budget(requested)
+        if allowance == 0 {
+            // A due timer/input must be visible before the next instruction.
+            // Poll once, then recalculate: bounded DMA/scanout work may still
+            // request immediate service even though no clock event is pending.
+            let boundary = execution.Exit(kind: .timeslice, pc: self.pc())
+            switch self.service_board() {
+            case .err(let message): return self.fail(.board, boundary, message)
+            case .ok(_): {}
+            }
+            let completion = self.completed()
+            if case .transition(_) = completion { return completion }
+            allowance = self.cpu_budget(requested)
+            if allowance == 0 {
+                // Let the CPU make progress while a continuously ready DMA
+                // ring or partial scan keeps asking for service. One tick is
+                // the smallest positive allowance; no later clock deadline
+                // can be skipped before the mandatory post-run board poll.
+                allowance = 1
+                self.ready_work_slices += 1
+            }
+        }
+        if allowance < requested { self.deadline_limited_slices += 1 }
+        self.cpu_slices += 1
+        self.largest_cpu_budget = core.max(self.largest_cpu_budget, allowance)
+        self.cpu.set_irq(self.interrupt.asserted())
+        let event = self.cpu.run(&self.ram, budget: allowance)
+        let cpu_only = event.kind == .timeslice || event.kind == .progress || event.kind == .cpu_local
+        if !cpu_only || self.cpu_budget(1) == 0 {
+            // MMIO must see current board time before completion; idle/failure
+            // paths retain their existing service/error ordering. For CPU-only
+            // exits, recheck readiness (including asynchronous input/storage)
+            // and deadlines before deferring work until the next boundary.
+            switch self.service_board() {
+            case .err(let message): return self.fail(.board, event, message)
+            case .ok(_): {}
+            }
+        } else {
+            self.deferred_board_services += 1
+        }
+        switch event.kind {
+        case .read, .write:
+            switch powermac.bus_transaction(event) {
+            case .err(let message): return self.fail(.memory, event, message)
+            case .ok(let transaction): self.pending = .some(transaction)
+            }
+            return self.complete_pending(&nvram)
+        case .timeslice, .progress, .cpu_local: return self.completed()
+        case .idle:
+            self.idle = true
+            self.idle_limit = powermac.idle_deadline(now_ticks: self.cpu.counter(),
+                cpu_ticks: self.cpu.next_interrupt_deadline(), board_microseconds: self.board.next_poll_microseconds())
+            return .idle(self.idle_limit)
+        default: return self.fail(.backend, event, event.detail)
+        }
+    }
+    public mutating func advance_idle(_ deadline: u64) -> Step {
+        if self.retiring { return .retiring }
+        if let terminal = self.terminal { return terminal }
+        let event = execution.Exit(kind: .idle, pc: self.pc())
+        if !self.idle || deadline < self.counter() {
+            return self.fail(.control, event, "PowerMac idle advance requires a current idle deadline")
+        }
+        let limit = if let pending = self.idle_limit { pending } else { self.counter() }
+        if deadline > limit {
+            return self.fail(.control, event, "PowerMac idle advance exceeds the next supported deadline")
+        }
+        self.idle = false
+        let advance = core.min(deadline - self.counter(), maximum_idle_ticks)
+        self.cpu.advance_idle(self.counter() + advance)
+        // Publish expired timers and ready DMA before the next CPU run, so
+        // waking from doze never executes one instruction ahead of its IRQ.
+        switch self.service_board() {
+        case .err(let message): return self.fail(.board, event, message)
+        case .ok(_): return self.completed()
+        }
+    }
+    public mutating func begin_retirement() {
+        if self.retiring { return }
+        self.retiring = true
+        self.idle = false
+        self.board.begin_retirement()
+        // NVRAM belongs to the enclosing owner. After this gate it must call
+        // nvram.reset() before replacement execution, and retain/poll durability
+        // across retirement. Its worker never borrows this epoch or its RAM.
+    }
+    public mutating func poll_retirement() -> Result<lifecycle.Retirement, StaticString> {
+        if !self.retiring { return .err("PowerMac epoch retirement has not begun") }
+        if self.closed { return .ok(.retired) }
+        if self.board.poll_retirement()? == .pending { return .ok(.pending) }
+        self.cpu.close()?
+        self.pending = .none
+        self.closed = true
+        return .ok(.retired)
+    }
+}
+
+public func construct(_ ram: memory.Ram, rom: borrowing mapped_memory.Region,
+                      options: powermac.BoardOptions, ports: powermac.BoardPorts,
+                      primary: ide.Channel, secondary: ide.Channel,
+                      usb: ohci.Controller, engine: execution.Engine = .interp,
+                      jit_statistics: Bool = false, jit_policy: jit_policy.Policy = .eager) -> Result<Epoch, StaticString> {
+    if engine == .hvf { return .err("PowerPC supports interpreter or JIT execution") }
+    // Validate actual backing against advertised firmware geometry. The caller
+    // loads any kernel/initrd into this same RAM before passing its metadata.
+    if ram.region_count() != 1 { return .err("PowerMac requires one contiguous low RAM region") }
+    let range = ram.region_range(0)
+    if range.base != 0 || range.bytes != options.ram_bytes { return .err("PowerMac RAM does not match board options") }
+    if rom.base != powermac.rom_base || rom.size != u64(powermac.rom_bytes) {
+        return .err("PowerMac ROM must cover its fixed one-MiB reset window")
+    }
+    // Both engines own the same canonical interpreter state. Disabled JIT does
+    // not allocate executable storage and calls the normal interpreter loop.
+    var cpu = powerpc_jit.create(powerpc.interpreter(), enabled: engine == .jit, statistics: jit_statistics,
+        policy: jit_policy)?
+    cpu.map_readonly(rom, executable: true)? // Snapshot firmware before the board changes input generations.
+    let board = powermac.construct_board(options, ports: ports, primary: consume primary,
+        secondary: consume secondary, usb: consume usb)?
+    return .ok(Epoch(cpu: consume cpu, ram: consume ram, board: consume board,
+        interrupt: ports.interrupt, terminal: .none, pending: .none))
+}

@@ -1,0 +1,197 @@
+import core
+import base.checkpoint
+import base.memory
+import frontend.display
+import sync
+
+// The ramfb wire record consumed by EDK II's RAM framebuffer driver:
+// packed big-endian { address:u64, fourcc:u32, flags:u32, width:u32,
+//                    height:u32, stride:u32 }. The address is a guest GPA.
+public const ramfb_config_bytes: Int = 28
+const ramfb_xrgb8888: u64 = 0x34325258 // DRM fourcc "XR24": memory bytes B,G,R,X
+const frame_interval_us: u64 = 16667 // bounded software sampling, approximately 60 Hz
+// Four 128x128 XRGB tiles read or copy at most 256 KiB per checkpoint. A whole desktop
+// can take several milliseconds, delaying USB intervals and CPU MMIO replies.
+// Keep pixel work bounded independently of guest resolution; publish only when
+// all tiles have been sampled. This is a work bound, not a host-time guarantee.
+const tiles_per_poll: Int = 4
+struct RamfbMode {
+    let address: u64
+    let width: Int
+    let height: Int
+    let stride: u64 // bytes between guest rows, including any padding
+}
+public struct Ramfb: WritableFile {
+    public mutating func checkpoint(_ archive: inout checkpoint.Archive, _ bytes: ReadSpan<u8>, _ ram: borrowing any memory.Dma) -> Result<(), StaticString> {
+        archive.tag("ramfb")?
+        // Surfaces are host presentation caches. Rebuild from restored RAM and
+        // the validated guest configuration, with the original pixel dimensions.
+        if archive.restoring() { return self.apply(bytes, ram) }
+        return .ok(())
+    }
+    private let output: display.Port
+    private var mode: Optional<RamfbMode> = .none
+    private var surface: Optional<display.Surface>
+    // Only unpublished bytes are mutable. Unchanged tiles reuse this allocation;
+    // changed tiles take ownership of it and leave an empty buffer behind.
+    private var tile_scratch: core.Buffer<u8>
+    private var next_frame_us: u64 = 0
+    private var scanning: Bool = false
+    private var pending_tiles: core.Buffer<display.Tile>
+    private var pending_identity: u64 = 0
+    private var pending_revision: u64 = 0
+    private var pending_changed: Bool = false
+    mutating func cancel_scan() {
+        self.scanning = false
+        self.pending_tiles.clear()
+        self.tile_scratch.clear()
+    }
+    public mutating func reset() {
+        self.mode = .none
+        self.surface = .none
+        self.cancel_scan()
+        self.next_frame_us = 0
+        self.output.clear()
+    }
+    public mutating func apply(_ bytes: ReadSpan<u8>, _ ram: borrowing any memory.Dma) -> Result<(), StaticString> {
+        if bytes.count != ramfb_config_bytes { return .err("invalid ramfb configuration size") }
+        let address = ramfb_big(bytes, 0, 8)
+        let format = ramfb_big(bytes, 8, 4)
+        let flags = ramfb_big(bytes, 12, 4)
+        let width = ramfb_big(bytes, 16, 4)
+        let height = ramfb_big(bytes, 20, 4)
+        let stride = ramfb_big(bytes, 24, 4)
+        // An all-zero configuration disables scanout. GPA zero alone does not:
+        // future boards may have real RAM there.
+        if address | format | flags | width | height | stride == 0 { self.reset(); return .ok(()) }
+        if format != ramfb_xrgb8888 || flags != 0 { return .err("unsupported ramfb format or flags") }
+        if width == 0 || height == 0 || width > u64(display.maximum_dimension) || height > u64(display.maximum_dimension) {
+            return .err("ramfb dimensions exceed software scanout limits")
+        }
+        let row_bytes = width * u64(display.bytes_per_pixel)
+        if stride < row_bytes { return .err("ramfb stride is shorter than a row") }
+        // Fields are u32 and height is bounded, so this cannot overflow u64.
+        // Padding after the last visible row need not be backed by RAM.
+        let footprint = (height - 1) * stride + row_bytes
+        if !ram.contains(address, footprint) { return .err("ramfb pixels outside RAM") }
+        // Commit only after complete validation. A rejected update preserves
+        // both the previous mode and its already-owned published surface.
+        self.cancel_scan()
+        self.mode = .some(RamfbMode(address: address, width: Int(width), height: Int(height), stride: stride))
+        self.surface = .none
+        self.next_frame_us = 0
+        return .ok(())
+    }
+    public mutating func poll(_ ram: borrowing any memory.Dma, microseconds: u64) -> Result<(), StaticString> {
+        guard let mode = self.mode else { return .ok(()) }
+        if !self.output.selected() {
+            // A hidden partial scan must not reappear after the primary GPU is
+            // removed. Begin a fresh sample when this producer becomes visible.
+            self.cancel_scan()
+            self.next_frame_us = 0
+            return .ok(())
+        }
+        let columns = (mode.width + display.tile_edge - 1) / display.tile_edge
+        let rows = (mode.height + display.tile_edge - 1) / display.tile_edge
+        let tile_count = columns * rows
+        if !self.scanning {
+            if microseconds < self.next_frame_us { return .ok(()) }
+            self.next_frame_us = microseconds + frame_interval_us
+            self.pending_tiles.clear()
+            if !self.pending_tiles.try_reserve(capacity: tile_count) {
+                return .err("ramfb frame allocation failed")
+            }
+            self.pending_changed = false
+            if let previous = self.surface {
+                self.pending_identity = previous.identity
+                self.pending_revision = previous.revision + 1
+            } else {
+                self.pending_identity = self.output.new_identity()
+                self.pending_revision = 1
+                self.pending_changed = true
+            }
+            self.scanning = true
+        }
+        switch self.sample_tiles(mode, columns: columns, tile_count: tile_count, ram) {
+        case .err(let reason):
+            // Discard every partial tile, including work from earlier polls.
+            // The last complete surface remains the only published snapshot.
+            self.cancel_scan()
+            return .err(reason)
+        case .ok(_): {}
+        }
+        if self.pending_tiles.count() != tile_count { return .ok(()) }
+        if self.pending_changed {
+            let tiles = core.replace(&self.pending_tiles, core.buffer<display.Tile>(capacity: 0))
+            let surface = display.Surface(identity: self.pending_identity, revision: self.pending_revision,
+                width: mode.width, height: mode.height, tiles: sync.freeze(consume tiles))
+            self.surface = .some(surface)
+            self.output.publish_surface(surface)
+        }
+        self.cancel_scan()
+        return .ok(())
+    }
+    mutating func sample_tiles(_ mode: RamfbMode, columns: Int, tile_count: Int,
+                               _ ram: borrowing any memory.Dma) -> Result<(), StaticString> {
+        let end = core.min(tile_count, self.pending_tiles.count() + tiles_per_poll)
+        for index in self.pending_tiles.count()..<end {
+            let x = index % columns * display.tile_edge
+            let y = index / columns * display.tile_edge
+            let width = core.min(display.tile_edge, mode.width - x)
+            let height = core.min(display.tile_edge, mode.height - y)
+            let row_bytes = width * display.bytes_per_pixel
+            // Compare before copying: unchanged large frames otherwise dominate coordinator time between vCPU requests.
+            if let previous = self.surface {
+                let previous_pixels = previous.tiles[index].pixels.span()
+                if tile_matches(mode, x: x, y: y, row_bytes: row_bytes, height: height, previous_pixels, ram)? {
+                    self.pending_tiles.append(previous.tiles[index])
+                    continue
+                }
+            }
+            // Clear even after a failed row read or a shorter edge tile. Reserve
+            // the whole tile once so row appends cannot repeatedly grow storage.
+            self.tile_scratch.clear()
+            if !self.tile_scratch.try_reserve(capacity: row_bytes * height) {
+                return .err("ramfb tile allocation failed")
+            }
+            for row in 0..<height {
+                ram.append_bytes(row_address(mode, x: x, y: y + row), count: row_bytes, to: &self.tile_scratch)?
+            }
+            self.pending_changed = true
+            // Moving the completed tile avoids an extra host copy. The
+            // published array can outlive this scan; never recycle it as
+            // scratch. A later read failure drops only the pending tiles,
+            // leaving the previous surface and output revision intact.
+            let pixels = core.replace(&self.tile_scratch, core.buffer<u8>(capacity: 0))
+            self.pending_tiles.append(display.Tile(revision: self.pending_revision, pixels: sync.freeze(consume pixels)))
+        }
+        return .ok(())
+    }
+}
+// Guest physical address of pixel column x in row y; stride includes padding.
+func row_address(_ mode: RamfbMode, x: Int, y: Int) -> u64 {
+    return mode.address + u64(y) * mode.stride + u64(x * display.bytes_per_pixel)
+}
+// True when every visible row of the guest tile equals the previously
+// published tile. The guest may write during the comparison; a tile that
+// changes afterwards is detected by the next frame's sample.
+func tile_matches(_ mode: RamfbMode, x: Int, y: Int, row_bytes: Int, height: Int,
+                  _ previous: ReadSpan<u8>, _ ram: borrowing any memory.Dma) -> Result<Bool, StaticString> {
+    if previous.count != row_bytes * height { return .ok(false) }
+    for row in 0..<height {
+        let offset = row * row_bytes
+        if !ram.equal_bytes(row_address(mode, x: x, y: y + row), previous[offset..<offset + row_bytes])? {
+            return .ok(false)
+        }
+    }
+    return .ok(true)
+}
+func ramfb_big(_ bytes: ReadSpan<u8>, _ offset: Int, _ width: Int) -> u64 {
+    var value: u64 = 0
+    for index in 0..<width { value = value << 8 | u64(bytes[offset + index]) }
+    return value
+}
+public func ramfb(_ output: display.Port) -> Ramfb {
+    return Ramfb(output: output, surface: .none, tile_scratch: core.buffer<u8>(capacity: 0),
+        pending_tiles: core.buffer<display.Tile>(capacity: 0))
+}

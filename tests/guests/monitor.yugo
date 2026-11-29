@@ -1,0 +1,193 @@
+// Interactive bare-metal monitor. All command/device logic is Yugolang.
+// MMIO and IRQ-shared state use opaque assembly loads/stores until raw volatile
+// access and a no-FP/SIMD kernel profile are available in the compiler.
+import core
+import raw
+
+// Independent guest wiring/layout, deliberately not imported from the emulator.
+// Scratch regions lie between the 64 KiB DTB reservation and code at 0x40080000.
+const uart: u64 = 0x09000000 // PL011; DR is offset zero
+// Five u64 fields: total timer IRQs +0, remaining IRQs +8, RX head +16,
+// RX tail +24, dropped RX +32. Queue entries are u64 to keep access helpers small.
+const state: u64 = 0x40010000
+const queue: u64 = 0x40010100 // 64-entry ring, index & 63, 8-byte stride
+const scratch: u64 = 0x40020000 // 256 u64 words for RAM checksum
+unsafe func load(_ address: u64) -> u64 { return asm("ldr {value}, [{address}]", address: in address, value: out u64) }
+unsafe func store(_ address: u64, _ value: u64) { asm("str {value}, [{address}]", address: in address, value: in value) }
+unsafe func read32(_ address: u64) -> u32 { return asm("ldr {value}, [{address}]", address: in address, value: out u32) }
+unsafe func write32(_ address: u64, _ value: u32) { asm("str {value}, [{address}]", address: in address, value: in value) }
+unsafe func put(_ byte: u8) { asm("strb {value:w}, [{address}]", address: in uart, value: in byte) }
+unsafe func text(_ value: StaticString) { for byte in core.string_bytes(value) { put(byte) } }
+unsafe func hex(_ value: u64) {
+    let digits = core.string_bytes("0123456789abcdef")
+    text("0x")
+    for index in 0..<16 { put(digits[Int((value >> u64((15 - index) * 4)) & 15)]) }
+}
+unsafe func frequency() -> u64 { return asm("mrs {value}, CNTFRQ_EL0", value: out u64) }
+unsafe func counter() -> u64 { return asm("mrs {value}, CNTVCT_EL0", value: out u64) }
+// DAIF immediate bit 1 changes PSTATE.I; other exception masks are untouched.
+unsafe func mask_irq() { asm("msr DAIFSet, #2") }
+unsafe func unmask_irq() { asm("msr DAIFClr, #2") }
+unsafe func timer_disable() { asm("msr CNTV_CTL_EL0, xzr") }
+unsafe func timer_arm() {
+    let delay = frequency() / 100 // 10 ms in architectural counter ticks
+    asm("msr CNTV_TVAL_EL0, {value}", value: in delay)
+    asm("msr CNTV_CTL_EL0, {value}", value: in u64(1)) // CNTV_CTL.ENABLE, IMASK=0
+}
+unsafe func firmware(_ call: u64) -> Never {
+    // Raw SMC #0 bypasses the assembler's feature rejection.
+    asm(".inst 0xd4000003", call: in("x0") call)
+    while true { asm("wfi") }
+}
+unsafe func prompt() { text("skopje> ") }
+unsafe func help() { text("? help | i counters | c RAM check | t three timer IRQs | r reset | q quit\r\n") }
+unsafe func ram_check() -> u64 {
+    for index in 0..<256 {
+        // Odd golden-ratio mixing constant; 67 is an arbitrary fixture seed.
+        // This is test data, not an architectural register or crypto primitive.
+        let value = u64(index) &* 0x9e3779b97f4a7c15 &+ 67
+        store(scratch + u64(index) * 8, value)
+    }
+    // Polynomial checksum with multiplier 31; overflow deliberately wraps.
+    var hash: u64 = 0
+    for index in 0..<256 { hash = (hash &* 31) ^ load(scratch + u64(index) * 8) }
+    return hash
+}
+unsafe func next_byte() -> Int {
+    mask_irq()
+    let head = load(state + 16); let tail = load(state + 24)
+    if head != tail {
+        let byte = load(queue + (head & 63) * 8)
+        store(state + 16, head &+ 1)
+        unmask_irq()
+        return Int(byte)
+    }
+    // A pending IRQ wakes WFI even while PSTATE.I masks exception delivery.
+    // Checking the queue with IRQs masked avoids losing a wakeup before WFI.
+    asm("wfi")
+    unmask_irq()
+    return -1
+}
+@export("C", name: "skopje_monitor_irq")
+unsafe func interrupt() {
+    let id = asm("mrs {value}, ICC_IAR1_EL1", value: out u64)
+    // Spurious INTID=1023; virtual timer PPI11=27; UART SPI1=33.
+    if id == 1023 { return }
+    if id == 27 {
+        store(state, load(state) &+ 1)
+        let remaining = load(state + 8)
+        if remaining > 1 { store(state + 8, remaining - 1); timer_arm() }
+        else { store(state + 8, 0); timer_disable() }
+    } else if id == 33 {
+        // UARTFR(+0x18).RXFE[4] clears when DR has a byte; DR[7:0] is data.
+        while read32(uart + 0x18) & 16 == 0 {
+            let byte = read32(uart) & 255
+            let head = load(state + 16); let tail = load(state + 24)
+            if tail &- head < 64 {
+                store(queue + (tail & 63) * 8, u64(byte)); store(state + 24, tail &+ 1)
+            } else { store(state + 32, load(state + 32) &+ 1) }
+        }
+    }
+    asm("msr ICC_EOIR1_EL1, {value}", value: in id)
+}
+@export("C", name: "skopje_monitor_main")
+unsafe func monitor(_ dtb: u64) -> Never {
+    for offset in 0..<5 { store(state + u64(offset) * 8, 0) }
+    write32(uart + 0x30, 0x301) // UARTCR: UARTEN[0], TXE[8], RXE[9]
+    // RX interrupt on each byte, with the UART FIFO disabled.
+    write32(uart + 0x38, 0x10) // UARTIMSC.RXIM[4]
+    write32(0x08000000, 0x12) // GICD_CTLR: affinity routing[4], Group 1 enable[1]
+    // GICD_IGROUPR1/ISENABLER1: bit 1 selects UART INTID 33.
+    write32(0x08000084, 2); write32(0x08000104, 2)
+    write32(0x080a0014, 0) // GICR_WAKER: clear ProcessorSleep
+    // SGI/PPI frame at GICR+64 KiB; IGROUPR0/ISENABLER0 bit 27.
+    write32(0x080b0080, 1 << 27); write32(0x080b0100, 1 << 27)
+    asm("msr ICC_PMR_EL1, {value}", value: in u64(255)) // PMR=0xff admits priorities 0..254
+    asm("msr ICC_IGRPEN1_EL1, {value}", value: in u64(1))
+    timer_disable()
+    text("\r\nSkopjemu monitor (Yugolang)\r\nDTB "); hex(dtb); text("\r\n")
+    help(); prompt(); unmask_irq()
+    var waiting = false
+    while true {
+        if waiting && load(state + 8) == 0 {
+            waiting = false; text("\r\ntimer: 3 interrupts handled\r\n"); prompt()
+        }
+        let byte = next_byte()
+        // -1 means no queued byte; ASCII LF/CR are optional command separators.
+        if byte < 0 || byte == 10 || byte == 13 { continue }
+        put(u8(byte)); text("\r\n")
+        // ASCII commands: ?=63, i=105, c=99, t=116, r=114, q=113.
+        switch byte {
+        case 63: help()
+        case 105:
+            text("counter "); hex(counter()); text(" frequency "); hex(frequency())
+            text(" IRQs "); hex(load(state)); text(" RX dropped "); hex(load(state + 32)); text("\r\n")
+        case 99: text("RAM checksum "); hex(ram_check()); text("\r\n")
+        case 116:
+            mask_irq(); timer_disable(); store(state + 8, 3); timer_arm(); unmask_irq()
+            waiting = true; text("timer armed\r\n")
+        case 114: text("resetting\r\n"); firmware(0x84000009) // PSCI SYSTEM_RESET
+        case 113: text("bye\r\n"); firmware(0x84000008) // PSCI SYSTEM_OFF
+        default: text("unknown command; press ? for help\r\n")
+        }
+        prompt()
+    }
+}
+@export("C", name: "yugo_env_trap")
+unsafe func trap(_ site: *raw.TrapSite, _ a: u64, _ b: u64) -> Never {
+    text("\r\nGUEST TRAP "); hex(u64(site.pointee.kind)); text("\r\n")
+    firmware(0x84000008) // PSCI SYSTEM_OFF
+}
+@naked @export("C", name: "_start")
+// Pad the 4-byte IRQ branch from 0x280 to the 2-KiB VBAR boundary.
+// Save X0..X30 in 256 bytes for stack alignment; the build rejects unsaved FP/SIMD use.
+unsafe func start() -> Never {
+    asm("""
+        adr x9, 1f
+        msr VBAR_EL1, x9
+        bl {main}
+        b .
+        .balign 2048
+        1:
+        .space 0x280
+        b 2f
+        .space 0x800 - 0x284
+        2:
+        sub sp, sp, #256
+        stp x0, x1, [sp]
+        stp x2, x3, [sp, #16]
+        stp x4, x5, [sp, #32]
+        stp x6, x7, [sp, #48]
+        stp x8, x9, [sp, #64]
+        stp x10, x11, [sp, #80]
+        stp x12, x13, [sp, #96]
+        stp x14, x15, [sp, #112]
+        stp x16, x17, [sp, #128]
+        stp x18, x19, [sp, #144]
+        stp x20, x21, [sp, #160]
+        stp x22, x23, [sp, #176]
+        stp x24, x25, [sp, #192]
+        stp x26, x27, [sp, #208]
+        stp x28, x29, [sp, #224]
+        str x30, [sp, #240]
+        bl {handler}
+        ldp x0, x1, [sp]
+        ldp x2, x3, [sp, #16]
+        ldp x4, x5, [sp, #32]
+        ldp x6, x7, [sp, #48]
+        ldp x8, x9, [sp, #64]
+        ldp x10, x11, [sp, #80]
+        ldp x12, x13, [sp, #96]
+        ldp x14, x15, [sp, #112]
+        ldp x16, x17, [sp, #128]
+        ldp x18, x19, [sp, #144]
+        ldp x20, x21, [sp, #160]
+        ldp x22, x23, [sp, #176]
+        ldp x24, x25, [sp, #192]
+        ldp x26, x27, [sp, #208]
+        ldp x28, x29, [sp, #224]
+        ldr x30, [sp, #240]
+        add sp, sp, #256
+        eret
+        """, main: sym monitor, handler: sym interrupt)
+}

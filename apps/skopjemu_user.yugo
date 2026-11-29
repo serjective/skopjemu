@@ -1,0 +1,256 @@
+import core
+import io
+import text
+import system
+import sync
+import machines.user_mode
+import base.execution
+import host.counters as host_counters
+
+const default_instruction_limit: u64 = 10000000
+const nanoseconds_per_millisecond: Int = 1000000
+struct Options {
+    var backend: execution.Engine = .interp
+    var fallback: execution.Fallback = .allow
+    var compare: Bool = false
+    var compare_blocks: Bool = false
+    var statistics: Bool = false
+    var image: Int = -1
+    var report: Int = -1
+    var instructions: u64 = default_instruction_limit
+    var timeout_ms: Int = 10000
+    var help: Bool = false
+}
+func equal(_ bytes: ReadSpan<u8>, _ value: StaticString) -> Bool {
+    let expected = core.string_bytes(value)
+    if bytes.count != expected.count { return false }
+    for index in 0..<bytes.count { if bytes[index] != expected[index] { return false } }
+    return true
+}
+func number(_ bytes: ReadSpan<u8>) -> Result<u64, StaticString> {
+    if bytes.count == 0 || bytes.count > 9 { return .err("expected a decimal number of at most nine digits") }
+    var value: u64 = 0
+    for byte in bytes {
+        if byte < b'0' || byte > b'9' { return .err("invalid numeric option") }
+        value = value * 10 + u64(byte - b'0')
+    }
+    return .ok(value)
+}
+func parse(_ args: borrowing core.Array<core.Array<u8>>) -> Result<Options, StaticString> {
+    var options = Options()
+    var index = 1
+    while index < args.count() {
+        let arg = args[index].span()
+        if equal(arg, "--help") { options.help = true; index += 1; continue }
+        if equal(arg, "--compare-blocks") {
+            options.compare = true
+            options.compare_blocks = true
+            index += 1
+            continue
+        }
+        if equal(arg, "--compare") { options.compare = true; index += 1; continue }
+        if equal(arg, "--jit-stats") { options.statistics = true; index += 1; continue }
+        if index + 1 >= args.count() { return .err("option requires a value") }
+        let value = args[index + 1].span()
+        if equal(arg, "--backend") {
+            if equal(value, "interp") { options.backend = .interp }
+            else if equal(value, "jit") { options.backend = .jit }
+            else { return .err("user backend must be interp or jit") }
+        } else if equal(arg, "--jit-fallback") {
+            if equal(value, "allow") { options.fallback = .allow }
+            else if equal(value, "error") { options.fallback = .error }
+            else { return .err("--jit-fallback must be allow or error") }
+        } else if equal(arg, "--image") { options.image = index + 1 }
+        else if equal(arg, "--report") { options.report = index + 1 }
+        else if equal(arg, "--max-instructions") { options.instructions = number(value)? }
+        else if equal(arg, "--timeout-ms") { options.timeout_ms = Int(number(value)?) }
+        else { return .err("unknown user-mode option") }
+        index += 2
+    }
+    if !options.help && options.image < 0 { return .err("--image is required") }
+    if options.instructions == 0 { return .err("instruction limit must be positive") }
+    if options.compare { options.backend = .jit }
+    return .ok(options)
+}
+func read_image(_ path: ReadSpan<u8>) -> Result<core.Array<u8>, StaticString> {
+    unsafe {
+        guard case .ok(var file) = system.os_files().open(path, mode: .read, allocator: core.allocator()) else { return .err("could not open user image") }
+        var bytes = core.buffer<u8>(capacity: 4096)
+        var chunk: [u8; 4096] = [0; 4096]
+        while true {
+            guard case .ok(let count) = file.read(inout chunk[0..<4096]) else { return .err("could not read user image") }
+            if count == 0 { break }
+            if count > user_mode.maximum_image_bytes - bytes.count() { return .err("user image is too large") }
+            for byte in chunk[0..<count] { bytes.append(byte) }
+        }
+        return .ok(core.freeze(consume bytes))
+    }
+}
+struct Outcome {
+    var status: StaticString = "limit"
+    var exit_status: Int = 124
+    var pc: u64 = 0
+    var instruction: u32 = 0
+    var syndrome: u64 = 0
+    var address: u64 = 0
+    var attempts: u64 = 0
+    var compiled: u64 = 0
+    var fallback: u64 = 0
+    var helpers: u64 = 0
+    var blocks: u64 = 0
+    var linked_blocks: u64 = 0
+    var native_entries: u64 = 0
+    var invalidations: u64 = 0
+    var native_memory: u64 = 0
+    var memory_exits: u64 = 0
+    var block_float: u64 = 0
+    var block_vector: u64 = 0
+    var fp_exits: u64 = 0
+    var replayed: Bool = false
+}
+func write_output(_ bytes: ReadSpan<u8>) -> Result<(), StaticString> {
+    var offset = 0
+    while offset < bytes.count {
+        unsafe {
+            switch system.write(1, bytes[offset..<bytes.count]) {
+            case .err(_): return .err("host output failed")
+            case .ok(let count): if count == 0 { return .err("host output made no progress") }; offset += count
+            }
+        }
+    }
+    return .ok(())
+}
+func execute(_ bytes: ReadSpan<u8>, _ options: Options, compare_every_memory_boundary: Bool = false) -> Result<Outcome, StaticString> {
+    var primary = user_mode.runner(bytes, backend: options.backend, fallback: options.fallback)?
+    var reference: Optional<user_mode.Runner> = .none
+    if options.compare { reference = .some(user_mode.runner(bytes, backend: .interp)?) }
+    var outcome = Outcome(replayed: compare_every_memory_boundary)
+    var start: Int = 0
+    unsafe { start = sync.monotonic_nanoseconds() }
+    while primary.cpu().ticks < options.instructions {
+        if options.timeout_ms > 0 {
+            unsafe { if sync.monotonic_nanoseconds() - start >= options.timeout_ms * nanoseconds_per_millisecond { break } }
+        }
+        // Compare registers after each instruction. An observable memory
+        // mismatch in instruction mode restarts the deterministic ELF with byte
+        // comparisons at every instruction. Block mode compares each batch and
+        // reports its starting PC, preserving the optimization being tested.
+        let attempted_pc = primary.cpu().pc
+        let attempted_ticks = primary.cpu().ticks
+        let attempted_instruction = primary.instruction()
+        let remaining = options.instructions - primary.cpu().ticks
+        let budget = if options.compare && !options.compare_blocks { 1 } else { if remaining < 256 { Int(remaining) } else { 256 } }
+        let event = primary.run(budget)
+        if let other = inout reference {
+            // The production JIT may exit before its batch budget at a service
+            // or fault. Advance the reference by exactly the attempts consumed.
+            let compared_budget = if options.compare_blocks { Int(primary.cpu().ticks - attempted_ticks) } else { budget }
+            let expected = other.pointee.run(compared_budget)
+            if !user_mode.same_exit(event, expected) || !user_mode.same_cpu(primary.cpu(), other.pointee.cpu()) {
+                outcome.status = "mismatch"
+                outcome.exit_status = 1
+                outcome.pc = attempted_pc
+                outcome.instruction = attempted_instruction
+                break
+            }
+            if (options.compare_blocks || compare_every_memory_boundary || event.kind != .timeslice || primary.cpu().ticks >= options.instructions) && !user_mode.same_memory(primary.image.ram, other.pointee.image.ram) {
+                if !compare_every_memory_boundary && !options.compare_blocks { return execute(bytes, options, compare_every_memory_boundary: true) }
+                outcome.status = "memory_mismatch"
+                outcome.exit_status = 1
+                outcome.pc = attempted_pc
+                outcome.instruction = attempted_instruction
+                if let address = user_mode.first_memory_difference(primary.image.ram, other.pointee.image.ram) { outcome.address = address }
+                break
+            }
+        }
+        if event.kind == .timeslice { continue }
+        if event.kind == .user_service {
+            if event.address == user_mode.service_exit {
+                outcome.status = "exit"
+                outcome.exit_status = Int(event.value & 255)
+                break
+            }
+            primary.service(event)?
+            if let other = inout reference {
+                other.pointee.service(event)?
+                if primary.output.count() != other.pointee.output.count() { return .err("user output length mismatch") }
+                for index in 0..<primary.output.count() {
+                    if primary.output[index] != other.pointee.output[index] { return .err("user output byte mismatch") }
+                }
+            }
+            continue
+        }
+        outcome.status = if event.kind == .guest_trap { "trap" } else { "unsupported" }
+        outcome.exit_status = 1
+        outcome.instruction = event.instruction
+        outcome.syndrome = event.value
+        outcome.address = event.address
+        if event.kind != .guest_trap { io.eprint_line(event.detail) }
+        break
+    }
+    if outcome.status != "mismatch" && outcome.status != "memory_mismatch" { outcome.pc = primary.cpu().pc }
+    outcome.attempts = primary.cpu().ticks
+    outcome.compiled = primary.statistics().compiled
+    outcome.fallback = primary.statistics().fallback
+    outcome.helpers = primary.statistics().helpers
+    outcome.blocks = primary.statistics().blocks
+    outcome.linked_blocks = primary.statistics().linked_blocks
+    outcome.native_entries = primary.statistics().native_entries
+    outcome.invalidations = primary.statistics().invalidations
+    outcome.native_memory = primary.statistics().native_memory
+    outcome.memory_exits = primary.statistics().memory_exits
+    outcome.block_float = primary.statistics().block_float
+    outcome.block_vector = primary.statistics().block_vector
+    outcome.fp_exits = primary.statistics().fp_exits
+    write_output(primary.output.span())?
+    return .ok(outcome)
+}
+func main() -> Int {
+    guard case .ok(let args) = system.Environment.arguments(allocator: core.allocator()) else { return 1 }
+    var options = Options()
+    switch parse(args) {
+    case .err(let error): io.eprint_line(error); return 2
+    case .ok(let value): options = value
+    }
+    if options.help {
+        print("skopjemu-user --image ELF [--backend interp|jit] [--compare|--compare-blocks] [--jit-fallback allow|error] [--jit-stats]")
+        print("--max-instructions N --timeout-ms N --report NEW_FILE; freestanding test ABI v1, no Linux syscalls")
+        return 0
+    }
+    let loaded = read_image(args[options.image].span())
+    guard case .ok(let bytes) = loaded else { io.eprint_line("could not load user ELF"); return 1 }
+    let result = execute(bytes.span(), options)
+    guard case .ok(let outcome) = result else {
+        if case .err(let error) = result { io.eprint_line(error) }
+        return 1
+    }
+    // Whole-process host counters for private/benchmarks/jit_metrics.py. The numbers are
+    // data only when host_counters is "available"; otherwise it names why not.
+    var host_status: StaticString = "available"
+    var host_instructions: u64 = 0
+    var host_cycles: u64 = 0
+    switch host_counters.sample() {
+    case .ok(let counters):
+        host_instructions = counters.instructions
+        host_cycles = counters.cycles
+    case .err(let failure): host_status = host_counters.failure_message(failure)
+    }
+    let report = "{\"version\":1,\"status\":\"\(outcome.status)\",\"exit_status\":\(outcome.exit_status),\"pc\":\(outcome.pc),\"instruction\":\(outcome.instruction),\"syndrome\":\(outcome.syndrome),\"address\":\(outcome.address),\"attempts\":\(outcome.attempts),\"compiled\":\(outcome.compiled),\"fallback\":\(outcome.fallback),\"helpers\":\(outcome.helpers),\"blocks\":\(outcome.blocks),\"linked_blocks\":\(outcome.linked_blocks),\"native_entries\":\(outcome.native_entries),\"invalidations\":\(outcome.invalidations),\"native_memory\":\(outcome.native_memory),\"memory_exits\":\(outcome.memory_exits),\"block_float\":\(outcome.block_float),\"block_vector\":\(outcome.block_vector),\"fp_exits\":\(outcome.fp_exits),\"replayed\":\(outcome.replayed),\"host_counters\":\"\(host_status)\",\"host_instructions\":\(host_instructions),\"host_cycles\":\(host_cycles)}"
+    if options.report >= 0 {
+        unsafe {
+            switch system.os_files().open(args[options.report].span(), mode: .create_new, allocator: core.allocator()) {
+            case .err(_): io.eprint_line("could not create user report"); return 1
+            case .ok(var file):
+                guard case .ok(let rendered) = text.format(report, allocator: core.allocator()) else { return 1 }
+                let data = text.bytes(rendered.view())
+                var offset = 0
+                while offset < data.count {
+                    guard case .ok(let written) = file.write(data[offset..<data.count]) else { return 1 }
+                    if written == 0 { return 1 }
+                    offset += written
+                }
+            }
+        }
+    } else if outcome.exit_status != 0 || options.statistics || options.compare { io.eprint_line(report) }
+    return outcome.exit_status
+}

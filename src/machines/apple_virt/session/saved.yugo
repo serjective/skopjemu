@@ -1,0 +1,215 @@
+import core
+import system
+import checkpoint_build
+import host.digest as host_digest
+import host.filelock
+import devices.network
+import devices.storage
+import machines.apple_virt
+
+const save_suffix: StaticString = ".save"
+const state_suffix: StaticString = ".vzstate"
+// Chunk for hashing a saved state, which is about as large as guest RAM.
+const hash_chunk_bytes: Int = 1024 * 1024
+
+func suffixed(_ prefix: ReadSpan<u8>, _ suffix: StaticString) -> core.Array<u8> {
+    var path = core.buffer<u8>(capacity: prefix.count + 16)
+    for byte in prefix { path.append(byte) }
+    for byte in core.string_bytes(suffix) { path.append(byte) }
+    return core.freeze(consume path)
+}
+public func save_path(_ prefix: ReadSpan<u8>) -> core.Array<u8> { return suffixed(prefix, save_suffix) }
+public func state_path(_ prefix: ReadSpan<u8>) -> core.Array<u8> { return suffixed(prefix, state_suffix) }
+
+func exists(_ path: ReadSpan<u8>) -> Bool {
+    unsafe {
+        guard case .ok(let directory) = system.os_files().directory(core.string_bytes("."), allocator: core.allocator()) else { return true }
+        switch directory.info(path, follow_links: false, allocator: core.allocator()) {
+        case .ok(_): return true
+        case .err(let error): return error.kind != .not_found
+        }
+    }
+}
+func write_all_at(_ file: inout system.File, _ bytes: ReadSpan<u8>, offset: Int) -> Result<(), StaticString> {
+    var done = 0
+    while done < bytes.count {
+        switch file.write_at(bytes[done..<bytes.count], offset: offset + done) {
+        case .err(let error): if error.kind != .interrupted { return .err("could not write suspend metadata") }
+        case .ok(let count):
+            if count <= 0 { return .err("could not write suspend metadata") }
+            done += count
+        }
+    }
+    return .ok(())
+}
+func sync(_ file: borrowing system.File) -> Result<(), StaticString> {
+    while true {
+        switch file.sync() {
+        case .ok(_): return .ok(())
+        case .err(let error): if error.kind != .interrupted { return .err("could not sync suspend metadata") }
+        }
+    }
+}
+func hash_file(_ path: ReadSpan<u8>) -> Result<[u8; 32], StaticString> {
+    var hasher = host_digest.sha256_stream()
+    var chunk = core.buffer_repeating<u8>(0, count: hash_chunk_bytes)
+    unsafe {
+        guard case .ok(var file) = system.os_files().open(path, mode: .read, allocator: core.allocator()) else {
+            return .err("could not open the saved machine state")
+        }
+        while true {
+            var count = 0
+            switch file.read(chunk.mutable_span()) {
+            case .err(let error):
+                if error.kind == .interrupted { continue }
+                return .err("could not read the saved machine state")
+            case .ok(let value): count = value
+            }
+            if count == 0 { break }
+            let bytes = chunk.span()
+            hasher.update(bytes[0..<count])
+        }
+    }
+    return hasher.finish()
+}
+func file_identity(_ path: ReadSpan<u8>) -> Result<apple_virt.FileIdentity, StaticString> {
+    unsafe {
+        guard case .ok(let file) = system.os_files().open(path, mode: .read, allocator: core.allocator()) else {
+            return .err("could not open a disk image to record its identity")
+        }
+        guard case .ok(let info) = file.info() else { return .err("could not inspect a disk image") }
+        return .ok(apple_virt.FileIdentity(size: u64(info.size), modified_seconds: i64(info.modified_seconds),
+            modified_nanoseconds: i64(info.modified_nanoseconds)))
+    }
+}
+// The disk files a resumed guest depends on, in a fixed order.
+func disk_identities(_ options: apple_virt.Options) -> Result<core.Array<apple_virt.FileIdentity>, StaticString> {
+    var identities = core.buffer<apple_virt.FileIdentity>(capacity: 2)
+    if let disk = options.disk { identities.append(file_identity(disk.path.span())?) }
+    if let cdrom = options.cdrom { identities.append(file_identity(cdrom.span())?) }
+    return .ok(core.freeze(consume identities))
+}
+func configuration_digest(_ options: apple_virt.Options) -> Result<[u8; 32], StaticString> {
+    return host_digest.sha256(apple_virt.configuration_bytes(options).span())
+}
+
+// Suspend in progress: the exclusive PREFIX.save stays open and locked.
+struct PendingSuspend {
+    let prefix: core.Array<u8>
+    var file: system.File
+}
+// Preconditions checked before the guest pauses. VZ's own save/restore
+// validation runs separately on the live configuration.
+func suspend_preconditions(_ options: apple_virt.Options, _ plan: borrowing Optional<DiskPlan>) -> Result<(), StaticString> {
+    if options.clipboard || options.guest_agent {
+        return .err("suspend is not available with --clipboard or --guest-agent: their protocol state is not saved")
+    }
+    if let disk = options.disk {
+        if disk.mode == .ephemeral { return .err("suspend is not available with an ephemeral disk overlay") }
+    }
+    if let current = borrow plan {
+        // Resume verifies size and modification time, which identify a raw
+        // file's contents; container formats are not supported (as in the
+        // other launchers' suspend).
+        if current.pointee.format != .raw { return .err("suspend requires a raw disk; QCOW2 and VHDX disks are not supported") }
+    }
+    return .ok(())
+}
+func create_suspend(_ prefix: ReadSpan<u8>) -> Result<PendingSuspend, StaticString> {
+    if prefix.count == 0 { return .err("suspend requires a path prefix") }
+    let state = state_path(prefix)
+    if exists(state.span()) { return .err("PREFIX.vzstate already exists; choose a new prefix") }
+    let path = save_path(prefix)
+    var file = filelock.create_new(path.span())?
+    // Header only, state writing: incomplete until the commit.
+    var header = core.buffer<u8>(capacity: apple_virt.header_bytes())
+    for byte in core.string_bytes(apple_virt.magic) { header.append(byte) }
+    header.append(apple_virt.state_writing)
+    for _ in 0..<8 { header.append(0) }
+    write_all_at(&file, header.span(), offset: 0)?
+    sync(file)?
+    var copy = core.buffer<u8>(capacity: prefix.count)
+    for byte in prefix { copy.append(byte) }
+    return .ok(PendingSuspend(prefix: core.freeze(consume copy), file: consume file))
+}
+// After VZ stopped the machine: record and commit.
+func commit_suspend(_ pending: inout PendingSuspend, _ options: apple_virt.Options, identifier: core.Array<u8>,
+                    macs: core.Array<network.MacAddress>) -> Result<(), StaticString> {
+    let state = state_path(pending.prefix.span())
+    let record = apple_virt.Record(build: checkpoint_build.identity, configuration: configuration_digest(options)?,
+        machine_identifier: identifier, macs: macs, state_digest: hash_file(state.span())?, disks: disk_identities(options)?)
+    let bytes = apple_virt.file_bytes(record, state: apple_virt.state_writing)?
+    write_all_at(&pending.file, bytes.span(), offset: 0)?
+    sync(pending.file)?
+    // Only now is the save resumable.
+    let ready: [u8; 1] = [apple_virt.state_ready]
+    write_all_at(&pending.file, ready[0..<1], offset: apple_virt.state_offset())?
+    return sync(pending.file)
+}
+
+// A verified save, locked for consumption.
+public struct Resume {
+    let prefix: core.Array<u8>
+    var file: system.File
+    public let identifier: core.Array<u8>
+    public let macs: core.Array<network.MacAddress> // each adapter's saved address, in order
+}
+// Every check happens before VZ sees the state file.
+public func open_resume(_ prefix: ReadSpan<u8>, _ options: apple_virt.Options) -> Result<Resume, StaticString> {
+    let path = save_path(prefix)
+    // Exclusive lock: two resumes of one save cannot race.
+    var file = filelock.open(path.span(), writable: true)?
+    guard case .ok(let info) = file.info() else { return .err("could not inspect suspend metadata") }
+    let size = Int(info.size)
+    if size > apple_virt.maximum_record_bytes + apple_virt.header_bytes() + apple_virt.digest_bytes { return .err("suspend metadata is too large") }
+    var bytes = core.buffer_repeating<u8>(0, count: size)
+    var done = 0
+    while done < size {
+        let view = bytes.mutable_span()
+        switch file.read_at(inout view[done..<size], offset: done) {
+        case .err(_): return .err("could not read suspend metadata")
+        case .ok(let count):
+            if count <= 0 { return .err("suspend metadata is truncated") }
+            done += count
+        }
+    }
+    let parsed = apple_virt.parse_saved(core.freeze(consume bytes))?
+    if parsed.state == apple_virt.state_consumed { return .err("this save was already resumed; each save resumes once") }
+    if parsed.state != apple_virt.state_ready { return .err("this save is incomplete and cannot be resumed") }
+    let record = parsed.record
+    for index in 0..<32 {
+        if record.build[index] != checkpoint_build.identity[index] { return .err("this save was written by a different Skopjemu build") }
+    }
+    let configuration = configuration_digest(options)?
+    for index in 0..<32 {
+        if record.configuration[index] != configuration[index] {
+            return .err("resume requires the same VM options as the suspended launch")
+        }
+    }
+    // The configuration digest already fixed the adapter count.
+    if record.macs.count() != options.adapters.count() { return .err("resume requires the same network adapters as the suspended launch") }
+    for index in 0..<options.adapters.count() {
+        if let explicit = options.adapters[index].mac {
+            if network.MacAddress(octets: explicit) != record.macs[index] { return .err("a network adapter's MAC differs from the suspended VM") }
+        }
+    }
+    let disks = disk_identities(options)?
+    if disks.count() != record.disks.count() { return .err("resume requires the same disks as the suspended launch") }
+    for index in 0..<disks.count() {
+        if disks[index] != record.disks[index] { return .err("a disk changed after suspend; its saved guest state no longer matches") }
+    }
+    let state = hash_file(state_path(prefix).span())?
+    for index in 0..<32 {
+        if state[index] != record.state_digest[index] { return .err("PREFIX.vzstate does not match its suspend metadata") }
+    }
+    var copy = core.buffer<u8>(capacity: prefix.count)
+    for byte in prefix { copy.append(byte) }
+    return .ok(Resume(prefix: core.freeze(consume copy), file: consume file, identifier: record.machine_identifier, macs: record.macs))
+}
+// Mark consumed before the restored guest runs: a second resume of the same
+// state would replay it against disks it already changed.
+func consume_resume(_ resume: inout Resume) -> Result<(), StaticString> {
+    let consumed: [u8; 1] = [apple_virt.state_consumed]
+    write_all_at(&resume.file, consumed[0..<1], offset: apple_virt.state_offset())?
+    return sync(resume.file)
+}

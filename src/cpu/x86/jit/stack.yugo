@@ -1,0 +1,118 @@
+import cpu.x86
+import jit.ir as jit_ir
+import jit.memory as jit_memory
+
+func stack_offset(_ program: inout jit_ir.Program, pointer_bytes: Int) -> Int {
+    let pointer = program.load(register_offset(x86.stack_pointer))
+    return mask(&program, pointer, width: pointer_bytes)
+}
+func commit_stack(_ program: inout jit_ir.Program, _ offset: Int, pointer_bytes: Int) {
+    // A 16-bit SP update preserves the upper register bits; ESP zero-extends.
+    write(&program, x86.register_operand(x86.stack_pointer, width: pointer_bytes, rex: true),
+        offset, next: 0, prefix: 0)
+}
+func push_value(_ program: inout jit_ir.Program, _ value: Int, bytes: Int, pointer_bytes: Int, prefix: Int,
+                segments: SegmentLowering = SegmentLowering()) {
+    let old_stack = stack_offset(&program, pointer_bytes: pointer_bytes)
+    let decremented = immediate(&program, .subtract, old_stack, u64(bytes))
+    let offset = mask(&program, decremented, width: pointer_bytes)
+    let narrowed = mask(&program, value, width: bytes)
+    let unused_stack = program.constant(0)
+    let linear = segment_address(&program, offset, segment: .ss, bytes: bytes, access: .write, segments: segments)
+    let _ = program.emit(.ram_store, linear, narrowed, third: unused_stack,
+        value: jit_memory.descriptor(bytes, stack: false, prefix: prefix))
+    commit_stack(&program, offset, pointer_bytes: pointer_bytes)
+}
+func peek_stack(_ program: inout jit_ir.Program, bytes: Int, pointer_bytes: Int, prefix: Int,
+                segments: SegmentLowering = SegmentLowering()) -> Int {
+    let offset = stack_offset(&program, pointer_bytes: pointer_bytes)
+    let unused_stack = program.constant(0)
+    let linear = segment_address(&program, offset, segment: .ss, bytes: bytes, access: .read, segments: segments)
+    return program.emit(.ram_load, linear, unused_stack,
+        value: jit_memory.descriptor(bytes, stack: false, prefix: prefix))
+}
+func discard_stack(_ program: inout jit_ir.Program, bytes: u64, pointer_bytes: Int) {
+    let old_stack = stack_offset(&program, pointer_bytes: pointer_bytes)
+    let incremented = immediate(&program, .add, old_stack, bytes)
+    let offset = mask(&program, incremented, width: pointer_bytes)
+    commit_stack(&program, offset, pointer_bytes: pointer_bytes)
+}
+func lower_pop_memory(_ program: inout jit_ir.Program, _ destination: x86.Operand, next: u64, pointer_bytes: Int, prefix: Int,
+                      segments: SegmentLowering = SegmentLowering()) {
+    let original = stack_offset(&program, pointer_bytes: pointer_bytes)
+    let incremented = immediate(&program, .add, original, u64(destination.width))
+    let advanced = mask(&program, incremented, width: pointer_bytes)
+    var target = destination.address
+    // Resolve default SS before removing an SP base for post-increment EA.
+    // Otherwise the rewritten address would incorrectly default to DS.
+    target.segment = x86.selected_segment(destination.address)
+    var adjustment = -1
+    if target.base == x86.stack_pointer {
+        if pointer_bytes == 2 {
+            // This processor-family-specific wrap case is outside the current
+            // profile. Canonical completion returns the explicit diagnostic.
+            const word_stack_bytes: u64 = 1 << 16 // Modulus of the 16-bit SP, in bytes.
+            let first_wrapping_offset = word_stack_bytes - u64(destination.width)
+            let valid = immediate(&program, .less_unsigned, original, first_wrapping_offset)
+            let _ = program.emit(.predicate_guard, valid, value: u64(prefix))
+            let full_pointer = program.load(register_offset(x86.stack_pointer))
+            let preserved = immediate(&program, .bit_and, full_pointer, ~x86.width_mask(2))
+            adjustment = program.emit(.bit_or, preserved, advanced)
+        } else { adjustment = advanced }
+        target.base = -1
+    }
+    let value = peek_stack(&program, bytes: destination.width, pointer_bytes: pointer_bytes, prefix: prefix, segments: segments)
+    let linear = address(&program, target, next: next, bytes: destination.width, adjustment: adjustment, access: .write, segments: segments)
+    let unused_stack = program.constant(0)
+    let _ = program.emit(.ram_store, linear, value, third: unused_stack,
+        value: jit_memory.descriptor(destination.width, stack: false, prefix: prefix))
+    // Both guards recover the original SP; only a successful destination
+    // store may publish the increment. The popped value stays in SSA.
+    commit_stack(&program, advanced, pointer_bytes: pointer_bytes)
+}
+func lower_stack(_ program: inout jit_ir.Program, _ flags: LoweringFlags, _ instruction: x86.Instruction,
+                 next: u64, pointer_bytes: Int, prefix: Int, segments: SegmentLowering = SegmentLowering()) {
+    if instruction.operation == .leave_frame {
+        let frame = program.load(register_offset(x86.frame_pointer))
+        let offset = mask(&program, frame, width: pointer_bytes)
+        let unused_stack = program.constant(0)
+        let width = instruction.destination.width
+        let linear = segment_address(&program, offset, segment: .ss, bytes: width, access: .read, segments: segments)
+        let value = program.emit(.ram_load, linear, unused_stack,
+            value: jit_memory.descriptor(width, stack: false, prefix: prefix))
+        // Recovery observes both original pointers. Only the successful read
+        // may discard the frame and publish the caller's saved BP value.
+        let advanced = immediate(&program, .add, offset, u64(width))
+        let new_stack = mask(&program, advanced, width: pointer_bytes)
+        commit_stack(&program, new_stack, pointer_bytes: pointer_bytes)
+        write(&program, instruction.destination, value, next: next, prefix: prefix)
+    } else if instruction.operation == .pop && instruction.destination.kind == .memory {
+        lower_pop_memory(&program, instruction.destination, next: next, pointer_bytes: pointer_bytes, prefix: prefix, segments: segments)
+    } else if instruction.operation == .pop {
+        let value = peek_stack(&program, bytes: instruction.destination.width, pointer_bytes: pointer_bytes, prefix: prefix, segments: segments)
+        discard_stack(&program, bytes: u64(instruction.destination.width), pointer_bytes: pointer_bytes)
+        // POP SP/ESP/RSP overwrites the incremented stack pointer.
+        write(&program, instruction.destination, value, next: next, prefix: prefix)
+    } else {
+        var value: Int
+        if instruction.operation == .push_flags {
+            if segments.enabled && !segments.real_mode {
+                // VM86 PUSHF requires IOPL3 before any stack access. VME is
+                // outside this profile; canonical recovery diagnoses that case.
+                let virtual_mode = immediate(&program, .bit_and, flags.unchanged, x86.virtual_mode_flag)
+                let protected_mode = immediate(&program, .equal, virtual_mode, 0)
+                let iopl = immediate(&program, .bit_and, flags.unchanged, x86.iopl_flags)
+                let allowed_iopl = immediate(&program, .equal, iopl, x86.iopl_flags)
+                let allowed = program.emit(.bit_or, protected_mode, allowed_iopl)
+                let _ = program.emit(.predicate_guard, allowed, value: u64(prefix))
+            }
+            let suppressed_flags: u64 = (1 << 16) | (1 << 17)
+            let packed = packed_flags(&program, flags)
+            value = immediate(&program, .bit_and, packed, ~suppressed_flags)
+        } else {
+            // PUSH SP and memory operands based on SP read the old pointer.
+            value = read(&program, instruction.source, next: next, prefix: prefix, segments: segments)
+        }
+        push_value(&program, value, bytes: instruction.source.width, pointer_bytes: pointer_bytes, prefix: prefix, segments: segments)
+    }
+}

@@ -1,0 +1,239 @@
+import core
+import sync
+import devices.serial_port
+
+public struct Agent: serial_port.Backend {
+    private let channel: Channel
+    private var open: Bool = false
+    private var failed: Bool = false
+    private var negotiated: Bool = false
+    private var guest_offer: Bool = false
+    // Text from the host frontend; it arrives through the channel's mutex and
+    // keeps the thread-safe family rather than being copied.
+    private var host_offer: Optional<sync.Array<u8>> = .none
+    private var offer_generation: u64 = 0
+    private var copy_generation: Optional<u64> = .none
+    private var copy_deadline: Int = 0
+    private var delivered_generation: Optional<u64> = .none
+    private var chunk_header: core.Buffer<u8>
+    private var chunk_remaining: Int = 0
+    private var chunk_port: u32 = client_port
+    private var incoming: core.Buffer<u8>
+    private var expected_bytes: Int = message_header_bytes
+    private var outgoing: core.Buffer<u8>
+    private var sent: Int = 0
+
+    public mutating func reset() {
+        self.channel.reset()
+        self.open = false
+        self.failed = false
+        self.negotiated = false
+        self.guest_offer = false
+        self.host_offer = .none
+        self.copy_generation = .none
+        self.delivered_generation = .none
+        self.chunk_header.clear()
+        self.chunk_remaining = 0
+        self.incoming.clear()
+        self.expected_bytes = message_header_bytes
+        self.outgoing.clear()
+        self.sent = 0
+    }
+    public mutating func connection(driver_ready: Bool, open: Bool) {
+        if self.open != open {
+            self.reset()
+            self.open = open
+            if open { self.announce(request: true) }
+        }
+        self.channel.connection(driver_ready: driver_ready, open: open)
+    }
+    mutating func fail(_ reason: StaticString) {
+        self.failed = true
+        self.negotiated = false
+        self.host_offer = .none
+        self.copy_generation = .none
+        self.delivered_generation = .none
+        self.outgoing.clear()
+        self.sent = 0
+        self.incoming.clear()
+        self.channel.fault(reason)
+    }
+    mutating func enqueue(_ kind: u32, _ payload: ReadSpan<u8>) {
+        var message = core.buffer<u8>(capacity: message_header_bytes + payload.count)
+        append_u32(&message, protocol_version)
+        append_u32(&message, kind)
+        append_u32(&message, 0) // opaque is unused for clipboard messages by Linux vdagent
+        append_u32(&message, 0)
+        append_u32(&message, u32(payload.count))
+        for byte in payload { message.append(byte) }
+        let count = message.count()
+        let wire_bytes = count + ((count + send_chunk_bytes - 1) / send_chunk_bytes) * chunk_header_bytes
+        if wire_bytes > output_limit - self.outgoing.count() {
+            self.fail("clipboard output limit reached; reconnect guest agent")
+            return
+        }
+        var offset = 0
+        while offset < count {
+            let chunk = core.min(send_chunk_bytes, count - offset)
+            append_u32(&self.outgoing, client_port)
+            append_u32(&self.outgoing, u32(chunk))
+            for index in offset..<(offset + chunk) { self.outgoing.append(message[index]) }
+            offset += chunk
+        }
+    }
+    mutating func announce(request: Bool) {
+        var bytes = core.buffer<u8>(capacity: 8)
+        append_u32(&bytes, if request { 1 } else { 0 })
+        append_u32(&bytes, capabilities)
+        self.enqueue(announce_capabilities, bytes.span())
+    }
+    public mutating func poll() { unsafe { self.poll_at(sync.monotonic_nanoseconds()) } }
+    public mutating func poll_at(_ now: Int) {
+        if !self.open || self.failed { return }
+        if let _ = self.host_offer {
+            if self.offer_generation != self.channel.status().generation {
+                self.host_offer = .none
+                self.enqueue(clipboard_release, empty_bytes().span())
+            }
+        }
+        if let _ = self.copy_generation {
+            // Linux clipboard replies have no echoed request identity. After
+            // timeout, quarantine this stream until close/reopen: a late reply
+            // must never satisfy a later explicit Copy.
+            if now >= self.copy_deadline { self.fail("clipboard copy timed out; reconnect guest agent") }
+            return
+        }
+        self.channel.available(ready: self.negotiated, guest_text: self.guest_offer)
+        guard let request = self.channel.take_request() else { return }
+        switch request.operation {
+        case .copy:
+            if !self.guest_offer {
+                self.channel.finish(request.generation, phase: .failed, message: "guest no longer offers text")
+                return
+            }
+            self.copy_generation = .some(request.generation)
+            self.copy_deadline = now + response_timeout_ns
+            self.channel.available(ready: false, guest_text: self.guest_offer)
+            self.enqueue(clipboard_request, word(utf8_text).span())
+        case .paste(let text):
+            self.host_offer = .some(text)
+            self.offer_generation = request.generation
+            self.guest_offer = false
+            self.enqueue(clipboard_grab, word(utf8_text).span())
+            if !self.failed { self.channel.finish(request.generation, phase: .offered, message: "text offered; paste inside the guest") }
+        }
+    }
+    mutating func message(_ kind: u32, _ payload: ReadSpan<u8>) {
+        if kind == announce_capabilities {
+            if payload.count < 8 || payload.count % 4 != 0 || read_u32(payload, 0) > 1 {
+                self.fail("invalid clipboard capabilities; reconnect guest agent")
+                return
+            }
+            let peer = read_u32(payload, 4)
+            self.negotiated = peer & clipboard_by_demand != 0
+            if read_u32(payload, 0) != 0 { self.announce(request: false) }
+            if peer & max_clipboard_cap != 0 { self.enqueue(maximum_clipboard, word(u32(maximum_text_bytes)).span()) }
+            self.channel.available(ready: self.negotiated, guest_text: self.guest_offer)
+            return
+        }
+        if !self.negotiated { self.fail("clipboard message before capability negotiation"); return }
+        if kind == clipboard_grab {
+            if payload.count % 4 != 0 { self.fail("invalid clipboard format list"); return }
+            self.guest_offer = false
+            for index in 0..<(payload.count / 4) { if read_u32(payload, index * 4) == utf8_text { self.guest_offer = true } }
+            self.host_offer = .none
+            // An ownership change while Copy is outstanding invalidates that
+            // snapshot. Drain its reply, but never request or publish new data.
+            if let generation = self.copy_generation { self.channel.finish(generation, phase: .failed, message: "guest clipboard changed during copy") }
+        } else if kind == clipboard_release {
+            if payload.count != 0 { self.fail("invalid clipboard release"); return }
+            self.guest_offer = false
+            if let generation = self.copy_generation { self.channel.finish(generation, phase: .failed, message: "guest clipboard released during copy") }
+        } else if kind == clipboard_request {
+            if payload.count != 4 { self.fail("invalid clipboard request"); return }
+            var bytes = core.buffer<u8>(capacity: maximum_payload_bytes)
+            if read_u32(payload, 0) == utf8_text && self.offer_generation == self.channel.status().generation, let text = self.host_offer {
+                append_u32(&bytes, utf8_text)
+                for byte in text.span() { bytes.append(byte) }
+                self.delivered_generation = .some(self.offer_generation)
+            } else { append_u32(&bytes, 0) } // Explicit NONE; never read the host clipboard here.
+            self.enqueue(clipboard_data, bytes.span())
+        } else if kind == clipboard_data {
+            if payload.count < 4 { self.fail("invalid clipboard text response"); return }
+            if let generation = self.copy_generation {
+                let status = self.channel.status()
+                if status.generation == generation && status.phase == .pending {
+                    let text = payload[4..<payload.count]
+                    if read_u32(payload, 0) == utf8_text && valid_text(text) {
+                        var bytes = core.buffer<u8>(capacity: text.count)
+                        for byte in text { bytes.append(byte) }
+                        self.channel.finish(generation, phase: .complete, message: "guest text copied", text: .some(sync.freeze(consume bytes)))
+                    } else { self.channel.finish(generation, phase: .failed, message: "guest clipboard is unavailable or invalid UTF-8 text") }
+                }
+                self.copy_generation = .none
+            }
+            // Unsolicited data never changes the host clipboard.
+        }
+        // Other bounded messages are outside the advertised clipboard subset.
+        self.channel.available(ready: self.negotiated && self.copy_generation == .none, guest_text: self.guest_offer)
+    }
+    public mutating func receive(_ bytes: ReadSpan<u8>) {
+        if !self.open || self.failed { return }
+        for byte in bytes {
+            if self.chunk_remaining == 0 {
+                self.chunk_header.append(byte)
+                if self.chunk_header.count() == chunk_header_bytes {
+                    self.chunk_port = read_u32(self.chunk_header.span(), 0)
+                    self.chunk_remaining = Int(read_u32(self.chunk_header.span(), 4))
+                    self.chunk_header.clear()
+                    // Linux writes a whole response in a single chunk even
+                    // though it only accepts 2048-byte chunks in the other direction.
+                    if (self.chunk_port != client_port && self.chunk_port != server_port) ||
+                        self.chunk_remaining > maximum_message_bytes || self.chunk_remaining == 0 {
+                        self.fail("invalid clipboard chunk; reconnect guest agent")
+                        return
+                    }
+                }
+                continue
+            }
+            self.chunk_remaining -= 1
+            if self.chunk_port == server_port { continue }
+            self.incoming.append(byte)
+            if self.incoming.count() == message_header_bytes {
+                let version = read_u32(self.incoming.span(), 0)
+                let size = Int(read_u32(self.incoming.span(), 16))
+                if version != protocol_version || size > maximum_payload_bytes {
+                    self.fail("invalid clipboard message length or protocol; reconnect guest agent")
+                    return
+                }
+                self.expected_bytes = message_header_bytes + size
+            }
+            if self.incoming.count() == self.expected_bytes {
+                let message = core.freeze(core.replace(&self.incoming, core.buffer<u8>(capacity: message_header_bytes)))
+                self.expected_bytes = message_header_bytes
+                let data = message.span()
+                self.message(read_u32(data, 4), data[message_header_bytes..<message.count()])
+                if self.failed { return }
+            }
+        }
+    }
+    public func output() -> ReadSpan<u8> from self {
+        let bytes = self.outgoing.span()
+        return bytes[self.sent..<bytes.count]
+    }
+    public mutating func consumed(_ count: Int) {
+        self.sent += count
+        if self.sent == self.outgoing.count() {
+            self.outgoing.clear()
+            self.sent = 0
+            if let generation = self.delivered_generation {
+                self.channel.finish(generation, phase: .complete, message: "text delivered to guest clipboard")
+                self.delivered_generation = .none
+            }
+        }
+    }
+}
+public func agent(_ channel: Channel) -> Agent {
+    return Agent(channel: channel, chunk_header: core.buffer<u8>(capacity: chunk_header_bytes),
+        incoming: core.buffer<u8>(capacity: message_header_bytes), outgoing: core.buffer<u8>(capacity: send_chunk_bytes))
+}

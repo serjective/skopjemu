@@ -1,0 +1,136 @@
+import core
+import base.diagnostics
+import base.lifecycle
+
+public enum Token: core.Equatable { case setup; case output; case input }
+enum ControlPhase { case idle; case input; case output; case status_in; case status_out }
+const setup_bytes: Int = 8
+const maximum_control_bytes: Int = 4096 // Capacity of the buffer used to stage one control transfer.
+
+public struct PacketDevice {
+    private var peripheral: Peripheral
+    private var phase: ControlPhase = .idle
+    private var request: Setup = Setup(request_type: 0, request: 0, value: 0, index: 0, length: 0)
+    // Inline 4 KiB storage triggers pathological LLVM store combining at O2
+    // when port aggregates move during attachment.
+    private var bytes: core.Buffer<u8>
+    private var count: Int = 0
+    private var cursor: Int = 0
+    public func device_address() -> u8 { return self.peripheral.device_address() }
+    public func speed() -> Speed { return self.peripheral.speed() }
+    public mutating func poll(_ milliseconds: u64) { self.peripheral.poll(milliseconds) }
+    public mutating func pause(_ paused: Bool) { self.peripheral.pause(paused) }
+    public mutating func begin_retirement() { self.peripheral.begin_retirement() }
+    public mutating func poll_retirement() -> Result<lifecycle.Retirement, StaticString> {
+        return self.peripheral.poll_retirement()
+    }
+    public func capture_state(_ report: inout diagnostics.Report) { self.peripheral.capture_state(&report) }
+    public mutating func reset() {
+        self.phase = .idle
+        self.count = 0
+        self.cursor = 0
+        self.peripheral.reset()
+    }
+    mutating func begin_control(_ output: ReadSpan<u8>) -> Result<Transfer, StaticString> {
+        // A fresh SETUP aborts the previous request, including a stalled pipe.
+        self.phase = .idle
+        self.count = 0
+        self.cursor = 0
+        if output.count != setup_bytes { return .ok(.stall) }
+        var word: u64 = 0
+        for index in 0..<setup_bytes { word |= u64(output[index]) << u64(index * 8) }
+        self.request = setup(word)
+        if Int(self.request.length) > maximum_control_bytes { return .ok(.stall) }
+        if !self.request.input() {
+            self.count = Int(self.request.length)
+            self.phase = if self.count == 0 { .status_in } else { .output }
+            return .ok(.ack)
+        }
+        let empty: [u8; 0] = []
+        // Read requests execute once at SETUP, so later packets share one
+        // immutable result even if host input changes between transactions.
+        switch self.peripheral.control(self.request, empty[0..<0]) {
+        case .nak: return .ok(.nak)
+        case .stall: return .ok(.stall)
+        case .ack: self.count = 0
+        case .data(let response):
+            self.count = core.min(response.count(), Int(self.request.length))
+            for index in 0..<self.count { self.bytes[index] = response[index] }
+        }
+        self.phase = .input
+        return .ok(.ack)
+    }
+    mutating func control_input(_ maximum: Int) -> Result<Transfer, StaticString> {
+        switch self.phase {
+        case .input:
+            let count = core.min(maximum, self.count - self.cursor)
+            let bytes = self.bytes.span()
+            let reply = data_prefix(bytes[self.cursor..<self.cursor + count], count)
+            self.cursor += count
+            if self.cursor == self.count { self.phase = .status_out }
+            return .ok(reply)
+        case .status_out:
+            // Permit repeated zero-length INs after a short read until
+            // the host sends its OUT status transaction.
+            return .ok(.ack)
+        case .status_in:
+            // OUT requests commit at status, including SET_ADDRESS. The old
+            // address remains routable until this status packet succeeds.
+            let bytes = self.bytes.span()
+            let reply = self.peripheral.control(self.request, bytes[0..<self.count])
+            switch reply {
+            case .nak: return .ok(.nak) // Retry the same complete request, without appending data.
+            case .ack:
+                self.phase = .idle
+                return .ok(.ack)
+            case .stall:
+                self.phase = .idle
+                return .ok(.stall)
+            case .data(_): return .err("USB OUT control request returned input data")
+            }
+        case .idle, .output:
+            self.phase = .idle
+            return .ok(.stall)
+        }
+    }
+    mutating func control_output(_ output: ReadSpan<u8>) -> Transfer {
+        switch self.phase {
+        case .output:
+            // Control staging ignores bytes beyond wLength,
+            // and extra OUTs after the complete data stage are acknowledged.
+            let count = core.min(output.count, self.count - self.cursor)
+            for index in 0..<count { self.bytes[self.cursor + index] = output[index] }
+            self.cursor += count
+            if self.cursor == self.count { self.phase = .status_in }
+            return .ack
+        case .status_in: return .ack
+        case .status_out:
+            self.phase = .idle
+            return .ack
+        case .idle, .input:
+            self.phase = .idle
+            return .stall
+        }
+    }
+    public mutating func packet(_ token: Token, endpoint: u8, _ output: ReadSpan<u8>, maximum: Int) -> Result<Transfer, StaticString> {
+        // Transport errors are emulator failures, distinct from guest-visible
+        // USB STALL. Controllers validate DMA before invoking this boundary.
+        if endpoint > 15 || maximum < 0 || (token == .input && output.count != 0) ||
+           (token != .input && output.count != maximum) {
+            return .err("invalid USB packet transport arguments")
+        }
+        if endpoint == 0 {
+            switch token {
+            case .setup: return self.begin_control(output)
+            case .input: return self.control_input(maximum)
+            case .output: return .ok(self.control_output(output))
+            }
+        }
+        if token == .setup { return .ok(.stall) }
+        let address = endpoint | (if token == .input { direction_in } else { 0 })
+        return .ok(self.peripheral.transfer(address, output, maximum: maximum))
+    }
+}
+public func packets(_ peripheral: Peripheral) -> PacketDevice {
+    return PacketDevice(peripheral: consume peripheral, bytes: core.buffer_repeating<u8>(0, count: maximum_control_bytes))
+}

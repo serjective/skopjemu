@@ -1,0 +1,435 @@
+import core
+import host.firmware_resources
+import base.diagnostic_file
+import base.diagnostics
+import base.json_wire
+import host.counters as host_counters
+import frontend.display
+import frontend.display_cadence
+import host.display as host_display
+import devices.ide_media
+import frontend.input
+import host.platform
+import machines.powermac.boot as powerpc_boot
+import machines.powermac.cli as cli
+import machines.powermac.session as driver
+import machines.powermac
+import frontend.screenshot
+import devices.serial_port
+import devices.storage
+import sync
+import system
+
+// Host launch/presentation policy only. CPU, device and reset behavior remain
+// in the production session. This entry stays separate from the Arm application
+// by design: each guest target has its own executable.
+const mib_bytes: Int = 1024 * 1024
+const maximum_ndrv_bytes: Int = mib_bytes // Match the opaque firmware driver's existing resource bound.
+const nanoseconds_per_millisecond: Int = 1000000
+const exit_timeout: Int = 124
+const tty_escape: u8 = 1 // ASCII SOH, Ctrl-A; pipes never interpret host escapes.
+const frontend_input_budget: Int = 128 // Bound native event draining between terminal/control polls.
+const capture_wait_ns: Int = 5 * 1000 * 1000 * 1000 // Host-only pause/capture acknowledgment bound; no guest time advance.
+func now_ns() -> Int { unsafe { return sync.monotonic_nanoseconds() } }
+
+// An absent initrd or command line.
+func no_image() -> sync.Array<u8> { return sync.freeze(core.buffer<u8>(capacity: 0)) }
+// Boot inputs are read straight into thread-safe arrays: the session shares
+// them with the machine worker, which loads them again at every reset.
+func read_file(_ path: ReadSpan<u8>, maximum: Int) -> Result<sync.Array<u8>, StaticString> {
+    unsafe {
+        guard case .ok(var file) = system.os_files().open(path, mode: .read, allocator: core.allocator()) else {
+            return .err("could not open PowerMac boot input")
+        }
+        guard case .ok(let info) = file.info() else { return .err("could not inspect PowerMac boot input") }
+        if info.kind != .regular || info.size < 0 || info.size > maximum {
+            return .err("PowerMac boot inputs must be regular files within their size bounds")
+        }
+        var bytes = core.buffer<u8>(capacity: info.size)
+        var chunk: [u8; 4096] = [0; 4096]
+        while true {
+            switch file.read(inout chunk[0..<4096]) {
+            case .err(let error):
+                if error.kind != .interrupted { return .err("could not read PowerMac boot input") }
+            case .ok(let count):
+                if count == 0 { return .ok(sync.freeze(consume bytes)) }
+                if count > maximum - bytes.count() { return .err("PowerMac boot input exceeds its size bound") }
+                for byte in chunk[0..<count] { bytes.append(byte) }
+            }
+        }
+    }
+}
+func configuration(_ args: borrowing core.Array<core.Array<u8>>, _ options: cli.Options) -> Result<driver.Configuration, StaticString> {
+    let firmware_path = if options.firmware >= 0 { args[options.firmware] }
+        else { firmware_resources.locate("openbios/openbios-ppc.elf")? }
+    let firmware = read_file(firmware_path.span(), maximum: powermac.maximum_firmware_file_bytes)?
+    let ram_bytes = options.ram_mib * mib_bytes
+    var kernel: Optional<powerpc_boot.KernelImages> = .none
+    if options.kernel >= 0 {
+        let bytes = read_file(args[options.kernel].span(), maximum: ram_bytes)?
+        let initrd = if options.initrd >= 0 { read_file(args[options.initrd].span(), maximum: ram_bytes)? } else { no_image() }
+        let command = if options.command_line >= 0 { sync.share_array(args[options.command_line]) } else { no_image() }
+        kernel = .some(powerpc_boot.KernelImages(kernel: bytes, initrd: initrd, command_line: command))
+    }
+    var video: Optional<powermac.FirmwareDisplay> = .none
+    if options.display != .none {
+        var ndrv: Optional<sync.Array<u8>> = .none
+        if options.ndrv >= 0 {
+            ndrv = .some(read_file(args[options.ndrv].span(), maximum: maximum_ndrv_bytes)?)
+        } else if options.firmware < 0 {
+            // Automatic OpenBIOS uses its matching bundled Mac VGA driver.
+            // An explicit custom firmware keeps the existing opt-in NDRV policy.
+            let path = firmware_resources.locate("qemu-macdrivers/qemu_vga.ndrv")?
+            ndrv = .some(read_file(path.span(), maximum: maximum_ndrv_bytes)?)
+        }
+        video = .some(powermac.firmware_display(width: options.display_width,
+            height: options.display_height, ndrv: ndrv)?)
+    }
+    let boot = powerpc_boot.Options(ram_bytes: u64(ram_bytes), boot_device: options.boot_device, video: video,
+        engine: options.engine, jit_statistics: options.jit_statistics, jit_policy: options.jit_policy)
+    // Reject malformed firmware before opening writable media or creating an
+    // NVRAM file. The worker retains its own Prepared owner across all resets.
+    let _ = powerpc_boot.prepare(firmware.span(), options: boot, kernel: kernel)?
+    return .ok(driver.Configuration(firmware: firmware, options: boot, kernel: kernel,
+        initially_paused: options.paused, inputs: if options.usb { .usb(options.pointer) } else { .adb }))
+}
+func media(_ args: borrowing core.Array<core.Array<u8>>, _ options: cli.Options) -> Result<ide_media.Media, StaticString> {
+    let disk = if options.disk >= 0 {
+        ide_media.disk(storage.open(.some(storage.Options(path: sync.share_array(args[options.disk]), mode: options.disk_mode, format: options.disk_format)))?)?
+    } else { ide_media.absent() }
+    let optical: ide_media.Attachment
+    if options.cdrom >= 0 {
+        optical = ide_media.optical(storage.open(.some(storage.Options(path: sync.share_array(args[options.cdrom]), mode: .read_only, format: .raw)))?)?
+    } else { optical = if options.cdrom_empty { ide_media.empty_optical() } else { ide_media.absent() } }
+    // Stable board attachment positions: disk is IDE0 master, CD is IDE1 master.
+    // The shared image owner has no knowledge of these PowerMac port choices.
+    return .ok(ide_media.media(primary_master: consume disk, primary_slave: ide_media.absent(),
+        secondary_master: consume optical, secondary_slave: ide_media.absent()))
+}
+func nvram(_ args: borrowing core.Array<core.Array<u8>>, _ options: cli.Options) -> Result<powermac.Nvram, StaticString> {
+    if options.nvram < 0 { return .ok(powermac.nvram()) }
+    let path = args[options.nvram].span()
+    return if options.create_nvram { powermac.create_nvram(path) } else { powermac.open_nvram(path) }
+}
+func presenter(_ options: cli.Options) -> Result<Unique<any display.Presenter>, StaticString> {
+    if options.display == .cocoa {
+        let window = host_display.open(options.scaling)?
+        return .ok(Unique<any display.Presenter>(core.unique(consume window)))
+    }
+    return .ok(Unique<any display.Presenter>(core.unique(display.Headless())))
+}
+func flush_console(_ machine: borrowing driver.Session) -> Result<(), StaticString> {
+    let completed = machine.output()
+    var bytes = core.buffer<u8>(capacity: completed.count())
+    for byte in completed.span() {
+        if byte.channel == .a { bytes.append(byte.value) } // The serial console uses SCC channel A.
+    }
+    return platform.write(1, bytes.span())
+}
+func report_failure(_ state: driver.Snapshot) {
+    platform.message(state.message)
+    platform.hex("Guest PC: ", state.pc)
+    if let failure = state.failure {
+        platform.hex("Instruction: ", u64(failure.event.instruction))
+        if let address = failure.event.virtual_address {
+            platform.hex("Guest virtual address: ", address)
+            platform.hex("Guest physical address: ", failure.event.address)
+        }
+    }
+}
+func save_failure(_ path: ReadSpan<u8>, _ machine: borrowing driver.Session,
+                  _ final: driver.Snapshot) -> Result<(), StaticString> {
+    let capture = machine.captured_state()
+    // Host-only startup/retirement failures may have no automatic CPU capture.
+    // Never relabel evidence retained from a previous epoch as this failure.
+    if capture.reason != .failure || capture.epoch != final.epoch {
+        return .err("no matching PowerMac failure capture is available; no state file created")
+    }
+    if capture.state == .failed { return .err(capture.message) }
+    if capture.state != .ready { return .err("PowerMac failure capture is not ready; no state file created") }
+    guard let values = capture.values else { return .err("PowerMac failure capture contains no values") }
+    guard let failure = capture.failure else { return .err("PowerMac failure capture contains no failure context") }
+    var report = diagnostics.report()
+    report.group("powerpc.capture")
+    report.value("sequence", capture.sequence)
+    report.value("epoch", capture.epoch)
+    report.flag("failure", true)
+    report.group("powerpc.failure")
+    // Named stage flags avoid exposing the language enum's internal numbering.
+    switch failure.stage {
+    case .control: report.flag("stage.control", true)
+    case .backend: report.flag("stage.backend", true)
+    case .memory: report.flag("stage.memory", true)
+    case .board: report.flag("stage.board", true)
+    }
+    let event = failure.event
+    report.value("PC", event.pc)
+    report.value("instruction", u64(event.instruction))
+    report.value("physical", event.address)
+    report.value("width", u64(event.width))
+    // Normalized bus values pack the lowest-addressed byte in the least
+    // significant bits; a big-endian CPU register can therefore look reversed.
+    report.value("wire_value", event.value)
+    report.flag("read", event.kind == .read)
+    report.flag("write", event.kind == .write)
+    if let effective = event.virtual_address { report.value("effective", effective) }
+    if let second = event.second {
+        report.value("physical", second.address, index: 1)
+        report.value("width", u64(second.width), index: 1)
+        report.value("wire_value", second.value, index: 1)
+    }
+    report.append(values.span())
+    return diagnostic_file.save_values(path, report, diagnostic_file.cancellation())
+}
+
+func wait_for_capture(_ machine: borrowing driver.Session, _ terminal: inout platform.Terminal) -> Result<driver.Capture, StaticString> {
+    // The timeout is an observer event, not an architectural failure. Request
+    // an ordinary paused capture before stop retires CPU/RAM/device owners.
+    machine.pause(true)
+    let deadline = now_ns() + capture_wait_ns
+    var request: Optional<u64> = .none
+    var epoch: u64 = 0
+    while now_ns() < deadline {
+        let state = machine.snapshot()
+        if state.state == .failed || state.state == .stopped || state.finished {
+            return .err("PowerMac stopped before timeout state could be captured")
+        }
+        if let sequence = request {
+            let capture = machine.captured_state()
+            if capture.sequence != sequence || capture.epoch != epoch || capture.reason != .requested {
+                return .err("PowerMac timeout capture was replaced; no timeout state exported")
+            }
+            if capture.state == .ready { return .ok(capture) }
+            if capture.state == .failed { return .err(capture.message) }
+            if capture.state == .cancelled { return .err("PowerMac timeout capture was cancelled") }
+        } else if state.state == .paused {
+            guard let sequence = machine.request_capture() else {
+                return .err("PowerMac rejected the paused timeout capture")
+            }
+            epoch = state.epoch
+            request = .some(sequence)
+        }
+        // Keep shutdown signals observable while waiting. Readable serial data
+        // is no longer delivered after timeout; the explicit sleep also bounds
+        // polling when a pipe or TTY remains readable.
+        if terminal.poll(wait_ms: 0)? == 2 { return .err("PowerMac timeout capture cancelled by host shutdown") }
+        unsafe { let _ = system.os_clock().sleep(seconds: 0, nanoseconds: nanoseconds_per_millisecond) }
+    }
+    return .err("PowerMac pause/capture acknowledgment timed out; no timeout state exported")
+}
+func save_timeout(_ path: ReadSpan<u8>, _ capture: driver.Capture) -> Result<(), StaticString> {
+    guard let values = capture.values else { return .err("PowerMac timeout capture contains no values") }
+    var report = diagnostics.report()
+    report.group("powerpc.capture")
+    report.value("sequence", capture.sequence)
+    report.value("epoch", capture.epoch)
+    report.flag("failure", false)
+    report.flag("timeout", true)
+    report.append(values.span())
+    return diagnostic_file.save_values(path, report, diagnostic_file.cancellation())
+}
+
+struct SerialInput {
+    var pending: core.Buffer<u8>
+    var generation: u64 = 0
+    var escape: Bool = false
+    var paused: Bool
+    mutating func flush(_ machine: borrowing driver.Session) {
+        if self.pending.count() == 0 { return }
+        let state = machine.input_state()
+        if state.generation != self.generation {
+            self.pending.clear() // Input accepted before a reset/pause belongs only to that epoch.
+            return
+        }
+        if machine.serial_input(self.pending.span(), generation: self.generation) == .accepted { self.pending.clear() }
+        // Full/inactive input stays owned here. Pipes are not read again until
+        // it is accepted; a reset barrier discards it just like the SCC queue.
+    }
+    mutating func receive(_ machine: borrowing driver.Session, _ terminal: inout platform.Terminal) -> Result<Bool, StaticString> {
+        let generation = machine.input_state().generation
+        let bytes = terminal.input()?
+        if self.pending.count() == 0 { self.generation = generation }
+        for byte in bytes.span() {
+            var serial_byte = byte
+            if terminal.interactive && self.escape {
+                self.escape = false
+                switch byte {
+                case b'x': return .ok(true)
+                case b'p':
+                    self.pending.clear()
+                    self.paused = !self.paused
+                    machine.pause(self.paused)
+                    self.generation = machine.input_state().generation
+                    platform.message(if self.paused { "Paused" } else { "Running" })
+                    continue
+                case b'r':
+                    self.pending.clear()
+                    if machine.reset() { platform.message("Reset requested") }
+                    else { platform.message("Reset unavailable; reopen the session after persistence failure") }
+                    self.generation = machine.input_state().generation
+                    continue
+                case b'a': serial_byte = tty_escape
+                default:
+                    platform.message("Ctrl-A: x quit, p pause/resume, r reset, a send Ctrl-A")
+                    continue
+                }
+            } else if terminal.interactive && byte == tty_escape {
+                self.escape = true
+                continue
+            }
+            if self.pending.count() == serial_port.input_capacity_bytes {
+                return .err("terminal serial backlog is full; guest input is not keeping up")
+            }
+            self.pending.append(serial_byte)
+        }
+        self.flush(machine)
+        return .ok(false)
+    }
+}
+
+func sync_input(_ machine: borrowing driver.Session, _ output: inout any display.Presenter,
+                _ generation: inout u64) -> input.FrontendState {
+    let state = machine.input_state()
+    if state.generation != generation { output.discard_input(); generation = state.generation }
+    output.configure_input(state)
+    return state
+}
+func report_progress(_ state: driver.Snapshot, elapsed_ns: Int) {
+    // Observe the already-published worker snapshot. No per-instruction clocks,
+    // guest-state reads or pause requests are introduced by progress reporting.
+    platform.message("powerpc-progress-v1")
+    platform.hex("host_elapsed_ns=", u64(elapsed_ns))
+    platform.hex("epoch=", state.epoch)
+    platform.hex("PC=", state.pc)
+    platform.hex("instruction_attempts=", state.instructions)
+    platform.hex("guest_ticks=", state.ticks)
+    platform.hex("running=", if state.state == .running { 1 } else { 0 })
+    platform.hex("paused=", if state.state == .paused { 1 } else { 0 })
+    platform.hex("waiting=", if state.waiting { 1 } else { 0 })
+    platform.message("powerpc-progress-end")
+}
+func run_loop(_ options: cli.Options, _ machine: borrowing driver.Session,
+              _ terminal: inout platform.Terminal, _ output: inout any display.Presenter) -> Result<Int, StaticString> {
+    let started = now_ns()
+    var last_progress_ns = started
+    var revision: u64 = 0
+    var generation = machine.input_state().generation
+    var cadence = display_cadence.sixty_hz()
+    var serial = SerialInput(pending: core.buffer<u8>(capacity: serial_port.input_capacity_bytes), paused: options.paused)
+    while true {
+        if options.display != .none {
+            let _ = sync_input(machine, &output, &generation)
+            if case .close = output.poll() { return .ok(0) }
+            if cadence.take_slot(at: now_ns(), timing: output.timing()) {
+                let update = machine.display_output()
+                if update.revision != revision {
+                    output.present(update)?
+                    revision = update.revision
+                    if case .close = output.poll() { return .ok(0) }
+                }
+            }
+            // Window resizing never requests a different guest mode. The shared
+            // presenter pins guest pixels by default; scaling needs explicit fit.
+            let current = sync_input(machine, &output, &generation)
+            for _ in 0..<frontend_input_budget {
+                guard let event = output.next_input() else { break }
+                if machine.submit(event, generation: current.generation) == .overflow {
+                    output.discard_input()
+                    platform.message("Window input queue full; held keys and buttons were released")
+                }
+            }
+        }
+        flush_console(machine)?
+        let state = machine.snapshot()
+        let observed_ns = now_ns()
+        let expired = options.timeout_ms > 0 && observed_ns - started >= options.timeout_ms * nanoseconds_per_millisecond
+        if options.progress_ms > 0 {
+            let due = observed_ns - last_progress_ns >= options.progress_ms * nanoseconds_per_millisecond
+            if due || expired || state.state == .failed || state.state == .stopped {
+                report_progress(state, elapsed_ns: observed_ns - started)
+                last_progress_ns = observed_ns
+            }
+        }
+        if state.state == .failed { return .ok(1) }
+        if state.state == .stopped { return .ok(0) }
+        if expired {
+            platform.message("guest execution timed out")
+            return .ok(exit_timeout)
+        }
+        serial.flush(machine)
+        let wait_ms = if options.display == .none { platform.maximum_poll_wait_ms } else {
+            core.min(platform.maximum_poll_wait_ms, cadence.wait_milliseconds(at: now_ns(), timing: output.timing()))
+        }
+        let event = terminal.poll(wait_ms: wait_ms)?
+        if event == 2 { return .ok(0) } // Subscribed host shutdown signal, including SIGINT/SIGTERM.
+        if event == 1 {
+            if terminal.interactive || (serial.pending.count() == 0 && machine.input_state().enabled) {
+                if serial.receive(machine, &terminal)? { return .ok(0) }
+            } else {
+                // poll reports a readable pipe immediately. Backpressure must
+                // neither discard its bytes nor spin while startup/pause/full
+                // input prevents consumption. Host controls are rechecked in 1 ms.
+                unsafe { let _ = system.os_clock().sleep(seconds: 0, nanoseconds: nanoseconds_per_millisecond) }
+            }
+        }
+    }
+}
+
+public func run(_ args: borrowing core.Array<core.Array<u8>>, _ options: cli.Options) -> Result<Int, StaticString> {
+    let configuration = configuration(args, options)?
+    let media = media(args, options)?
+    let nvram = nvram(args, options)?
+    var machine = driver.start(configuration, media: consume media, nvram: consume nvram)?
+    let result: Result<Int, StaticString>
+    var timeout_capture: Result<Optional<driver.Capture>, StaticString> = .ok(.none)
+    {
+        var output = presenter(options)?
+        var terminal = platform.open()?
+        if terminal.interactive { platform.message("PowerMac: Ctrl-A x quits, p pauses/resumes, r resets, a sends Ctrl-A") }
+        result = run_loop(options, machine, &terminal, &output.pointee)
+        output.pointee.discard_input()
+        if options.timeout_state >= 0 {
+            if case .ok(let status) = result {
+                if status == exit_timeout {
+                    switch wait_for_capture(machine, &terminal) {
+                    case .ok(let capture): timeout_capture = .ok(.some(capture))
+                    case .err(let message): timeout_capture = .err(message)
+                    }
+                }
+            }
+        }
+        machine.request_stop()
+    } // Restore terminal and cursor ownership before a potentially blocking final join.
+    machine.stop()
+    flush_console(machine)?
+    if options.jit_statistics {
+        // The worker prints the JIT's own counters at close, and timeout
+        // captures hold the powerpc.jit groups. This final stderr line adds
+        // whole-process host counters for private/benchmarks/jit_metrics.py.
+        var record = core.buffer<u8>(capacity: 256)
+        json_wire.text(&record, "{\"version\":1,\"kind\":\"powerpc-host\",")
+        host_counters.append_json(&record, host_counters.sample())
+        json_wire.text(&record, "}\n")
+        platform.write(2, record.span())?
+    }
+    let final = machine.snapshot()
+    if final.state == .failed {
+        // Print the guest failure before any file export can itself fail.
+        report_failure(final)
+        if options.failure_state >= 0 { save_failure(args[options.failure_state].span(), machine, final)? }
+    }
+    if options.screenshot >= 0 {
+        guard let frame = display.capture(machine.display_output()) else { return .err("no complete VGA frame was published") }
+        screenshot.save(args[options.screenshot].span(), frame)?
+    }
+    // Immutable capture values survive retirement. File work occurs only after
+    // terminal/cursor restoration and final resource release. A capture/export
+    // error cannot turn a timeout or guest failure into successful acceptance.
+    if let capture = timeout_capture? { save_timeout(args[options.timeout_state].span(), capture)? }
+    if final.state == .failed {
+        // In particular, a detached write may fail while final stop is draining.
+        // Never report a successful host stop when durable state was not saved.
+        return .ok(1)
+    }
+    return result
+}

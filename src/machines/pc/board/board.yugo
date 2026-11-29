@@ -1,0 +1,394 @@
+import core
+import devices.mc146818
+import machines.pc
+import machines.pc.pci as pc_pci
+import machines.pc.fw_cfg as pc_fw_cfg
+import devices.pci
+import devices.ide
+import devices.ide_pci
+import base.memory
+import base.lifecycle
+import base.diagnostics
+import devices.xapic
+import devices.network
+import devices.virtio
+import devices.isa
+import machines.pc.dma as pc_dma
+import sync
+
+// Initial legacy PCI routes. Each root line is already the OR of all attached
+// functions on that route; never deassert another function's shared INTx.
+const pci_legacy_irqs: [Int; 4] = [10, 11, 9, 5]
+// SeaBIOS debug console port, separate from the UART serial ports.
+// The direct Linux profile instead uses 402h for its preconfigured PM1_EN.
+const firmware_debug_port: u16 = 0x402
+const debugcon_signature: u64 = 0xe9
+
+// Physical PC transport. Device cores have no CPU, host clock or GIC/APIC
+// dependencies. The owner completes a stopped CPU before consuming requests.
+public struct Board {
+    public var legacy: pc.LegacyBus
+    public var pci: pc_pci.Host
+    private var expansion: isa.Bus
+    private var dma: pc_dma.Controller
+    private var power: pc.Power
+    private let firmware_boot: Bool = false
+    private var firmware_config: Optional<pc_fw_cfg.Port> = .none
+    private var firmware_byte: Optional<u8> = .none
+    private var ide_attached: Bool = false
+    private var network_attached: Bool = false
+    private var retiring: Bool = false
+    mutating func refresh_interrupts() {
+        let routes = self.pci.bus.irq_routes()
+        for pin in 0..<4 { self.legacy.pci_line(pin, legacy_irq: pci_legacy_irqs[pin], routes & (u8(1) << u8(pin)) != 0) }
+        self.legacy.sci_line(self.power.irq())
+        self.legacy.expansion_lines(self.expansion.irq_levels())
+        if self.ide_attached {
+            // Wired output 0 is the primary channel's IRQ, output 1 the secondary's.
+            let ide_outputs = self.pci.bus.wired_irqs(pc.ide_bdf, outputs: 2)
+            self.legacy.line(pc.ide_primary_irq, ide_outputs & (1 << 0) != 0)
+            self.legacy.line(pc.ide_secondary_irq, ide_outputs & (1 << 1) != 0)
+        }
+    }
+    public mutating func tick(_ nanoseconds: u64) -> Result<(), StaticString> {
+        if self.retiring { return .err("PC board is retiring") }
+        self.pci.bus.tick(nanoseconds / 1000)
+        self.power.tick(nanoseconds)
+        self.legacy.tick(nanoseconds)?
+        let result = self.expansion.tick(nanoseconds)
+        self.refresh_interrupts()
+        return result
+    }
+    func validate_isa_region(_ region: isa.Region) -> Result<(), StaticString> {
+        if region.space == .memory {
+            if region.base < pc.isa_memory_base || region.bytes > pc.isa_memory_bytes ||
+                region.base - pc.isa_memory_base > pc.isa_memory_bytes - region.bytes {
+                return .err("PC ISA data memory must fit D0000h..DFFFFh")
+            }
+        }
+        for lane in 0..<Int(region.bytes) {
+            let address = region.base + u64(lane)
+            if region.space == .io && reserved_isa_port(u16(address)) { return .err("ISA resource overlaps a PC platform port") }
+            let space: pci.FixedSpace = if region.space == .io { .io } else { .memory }
+            if self.pci.bus.fixed_owners(space, address) != 0 { return .err("ISA resource overlaps an enabled PCI resource") }
+        }
+        return .ok(())
+    }
+    public mutating func attach_isa(_ card: isa.Endpoint) -> Result<(), StaticString> {
+        if self.retiring { return .err("PC board is retiring") }
+        for region in card.regions { self.validate_isa_region(region)? }
+        self.expansion.attach(consume card)?
+        self.refresh_interrupts()
+        return .ok(())
+    }
+    public mutating func install_isa(_ cards: isa.Bus) -> Result<(), StaticString> {
+        if self.retiring || self.expansion.count() != 0 || !cards.active() { return .err("PC ISA bus cannot be replaced") }
+        for slot in 0..<cards.count() {
+            for index in 0..<cards.region_count(slot) { self.validate_isa_region(cards.region(slot, index))? }
+        }
+        self.expansion = consume cards
+        self.refresh_interrupts()
+        return .ok(())
+    }
+    public mutating func pause(_ paused: Bool) {
+        self.pci.bus.pause(paused)
+        self.expansion.pause(paused)
+    }
+    public func route_isa_memory(_ ram: inout memory.Ram) -> Result<(), StaticString> {
+        if !self.firmware_boot { return .ok(()) }
+        let shadow_segment_bytes: u64 = 16 * 1024 // i440FX PAM1..6 nibble granularity.
+        for segment in 0..<Int(pc.isa_memory_bytes / shadow_segment_bytes) {
+            let base = pc.isa_memory_base + u64(segment) * shadow_segment_bytes
+            if self.expansion.claims(.memory, base, bytes: Int(shadow_segment_bytes)) {
+                ram.route_shadow_to_bus(base)?
+            }
+        }
+        return .ok(())
+    }
+    public mutating func attach_ide(_ channels: ide.LegacyPorts) -> Result<(), StaticString> {
+        if self.retiring { return .err("PC board is retiring") }
+        if self.ide_attached { return .err("PC IDE channels already attached") }
+        let ide.LegacyPorts(primary: primary, secondary: secondary) = consume channels
+        let controller = ide_pci.controller(consume primary, consume secondary, firmware_enabled: !self.firmware_boot)
+        // Direct-boot firmware policy preserves legacy PIO and assigns BAR4.
+        // Bus mastering remains disabled until the guest explicitly enables it.
+        var bars: [u64; 6] = [0; 6]
+        if !self.firmware_boot { bars[4] = u64(pc.ide_dma_port) }
+        self.pci.bus.attach(pci.endpoint(pc.ide_bdf, pin: 0, Unique<any pci.Device>(core.unique(consume controller)),
+            device_pin: .none, initial_command: if self.firmware_boot { 0 } else { pci.command_io }, initial_bars: bars))
+        self.ide_attached = true
+        return .ok(())
+    }
+    public mutating func attach_network(_ backend: Unique<any network.Backend>, mac: network.MacAddress = network.default_user_mac) -> Result<(), StaticString> {
+        if self.retiring { return .err("PC board is retiring") }
+        if self.network_attached { return .err("PC network device already attached") }
+        let device = virtio.net(consume backend, mac: mac)
+        let transport = virtio.pci_transport(Unique<any virtio.Device>(core.unique(consume device)), msix: true)
+        // Device 4 INTA -> root route 0 -> GSI16, matching the DSDT _PRT.
+        self.pci.bus.attach(pci.endpoint(4 << 3, pin: 0, Unique<any pci.Device>(core.unique(consume transport))))
+        self.network_attached = true
+        return .ok(())
+    }
+    public mutating func poll(_ ram: inout any memory.Dma) -> Result<(), StaticString> {
+        if self.retiring { return .err("PC board is retiring") }
+        self.pci.bus.poll(&ram)
+        let background = self.pci.bus.poll_background()
+        self.refresh_interrupts()
+        background?
+        if self.expansion.count() != 0 {
+            let cards = self.expansion.poll()
+            self.refresh_interrupts()
+            cards?
+        }
+        if self.expansion.active() && self.dma.pending(self.expansion.dma_requests()) {
+            let dma = self.dma.poll(&self.expansion, &ram)
+            self.refresh_interrupts()
+            dma?
+        }
+        return .ok(())
+    }
+    public mutating func deliver_interrupts(_ local: inout xapic.LocalApic) -> Result<(), StaticString> {
+        if self.retiring { return .err("PC board is retiring") }
+        if let vector = local.take_eoi() { self.legacy.ioapic.end_of_interrupt(vector) }
+        self.legacy.ioapic.deliver(&local)?
+        // A bounded drain retains lifecycle responsiveness with several busy
+        // MSI-X endpoints. Remaining messages stay owned by their functions.
+        for _ in 0..<64 {
+            guard let request = self.pci.bus.next_message() else { break }
+            let address = request.message.address
+            let data = request.message.data
+            if address & ~u64(0xff00c) != xapic.base_address || data & ~u32(0xc7ff) != 0 {
+                return .err("unsupported PC MSI destination or message encoding")
+            }
+            if data & (1 << 15) != 0 { return .err("level-triggered PCI MSI is not implemented") }
+            local.receive(xapic.Message(vector: u8(truncating: data),
+                destination: u8(truncating: address >> 12), logical: address & 4 != 0,
+                delivery: u8((data >> 8) & 7)))?
+        }
+        return .ok(())
+    }
+    public func deadline() -> Optional<u64> {
+        var result = self.legacy.deadline()
+        if let next = self.expansion.deadline() {
+            result = .some(if let previous = result { core.min(previous, next) } else { next })
+        }
+        if self.expansion.active() && self.dma.pending(self.expansion.dma_requests()) { return .some(0) }
+        if let power = self.power.deadline() {
+            result = .some(if let previous = result { core.min(previous, power) } else { power })
+        }
+        if let microseconds = self.pci.bus.next_poll_microseconds() {
+            if microseconds <= ~u64(0) / 1000 {
+                let nanoseconds = microseconds * 1000
+                result = .some(if let previous = result { core.min(previous, nanoseconds) } else { nanoseconds })
+            }
+        }
+        return result
+    }
+    public mutating func port(_ port: u16, width: Int, write: Bool, value: u64,
+                              _ ram: borrowing any memory.Dma) -> Result<u64, StaticString> {
+        if self.retiring { return .err("PC board is retiring") }
+        if (width != 1 && width != 2 && width != 4) || u64(port) + u64(width) > isa.port_bytes {
+            return .err("invalid PC port range")
+        }
+        if self.expansion.count() != 0 {
+            // PCI BAR relocation can create a conflict after attachment. Check
+            // every lane before any earlier ISA or PCI register is modified.
+            for lane in 0..<width {
+                let address = u64(port) + u64(lane)
+                if self.expansion.claims(.io, address) &&
+                    (reserved_isa_port(u16(address)) || self.pci.bus.fixed_owners(.io, address) != 0) {
+                    return .err("overlapping ISA and PC/PCI port decode")
+                }
+            }
+        }
+        if port == pc_fw_cfg.selector_port || port == pc_fw_cfg.data_port {
+            if let config = inout self.firmware_config {
+                return config.pointee.access(port, width: width, write: write, value: value)
+            }
+        }
+        if self.firmware_boot && port == firmware_debug_port {
+            if width != 1 { return .err("firmware debugcon requires byte I/O") }
+            if write {
+                if let _ = self.firmware_byte { return .err("firmware debugcon output was not drained") }
+                self.firmware_byte = .some(u8(truncating: value))
+            }
+            return .ok(if write { 0 } else { debugcon_signature })
+        }
+        // Firmware must discover/program its own power-management hardware.
+        // The table-driven direct-entry PM block is absent on this path.
+        if !self.firmware_boot && port >= pc.pm_base && port - pc.pm_base < 12 {
+            let result = self.power.access(Int(port - pc.pm_base), width: width, write: write, value: value)
+            self.refresh_interrupts()
+            return result
+        }
+        if port == pc.pci_selector_port && width == 4 || (port >= pc.pci_data_port && port - pc.pci_data_port < 4) {
+            let result = self.pci.configuration(port, width: width, write: write, value: value, ram)
+            self.refresh_interrupts()
+            return result
+        }
+        // A primary VGA endpoint claims its exact wired blocks; its holes do
+        // not mask other ISA devices. The generic bus handles wider port cycles.
+        if self.expansion.claims(.io, u64(port), bytes: width) {
+            var result: u64 = 0
+            var lane = 0
+            while lane < width {
+                if let cycle = self.expansion.cycle(.io, u64(port) + u64(lane), maximum: width - lane) {
+                    let transfer = self.expansion.transfer(cycle, write: write, value: value >> u64(lane * 8))
+                    self.refresh_interrupts()
+                    let mask = if cycle.width == 2 { u64(65535) } else { u64(255) }
+                    result |= ((transfer?) & mask) << u64(lane * 8)
+                    lane += cycle.width
+                } else {
+                    let byte = self.port(port + u16(lane), width: 1, write: write, value: (value >> u64(lane * 8)) & 255, ram)?
+                    result |= byte << u64(lane * 8)
+                    lane += 1
+                }
+            }
+            return .ok(result)
+        }
+        if width > 1 {
+            var split = false
+            for lane in 0..<width {
+                let selected = port + u16(lane)
+                if legacy_port(selected) || pc_dma.claims(selected) { split = true }
+            }
+            if split {
+                var result: u64 = 0
+                for lane in 0..<width {
+                    let byte = self.port(port + u16(lane), width: 1, write: write,
+                        value: (value >> u64(lane * 8)) & 255, ram)?
+                    result |= byte << u64(lane * 8)
+                }
+                return .ok(result)
+            }
+        }
+        if pc_dma.claims(port) {
+            let byte = self.dma.access(port, write: write, value: u8(truncating: value), requests: self.expansion.dma_requests())?
+            return .ok(u64(byte))
+        }
+        if legacy_port(port) { return self.legacy.access(port, width: width, write: write, value: value) }
+        let result = self.pci.bus.fixed_access(.io, u64(port), width, write, value, ram)
+        self.refresh_interrupts()
+        return result
+    }
+    public mutating func memory(_ physical: u64, width: Int, write: Bool, value: u64,
+                                _ ram: borrowing any memory.Dma) -> Result<u64, StaticString> {
+        if self.retiring { return .err("PC board is retiring") }
+        if physical >= pc.ioapic_base && physical - pc.ioapic_base < pc.apic_bytes {
+            return self.legacy.ioapic.access(physical - pc.ioapic_base, width: width, write: write, value: value)
+        }
+        if physical >= pc.vga_base && physical - pc.vga_base < pc.vga_bytes {
+            if width <= 0 || u64(width) > pc.vga_bytes - (physical - pc.vga_base) { return .err("PC VGA access crosses aperture") }
+            return self.pci.bus.fixed_access(.memory, physical, width, write, value, ram)
+        }
+        if physical >= pc.legacy_firmware_base && physical - pc.legacy_firmware_base < pc.legacy_firmware_bytes {
+            if width != 1 && width != 2 && width != 4 && width != 8 {
+                return .err("invalid PC legacy firmware access width")
+            }
+            let offset = physical - pc.legacy_firmware_base
+            if u64(width) > pc.legacy_firmware_bytes - offset {
+                return .err("PC legacy firmware access crosses aperture")
+            }
+            if self.expansion.claims(.memory, physical, bytes: width) {
+                for lane in 0..<width {
+                    let address = physical + u64(lane)
+                    if self.expansion.claims(.memory, address) && self.pci.bus.fixed_owners(.memory, address) != 0 {
+                        return .err("overlapping ISA and PCI memory decode")
+                    }
+                }
+                let result = self.expansion.access(.memory, physical, width: width, write: write, value: value)
+                self.refresh_interrupts()
+                return result
+            }
+            // This direct-boot profile has no option ROM, BIOS or writable
+            // shadow at C0000h..FFFFFh. An unclaimed cycle returns FFh bytes
+            // and discards writes, allowing firmware-signature probes such as
+            // Linux dmi_scan_machine's memcpy_fromio from F0000h. Keep this
+            // policy bounded: other unmapped addresses still diagnose errors.
+            let read_value = ~u64(0) >> u64((8 - width) * 8)
+            return .ok(if write { 0 } else { read_value })
+        }
+        let result = self.pci.bus.access(physical, width, write, value, ram)
+        self.refresh_interrupts()
+        return result
+    }
+    public mutating func exchange_memory(_ physical: u64, width: Int, value: u64,
+                                        _ ram: borrowing any memory.Dma) -> Result<u64, StaticString> {
+        if self.retiring { return .err("PC board is retiring") }
+        // This single-worker profile admits locked exchanges only through the
+        // primary VGA aperture. Validate the entire cycle before its latch-
+        // loading read. Other devices need an explicit atomic-access policy.
+        if physical < pc.vga_base || physical - pc.vga_base >= pc.vga_bytes {
+            return .err("PC atomic device exchange requires the legacy VGA aperture")
+        }
+        if (width != 1 && width != 2 && width != 4) || u64(width) > pc.vga_bytes - (physical - pc.vga_base) {
+            return .err("invalid PC VGA exchange extent or width")
+        }
+        // No poll, clock tick, DMA, interrupt admission or control barrier may
+        // intervene. A read loads VGA plane latches, which the write consumes.
+        // A later device failure cannot undo a read side effect, but the CPU
+        // receives no completion and must retain its register/IP state.
+        let old = self.pci.bus.fixed_access(.memory, physical, width, false, 0, ram)?
+        let _ = self.pci.bus.fixed_access(.memory, physical, width, true, value, ram)?
+        return .ok(old)
+    }
+    public mutating func begin_retirement() {
+        if self.retiring { return }
+        self.retiring = true
+        self.pci.bus.begin_retirement()
+        self.expansion.begin_retirement()
+        self.refresh_interrupts()
+    }
+    public mutating func poll_retirement() -> Result<lifecycle.Retirement, StaticString> {
+        if !self.retiring { return .err("PC retirement was not started") }
+        let pci = self.pci.bus.poll_retirement()?
+        let isa = self.expansion.poll_retirement()?
+        return .ok(if pci == .pending || isa == .pending { .pending } else { .retired })
+    }
+    public mutating func take_machine_request() -> Optional<lifecycle.MachineRequest> {
+        if self.retiring { return .none }
+        if let request = self.legacy.take_machine_request() { return .some(request) }
+        if let request = self.power.take_machine_request() { return .some(request) }
+        return self.pci.bus.take_machine_request()
+    }
+    public func firmware_output_pending() -> Bool { return self.firmware_byte != .none }
+    public mutating func take_firmware_output() -> Optional<u8> {
+        let byte = self.firmware_byte
+        self.firmware_byte = .none
+        return byte
+    }
+    public func capture_state(_ report: inout diagnostics.Report) {
+        self.pci.bus.capture_state(&report)
+        self.expansion.capture_state(&report)
+        self.dma.capture_state(&report)
+    }
+}
+func reserved_isa_port(_ port: u16) -> Bool {
+    return legacy_port(port) || pc_dma.claims(port) ||
+        (port >= pc.pci_selector_port && port - pc.pci_selector_port < 8) ||
+        (port >= pc.pm_base && port - pc.pm_base < 12) || port == firmware_debug_port ||
+        port == pc_fw_cfg.selector_port || port == pc_fw_cfg.data_port ||
+        (port >= ide.primary_task_port && port - ide.primary_task_port < 8) || port == ide.primary_control_port ||
+        (port >= ide.secondary_task_port && port - ide.secondary_task_port < 8) || port == ide.secondary_control_port
+}
+func legacy_port(_ port: u16) -> Bool {
+    return port == pc.coprocessor_error_port || (port >= pc.pic_master_port && port - pc.pic_master_port < 2) ||
+        (port >= pc.pic_slave_port && port - pc.pic_slave_port < 2) ||
+        (port >= pc.pic_elcr_port && port - pc.pic_elcr_port < 2) ||
+        (port >= pc.pit_port && port - pc.pit_port < 4) ||
+        (port >= pc.com1_port && port - pc.com1_port < 8) ||
+        (port >= pc.rtc_port && port - pc.rtc_port < 2) ||
+        port == pc.system_control_port || port == pc.reset_control_port ||
+        port == pc.fast_system_control_port ||
+        port == pc.keyboard_data_port || port == pc.keyboard_command_port
+}
+public func board(firmware_boot: Bool = false, ram_mib: Int = pc.default_ram_mib,
+                  vga_bios: Optional<sync.Array<u8>> = .none,
+                  rtc: Optional<mc146818.Rtc> = .none) -> Board {
+    let config: Optional<pc_fw_cfg.Port> = if firmware_boot {
+        .some(pc_fw_cfg.port(ram_mib: ram_mib, vga_bios: vga_bios))
+    } else { .none }
+    return Board(legacy: pc.legacy_bus(rtc: rtc), pci: pc_pci.host(firmware_boot: firmware_boot),
+        expansion: isa.bus(), dma: pc_dma.controller(),
+        power: pc.power(), firmware_boot: firmware_boot, firmware_config: consume config)
+}

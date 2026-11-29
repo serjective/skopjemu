@@ -1,0 +1,1604 @@
+import base.lifecycle
+import base.checkpoint
+import machines.virt.checkpoint_file
+import checkpoint_build
+import host.digest as host_digest
+import core
+import services.shared_fs
+import host.shared_fs as host_shared_fs
+import base.diagnostics
+import base.diagnostic_file
+import base.performance
+import sync
+import system
+import base.execution
+import base.memory
+import machines.virt.board
+import devices.arm as devices
+import machines.virt.boot
+import machines.virt.dtb
+import cpu.aarch64
+import cpu.aarch64.jit as aarch64_jit
+import host.hvf as host_hvf
+import host.hvf.hvf_async
+import machines.virt.session_memory
+import machines.virt.psci as aarch64_psci
+import devices.storage
+import devices.network
+import devices.audio
+import devices.usb
+import devices.usb_media
+import devices.optical_media
+import host.audio as host_audio
+import host.network_select as network_select
+import host.descriptor as host_descriptor
+import host.entropy as host_entropy
+import host.clock as host_clock
+import host.hvf.hvf_run
+import frontend.display
+import frontend.input
+import firmware
+import host.filelock as host_filelock
+import base.mapped_memory
+import machines.virt.firmware_boot
+import machines.virt.firmware as aarch64_firmware
+import machines.virt.acpi as aarch64_acpi
+import machines.virt.machine
+import machines.virt.security
+import security_build
+import machines.virt.cpu_schedule
+import devices.power_button
+import services.balloon_control
+import services.guest_agent
+import services.clipboard
+import host.guest_agent as host_guest_agent
+import services.guest_transfer
+import services.network_control
+import services.agent_monitor
+
+// Local scheduling bounds, not guest architectural limits.
+const input_queue_bytes: Int = 4 * 1024
+const output_queue_bytes: Int = 64 * 1024
+const interpreter_batch: Int = 256 // cancellation/input checkpoint in attempted instructions
+const idle_sleep_nanoseconds: Int = 1000 * 1000 // avoid spinning while idle/paused/stopped
+// Only the worker interprets these; stop/reset finish the current RAM/CPU epoch.
+enum Action: core.Equatable { case resume; case stop; case reset; case guest_reset; case pause; case power_off; case suspend; case suspend_uncertain }
+public enum State: core.Equatable { case starting; case running; case paused; case stopped; case suspended; case failed }
+public struct Snapshot {
+    public var state: State = .starting
+    public var pc: u64 = 0
+    public var ticks: u64 = 0
+    public var message: StaticString = ""
+    public var detail: u64 = 0
+    public var dropped: u64 = 0
+    public var epoch: Int = 0
+    public var virtual_address: Optional<u64> = .none
+}
+public enum CaptureState: core.Equatable { case idle; case requested; case writing; case complete; case failed }
+public struct CaptureStatus {
+    public var generation: u64 = 0
+    public var state: CaptureState = .idle
+    public var message: StaticString = ""
+}
+// Host-debug requests serviced by the worker at a paused checkpoint. Reads
+// and translation are always allowed; writes need --monitor-debug.
+public enum DebugSpace: core.Equatable {
+    case physical
+    case virtual // through the CPU's stage-1 translation; Device-attributed mappings are refused
+    // Translated like `virtual`, but any memory type: GDB must read RAM
+    // before the guest enables its MMU, when data accesses are Device.
+    // MMIO is still never accessed; only guest RAM backs these requests.
+    case debugger
+}
+public enum DebugRequest {
+    case state
+    case read(DebugSpace, u64, Int, u64, aarch64.Privilege) // space, address, byte count, CPU, privilege
+    case write(DebugSpace, u64, sync.Array<u8>, u64, aarch64.Privilege)
+    case translate(u64, u64, aarch64.AccessKind, aarch64.Privilege) // address, CPU, access, privilege
+}
+public struct DebugResult {
+    public var generation: u64 = 0
+    public var state: CaptureState = .idle
+    public var message: StaticString = ""
+    public var records: Optional<sync.Array<diagnostics.Value>> = .none
+    public var bytes: Optional<sync.Array<u8>> = .none
+    public var translation: Optional<aarch64.DebugTranslation> = .none
+}
+// Why execution last stopped under host debug control.
+public enum DebugReason: core.Equatable { case none; case breakpoint; case step }
+public struct DebugStop {
+    public var generation: u64 = 0 // advances on every debug stop
+    public var reason: DebugReason = .none
+    public var pc: u64 = 0
+}
+public const maximum_breakpoints: Int = 16
+public struct DebugStatus {
+    public let enabled: Bool // --monitor-debug
+    public let execution_control: Bool // breakpoints/stepping available on this backend
+    public let breakpoints: core.Array<u64>
+    public let steps: u64
+    public let stop: DebugStop
+}
+enum DebugDecision: core.Equatable { case normal; case single; case stop }
+struct Control {
+    var powerdown: power_button.Status
+    var capture_path: sync.Array<u8>
+    var capture_cancel: diagnostic_file.Cancellation
+    var capture_status: CaptureStatus = CaptureStatus()
+    var suspend_path: sync.Array<u8>
+    var suspend_cancel: checkpoint_file.Cancellation
+    var suspend_status: CaptureStatus = CaptureStatus()
+    var stop: Bool = false
+    var halt: Bool = false
+    var reset: Bool = false
+    var paused: Bool = false
+    var input: core.Buffer<u8>
+    var input_index: Int = 0
+    var input_generation: u64 = 0
+    var accept_window_input: Bool = false
+    // Host debug. Breakpoints are virtual PCs checked before each instruction
+    // while any is set or a step is pending; the fast path is unchanged otherwise.
+    var debug_request: Optional<DebugRequest>
+    var debug_result: DebugResult
+    var debug_breakpoints: core.Buffer<u64>
+    var debug_steps: u64 = 0
+    var debug_skip: Bool = false // execute the instruction at the resume PC once
+    var debug_stop: DebugStop = DebugStop()
+}
+struct Output { var bytes: core.Buffer<u8>; var dropped: u64 = 0 }
+// Guest devices for one session, apart from boot images and CPU, RAM and
+// backend selection. no_devices() attaches none; callers set the fields they
+// need. The session validates the combination against the machine.
+public struct Devices {
+    // Attached in this order; machine.validate_disks checks slots and ids.
+    public var disks: core.Array<machine.DiskAttachment>
+    public var cdrom: Optional<storage.Options>
+    public var usb_disk: Optional<storage.Options>
+    public var tpm: Optional<security.Options>
+    // virtio-net adapters in function order; machine.validate_networks checks them.
+    public var networks: core.Array<machine.NetworkAttachment>
+    public var usb_network: Optional<network.Selection>
+    public var shares: shared_fs.Configuration
+    public var cdrom_drive: Bool = false // an optical drive even without media
+    public var usb: Bool = false         // xHCI keyboard/pointer; implied by USB media
+    public var sound: audio.Mode = .none
+    public var audio_compatibility: usb.AudioCompatibility = .standard
+    public var rng: Bool = false
+    public var balloon: Bool = false
+    public var agent: Bool = false
+    public var guest_exec: Bool = false  // allow guest.exec through the agent; never implied
+    public var clipboard: Bool = false
+    public var graphics: Bool = false
+    public var gpu: display.Adapter = .virtio
+    public var pointer_mode: input.PointerMode = .absolute
+}
+public func no_devices() -> Devices {
+    return Devices(disks: core.freeze(core.buffer<machine.DiskAttachment>(capacity: 0)), cdrom: .none, usb_disk: .none,
+        tpm: .none, networks: core.freeze(core.buffer<machine.NetworkAttachment>(capacity: 0)), usb_network: .none, shares: shared_fs.configuration())
+}
+// One adapter as the monitor reports it.
+public struct NetworkAdapterStatus {
+    public let id: core.Array<u8>
+    public let slot: Int
+    public let function: Int
+    public let usb_port: Optional<Int> = .none // slot/function identify the host controller for USB
+    public let status: network_control.Status
+}
+// Validate the adapters and fix each one's MAC: an explicit mac=, the user
+// network's default for its function (network.default_user_mac_for), or the
+// address a datagram link derives from its local path. Every adapter's
+// address must be distinct, since one guest sees them all.
+func resolve_networks(_ kind: machine.Kind, _ adapters: core.Array<machine.NetworkAttachment>) -> Result<core.Array<machine.NetworkAttachment>, StaticString> {
+    machine.validate_networks(kind, adapters.span())?
+    var resolved = core.buffer<machine.NetworkAttachment>(capacity: adapters.count())
+    for adapter in adapters {
+        var address = network.default_user_mac_for(adapter.function)
+        if let explicit = adapter.selection.mac { address = explicit }
+        else if case .datagram(_) = adapter.selection.attachment { address = network_select.address(adapter.selection)? }
+        for earlier in resolved.span() {
+            if let other = earlier.selection.mac {
+                if other == address { return .err("two network adapters cannot share a MAC address") }
+            }
+        }
+        let selection = network.Selection(attachment: adapter.selection.attachment, mac: .some(address))
+        resolved.append(machine.NetworkAttachment(selection: selection, function: adapter.function, id: adapter.id))
+    }
+    return .ok(core.freeze(consume resolved))
+}
+// Restored forwarding rules come from the save, adapter by adapter; each
+// backend checked its own. Host listeners are shared, so check them across
+// adapters as launch did.
+func restored_networks_conflict(_ job: borrowing Job) -> Result<(), StaticString> {
+    for later in 0..<job.network_controls.count() {
+        let rules = job.network_controls[later].status().configuration.forwards
+        for earlier in 0..<later {
+            let held = job.network_controls[earlier].status().configuration.forwards
+            for rule in rules.span() {
+                for other in held.span() {
+                    if network.listeners_overlap(network.listener(rule), network.listener(other)) {
+                        return .err("restored hostfwd listeners overlap across network adapters")
+                    }
+                }
+            }
+        }
+    }
+    return .ok(())
+}
+struct Job {
+    let shares: shared_fs.Configuration
+    let machine: machine.Kind
+    let cpus: Int
+    let disks: sync.Array<machine.DiskAttachment>
+    let cdrom: Optional<storage.Options>
+    let optical: optical_media.Channel
+    let cdrom_enabled: Bool
+    let usb_disk: Optional<storage.Options>
+    let media: usb_media.Channel
+    let usb: Bool
+    let sound: audio.Mode
+    let audio_compatibility: usb.AudioCompatibility
+    let tpm: Optional<security.Options>
+    // In function order, each with its resolved MAC; one control channel each.
+    let networks: sync.Array<machine.NetworkAttachment>
+    let usb_network: Optional<network.Selection>
+    let network_controls: sync.Array<network_control.Channel>
+    let rng: Bool
+    let agent: guest_agent.Channel
+    let clipboard: clipboard.Channel
+    let balloon: balloon_control.Channel
+    let graphics: Bool
+    let gpu: display.Adapter
+    let pointer_mode: input.PointerMode
+    let displays: display.Router
+    let keyboard: input.Port
+    let pointer: input.Port
+    let images: boot.Images
+    let ram_size: Int
+    let resume: Optional<sync.Array<u8>>
+    let backend: execution.Engine
+    let jit: execution.JitOptions
+    let pmu: performance.Mode
+    let control: sync.Shared<Mutex<Control>>
+    let output: sync.Shared<Mutex<Output>>
+    let snapshot: sync.Shared<Mutex<Snapshot>>
+    let token: hvf_run.Token
+    let monitor_debug: Bool
+}
+public struct Session: clipboard.Client, shared_fs.ProfileClient, agent_monitor.Target, guest_agent.FileClient {
+    public func agent_display() -> display.Update { return self.display_snapshot() }
+    public func agent_input_profile() -> agent_monitor.InputProfile {
+        let state = self.input_frontend_state()
+        let pointer: agent_monitor.Pointer = if !self.job.graphics { .none }
+            else if self.job.pointer_mode == .absolute { .absolute } else { .relative }
+        return agent_monitor.InputProfile(keyboard: self.job.graphics, pointer: pointer,
+            enabled: state.enabled, generation: state.generation)
+    }
+    public func agent_input(_ event: input.Event, generation: u64) -> input.Acceptance { return self.input_event(event, generation: generation) }
+    public func agent_input_room(_ kind: input.Kind) -> Int {
+        return if kind == .keyboard { self.job.keyboard.room() } else { self.job.pointer.room() }
+    }
+    public func agent_serial_input(_ bytes: ReadSpan<u8>) -> Bool {
+        let state = self.snapshot().state
+        if state != .running && state != .paused { return false }
+        return self.input(bytes)
+    }
+    public func agent_serial_dropped() -> u64 { return self.snapshot().dropped }
+    public func agent_finished() -> Bool {
+        let state = self.snapshot().state
+        return state == .failed || state == .stopped || state == .suspended
+    }
+    public func shared_folder_profiles() -> core.Array<shared_fs.ExportProfile> { return self.job.shares.profiles() }
+    public func shared_folder_execution() -> Optional<shared_fs.Timing> { return self.job.shares.execution_snapshot() }
+    public func clipboard_status() -> clipboard.Status {
+        let control = core.lock_mutex(self.job.control.pointee)
+        var status = self.job.clipboard.status()
+        if !control.pointee.accept_window_input || control.pointee.paused || control.pointee.reset || control.pointee.stop || control.pointee.halt { status.ready = false }
+        return status
+    }
+    public func clipboard_copy() -> Bool {
+        let control = core.lock_mutex(self.job.control.pointee)
+        if !control.pointee.accept_window_input || control.pointee.paused || control.pointee.reset || control.pointee.stop || control.pointee.halt { return false }
+        let accepted = self.job.clipboard.copy()
+        if accepted { self.tick() }
+        return accepted
+    }
+    public func clipboard_paste(_ bytes: core.Array<u8>) -> Bool {
+        let control = core.lock_mutex(self.job.control.pointee)
+        if !control.pointee.accept_window_input || control.pointee.paused || control.pointee.reset || control.pointee.stop || control.pointee.halt { return false }
+        let accepted = self.job.clipboard.paste(consume bytes)
+        if accepted { self.tick() }
+        return accepted
+    }
+    public func clipboard_take() -> Optional<core.Array<u8>> {
+        let control = core.lock_mutex(self.job.control.pointee)
+        if !control.pointee.accept_window_input || control.pointee.paused || control.pointee.reset || control.pointee.stop || control.pointee.halt { return .none }
+        return self.job.clipboard.take_text()
+    }
+    public func shared_folder_count() -> Int { return self.job.shares.count }
+    public func suspend_status() -> CaptureStatus { return core.lock_mutex(self.job.control.pointee).pointee.suspend_status }
+    public func suspend(_ prefix: core.Array<u8>) -> Bool {
+        if prefix.count() == 0 { return false }
+        if core.is_some(self.job.usb_network) {
+            let control = core.lock_mutex(self.job.control.pointee)
+            control.pointee.suspend_status.state = .failed
+            control.pointee.suspend_status.message = "suspend with USB Ethernet is not supported"
+            return false
+        }
+        if self.job.clipboard.status().enabled {
+            let control = core.lock_mutex(self.job.control.pointee)
+            control.pointee.suspend_status.state = .failed
+            control.pointee.suspend_status.message = "suspend with shared clipboard is not supported"
+            return false
+        }
+        if self.job.shares.count != 0 {
+            let control = core.lock_mutex(self.job.control.pointee)
+            control.pointee.suspend_status.state = .failed
+            control.pointee.suspend_status.message = "suspend with shared folders is not supported"
+            return false
+        }
+        {
+            let control = core.lock_mutex(self.job.control.pointee)
+            if !control.pointee.accept_window_input || control.pointee.stop || control.pointee.reset || control.pointee.halt ||
+                control.pointee.capture_status.state == .requested || control.pointee.capture_status.state == .writing ||
+                control.pointee.suspend_status.state == .requested || control.pointee.suspend_status.state == .writing ||
+                control.pointee.suspend_status.state == .complete { return false }
+            window_input_barrier(self.job, &control.pointee)
+            cancel_queued_powerdown(&control.pointee)
+            control.pointee.paused = true
+            control.pointee.suspend_path = sync.share_array(prefix)
+            control.pointee.suspend_cancel = checkpoint_file.cancellation()
+            control.pointee.suspend_status.generation &+= 1
+            control.pointee.suspend_status.state = .requested
+            control.pointee.suspend_status.message = "suspend requested"
+        }
+        self.tick()
+        return true
+    }
+    private let job: Job
+    private var threads: core.Buffer<Thread<Int>>
+    // The first adapter (function 0), or a disabled network when there is none.
+    public func network_status() -> network_control.Status {
+        if self.job.network_controls.count() == 0 { return network_control.channel(.none).status() }
+        return self.job.network_controls[0].status()
+    }
+    public func network_adapter_count() -> Int { return self.job.network_controls.count() }
+    public func network_adapter(_ index: Int) -> NetworkAdapterStatus {
+        if index == self.job.networks.count() && core.is_some(self.job.usb_network) {
+            var id = core.buffer<u8>(capacity: core.string_bytes(machine.usb_network_id).count)
+            for byte in core.string_bytes(machine.usb_network_id) { id.append(byte) }
+            return NetworkAdapterStatus(id: core.freeze(consume id), slot: 7, function: 0,
+                usb_port: .some(machine.usb_network_port), status: self.job.network_controls[index].status())
+        }
+        let attachment = self.job.networks[index]
+        return NetworkAdapterStatus(id: sync.local_array(attachment.id), slot: machine.network_slot, function: attachment.function,
+            status: self.job.network_controls[index].status())
+    }
+    // The adapter with `id`, as an index in function order.
+    public func network_adapter_index(_ id: ReadSpan<u8>) -> Optional<Int> {
+        if core.is_some(self.job.usb_network) && core.bytes_equal(id, core.string_bytes(machine.usb_network_id)) {
+            return .some(self.job.networks.count())
+        }
+        for index in 0..<self.job.networks.count() {
+            if core.bytes_equal(self.job.networks[index].id.span(), id) { return .some(index) }
+        }
+        return .none
+    }
+    public func network_request(_ adapter: Int, _ command: network_control.Command) -> Result<(), StaticString> {
+        let control = core.lock_mutex(self.job.control.pointee)
+        if !control.pointee.accept_window_input || control.pointee.stop || control.pointee.reset || control.pointee.halt || control.pointee.paused {
+            return .err("network changes require a running, unpaused VM")
+        }
+        if adapter < 0 || adapter >= self.job.network_controls.count() { return .err("network backend is not available") }
+        // One network edit at a time across adapters: while the control lock
+        // is held, no other request can commit a listener the new rule would
+        // overlap, and the worker applies edits without taking this lock.
+        var reserved = core.buffer<network.Listener>(capacity: network.forward_limit)
+        for index in 0..<self.job.network_controls.count() {
+            let status = self.job.network_controls[index].status()
+            if status.phase == .pending { return .err("a network change is already pending") }
+            if index != adapter {
+                for rule in status.configuration.forwards.span() { reserved.append(network.listener(rule)) }
+            }
+        }
+        self.job.network_controls[adapter].request_avoiding(command, reserved: reserved.span())?
+        self.tick()
+        return .ok(())
+    }
+    public func guest_status() -> guest_agent.Status {
+        unsafe { self.job.agent.expire(sync.monotonic_nanoseconds()) }
+        return self.job.agent.status()
+    }
+    public func guest_transfer_status() -> guest_transfer.Status {
+        unsafe { self.job.agent.expire(sync.monotonic_nanoseconds()) }
+        return self.job.agent.transfer.status()
+    }
+    public func guest_transfer_start(_ options: guest_transfer.Options, generation: Optional<u64> = .none) -> Bool {
+        let control = core.lock_mutex(self.job.control.pointee)
+        if let expected = generation { if expected != control.pointee.input_generation { return false } }
+        if !control.pointee.accept_window_input || control.pointee.stop || control.pointee.reset || control.pointee.halt || control.pointee.paused { return false }
+        var accepted = false
+        unsafe { accepted = self.job.agent.request_transfer(options, now: sync.monotonic_nanoseconds()) }
+        if accepted { self.tick() }
+        return accepted
+    }
+    public func guest_transfer_cancel() -> Bool {
+        var accepted = false
+        unsafe { accepted = self.job.agent.transfer.cancel(sync.monotonic_nanoseconds()) }
+        if accepted { self.tick() }
+        return accepted
+    }
+    public func guest_request(_ operation: guest_agent.Operation) -> Bool {
+        let control = core.lock_mutex(self.job.control.pointee)
+        if !control.pointee.accept_window_input || control.pointee.stop || control.pointee.reset || control.pointee.halt || control.pointee.paused { return false }
+        var accepted = false
+        unsafe { accepted = self.job.agent.request(operation, now: sync.monotonic_nanoseconds()) }
+        if accepted { self.tick() }
+        return accepted
+    }
+    public func guest_exec(_ request: guest_agent.ExecRequest) -> Bool {
+        let control = core.lock_mutex(self.job.control.pointee)
+        if !control.pointee.accept_window_input || control.pointee.stop || control.pointee.reset || control.pointee.halt || control.pointee.paused { return false }
+        var accepted = false
+        unsafe { accepted = self.job.agent.request_exec(request, now: sync.monotonic_nanoseconds()) }
+        if accepted { self.tick() }
+        return accepted
+    }
+    public func guest_exec_result() -> Optional<guest_agent.ExecResult> { return self.job.agent.exec_result() }
+    public func debug_request(_ request: DebugRequest) -> Result<u64, StaticString> {
+        if case .write(_, _, _, _, _) = request {
+            if !self.job.monitor_debug { return .err("memory.write requires launching with --monitor-debug") }
+        }
+        var generation: u64 = 0
+        {
+            let control = core.lock_mutex(self.job.control.pointee)
+            if !control.pointee.paused || control.pointee.stop || control.pointee.reset || control.pointee.halt {
+                return .err("pause the VM first; inspection runs only at a paused checkpoint")
+            }
+            if control.pointee.debug_result.state == .requested || control.pointee.debug_result.state == .writing {
+                return .err("another debug request is still being serviced")
+            }
+            generation = control.pointee.debug_result.generation &+ 1
+            control.pointee.debug_request = .some(request)
+            control.pointee.debug_result = DebugResult(generation: generation, state: .requested)
+        }
+        self.tick()
+        return .ok(generation)
+    }
+    public func debug_result() -> DebugResult { return core.lock_mutex(self.job.control.pointee).pointee.debug_result }
+    public func debug_execution_supported() -> Bool { return self.job.monitor_debug && self.job.backend != .hvf }
+    // Configured CPUs; capture records name each by its index (MPIDR Aff0).
+    public func cpu_count() -> Int { return self.job.cpus }
+    public func debug_status() -> DebugStatus {
+        let control = core.lock_mutex(self.job.control.pointee)
+        var breakpoints = core.buffer<u64>(capacity: control.pointee.debug_breakpoints.count())
+        for address in control.pointee.debug_breakpoints.span() { breakpoints.append(address) }
+        return DebugStatus(enabled: self.job.monitor_debug, execution_control: self.debug_execution_supported(),
+            breakpoints: core.freeze(consume breakpoints), steps: control.pointee.debug_steps, stop: control.pointee.debug_stop)
+    }
+    public func debug_breakpoint(_ address: u64, set: Bool) -> Result<(), StaticString> {
+        if !self.debug_execution_supported() { return .err("breakpoints require --monitor-debug and --backend interp or jit") }
+        let control = core.lock_mutex(self.job.control.pointee)
+        var found = -1
+        for index in 0..<control.pointee.debug_breakpoints.count() {
+            if control.pointee.debug_breakpoints[index] == address { found = index }
+        }
+        if set {
+            if found >= 0 { return .ok(()) }
+            if control.pointee.debug_breakpoints.count() == maximum_breakpoints { return .err("at most 16 breakpoints are supported") }
+            control.pointee.debug_breakpoints.append(address)
+            return .ok(())
+        }
+        if found < 0 { return .err("no breakpoint at that address") }
+        // Order is not significant; move the last entry into the gap.
+        let last = control.pointee.debug_breakpoints.count() - 1
+        control.pointee.debug_breakpoints[found] = control.pointee.debug_breakpoints[last]
+        let _ = control.pointee.debug_breakpoints.pop()
+        return .ok(())
+    }
+    // Resume from a paused VM, executing `steps` instructions (0 continues
+    // until a breakpoint). Returns the stop generation to wait beyond.
+    public func debug_resume(steps: u64) -> Result<u64, StaticString> {
+        if !self.debug_execution_supported() { return .err("stepping requires --monitor-debug and --backend interp or jit") }
+        var baseline: u64 = 0
+        {
+            let control = core.lock_mutex(self.job.control.pointee)
+            if !control.pointee.paused || control.pointee.stop || control.pointee.reset || control.pointee.halt {
+                return .err("debug.step and debug.continue resume a paused VM")
+            }
+            control.pointee.debug_steps = steps
+            control.pointee.debug_skip = true
+            baseline = control.pointee.debug_stop.generation
+        }
+        self.pause(false)
+        return .ok(baseline)
+    }
+    public func balloon_status() -> balloon_control.Status { return self.job.balloon.status() }
+    public func balloon_target(_ bytes: u64) -> Bool {
+        let control = core.lock_mutex(self.job.control.pointee)
+        if !control.pointee.accept_window_input || control.pointee.stop || control.pointee.reset || control.pointee.halt || control.pointee.paused { return false }
+        let accepted = self.job.balloon.target(bytes)
+        if accepted { self.tick() }
+        return accepted
+    }
+    public func powerdown_status() -> power_button.Status { return core.lock_mutex(self.job.control.pointee).pointee.powerdown }
+    public func powerdown() -> Bool {
+        {
+            let control = core.lock_mutex(self.job.control.pointee)
+            if !control.pointee.accept_window_input || control.pointee.stop || control.pointee.reset ||
+                control.pointee.halt || control.pointee.paused { return false }
+            if !control.pointee.powerdown.request() { return false }
+        }
+        self.tick()
+        return true
+    }
+    public func cdrom_status() -> optical_media.Status { return self.job.optical.status() }
+    public func insert_cdrom(_ path: core.Array<u8>, generation: Optional<u64> = .none) -> Bool {
+        let accepted: Bool
+        {
+            let control = core.lock_mutex(self.job.control.pointee)
+            if !self.job.cdrom_enabled || !self.media_controls_enabled(control.pointee, generation: generation) { return false }
+            accepted = self.job.optical.insert(path)
+        }
+        if accepted { self.tick() }
+        return accepted
+    }
+    public func eject_cdrom(generation: Optional<u64> = .none) -> Bool {
+        let accepted: Bool
+        {
+            let control = core.lock_mutex(self.job.control.pointee)
+            if !self.job.cdrom_enabled || !self.media_controls_enabled(control.pointee, generation: generation) { return false }
+            accepted = self.job.optical.eject()
+        }
+        if accepted { self.tick() }
+        return accepted
+    }
+    public func usb_disk_status() -> usb_media.Status { return self.job.media.status() }
+    public func usb_disk_configured() -> Bool { return self.job.usb || self.job.sound != .none }
+    public func disks() -> core.Array<machine.DiskAttachment> { return sync.local_array(self.job.disks) }
+    public func attach_usb_disk(_ options: storage.Options, generation: Optional<u64> = .none) -> Bool {
+        let accepted: Bool
+        {
+            let control = core.lock_mutex(self.job.control.pointee)
+            if !self.media_controls_enabled(control.pointee, generation: generation) { return false }
+            accepted = self.job.media.attach(options)
+        }
+        if accepted { self.tick() }
+        return accepted
+    }
+    public func eject_usb_disk(generation: Optional<u64> = .none) -> Bool {
+        let accepted: Bool
+        {
+            let control = core.lock_mutex(self.job.control.pointee)
+            if !self.media_controls_enabled(control.pointee, generation: generation) { return false }
+            accepted = self.job.media.eject()
+        }
+        if accepted { self.tick() }
+        return accepted
+    }
+    func media_controls_enabled(_ control: borrowing Control, generation: Optional<u64>) -> Bool {
+        if let expected = generation { if expected != control.input_generation { return false } }
+        return self.usb_disk_configured() && control.accept_window_input &&
+            !control.stop && !control.reset && !control.halt && !control.paused
+    }
+    public func capture_status() -> CaptureStatus { return core.lock_mutex(self.job.control.pointee).pointee.capture_status }
+    public func capture_state(_ prefix: core.Array<u8>) -> Bool {
+        if prefix.count() == 0 { return false }
+        {
+            let control = core.lock_mutex(self.job.control.pointee)
+            if control.pointee.stop || control.pointee.reset || control.pointee.halt ||
+                !control.pointee.accept_window_input ||
+                control.pointee.capture_status.state == .requested || control.pointee.capture_status.state == .writing ||
+                control.pointee.suspend_status.state == .requested || control.pointee.suspend_status.state == .writing ||
+                control.pointee.suspend_status.state == .complete { return false }
+            // Request acceptance is not completion. The worker pauses every CPU
+            // before reading state, and leaves the session paused afterward.
+            if !control.pointee.paused { window_input_barrier(self.job, &control.pointee) }
+            control.pointee.paused = true
+            cancel_queued_powerdown(&control.pointee)
+            control.pointee.capture_path = sync.share_array(prefix)
+            control.pointee.capture_cancel = diagnostic_file.cancellation()
+            control.pointee.capture_status.generation &+= 1
+            control.pointee.capture_status.state = .requested
+            control.pointee.capture_status.message = ""
+        }
+        self.tick()
+        return true
+    }
+    public func snapshot() -> Snapshot { return core.lock_mutex(self.job.snapshot.pointee).pointee }
+    public func display_snapshot() -> display.Update { return self.job.displays.snapshot() }
+    public func request_display_size(_ size: display.Size) -> Bool {
+        {
+            let control = core.lock_mutex(self.job.control.pointee)
+            if !self.job.graphics || control.pointee.stop { return false }
+            // Unlike key presses this is persistent host monitor state. While
+            // paused/halted it is coalesced without polling devices or doing DMA.
+            if !self.job.displays.primary.request_size(size) { return false }
+        }
+        self.tick()
+        return true
+    }
+    public func tick() { if self.job.backend == .hvf { host_hvf.kick(self.job.token) } }
+    public func input_generation() -> u64 { return core.lock_mutex(self.job.control.pointee).pointee.input_generation }
+    public func input_frontend_state() -> input.FrontendState {
+        // One control-lock snapshot prevents pairing a new generation with an
+        // old enabled flag. The event submission checks these gates again.
+        let control = core.lock_mutex(self.job.control.pointee)
+        let enabled = self.job.graphics && control.pointee.accept_window_input &&
+            !control.pointee.paused && !control.pointee.stop &&
+            !control.pointee.reset && !control.pointee.halt
+        return input.FrontendState(mode: self.job.pointer_mode, enabled: enabled,
+            generation: control.pointee.input_generation)
+    }
+    public func input_event(_ event: input.Event, generation: u64) -> input.Acceptance {
+        let control = core.lock_mutex(self.job.control.pointee)
+        if !self.job.graphics || !control.pointee.accept_window_input || control.pointee.paused ||
+            control.pointee.stop || control.pointee.reset || control.pointee.halt ||
+            generation != control.pointee.input_generation { return .inactive }
+        var accepted = true
+        switch event {
+        case .key(_, _): accepted = self.job.keyboard.submit(event)
+        case .release_all:
+            self.job.keyboard.clear()
+            self.job.pointer.clear()
+        default: accepted = self.job.pointer.submit(event)
+        }
+        if !accepted {
+            self.job.keyboard.clear()
+            self.job.pointer.clear()
+        }
+        return if accepted { .accepted } else { .overflow }
+    }
+    public func pause(_ enabled: Bool) {
+        {
+            let control = core.lock_mutex(self.job.control.pointee)
+            if control.pointee.paused != enabled { window_input_barrier(self.job, &control.pointee) }
+            if !enabled { cancel_capture(&control.pointee) }
+            if enabled { cancel_queued_powerdown(&control.pointee) }
+            control.pointee.paused = enabled
+        }
+        self.tick()
+    }
+    public func halt() {
+        {
+            let control = core.lock_mutex(self.job.control.pointee)
+            cancel_capture(&control.pointee)
+            control.pointee.halt = true
+            window_input_barrier(self.job, &control.pointee)
+        }
+        self.tick()
+    }
+    public func reset() {
+        { let control = core.lock_mutex(self.job.control.pointee)
+          cancel_capture(&control.pointee)
+          control.pointee.debug_steps = 0 // breakpoints persist across reset, pending steps do not
+          control.pointee.reset = true; control.pointee.halt = false
+          control.pointee.input.clear(); control.pointee.input_index = 0
+          window_input_barrier(self.job, &control.pointee)
+        }
+        self.tick()
+    }
+    public func input(_ bytes: ReadSpan<u8>) -> Bool {
+        let control = core.lock_mutex(self.job.control.pointee)
+        if control.pointee.suspend_status.state == .requested || control.pointee.suspend_status.state == .writing || control.pointee.suspend_status.state == .complete { return false }
+        return enqueue_serial(&control.pointee, bytes)
+    }
+    public func window_serial(_ bytes: ReadSpan<u8>, generation: u64) -> Bool {
+        let control = core.lock_mutex(self.job.control.pointee)
+        if generation != control.pointee.input_generation || !control.pointee.accept_window_input ||
+            control.pointee.reset || control.pointee.stop || control.pointee.paused || control.pointee.halt { return false }
+        return enqueue_serial(&control.pointee, bytes)
+    }
+    public func output() -> core.Buffer<u8> {
+        let output = core.lock_mutex(self.job.output.pointee)
+        var bytes = core.buffer<u8>(capacity: output.pointee.bytes.count())
+        for byte in output.pointee.bytes.span() { bytes.append(byte) }
+        output.pointee.bytes.clear()
+        return consume bytes
+    }
+    public mutating func stop() {
+        {
+            let control = core.lock_mutex(self.job.control.pointee)
+            cancel_capture(&control.pointee)
+            control.pointee.stop = true
+            window_input_barrier(self.job, &control.pointee)
+        }
+        self.tick()
+        while let thread = self.threads.pop() { let _ = core.join(consume thread) }
+    }
+    deinit { self.stop() }
+}
+func enqueue_serial(_ control: inout Control, _ bytes: ReadSpan<u8>) -> Bool {
+    if control.input.count() + bytes.count > input_queue_bytes { return false }
+    for byte in bytes { control.input.append(byte) }
+    return true
+}
+// No capture or suspend destination has been requested yet. Control sits
+// behind a mutex shared with the worker, so its paths are thread-safe arrays.
+func no_path() -> sync.Array<u8> { return sync.freeze(core.buffer<u8>(capacity: 0)) }
+public func start(_ image: sync.Array<u8>, ram_size: Int, backend: execution.Engine) -> Result<Session, StaticString> {
+    return start_images(boot.bare(image), ram_size: ram_size, backend: backend, devices: no_devices())
+}
+public func start_images(_ images: boot.Images, ram_size: Int, backend: execution.Engine, jit: execution.JitOptions = execution.JitOptions(),
+                         devices attached: Devices, machine kind: machine.Kind = .virt_aarch64_v1, cpus: Int = 1, pmu: performance.Mode = .none,
+                         resume: Optional<core.Array<u8>> = .none, monitor_debug: Bool = false,
+                         start_paused: Bool = false) -> Result<Session, StaticString> {
+    if attached.shares.count != 0 {
+        if !machine.has_pci(kind) { return .err("shared folders require virt-aarch64-v2") }
+        if let _ = resume { return .err("resume with shared folders is not supported") }
+    }
+    if pmu == .virtual_pmu && backend == .hvf { return .err("virtual PMU requires interp or jit; HVF has no retired-instruction event source") }
+    if pmu == .cycles && backend != .hvf { return .err("--pmu cycles requires --backend hvf") }
+    machine.validate_disks(kind, attached.disks.span())?
+    if attached.clipboard {
+        if !machine.has_pci(kind) { return .err("clipboard requires virt-aarch64-v2") }
+        if let _ = resume { return .err("resume with shared clipboard is not supported") }
+    }
+    if attached.agent && !machine.has_pci(kind) { return .err("guest agent requires virt-aarch64-v2") }
+    if attached.balloon && !machine.has_pci(kind) { return .err("balloon requires virt-aarch64-v2") }
+    machine.validate_ram(kind, ram_size)?
+    machine.validate_cpus(kind, cpus, backend)?
+    if let _ = attached.tpm {
+        if !security_build.available() { return .err("this build does not include both TPM CRB and swtpm support") }
+        if !machine.has_pci(kind) || images.profile != .uefi { return .err("TPM currently requires the v2 UEFI/ACPI machine") }
+    }
+    if attached.sound == .host && (backend != .hvf || !machine.has_pci(kind)) { return .err("host audio requires HVF and the v2 PCI machine") }
+    if attached.audio_compatibility != .standard && attached.sound != .host { return .err("audio compatibility requires host audio") }
+    var has_cdrom = attached.cdrom_drive
+    if let _ = attached.cdrom { has_cdrom = true }
+    var has_usb = attached.usb || has_cdrom
+    if let _ = attached.usb_disk { has_usb = true }
+    if let _ = attached.usb_network { has_usb = true }
+    if has_usb && !machine.has_pci(kind) { return .err("USB requires the v2 PCI machine") }
+    if images.profile != .bare && backend != .hvf { return .err("Linux and UEFI boot currently require HVF") }
+    if attached.gpu == .ramfb && (!attached.graphics || images.profile != .uefi) { return .err("ramfb display requires UEFI and graphics") }
+    if images.profile == .uefi { aarch64_firmware.validate(images, ram_size)? }
+    // The session API accepts typed selections directly, bypassing CLI parsing.
+    let networks = resolve_networks(kind, attached.networks)?
+    var usb_network = attached.usb_network
+    if let selected = usb_network {
+        var address = network.default_user_mac_for(8) // after the eight virtio addresses
+        if let explicit = selected.mac { address = explicit }
+        else if case .datagram(_) = selected.attachment { address = network_select.address(selected)? }
+        usb_network = .some(network.Selection(attachment: selected.attachment, mac: .some(address)))
+        if let _ = resume { return .err("resume with USB Ethernet is not supported") }
+    }
+    machine.validate_usb_network(kind, networks.span(), usb_network)?
+    var network_controls = core.buffer<network_control.Channel>(capacity: networks.count() + 1)
+    for adapter in networks { network_controls.append(network_control.selected_channel(.some(adapter.selection))) }
+    if let selected = usb_network { network_controls.append(network_control.selected_channel(.some(selected))) }
+    let powerdown = power_button.Status(supported: images.profile == .uefi && machine.has_pci(kind))
+    let control = sync.shared(core.mutex(Control(powerdown: powerdown, capture_path: no_path(), capture_cancel: diagnostic_file.cancellation(), suspend_path: no_path(), suspend_cancel: checkpoint_file.cancellation(),
+        // A start-paused VM stops at its paused checkpoint before the first
+        // instruction, so a host debugger can inspect and set breakpoints
+        // first. Reset afterwards runs immediately, as without the option.
+        paused: start_paused, input: core.buffer<u8>(capacity: input_queue_bytes),
+        debug_request: .none, debug_result: DebugResult(), debug_breakpoints: core.buffer<u64>(capacity: maximum_breakpoints))))
+    let output = sync.shared(core.mutex(Output(bytes: core.buffer<u8>(capacity: output_queue_bytes))))
+    let snapshot = sync.shared(core.mutex(Snapshot()))
+    let token = host_hvf.cancel_token()
+    let agent_channel = host_guest_agent.channel(attached.agent, exec: attached.guest_exec)?
+    // The checkpoint prefix is a path; it is copied for the worker.
+    let resume_prefix: Optional<sync.Array<u8>> = switch resume {
+    case .some(let prefix): .some(sync.share_array(consume prefix))
+    case .none: .none
+    }
+    let job = Job(shares: attached.shares, machine: kind, cpus: cpus, disks: sync.share_array(attached.disks), cdrom: attached.cdrom, optical: optical_media.channel(), cdrom_enabled: has_cdrom,
+        usb_disk: attached.usb_disk, media: usb_media.channel(), usb: has_usb, sound: attached.sound, audio_compatibility: attached.audio_compatibility, tpm: attached.tpm,
+        networks: sync.share_array(networks), usb_network: usb_network, network_controls: sync.freeze(consume network_controls), rng: attached.rng, agent: agent_channel,
+        clipboard: clipboard.channel(enabled: attached.clipboard), balloon: balloon_control.channel(enabled: attached.balloon, bytes: u64(ram_size)),
+        graphics: attached.graphics, gpu: attached.gpu, pointer_mode: attached.pointer_mode,
+        displays: display.router(), keyboard: input.port(), pointer: input.port(),
+        images: images, ram_size: ram_size, resume: resume_prefix, backend: backend, jit: jit, pmu: pmu, control: control, output: output, snapshot: snapshot, token: token,
+        monitor_debug: monitor_debug)
+    var threads = core.buffer<Thread<Int>>(capacity: 1)
+    switch core.try_spawn(worker, job) {
+    case .err(_): return .err("could not create machine worker")
+    case .ok(let thread): threads.append(consume thread)
+    }
+    if backend == .hvf {
+        switch core.try_spawn(watchdog, job) {
+        case .ok(let thread): threads.append(consume thread)
+        case .err(_):
+            core.lock_mutex(control.pointee).pointee.stop = true
+            host_hvf.kick(token)
+            while let thread = threads.pop() { let _ = core.join(consume thread) }
+            return .err("could not create HVF supervisor")
+        }
+    }
+    return .ok(Session(job: job, threads: consume threads))
+}
+func watchdog(_ job: Job) -> Int {
+    while true {
+        if core.lock_mutex(job.control.pointee).pointee.stop { return 0 }
+        host_hvf.kick(job.token)
+        unsafe { let _ = system.os_clock().sleep(seconds: 0, nanoseconds: cpu_schedule.quantum_nanoseconds) }
+    }
+}
+func sleep() { unsafe { let _ = system.os_clock().sleep(seconds: 0, nanoseconds: idle_sleep_nanoseconds) } }
+// An idle CPU's wait: until the next periodic device deadline, at most
+// idle_sleep_nanoseconds, and no longer than until a waiting device's host
+// descriptor becomes readable. Without that, a frame arriving for an idle
+// guest waits for the end of the sleep: up to a millisecond per round trip.
+func sleep_until_device_poll(_ board: inout board.Board, _ idle: inout Optional<host_descriptor.Waiter>, _ counter: u64, _ frequency: u64) {
+    let microseconds_per_second: u64 = 1000000
+    let nanoseconds_per_microsecond: u64 = 1000
+    let maximum_us = u64(idle_sleep_nanoseconds) / nanoseconds_per_microsecond
+    var remaining_us = maximum_us
+    if let deadline = board.next_device_poll_microseconds() {
+        let now = counter / frequency * microseconds_per_second + counter % frequency * microseconds_per_second / frequency
+        if deadline <= now { return }
+        // Include time already spent servicing this checkpoint. A fixed 1-ms
+        // sleep after that work can repeatedly miss a 1-ms USB service interval.
+        remaining_us = core.min(deadline - now, maximum_us)
+    }
+    var descriptors = core.buffer<i32>(capacity: host_descriptor.maximum_wait_descriptors)
+    board.idle_descriptors(&descriptors, limit: host_descriptor.maximum_wait_descriptors)
+    if let waiter = inout idle {
+        if descriptors.count() != 0 {
+            // Devices are polled after the wait either way; a failed wait only
+            // falls back to the plain sleep.
+            if case .ok(_) = waiter.pointee.wait(descriptors.span(), timeout_us: Int(remaining_us)) { return }
+        }
+    }
+    unsafe { let _ = system.os_clock().sleep(seconds: 0, nanoseconds: Int(remaining_us * nanoseconds_per_microsecond)) }
+}
+// Called with the control lock held, so stale-generation submissions cannot race
+// the barrier. Device consumers never take this lock, only their own mailboxes.
+func window_input_barrier(_ job: borrowing Job, _ control: inout Control) {
+    job.clipboard.cancel()
+    job.keyboard.clear()
+    job.pointer.clear()
+    control.input_generation &+= 1
+}
+func publish(_ job: borrowing Job, _ state: State, _ pc: u64 = 0, _ ticks: u64 = 0,
+             _ message: StaticString = "", _ detail: u64 = 0, _ virtual_address: Optional<u64> = .none) {
+    let output = core.lock_mutex(job.output.pointee)
+    let snapshot = core.lock_mutex(job.snapshot.pointee)
+    let epoch = snapshot.pointee.epoch
+    snapshot.pointee = Snapshot(state: state, pc: pc, ticks: ticks, message: message, detail: detail, dropped: output.pointee.dropped, epoch: epoch, virtual_address: virtual_address)
+}
+func cancel_queued_powerdown(_ control: inout Control) {
+    // Pausing can cancel a request that has not reached hardware. A delivered
+    // event stays latched across pause/resume, just like any device interrupt.
+    if control.powerdown.phase == .requested { control.powerdown.cancel("power-button request cancelled by pause before delivery") }
+}
+func cancel_capture(_ control: inout Control) {
+    control.suspend_cancel.cancel()
+    if control.suspend_status.state == .requested {
+        control.suspend_status.state = .failed
+        control.suspend_status.message = "suspend cancelled before checkpoint"
+    }
+    control.capture_cancel.cancel()
+    if control.capture_status.state == .requested {
+        control.capture_status.state = .failed
+        control.capture_status.message = "diagnostic capture cancelled before checkpoint"
+    }
+    if control.debug_result.state == .requested {
+        control.debug_request = .none
+        control.debug_result.state = .failed
+        control.debug_result.message = "debug request cancelled because the VM left the paused checkpoint"
+    }
+}
+func cpu_snapshot(_ backend: inout any execution.Backend, _ cpu: u64) -> Result<aarch64.Cpu, StaticString> {
+    var report = diagnostics.report()
+    backend.capture_state(&report)?
+    guard let snapshot = aarch64.snapshot(report.span(), cpu: cpu) else { return .err("no register state for that CPU") }
+    return .ok(snapshot)
+}
+func debug_failure(_ reason: StaticString) -> DebugResult { return DebugResult(state: .failed, message: reason) }
+func debug_fault(_ fault: aarch64.DebugFault) -> DebugResult {
+    return DebugResult(state: .failed, message: fault.message, translation: .some(.fault(fault)))
+}
+// Every CPU is stopped. Physical accesses touch guest RAM only (never MMIO);
+// a RAM write retires JIT code witnesses exactly like a guest store.
+func perform_debug(_ request: DebugRequest, _ backend: inout any execution.Backend, _ ram: inout session_memory.State) -> DebugResult {
+    switch request {
+    case .state:
+        var report = diagnostics.report()
+        if case .err(let reason) = backend.capture_state(&report) { return debug_failure(reason) }
+        return DebugResult(state: .complete, records: .some(sync.share_array(report.finish())))
+    case .read(let space, let address, let count, let cpu, let privilege):
+        if space == .physical {
+            var bytes = core.buffer<u8>(capacity: count)
+            if case .err(_) = ram.append_bytes(address, count: count, to: &bytes) { return debug_failure("physical range is not entirely guest RAM") }
+            return DebugResult(state: .complete, bytes: .some(sync.freeze(consume bytes)))
+        }
+        let snapshot = switch cpu_snapshot(&backend, cpu) {
+        case .ok(let value): value
+        case .err(let reason): return debug_failure(reason)
+        }
+        let types: aarch64.MemoryTypes = if space == .debugger { .any_ram } else { .normal_only }
+        switch aarch64.read_virtual(snapshot, ram, address, count: count, privilege, types: types) {
+        case .ok(let bytes): return DebugResult(state: .complete, bytes: .some(sync.share_array(consume bytes)))
+        case .err(let fault): return debug_fault(fault)
+        }
+    case .write(let space, let address, let data, let cpu, let privilege):
+        if space == .physical {
+            if !ram.contains(address, u64(data.count())) { return debug_failure("physical range is not entirely guest RAM") }
+            if case .err(let reason) = ram.copy(data.span(), at: address) { return debug_failure(reason) }
+            return DebugResult(state: .complete)
+        }
+        let snapshot = switch cpu_snapshot(&backend, cpu) {
+        case .ok(let value): value
+        case .err(let reason): return debug_failure(reason)
+        }
+        let types: aarch64.MemoryTypes = if space == .debugger { .any_ram } else { .normal_only }
+        switch aarch64.write_virtual(snapshot, &ram, address, data.span(), privilege, types: types) {
+        case .ok(_): return DebugResult(state: .complete)
+        case .err(let fault): return debug_fault(fault)
+        }
+    case .translate(let address, let cpu, let access, let privilege):
+        let snapshot = switch cpu_snapshot(&backend, cpu) {
+        case .ok(let value): value
+        case .err(let reason): return debug_failure(reason)
+        }
+        return DebugResult(state: .complete, translation: .some(aarch64.debug_translate(snapshot, ram, address, access, privilege)))
+    }
+}
+func service_debug(_ job: borrowing Job, _ backend: inout any execution.Backend, _ ram: inout session_memory.State) {
+    var request: Optional<DebugRequest> = .none
+    var generation: u64 = 0
+    {
+        let control = core.lock_mutex(job.control.pointee)
+        if control.pointee.debug_result.state != .requested { return }
+        request = core.replace(&control.pointee.debug_request, .none)
+        control.pointee.debug_result.state = .writing
+        generation = control.pointee.debug_result.generation
+    }
+    guard let work = request else { return }
+    var result = perform_debug(work, &backend, &ram)
+    result.generation = generation
+    let control = core.lock_mutex(job.control.pointee)
+    if control.pointee.debug_result.generation == generation { control.pointee.debug_result = result }
+}
+// Records a debug stop and requests the same paused transition as
+// Session.pause(true), so earlier window input cannot cross the stop.
+func debug_stop(_ job: borrowing Job, _ control: inout Control, _ reason: DebugReason, _ pc: u64) {
+    control.debug_steps = 0
+    control.debug_stop.generation &+= 1
+    control.debug_stop.reason = reason
+    control.debug_stop.pc = pc
+    if !control.paused { window_input_barrier(job, &control) }
+    cancel_queued_powerdown(&control)
+    control.paused = true
+}
+// Before each instruction while breakpoints or steps are active. A matching
+// breakpoint stops before the instruction executes; the resume instruction
+// itself is skipped once so continuing from a breakpoint makes progress.
+func debug_checkpoint(_ job: borrowing Job, _ pc: u64) -> DebugDecision {
+    let control = core.lock_mutex(job.control.pointee)
+    if control.pointee.debug_steps == 0 && control.pointee.debug_breakpoints.count() == 0 { return .normal }
+    if !control.pointee.debug_skip {
+        for address in control.pointee.debug_breakpoints.span() {
+            if address == pc {
+                debug_stop(job, &control.pointee, .breakpoint, pc)
+                return .stop
+            }
+        }
+    }
+    control.pointee.debug_skip = false
+    return .single
+}
+// After one budget-1 run: one instruction completed (or one exception entry).
+func debug_retired(_ job: borrowing Job, _ pc: u64) {
+    let control = core.lock_mutex(job.control.pointee)
+    if control.pointee.debug_steps == 0 { return }
+    control.pointee.debug_steps -= 1
+    if control.pointee.debug_steps == 0 { debug_stop(job, &control.pointee, .step, pc) }
+}
+func capture_paused(_ job: borrowing Job, _ backend: inout any execution.Backend,
+                    _ board: borrowing board.Board, _ ram: borrowing session_memory.State,
+                    _ disks: core.Array<storage.Port>, _ cdrom: Optional<storage.Port>, _ usb_disk: Optional<storage.Port>) -> Result<(), StaticString> {
+    var prefix = boot.empty_bytes()
+    var cancellation = diagnostic_file.cancellation()
+    {
+        let control = core.lock_mutex(job.control.pointee)
+        if control.pointee.capture_status.state != .requested { return .ok(()) }
+        control.pointee.capture_status.state = .writing
+        prefix = sync.local_array(control.pointee.capture_path)
+        cancellation = control.pointee.capture_cancel
+    }
+    var report = diagnostics.report()
+    report.group("session")
+    report.value("epoch", u64(core.lock_mutex(job.snapshot.pointee).pointee.epoch))
+    report.value("cpu_count", u64(backend.cpu_count()))
+    report.value("counter_ticks", backend.counter())
+    report.value("counter_frequency_hz", backend.frequency())
+    backend.capture_state(&report)?
+    board.capture_state(&report)
+    // Ports follow job.disks; each section is numbered by the disk's slot.
+    for index in 0..<disks.count() {
+        disks[index].capture_state(&report, "storage.disk", instance: u64(job.disks[index].slot))
+    }
+    if let port = cdrom { port.capture_state(&report, "storage.cdrom") }
+    if let port = usb_disk { port.capture_state(&report, "storage.usb_disk") }
+    return diagnostic_file.save(prefix.span(), &report, memory.dma(ram).pointee, ram.ranges(), cancellation)
+}
+func service_capture(_ job: borrowing Job, _ backend: inout any execution.Backend,
+                     _ board: borrowing board.Board, _ ram: borrowing session_memory.State,
+                     _ disks: core.Array<storage.Port>, _ cdrom: Optional<storage.Port>, _ usb_disk: Optional<storage.Port>) {
+    // Do not allocate reports or cancellation objects on ordinary paused polls.
+    if core.lock_mutex(job.control.pointee).pointee.capture_status.state != .requested { return }
+    let result = capture_paused(job, &backend, board, ram, disks, cdrom, usb_disk)
+    let control = core.lock_mutex(job.control.pointee)
+    if control.pointee.capture_status.state != .writing { return }
+    switch result {
+    case .ok(_): control.pointee.capture_status.state = .complete
+    case .err(let reason):
+        control.pointee.capture_status.state = .failed
+        control.pointee.capture_status.message = reason
+    }
+}
+func checkpoint_disk_options(_ options: Optional<storage.Options>, _ archive: inout checkpoint.Archive) -> Result<(), StaticString> {
+    archive.expect<Bool>(if let _ = options { true } else { false })?
+    if let options = options {
+        archive.expect(options.path)?
+        archive.expect(options.mode)?
+        archive.expect(options.interface)?
+        archive.expect(options.format)?
+        if options.mode == .ephemeral { return .err("persistent suspend of temporary disk overlays is not implemented") }
+    }
+    return .ok(())
+}
+func checkpoint_configuration(_ job: borrowing Job, _ archive: inout checkpoint.Archive) -> Result<(), StaticString> {
+    archive.expect(checkpoint_build.identity)?
+    archive.expect(job.backend)?
+    archive.expect(job.machine)?
+    archive.expect(job.cpus)?
+    archive.expect(job.ram_size)?
+    archive.expect(job.pmu)?
+    archive.expect(job.images.profile)?
+    archive.expect(host_digest.sha256(job.images.firmware.span())?)?
+    archive.expect(host_digest.sha256(job.images.kernel.span())?)?
+    archive.expect(host_digest.sha256(job.images.initrd.span())?)?
+    archive.expect(job.images.variables)?
+    archive.expect(job.images.commandline)?
+    archive.expect(job.graphics)?
+    archive.expect(job.gpu)?
+    archive.expect(job.pointer_mode)?
+    archive.expect(job.usb)?
+    archive.expect(job.sound)?
+    archive.expect(job.audio_compatibility)?
+    archive.expect(job.rng)?
+    archive.expect(job.cdrom_enabled)?
+    archive.expect(job.agent.status().enabled)?
+    archive.expect(job.balloon.status().enabled)?
+    archive.expect<Bool>(if let _ = job.tpm { true } else { false })?
+    // Adapters are guest-visible topology: their functions, backends,
+    // addresses and user-network settings (leases, gateway, DNS, DHCP names,
+    // IPv6 prefix) must match, checked here before any guest RAM is restored.
+    // virtio-net checks its address again; the backends check restored
+    // rules. Ids and host socket paths are host configuration.
+    archive.expect(job.networks.count())?
+    for adapter in job.networks {
+        archive.expect(adapter.function)?
+        let selected = Optional<network.Selection>.some(adapter.selection)
+        archive.expect(network.kind(selected))?
+        if let address = adapter.selection.mac { archive.expect(address)? }
+        if let settings = network.user_settings(selected) { archive.expect(settings)? }
+    }
+    // Slots are guest-visible topology; ids only name disks in host status.
+    archive.expect(job.disks.count())?
+    for attachment in job.disks {
+        archive.expect(attachment.slot)?
+        checkpoint_disk_options(.some(attachment.options), &archive)?
+    }
+    checkpoint_disk_options(job.cdrom, &archive)?
+    checkpoint_disk_options(job.usb_disk, &archive)?
+    return .ok(())
+}
+func checkpoint_components(_ job: borrowing Job, _ backend: inout any execution.Backend,
+                           _ board: inout board.Board, _ fw: inout Optional<firmware_boot.State>,
+                           _ archive: inout checkpoint.Archive, _ ram: borrowing any memory.Dma) -> Result<(), StaticString> {
+    backend.checkpoint(&archive)?
+    board.checkpoint(&archive)?
+    if let state = inout fw { state.pointee.checkpoint(&archive, &backend, ram)? }
+    {
+        let control = core.lock_mutex(job.control.pointee)
+        archive.field(&control.pointee.input)?
+        archive.field(&control.pointee.input_index)?
+        if control.pointee.input.count() > input_queue_bytes || control.pointee.input_index < 0 ||
+            control.pointee.input_index > control.pointee.input.count() {
+            return .err("invalid checkpoint serial queue")
+        }
+    }
+    return .ok(())
+}
+func suspend_paused(_ job: borrowing Job, _ backend: inout any execution.Backend,
+                    _ board: inout board.Board, _ ram: borrowing session_memory.State,
+                    _ fw: inout Optional<firmware_boot.State>) -> Result<checkpoint_file.Commit, StaticString> {
+    var prefix = boot.empty_bytes()
+    var cancel = checkpoint_file.cancellation()
+    {
+        let control = core.lock_mutex(job.control.pointee)
+        control.pointee.suspend_status.state = .writing
+        control.pointee.suspend_status.message = "writing suspend image"
+        prefix = sync.local_array(control.pointee.suspend_path)
+        cancel = control.pointee.suspend_cancel
+    }
+    cancel.check()?
+    // Serial already produced belongs to this frontend, not the resumed one.
+    // Unread guest RX and pending host input remain part of the checkpoint.
+    drain(job, &board)
+    var archive = checkpoint.saving()
+    checkpoint_configuration(job, &archive)?
+    checkpoint_components(job, &backend, &board, &fw, &archive, memory.dma(ram).pointee)?
+    let bytes = archive.finish()?
+    cancel.check()?
+    return checkpoint_file.save(prefix.span(), bytes, memory.dma(ram).pointee, ram.ranges(), cancel)
+}
+func service_suspend(_ job: borrowing Job, _ backend: inout any execution.Backend,
+                     _ board: inout board.Board, _ ram: borrowing session_memory.State,
+                     _ fw: inout Optional<firmware_boot.State>) -> Action {
+    if core.lock_mutex(job.control.pointee).pointee.suspend_status.state != .requested { return .pause }
+    let result = suspend_paused(job, &backend, &board, ram, &fw)
+    let control = core.lock_mutex(job.control.pointee)
+    switch result {
+    case .err(let reason):
+        control.pointee.suspend_status.state = .failed
+        control.pointee.suspend_status.message = reason
+        return .pause
+    case .ok(let commit):
+        control.pointee.suspend_status.state = .complete
+        control.pointee.suspend_status.message = "suspend image committed; stopping source VM"
+        return if commit == .durable { .suspend } else { .suspend_uncertain }
+    }
+}
+func restore_checkpoint(_ job: borrowing Job, _ prefix: core.Array<u8>,
+                        _ backend: inout any execution.Backend, _ board: inout board.Board,
+                        _ ram: inout session_memory.State, _ fw: inout Optional<firmware_boot.State>) -> Result<(), StaticString> {
+    backend.pause(true)?
+    board.pause(true)
+    var saved = checkpoint_file.open(prefix.span())?
+    var archive = checkpoint.restoring(saved.state())?
+    checkpoint_configuration(job, &archive)?
+    let cancel = core.lock_mutex(job.control.pointee).pointee.suspend_cancel
+    // No restored CPU can execute or DMA while RAM is checked and copied.
+    var ranges = core.buffer<memory.Range>(capacity: ram.ranges().count)
+    for range in ram.ranges() { ranges.append(range) }
+    saved.restore_ram(&memory.dma_mut(&ram).pointee, ranges.span(), cancel)?
+    checkpoint_components(job, &backend, &board, &fw, &archive, memory.dma(ram).pointee)?
+    let _ = archive.finish()?
+    restored_networks_conflict(job)?
+    cancel.check()?
+    saved.consume_image()?
+    board.pause(false)
+    backend.pause(false)?
+    return .ok(())
+}
+func commands(_ job: borrowing Job, _ board: inout board.Board) -> Action {
+    let control = core.lock_mutex(job.control.pointee)
+    if !board.power_button_pending() { control.pointee.powerdown.acknowledge() }
+    if control.pointee.stop { return .stop }
+    if control.pointee.halt { control.pointee.halt = false; return .stop }
+    if control.pointee.reset { control.pointee.reset = false; control.pointee.paused = false; return .reset }
+    if !control.pointee.paused && control.pointee.powerdown.phase == .requested {
+        if board.press_power_button() { control.pointee.powerdown.delivered() }
+        else { control.pointee.powerdown.cancel() }
+    }
+    while control.pointee.input_index < control.pointee.input.count() && board.uart.ready() {
+        board.uart.receive(control.pointee.input[control.pointee.input_index])
+        control.pointee.input_index += 1
+    }
+    if control.pointee.input_index == control.pointee.input.count() { control.pointee.input.clear(); control.pointee.input_index = 0 }
+    return if control.pointee.paused { .pause } else { .resume }
+}
+func drain(_ job: borrowing Job, _ board: inout board.Board) {
+    let output = core.lock_mutex(job.output.pointee)
+    for byte in board.uart.output.span() {
+        if output.pointee.bytes.count() < output_queue_bytes { output.pointee.bytes.append(byte) }
+        else { output.pointee.dropped += 1 }
+    }
+    output.pointee.dropped += board.uart.dropped
+    board.uart.dropped = 0; board.uart.output.clear()
+}
+func make_backend(_ job: borrowing Job, _ ram: borrowing memory.Ram, _ layout: boot.Layout) -> Result<Unique<any execution.Backend>, StaticString> {
+    if job.backend == .hvf {
+        unsafe {
+            let backend = host_hvf.create(ram, entry: layout.entry, stack: memory.ram_base + ram.size, token: job.token, dtb_address: layout.dtb_address, cycles: job.pmu == .cycles)?
+            return .ok(Unique<any execution.Backend>(core.unique(consume backend)))
+        }
+    }
+    let backend = aarch64.interpreter(entry: layout.entry, stack: memory.ram_base + ram.size, dtb: layout.dtb_address, pmu: job.pmu == .virtual_pmu)
+    if job.backend == .jit {
+        let compiled = aarch64_jit.create(backend, policy: job.jit.fallback, statistics: job.jit.statistics)?
+        return .ok(Unique<any execution.Backend>(core.unique(consume compiled)))
+    }
+    return .ok(Unique<any execution.Backend>(core.unique(backend)))
+}
+func route(_ event: execution.Exit, _ backend: inout any execution.Backend, _ board: inout board.Board, _ ram: inout session_memory.State,
+           _ idle: inout Optional<host_descriptor.Waiter>) -> Result<Action, StaticString> {
+    switch event.kind {
+    case .cpu_local: return .ok(.resume)
+    case .progress: return .ok(.resume)
+    case .timeslice: return .ok(.resume)
+    case .timer: board.gic.line(devices.virtual_timer_intid, event.value != 0, cpu: event.cpu); return .ok(.resume)
+    case .idle:
+        // WFI completes immediately for a pending IRQ, even when PSTATE.I masks
+        // delivery. Do not jump synthetic time past work the CPU can service now.
+        if backend.cpu_online(event.cpu) && board.irq(cpu: event.cpu) { return .ok(.resume) }
+        if backend.capabilities().deterministic_time {
+            if let deadline = board.idle_deadline(cpu: event.cpu) { backend.advance_idle(deadline) }
+            else { sleep() }
+        } else {
+            // A driver may add buffers without notifying (a device can ask it
+            // not to, VIRTQ_USED_F_NO_NOTIFY), and host work may have arrived
+            // while the CPU ran: poll once, and resume if that raised an IRQ,
+            // before deciding what this idle CPU waits for.
+            board.poll_devices(&memory.dma_mut(&ram).pointee)?
+            if backend.cpu_online(event.cpu) && board.irq(cpu: event.cpu) { return .ok(.resume) }
+            sleep_until_device_poll(&board, &idle, backend.counter(), backend.frequency())
+        }
+        return .ok(.resume)
+    case .firmware:
+        let reply = aarch64_psci.handle(event, &backend, &board)?
+        switch reply.action {
+        case .power_off: return .ok(.power_off)
+        case .reset: return .ok(.guest_reset)
+        case .cpu_off: return .ok(.resume)
+        case .complete: backend.queue_completion(reply.value)?; return .ok(.resume)
+        }
+    case .fault: return .err(event.detail)
+    case .user_service: return .err("user service reached a system session")
+    case .guest_trap: return .err("user trap reached a system session")
+    default:
+        let value = board.access(event, backend.counter(), backend.frequency(), &memory.dma_mut(&ram).pointee)?
+        if let second = event.second {
+            // The backend preflights both addresses. Preserve bus order and do
+            // not commit registers or PC if either device operation fails.
+            let next = execution.Exit(kind: event.kind, cpu: event.cpu,
+                address: second.address, value: second.value, width: second.width)
+            let value2 = board.access(next, backend.counter(), backend.frequency(), &memory.dma_mut(&ram).pointee)?
+            backend.queue_pair_completion(value, value2)?
+        } else { backend.queue_completion(value)? }
+        return .ok(.resume)
+    }
+}
+func execute(_ job: borrowing Job, _ backend: inout any execution.Backend, _ ram: inout session_memory.State, _ disks: core.Array<storage.Port>, _ usb_disk: Optional<storage.Port>, _ shares: shared_fs.Attachments, _ adapters: borrowing core.Buffer<network_select.Attachment>, _ fw: inout Optional<firmware_boot.State>) -> Result<Action, StaticString> {
+    // Keep mapping/setup failures inside the Result captured by epoch(). It
+    // closes the backend before the borrowed memory owner can drop, including
+    // the legacy HVF path whose native mappings do not retain a shared lease.
+    if let state = inout fw { state.pointee.begin(&backend)? }
+    var board = board.create(linux: job.images.profile != .bare, kind: job.machine, cpus: job.cpus,
+        power_button: job.images.profile == .uefi && machine.has_pci(job.machine))
+    // Bare machines remain deterministic. Linux/UEFI get host UTC once per fresh
+    // board epoch, then RTC time follows the backend (including pause and WFI).
+    let rtc_seconds = if job.images.profile != .bare { host_clock.seed()? } else { u32(0) }
+    board.rtc = devices.rtc(rtc_seconds, backend.counter(), backend.frequency())?
+    // Ports follow job.disks, whose slots were validated in start_images.
+    for index in 0..<disks.count() {
+        var port = disks[index]
+        port.reset()
+        let attachment = job.disks[index]
+        board.attach_disk(port, interface: attachment.options.interface, slot: attachment.slot)
+    }
+    // This epoch's board owns the backends: reset closes connections and
+    // queued packets before old RAM is released. Paused epochs do not poll or
+    // DMA. The factories themselves, and datagram socket names, outlive it.
+    // Adapters attach in function order, matching the checkpoint stream.
+    let multi_function = job.networks.count() > 1
+    for index in 0..<job.networks.count() {
+        let net = adapters[index].factory.pointee.create()?
+        board.attach_network(consume net, mac: adapters[index].mac, function: job.networks[index].function, multi_function: multi_function)
+    }
+    if let options = job.tpm {
+        let device = security_build.open(options, at: devices.tpm_base)?
+        board.attach_peripheral(devices.tpm_base, devices.tpm_bytes, consume device)
+    }
+    if job.shares.count != 0 { board.attach_shared_folders(shares) }
+    if job.rng { board.attach_rng(host_entropy.source()) }
+    if job.agent.status().enabled { board.attach_guest_agent(job.agent) }
+    if job.clipboard.status().enabled { board.attach_clipboard(job.clipboard) }
+    if job.balloon.status().enabled { board.attach_balloon(job.balloon) }
+    if job.graphics {
+        if job.gpu == .virtio { board.attach_gpu(job.displays.primary) }
+        if !job.usb { board.attach_input(job.keyboard, job.pointer, mode: job.pointer_mode) }
+    }
+    var sound: Optional<Unique<any audio.Backend>> = .none
+    if job.sound == .host {
+        let output = host_audio.open()?
+        sound = .some(Unique<any audio.Backend>(core.unique(consume output)))
+    }
+    if job.usb || job.sound != .none {
+        var ethernet: Optional<Unique<any network.Backend>> = .none
+        var mac = network.default_user_mac
+        if let _ = job.usb_network {
+            let index = job.networks.count() // USB follows the PCI network factories
+            ethernet = .some(adapters[index].factory.pointee.create()?)
+            mac = adapters[index].mac
+        }
+        board.attach_usb(job.keyboard, job.pointer, mode: job.pointer_mode, media: .none, disk: usb_disk, hotplug: .some(job.media),
+            input_enabled: job.usb, sound: consume sound, audio_compatibility: job.audio_compatibility,
+            optical: if job.cdrom_enabled { .some(job.optical) } else { .none }, ethernet: consume ethernet, mac: mac)?
+    }
+    // Capture every loop exit (including failures) while the board still owns
+    // its renderer. Pause peers before cancellation; no retirement step gets
+    // guest DMA. epoch() still closes HVF before releasing guest RAM.
+    let result = execute_board(job, &backend, &ram, disks, &fw, &board)
+    let paused = backend.pause(true)
+    let retirement_timeout_nanoseconds: Int = 100000000 // at most 100 ms of host waiting
+    let retirement_poll_budget: Int = 100 // also finite if the host clock stalls
+    let retired = lifecycle.quiesce(&MutRef<any lifecycle.Retirable>(inout board).pointee,
+        timeout_nanoseconds: retirement_timeout_nanoseconds, poll_budget: retirement_poll_budget)
+    paused?
+    if retired? == .pending { return .err("host device work still pending after retirement deadline") }
+    return result
+}
+func execute_board(_ job: borrowing Job, _ backend: inout any execution.Backend,
+                   _ ram: inout session_memory.State, _ disks: core.Array<storage.Port>,
+                   _ fw: inout Optional<firmware_boot.State>,
+                   _ board: inout board.Board) -> Result<Action, StaticString> {
+    if core.lock_mutex(job.snapshot.pointee).pointee.epoch == 1 {
+        if let prefix = job.resume { restore_checkpoint(job, sync.local_array(prefix), &backend, &board, &ram, &fw)? }
+    }
+    {
+        let control = core.lock_mutex(job.control.pointee)
+        window_input_barrier(job, &control.pointee)
+        control.pointee.accept_window_input = true
+    }
+    var paused = false
+    // Without a kqueue the idle CPU still sleeps; it only loses the early wake.
+    var idle: Optional<host_descriptor.Waiter> = switch host_descriptor.waiter() {
+    case .ok(let created): .some(consume created)
+    case .err(_): .none
+    }
+    let balloon_enabled = job.balloon.status().enabled
+    let filesystem_execution_profile = job.shares.execution_profile()
+    // Breakpoints/stepping need the software CPU's exact per-instruction PC.
+    let debug_controls = job.monitor_debug && job.backend != .hvf
+    while true {
+        let command = commands(job, &board)
+        if command == .stop || command == .reset { drain(job, &board); return .ok(command) }
+        let requested = command == .pause
+        if requested != paused {
+            backend.pause(requested)?
+            board.pause(requested)
+            paused = requested
+        }
+        if paused {
+            publish(job, .paused, backend.pc(), backend.counter())
+            let suspend = service_suspend(job, &backend, &board, ram, &fw)
+            if suspend != .pause { return .ok(suspend) }
+            service_capture(job, &backend, board, ram, disks, job.optical.port(), job.media.port())
+            service_debug(job, &backend, &ram)
+            sleep()
+            continue
+        }
+        if let state = inout fw {
+            let frequency = backend.frequency()
+            let ticks = backend.counter()
+            let microseconds_per_second: u64 = 1000000
+            let microseconds = ticks / frequency * microseconds_per_second + ticks % frequency * microseconds_per_second / frequency
+            state.pointee.config.poll(&memory.dma_mut(&ram).pointee, microseconds: microseconds)?
+        }
+        // Refresh device time after firmware/scanout work and before checking
+        // periodic deadlines. Polling with the previous checkpoint's timestamp
+        // unnecessarily postpones USB service when this worker was delayed.
+        board.update(backend.counter(), software_timer: backend.capabilities().deterministic_time, frequency: backend.frequency())
+        board.poll_devices(&memory.dma_mut(&ram).pointee)?
+        if balloon_enabled { service_balloon(job.balloon, &backend, &ram)? }
+        for cpu in 0..<job.cpus {
+            board.gic.line(devices.pmu_intid, backend.performance_interrupt(cpu), cpu: cpu)
+            backend.set_cpu_irq(cpu, board.irq(cpu: cpu))
+        }
+        // One instruction per run while debugging, so every PC is checked.
+        // run(budget: 1) executes exactly one instruction on interp and JIT.
+        var single_step = false
+        if debug_controls {
+            let decision = debug_checkpoint(job, backend.pc())
+            if decision == .stop { continue }
+            single_step = decision == .single
+        }
+        var execution_started: Int = 0
+        if let profile = filesystem_execution_profile { execution_started = profile.start() }
+        let event = ram.run(&backend, budget: if single_step { 1 } else { interpreter_batch })
+        if let profile = filesystem_execution_profile { profile.finish(execution_started) }
+        // Publish every collected PMU level before routing a device request.
+        // Independent peers may still be running; their next level transition
+        // ends local continuation and arrives as an owned coordinator event.
+        for cpu in 0..<job.cpus {
+            board.gic.line(devices.pmu_intid, backend.performance_interrupt(cpu), cpu: cpu)
+        }
+        drain(job, &board)
+        // Preserve instruction/syndrome or failing address before propagating an error.
+        publish(job, .running, backend.pc(), backend.counter(), "", if event.instruction != 0 { u64(event.instruction) } else { event.address }, event.virtual_address)
+        if let state = inout fw {
+            if state.pointee.access(event, &backend, &memory.dma_mut(&ram).pointee)? {
+                if single_step { debug_retired(job, backend.pc()) }
+                continue
+            }
+        }
+        let action = route(event, &backend, &board, &ram, &idle)?
+        if action != .resume { return .ok(action) }
+        if single_step { debug_retired(job, backend.pc()) }
+    }
+}
+func service_balloon(_ control: balloon_control.Channel, _ backend: inout any execution.Backend,
+                     _ ram: inout session_memory.State) -> Result<(), StaticString> {
+    guard let ranges = control.take_discard() else { return .ok(()) }
+    // No device worker owns guest pointers. Stop independent CPUs before
+    // replacing backing, and complete inflate only after every remap.
+    backend.quiesce()?
+    var discarded: u64 = 0
+    for range in ranges.span() {
+        ram.discard(&backend, range)?
+        discarded += range.bytes
+    }
+    control.discarded(discarded)
+    return .ok(())
+}
+func epoch(_ job: borrowing Job, _ disks: core.Array<storage.Port>, _ usb_disk: Optional<storage.Port>, _ shares: shared_fs.Attachments, _ adapters: borrowing core.Buffer<network_select.Attachment>, _ fw: inout Optional<firmware_boot.State>) -> Result<Action, StaticString> {
+    var ram = memory.allocate(job.ram_size)?
+    let layout = boot.load(&ram, job.images)?
+    // Only v1 describes its disk in the device tree, as its one MMIO window;
+    // v2 guests find every disk by enumerating the PCI bus.
+    let has_disk = disks.count() != 0
+    let has_network = job.networks.count() != 0
+    let has_tpm = if let _ = job.tpm { true } else { false }
+    let tree = dtb.build_boot(ram.size, job.images.commandline.span(), layout, job.images.profile, disk: has_disk, net: has_network, rng: job.rng, graphics: job.graphics && job.gpu == .virtio, kind: job.machine, cpus: job.cpus, tpm: has_tpm, pmu: job.pmu == .virtual_pmu)
+    if u64(tree.count()) > boot.dtb_reservation { return .err("device tree exceeds reserved space") }
+    ram.copy(tree.span(), at: layout.dtb_address)?
+    if job.backend == .hvf && job.cpus > 1 {
+        let stack = memory.ram_base + ram.size
+        let shared = memory.into_concurrent(consume ram)
+        var backend = hvf_async.create(shared, entry: layout.entry, stack: stack,
+            dtb: layout.dtb_address, cpus: job.cpus, token: job.token, cycles: job.pmu == .cycles)?
+        var memory_state = session_memory.concurrent(shared)
+        let erased = MutRef<any execution.Backend>(inout backend)
+        let result = execute(job, &erased.pointee, &memory_state, disks, usb_disk, shares, adapters, &fw)
+        erased.pointee.close()?
+        return result
+    }
+    var backend = make_backend(job, ram, layout)?
+    var memory_state = session_memory.stopped(consume ram)
+    let result = execute(job, &backend.pointee, &memory_state, disks, usb_disk, shares, adapters, &fw)
+    backend.pointee.close()?
+    return result
+}
+func worker(_ job: Job) -> Int {
+    switch open_disks_and_run(job) {
+    case .err(let message):
+        publish(job, .failed, 0, 0, message)
+        return 1
+    case .ok(let status):
+        // The disk/media owners above have now joined and released every file
+        // lock. Only this publication lets the monitor complete suspend.
+        if status == 0 && core.lock_mutex(job.control.pointee).pointee.suspend_status.state == .complete {
+            let snapshot = core.lock_mutex(job.snapshot.pointee)
+            snapshot.pointee.state = .suspended
+        }
+        return status
+    }
+}
+func open_disks_and_run(_ job: borrowing Job) -> Result<Int, StaticString> {
+    // These owners retain locks and overlays across board epochs; destruction
+    // joins each I/O worker after the CPU/backend has released guest RAM.
+    // Each disk has its own owner and I/O worker. An image attached twice
+    // conflicts in its file lock unless every attachment is read-only.
+    var disks = core.buffer<storage.Disk>(capacity: job.disks.count())
+    var ports = core.buffer<storage.Port>(capacity: job.disks.count())
+    for attachment in job.disks {
+        let disk = storage.open(.some(attachment.options))?
+        guard let port = disk.port() else { return .err("disk owner has no port") }
+        ports.append(port)
+        disks.append(consume disk)
+    }
+    let cdrom = optical_media.start(job.optical, enabled: job.cdrom_enabled, image: job.cdrom)?
+    let usb_disk = usb_media.start(job.media, job.usb_disk)?
+    let transfers = guest_transfer.start(job.agent.transfer, enabled: job.agent.status().enabled)?
+    let shares = host_shared_fs.start(job.shares, abi: .linux_arm64)?
+    let adapters = open_networks(job)?
+    return .ok(worker_epochs(job, core.freeze(consume ports), cdrom, usb_disk, transfers, shares, adapters))
+}
+// The network factories live as long as this worker, across machine epochs:
+// a datagram link keeps its local socket name bound through every reset, and
+// it is removed only after the last epoch, before the worker reports its exit.
+func open_networks(_ job: borrowing Job) -> Result<core.Buffer<network_select.Attachment>, StaticString> {
+    var adapters = core.buffer<network_select.Attachment>(capacity: job.networks.count())
+    for index in 0..<job.networks.count() {
+        adapters.append(network_select.open(job.networks[index].selection, job.network_controls[index])?)
+    }
+    if let selected = job.usb_network {
+        adapters.append(network_select.open(selected, job.network_controls[job.networks.count()])?)
+    }
+    return .ok(consume adapters)
+}
+func worker_epochs(_ job: borrowing Job, _ disks: core.Array<storage.Port>, _ cdrom: borrowing optical_media.Owner, _ usb_disk: borrowing usb_media.Owner, _ transfers: borrowing guest_transfer.Owner, _ shares: borrowing host_shared_fs.Exports, _ adapters: borrowing core.Buffer<network_select.Attachment>) -> Int {
+    var fw: Optional<firmware_boot.State> = .none
+    if job.images.profile == .uefi {
+        switch open_firmware(job) {
+        case .err(let message): publish(job, .failed, 0, 0, message); return 1
+        case .ok(let state): fw = .some(consume state)
+        }
+    }
+    while true {
+        job.agent.reset()
+        job.balloon.reset()
+        job.clipboard.reset()
+        core.lock_mutex(job.control.pointee).pointee.powerdown.new_epoch()
+        core.lock_mutex(job.snapshot.pointee).pointee.epoch += 1
+        // Clear old display storage before constructing a new RAM epoch. An
+        // immutable snapshot already taken by a frontend remains safe to draw.
+        if job.graphics { job.displays.clear() }
+        publish(job, .starting)
+        var again = false
+        var guest_power_off = false
+        var suspended = false
+        var guest_reboot = false
+        var failure: Optional<StaticString> = .none
+        switch epoch(job, disks, job.media.port(), shares.attachments, adapters, &fw) {
+        case .err(let message): failure = .some(message)
+        case .ok(let action):
+            if action == .reset || action == .guest_reset { again = true }
+            suspended = action == .suspend || action == .suspend_uncertain
+            if action == .suspend_uncertain { failure = .some("VM stopped after an uncertain suspend commit; verify the saved files before resuming") }
+            guest_power_off = action == .power_off
+            guest_reboot = action == .guest_reset
+        }
+        // Only guest-originated firmware exits confirm an agent power request.
+        // A monitor reset/quit, failed backend, or merely closed agent port must
+        // never be reported as a successful OS shutdown/reboot.
+        let transition: guest_agent.Transition = if guest_power_off { .shutdown }
+            else if guest_reboot { .reboot } else { .stopped }
+        unsafe { job.agent.retire(transition, now: sync.monotonic_nanoseconds()) }
+        job.agent.reset()
+        job.balloon.reset()
+        job.clipboard.reset()
+        {
+            let control = core.lock_mutex(job.control.pointee)
+            // epoch() has stopped CPUs, retired device work and released HVF
+            // before this report. Publish it before the frontend sees stopped.
+            if guest_power_off { control.pointee.powerdown.shutdown() }
+            else { control.pointee.powerdown.cancel() }
+            cancel_capture(&control.pointee)
+            control.pointee.accept_window_input = false
+            window_input_barrier(job, &control.pointee)
+        }
+        {
+            let snapshot = core.lock_mutex(job.snapshot.pointee)
+            if let message = failure {
+                snapshot.pointee.state = .failed
+                snapshot.pointee.message = message
+            } else if suspended { snapshot.pointee.state = .paused }
+            else if !again { snapshot.pointee.state = .stopped }
+        }
+        if suspended { return if let _ = failure { 1 } else { 0 } }
+        if again {
+            // Apply the same input barrier to guest PSCI resets as host resets.
+            let control = core.lock_mutex(job.control.pointee)
+            control.pointee.input.clear(); control.pointee.input_index = 0
+            control.pointee.paused = false
+            continue
+        }
+        while true {
+            var stop = false; var reset = false
+            { let control = core.lock_mutex(job.control.pointee)
+              stop = control.pointee.stop; reset = control.pointee.reset
+              if reset { control.pointee.reset = false; control.pointee.paused = false }
+            }
+            if stop { return 0 }
+            if reset { break }
+            sleep()
+        }
+    }
+}
+
+func open_firmware(_ job: borrowing Job) -> Result<firmware_boot.State, StaticString> {
+    let source = host_filelock.open(job.images.firmware_path.span(), writable: false)?
+    let code = mapped_memory.region(aarch64_firmware.code_base, job.images.firmware.span())?
+    let variables = firmware.open_flash(job.images.variables.span(), base: aarch64_firmware.variable_base,
+        size: aarch64_firmware.flash_bank_bytes, block_bytes: aarch64_firmware.flash_block_bytes)?
+    var attached = aarch64_acpi.Devices(machine: job.machine, cpus: job.cpus, rng: job.rng, graphics: job.graphics, virtio_gpu: job.gpu == .virtio)
+    if let _ = job.tpm { attached.tpm = true }
+    attached.disk = job.disks.count() != 0
+    attached.net = job.networks.count() != 0
+    var config = aarch64_firmware.configuration(job.images, u64(job.ram_size), attached)
+    if job.graphics {
+        let framebuffer = firmware.ramfb(job.displays.fallback)
+        config.add_writable("etc/ramfb", count: firmware.ramfb_config_bytes,
+            Unique<any firmware.WritableFile>(core.unique(consume framebuffer)))
+    }
+    config.finish()
+    return .ok(firmware_boot.state(consume source, consume code, consume variables, consume config,
+        config_base: aarch64_firmware.config_base, config_bytes: aarch64_firmware.config_bytes))
+}

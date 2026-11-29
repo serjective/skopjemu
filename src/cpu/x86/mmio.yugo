@@ -1,0 +1,255 @@
+import base.memory
+import base.execution
+import core
+
+// Pending MMIO owns values, never a RAM borrow, and cannot retranslate after
+// device side effects. Page tables and exception stacks require RAM or ROM.
+struct PendingMmio {
+    let instruction: Instruction
+    let next: u64
+    let physical: u64
+    let linear: u64
+    let width: Int
+    let write: Bool
+    let value: u64 // Captured operand/store data; the second logical RMW exit owns the result.
+    let progress: Optional<MemoryStringProgress> = .none
+    let destination: Optional<PortInputDestination> = .none
+    let device_destination: Optional<MmioDestination> = .none
+}
+struct MmioDestination {
+    let physical: u64
+    let linear: u64
+}
+struct MemoryStringProgress {
+    let address_width: Int
+    let next_source: u64
+    let next_destination: u64
+    let remaining: u64
+    let repeated: Bool
+    let finished: Bool
+}
+func mmio_move(_ operation: Operation) -> Bool {
+    return operation == .move || operation == .move_zero_extend || operation == .move_sign_extend
+}
+func device_operand(_ cpu: borrowing Cpu, _ ram: inout memory.Ram, _ operand: Operand,
+                    next: u64, access: Access) -> Bool {
+    // A read-only probe only chooses the slow path. Architectural translation,
+    // including A/D updates and failures, still happens exactly once below or
+    // in the existing RAM implementation. No speculative device reads occur.
+    guard case .ok(let linear) = operand_address(cpu, operand, next: next, access: access) else { return false }
+    let first_bytes = core.min(operand.width, Int(page_bytes - (linear & page_offset_mask)))
+    guard case .ok(let first) = probe_translation(cpu.paging, &ram, linear: linear,
+        access: access, user: cpu.privilege == 3) else { return false }
+    if !ram.cpu_contains(first.physical, u64(first_bytes), access: physical_access(access)) { return true }
+    if first_bytes != operand.width {
+        guard case .ok(let last) = probe_translation(cpu.paging, &ram, linear: linear + u64(first_bytes),
+            access: access, user: cpu.privilege == 3) else { return false }
+        return !ram.cpu_contains(last.physical, u64(operand.width - first_bytes), access: physical_access(access))
+    }
+    return false
+}
+func prepare_mmio(_ cpu: inout Cpu, _ ram: inout memory.Ram, _ instruction: Instruction,
+                  next: u64) -> Result<Optional<PendingMmio>, CpuError> {
+    if instruction.operation == .move_string || instruction.operation == .store_string || instruction.operation == .load_string {
+        return prepare_string_mmio(&cpu, &ram, instruction, next: next)
+    }
+    let comparison = read_only_comparison(instruction.operation)
+    let exchange = instruction.operation == .exchange
+    let logical = bitwise_binary(instruction.operation)
+    let complement = instruction.operation == .complement
+    if !mmio_move(instruction.operation) && !comparison && !exchange && !logical && !complement { return .ok(.none) }
+    let memory_destination = instruction.destination.kind == .memory
+    let write = memory_destination && !comparison
+    let operand = if memory_destination { instruction.destination } else { instruction.source }
+    if operand.kind != .memory { return .ok(.none) }
+    let access: Access = if write { .write } else { .read }
+    let device = device_operand(cpu, &ram, operand, next: next, access: access)
+    if ram.has_external_shadow_bus() && memory_destination && (exchange || logical || complement) {
+        let read_device = device_operand(cpu, &ram, operand, next: next, access: .read)
+        if read_device != device {
+            // A failed write-permission probe also returns false. Deliver its
+            // architectural fault before diagnosing unsupported bus routing.
+            let linear = operand_address(cpu, operand, next: next, access: .write)?
+            let _ = resolve_data_range(&cpu, &ram, linear: linear, width: operand.width,
+                access: .write, alignment: operand.width, require_backing: false)?
+            return .err(.unsupported("x86 read-modify-write across RAM/device shadow routing is not implemented"))
+        }
+    }
+    if !device { return .ok(.none) }
+    // Memory XCHG is implicitly locked; the separate logical RMW bus exits cannot provide atomic LOCK semantics.
+    if instruction.lock && !exchange {
+        if (logical || complement) && memory_destination { return .err(.unsupported("x86 locked logical MMIO is not implemented")) }
+        return .err(.guest(GuestFault(vector: 6)))
+    }
+    let linear = operand_address(cpu, operand, next: next, access: access)?
+    let resolved = resolve_data_range(&cpu, &ram, linear: linear, width: operand.width,
+        access: access, alignment: operand.width, require_backing: false)?
+    if operand.width != 1 && operand.width != 2 && operand.width != 4 && operand.width != 8 {
+        return .err(.unsupported("x86 MMIO requires a scalar transfer"))
+    }
+    // Validate the entire shape before publishing an access. Mixed RAM/MMIO
+    // and noncontiguous device fragments need an explicit multi-cycle adapter;
+    // treating them as contiguous would address a different physical device.
+    for byte in 0..<resolved.width {
+        if ram.cpu_contains(resolved_physical_byte(resolved, byte), 1, access: physical_access(access)) {
+            return .err(.unsupported("x86 mixed RAM/MMIO transfer is not implemented"))
+        }
+    }
+    if resolved.first_bytes != resolved.width {
+        if resolved.second_physical != resolved.first_physical + u64(resolved.first_bytes) ||
+           ram.cpu_contains(resolved.second_physical, u64(resolved.width - resolved.first_bytes), access: physical_access(access)) {
+            return .err(.unsupported("x86 split MMIO transfer is not implemented"))
+        }
+    }
+    // Snapshot comparison/logic inputs before publishing the read. Their
+    // completion cannot retranslate, access a device
+    // again, or reread a register changed while the owner serviced the exit.
+    let other = if memory_destination { instruction.source } else { instruction.destination }
+    let value = if !complement && (write || comparison || logical) { read_operand(&cpu, &ram, other, next: next)? } else { 0 }
+    // A logical memory destination starts with a read, after WRITE permission
+    // and the full extent have been checked. The captured address is reused
+    // for its write; neither flags nor retirement commit after this first exit.
+    let first_is_write = write && !((logical || complement) && memory_destination)
+    return .ok(.some(PendingMmio(instruction: instruction, next: next, physical: resolved.first_physical,
+        linear: linear, width: operand.width, write: first_is_write, value: value)))
+}
+func mmio_exit(_ cpu: borrowing Cpu, _ pending: PendingMmio) -> execution.Exit {
+    let kind: execution.Kind = if pending.instruction.operation == .exchange { .memory_exchange }
+        else if pending.write { .write } else { .read }
+    var event = encoded_exit(kind, pc: cpu.rip, instruction: pending.instruction)
+    event.address = pending.physical
+    event.virtual_address = .some(pending.linear)
+    event.width = pending.width
+    event.value = if pending.write { pending.value } else { 0 }
+    return event
+}
+func complete_mmio(_ cpu: inout Cpu, _ pending: PendingMmio, value: u64) {
+    if pending.instruction.operation == .complement {
+        // The read only queues a write. Completion reaches here after that
+        // write succeeds; NOT preserves all flags, including deferred flags.
+        assert(pending.write)
+    } else if pending.instruction.operation == .exchange {
+        let source = pending.instruction.source
+        cpu.write_register(source.register, width: source.width, value: value & width_mask(pending.width), high: source.high)
+    } else if read_only_comparison(pending.instruction.operation) {
+        let device_value = value & width_mask(pending.width)
+        let memory_destination = pending.instruction.destination.kind == .memory
+        commit_comparison_flags(&cpu, pending.instruction.operation, width: pending.width,
+            left: if memory_destination { device_value } else { pending.value },
+            right: if memory_destination { pending.value } else { device_value })
+    } else if bitwise_binary(pending.instruction.operation) {
+        let destination = pending.instruction.destination
+        let result = if pending.write { pending.value } else {
+            bitwise_result(pending.instruction.operation, left: pending.value, right: value & width_mask(pending.width))
+        }
+        if destination.kind == .register {
+            cpu.write_register(destination.register, width: destination.width, value: result, high: destination.high)
+        }
+        cpu.flags.defer_arithmetic(flags_logic, width: pending.width, left: 0,
+            right: 0, result: result, carry: 0, changed: arithmetic_flags & ~auxiliary_flag)
+    } else if !pending.write && pending.instruction.destination.kind == .register {
+        let destination = pending.instruction.destination
+        let source = value & width_mask(pending.width)
+        let result = if pending.instruction.operation == .move_sign_extend { sign_extend(source, width: pending.width) } else { source }
+        cpu.write_register(destination.register, width: destination.width, value: result, high: destination.high)
+    }
+    if let progress = pending.progress {
+        if source_index_string(pending.instruction.operation) {
+            cpu.write_register(source_index, width: progress.address_width, value: progress.next_source)
+        }
+        if pending.instruction.operation != .load_string {
+            cpu.write_register(destination_index, width: progress.address_width, value: progress.next_destination)
+        }
+        if progress.repeated { cpu.write_register(count_register, width: progress.address_width, value: progress.remaining) }
+        cpu.rip = if progress.finished { pending.next } else { cpu.rip }
+        if progress.finished { cpu.retire_instruction() }
+        return
+    }
+    cpu.rip = pending.next
+    cpu.retire_instruction()
+}
+func mmio_destination_write(_ pending: PendingMmio, value: u64) -> Optional<PendingMmio> {
+    if pending.instruction.operation == .complement && !pending.write {
+        return .some(PendingMmio(instruction: pending.instruction, next: pending.next,
+            physical: pending.physical, linear: pending.linear, width: pending.width,
+            write: true, value: ~value & width_mask(pending.width)))
+    }
+    if bitwise_binary(pending.instruction.operation) && pending.instruction.destination.kind == .memory && !pending.write {
+        let result = bitwise_result(pending.instruction.operation, left: value & width_mask(pending.width), right: pending.value)
+        return .some(PendingMmio(instruction: pending.instruction, next: pending.next,
+            physical: pending.physical, linear: pending.linear, width: pending.width, write: true, value: result))
+    }
+    guard let destination = pending.device_destination else { return .none }
+    // Both translations were checked before the source read. Keep its sampled
+    // value and the resolved destination across owner scheduling; do not fetch,
+    // retranslate or consume the device source a second time.
+    return .some(PendingMmio(instruction: pending.instruction, next: pending.next,
+        physical: destination.physical, linear: destination.linear, width: pending.width,
+        write: true, value: value & width_mask(pending.width), progress: pending.progress))
+}
+func validate_string_device(_ ram: borrowing memory.Ram, _ access: ResolvedAccess, write: Bool) -> Result<(), CpuError> {
+    for byte in 0..<access.width {
+        let physical = resolved_physical_byte(access, byte)
+        if ram.cpu_contains(physical, 1, access: if write { .write } else { .read }) || physical != access.first_physical + u64(byte) {
+            return .err(.unsupported("x86 fragmented or mixed string MMIO is not implemented"))
+        }
+    }
+    return .ok(())
+}
+
+func prepare_string_mmio(_ cpu: inout Cpu, _ ram: inout memory.Ram, _ instruction: Instruction,
+                         next: u64) -> Result<Optional<PendingMmio>, CpuError> {
+    let repeated = repeated_string(instruction)
+    let address_width = instruction.second_source.width
+    let count = cpu.read_register(count_register, width: address_width)
+    if repeated && count == 0 { return .ok(.none) } // Ordinary executor retires the empty string.
+    let source_memory = instruction.source.kind == .memory
+    let destination_memory = instruction.destination.kind == .memory
+    let source_device = source_memory && device_operand(cpu, &ram, instruction.source, next: next, access: .read)
+    let destination_device = destination_memory && device_operand(cpu, &ram, instruction.destination, next: next, access: .write)
+    if !source_device && !destination_device { return .ok(.none) }
+    let width = instruction.destination.width
+    var destination: Optional<PortInputDestination> = .none
+    // Preflight both operand translations before publishing any device access.
+    // In particular, a destination fault cannot consume a device source byte.
+    var source_linear: u64 = 0
+    var source_access: Optional<ResolvedAccess> = .none
+    if source_memory {
+        source_linear = operand_address(cpu, instruction.source, next: next, access: .read)?
+        source_access = .some(resolve_data_range(&cpu, &ram, linear: source_linear, width: width,
+            access: .read, alignment: width, require_backing: !source_device)?)
+    }
+    var destination_linear: u64 = 0
+    var destination_access: Optional<ResolvedAccess> = .none
+    if destination_memory {
+        destination_linear = operand_address(cpu, instruction.destination, next: next, access: .write)?
+        let resolved = resolve_data_range(&cpu, &ram, linear: destination_linear, width: width,
+            access: .write, alignment: width, require_backing: !destination_device)?
+        destination_access = .some(resolved)
+        if !destination_device { destination = .some(PortInputDestination(owner: ram.identity(), access: resolved)) }
+    }
+    if source_device, let source = source_access { validate_string_device(ram, source, write: false)? }
+    if destination_device, let target = destination_access { validate_string_device(ram, target, write: true)? }
+    var device_destination: Optional<MmioDestination> = .none
+    if source_device && destination_device, let target = destination_access {
+        device_destination = .some(MmioDestination(physical: target.first_physical, linear: destination_linear))
+    }
+    let selected = if source_device { source_access } else { destination_access }
+    guard let device = selected else { return .err(.host("missing x86 string MMIO operand")) }
+    var value: u64 = 0
+    if !source_device {
+        if let source = source_access {
+            for byte in 0..<width {
+                value |= physical_read(ram, resolved_physical_byte(source, byte), width: 1)? << u64(byte * 8)
+            }
+        } else { value = read_operand(&cpu, &ram, instruction.source, next: next)? }
+    }
+    let delta = if cpu.flags.stored & direction_flag != 0 { u64(0) &- u64(width) } else { u64(width) }
+    let progress = MemoryStringProgress(address_width: address_width,
+        next_source: cpu.gpr[source_index] &+ delta, next_destination: cpu.gpr[destination_index] &+ delta,
+        remaining: if repeated { count - 1 } else { count }, repeated: repeated, finished: !repeated || count == 1)
+    return .ok(.some(PendingMmio(instruction: instruction, next: next, physical: device.first_physical,
+        linear: if source_device { source_linear } else { destination_linear }, width: width,
+        write: !source_device, value: value, progress: .some(progress), destination: destination,
+        device_destination: device_destination)))
+}

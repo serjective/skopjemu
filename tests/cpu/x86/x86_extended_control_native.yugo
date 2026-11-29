@@ -1,0 +1,132 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import x86_page_fixture as paged
+import test
+
+const code: u64 = paged.code_physical
+const high_witness: u64 = 0x1234567800000000 // Ignored high halves of implicit dword inputs.
+func engine(_ mode: x86.Mode) -> x86.Interpreter {
+    var result = x86.interpreter(entry: code,mode: mode)
+    result.cpu.controls = .some(x86.ControlRegisters(cr4: x86.cr4_osxsave))
+    result.cpu.gpr[0] = 3
+    result.cpu.gpr[1] = high_witness
+    result.cpu.gpr[2] = high_witness
+    return consume result
+}
+
+@test func dense_extended_controls_preserve_flags_and_retirement_at_budget_cuts() {
+    let pair: [u8;6] = [0x0f,0x01,0xd1,0x0f,0x01,0xd0] // XSETBV; XGETBV.
+    let instructions = 192
+    for mode in [x86.Mode.protected32,.long64] {
+        for cut in [0,1,31,63,64,127,191,192] {
+            var ram = paged.ram()
+            for index in 0..<instructions/2 { test.expect_ok(ram.copy(pair[0..<6],at: code+u64(index*6))) }
+            var reference = engine(mode)
+            reference.cpu.flags.set(x86.resume_flag | 2)
+            reference.cpu.flags.defer_arithmetic(x86.flags_subtract,width: 1,left: 0,right: 1,result: 255)
+            var jit = test.expect_ok(x86_jit.create(x86.interpreter(),fallback: .error))
+            jit.machine.cpu = reference.cpu
+            for budget in [cut,instructions-cut] {
+                assert(reference.run(&ram,budget: budget).kind == .timeslice)
+                assert(jit.run(&ram,budget: budget).kind == .timeslice)
+                assert(jit.machine.cpu.xcr0 == reference.cpu.xcr0 && jit.machine.cpu.rip == reference.cpu.rip)
+                assert(jit.machine.cpu.retired == reference.cpu.retired && jit.counter() == reference.counter())
+                assert(jit.machine.cpu.flags.read() == reference.cpu.flags.read())
+                for register in 0..<16 { assert(jit.machine.cpu.gpr[register] == reference.cpu.gpr[register]) }
+            }
+            assert(jit.machine.cpu.xcr0 == 3 && jit.machine.cpu.gpr[0] == 3 && jit.machine.cpu.gpr[2] == 0)
+            assert(jit.machine.cpu.flags.read() == 0x97 && jit.machine.cpu.flags.operation == x86.flags_subtract)
+            // RF uses one canonical retirement before normal native entry.
+            assert(jit.statistics.native_instructions == u64(instructions-1) && jit.statistics.resume_helpers == 1)
+            assert(jit.statistics.compilations >= 3)
+            assert(jit.statistics.system_helpers == 0 && jit.statistics.predicate_helpers == 0 && jit.statistics.fallback_instructions == 0)
+        }
+    }
+}
+
+@test func cached_extended_controls_observe_live_values_selectors_and_permission_contexts() {
+    let pair: [u8;6] = [0x0f,0x01,0xd1,0x0f,0x01,0xd0]
+    var ram = paged.ram()
+    test.expect_ok(ram.copy(pair[0..<6],at: code))
+    test.expect_ok(ram.write(code+6,1,0xf4)) // HLT bounds lookahead; the two-instruction budget stops before it.
+    var jit = test.expect_ok(x86_jit.create(engine(.long64),fallback: .error))
+    for value in [u64(1),3,1,3] {
+        jit.machine.cpu.rip = code
+        jit.machine.cpu.gpr[0] = high_witness | value
+        jit.machine.cpu.gpr[2] = high_witness
+        assert(jit.run(&ram,budget: 2).kind == .timeslice)
+        assert(jit.machine.cpu.xcr0 == value && jit.machine.cpu.gpr[0] == value && jit.machine.cpu.gpr[2] == 0)
+    }
+    let compilations = jit.statistics.compilations
+    assert(compilations == 1 && jit.statistics.block_reuses() >= 3)
+    // A cached site must not admit a changed selector just because ECX was
+    // zero while compiling. Fault recovery retains both registers and XCR0.
+    jit.machine.cpu.rip = code
+    jit.machine.cpu.gpr[1] = high_witness | 1
+    jit.machine.cpu.gpr[0] = 1
+    let denied = jit.run(&ram,budget: 1)
+    assert(denied.kind == .guest_trap && denied.value == 13 && jit.machine.cpu.xcr0 == 3)
+    assert(jit.machine.cpu.gpr[0] == 1 && jit.machine.cpu.gpr[1] == (high_witness | 1))
+    jit.machine.cpu.gpr[1] = high_witness
+    jit.machine.cpu.privilege = 3
+    assert(jit.run(&ram,budget: 1).value == 13) // XSETBV cannot reuse CPL0 admission.
+    jit.machine.cpu.rip = code+3
+    assert(jit.run(&ram,budget: 1).kind == .timeslice && jit.machine.cpu.gpr[0] == 3) // XGETBV is unprivileged.
+    jit.machine.cpu.privilege = 0
+    test.expect_ok(x86.write_control(&jit.machine.cpu,ram,selector: 4,value: 0))
+    jit.machine.cpu.rip = code+3
+    assert(jit.run(&ram,budget: 1).value == 6)
+    test.expect_ok(x86.write_control(&jit.machine.cpu,ram,selector: 4,value: x86.cr4_osxsave))
+    jit.machine.cpu.xcr0 = 1 // Owner update does not change the translation context.
+    assert(jit.run(&ram,budget: 1).kind == .timeslice && jit.machine.cpu.gpr[0] == 1)
+    assert(jit.statistics.fallback_instructions == 0)
+}
+
+@test func completed_xcr0_write_survives_a_later_guard_fault_without_prefix_replay() {
+    // INC EBX; XSETBV; MOV ECX,2; XGETBV. The first three retire before #GP.
+    let bytes: [u8;13] = [0xff,0xc3,0x0f,0x01,0xd1,0xb9,2,0,0,0,0x0f,0x01,0xd0]
+    for mode in [x86.Mode.protected32,.long64] {
+        var ram = paged.ram()
+        test.expect_ok(ram.copy(bytes[0..<13],at: code))
+        var reference = engine(mode)
+        reference.cpu.xcr0 = 3
+        reference.cpu.gpr[0] = high_witness | 1
+        reference.cpu.gpr[3] = 41
+        var jit = test.expect_ok(x86_jit.create(x86.interpreter(),fallback: .error))
+        jit.machine.cpu = reference.cpu
+        for event in [reference.run(&ram,budget: 4),jit.run(&ram,budget: 4)] {
+            assert(event.kind == .guest_trap && event.value == 13 && event.pc == code+10)
+        }
+        for cpu in [reference.cpu,jit.machine.cpu] {
+            assert(cpu.retired == 3 && cpu.xcr0 == 1 && cpu.gpr[3] == 42)
+            assert(cpu.gpr[0] == (high_witness | 1) && cpu.gpr[2] == high_witness)
+        }
+        reference.cpu.gpr[1] = 0
+        jit.machine.cpu.gpr[1] = 0
+        assert(reference.run(&ram,budget: 1).kind == .timeslice && jit.run(&ram,budget: 1).kind == .timeslice)
+        assert(jit.machine.cpu.gpr[0] == 1 && jit.machine.cpu.gpr[2] == 0 && jit.machine.cpu.gpr[3] == 42)
+        assert(jit.machine.cpu.flags.read() == reference.cpu.flags.read() && jit.machine.cpu.retired == 4)
+        assert(jit.counter() == 5 && jit.statistics.native_instructions == 4 && jit.statistics.predicate_helpers == 1)
+        assert(jit.statistics.fallback_instructions == 0)
+    }
+}
+
+@test func native_xcr0_write_selects_the_following_xsave_components() {
+    // XSETBV; MOV EAX,3; XSAVE [RBX]. SSE is requested but disabled in XCR0.
+    let bytes: [u8;11] = [0x0f,0x01,0xd1,0xb8,3,0,0,0,0x0f,0xae,0x23]
+    var ram = paged.ram()
+    test.expect_ok(ram.copy(bytes[0..<11],at: code))
+    let area = paged.data_physical
+    let unchanged: u64 = 0xa5a5a5a5a5a5a5a5
+    for word in 0..<576/8 { test.expect_ok(ram.write(area+u64(word*8),8,unchanged)) }
+    test.expect_ok(ram.write(area+512,8,0)) // Initial XSTATE_BV.
+    var machine = engine(.long64)
+    machine.cpu.gpr[0] = 1
+    machine.cpu.gpr[3] = area
+    var jit = test.expect_ok(x86_jit.create(consume machine,fallback: .error))
+    assert(jit.run(&ram,budget: 3).kind == .timeslice && jit.machine.cpu.xcr0 == 1)
+    assert(test.expect_ok(ram.read(area+512,8)) == 1)
+    assert(test.expect_ok(ram.read(area+24,8)) == unchanged) // MXCSR/MASK unselected.
+    for word in 160/8..<416/8 { assert(test.expect_ok(ram.read(area+u64(word*8),8)) == unchanged) }
+    assert(jit.statistics.native_instructions == 2 && jit.statistics.predicate_helpers == 1 && jit.statistics.fallback_instructions == 0)
+}

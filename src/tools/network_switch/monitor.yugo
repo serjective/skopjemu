@@ -1,0 +1,140 @@
+import core
+import net
+import sync
+import system
+import host.monitor as host_monitor
+import services.monitor.reply as monitor_reply
+import services.monitor.connection as monitor_connection
+import services.monitor.wire as monitor_wire
+import services.monitor.schema as monitor_schema
+
+const client_limit: Int = 4
+const commands_per_poll: Int = 4 // per client, so one client cannot hold up forwarding
+// After `quit`, the reply gets this long to reach the client.
+const quit_grace_nanoseconds: Int = 1000 * 1000 * 1000
+func now() -> Int { unsafe { return sync.monotonic_nanoseconds() } }
+func retryable(_ failure: system.Error) -> Bool { return failure.kind == .would_block || failure.kind == .interrupted }
+
+public struct Server {
+    private var endpoint: host_monitor.Endpoint
+    private var clients: core.Buffer<Optional<monitor_connection.Client>>
+    private var next_token: u64 = 1
+    private var quitting: Bool = false
+    private var quit_client: u64 = 0
+    private var quit_deadline: Int = 0
+    private var accept_failed: Bool = false
+
+    mutating func send(_ token: u64, _ bytes: core.Array<u8>) {
+        for index in 0..<self.clients.count() {
+            if let client = inout self.clients[index] {
+                if client.pointee.token == token { client.pointee.enqueue(bytes) }
+            }
+        }
+    }
+    mutating func dispatch(_ token: u64, _ bytes: core.Array<u8>, _ state: borrowing State) {
+        var request = monitor_wire.Request(command: monitor_wire.empty())
+        switch monitor_wire.parse(bytes) {
+        case .err(let reason):
+            self.send(token, monitor_reply.error(0, "invalid-request", reason))
+            return
+        case .ok(let value): request = value
+        }
+        for index in 0..<self.clients.count() {
+            if let client = inout self.clients[index] {
+                if client.pointee.token != token { continue }
+                if request.id <= client.pointee.last_id {
+                    client.pointee.enqueue(monitor_reply.error(request.id, "invalid-id", "IDs must increase on each connection"))
+                    return
+                }
+                client.pointee.last_id = request.id
+            }
+        }
+        // Preflight answers `protocol` and `describe` and refuses every name the
+        // switch does not implement, and any field (status and quit take none).
+        switch monitor_schema.preflight(request, .network_switch) {
+        case .reply(let reply):
+            self.send(token, reply)
+            return
+        case .proceed: {}
+        }
+        let name = request.command.span()
+        if monitor_wire.equal(name, "status") {
+            self.send(token, status_message(request.id, state, now()))
+            return
+        }
+        // A schema entry marked for the switch without a case here is a bug in
+        // this dispatcher, not a request to accept silently.
+        if !monitor_wire.equal(name, "quit") {
+            self.send(token, monitor_reply.error(request.id, "invalid-command", "command is not supported by the switch monitor"))
+            return
+        }
+        self.quitting = true
+        self.quit_client = token
+        self.quit_deadline = now() + quit_grace_nanoseconds
+        self.send(token, monitor_reply.accepted(request.id))
+    }
+    // One nonblocking checkpoint. Returns true once a quit has been requested
+    // and its reply flushed (or its grace period has expired).
+    public mutating func poll(_ state: borrowing State) -> Bool {
+        for index in 0..<self.clients.count() {
+            for _ in 0..<commands_per_poll {
+                var line: Optional<core.Array<u8>> = .none
+                var token: u64 = 0
+                if let client = inout self.clients[index] {
+                    if client.pointee.live && !self.quitting { line = client.pointee.line() }
+                    token = client.pointee.token
+                }
+                guard let bytes = line else { break }
+                self.dispatch(token, bytes, state)
+            }
+        }
+        var quit_waiting = false
+        for index in 0..<self.clients.count() {
+            var live = true
+            if let client = inout self.clients[index] {
+                client.pointee.flush()
+                live = client.pointee.live
+                if live && client.pointee.token == self.quit_client && client.pointee.has_output() { quit_waiting = true }
+            }
+            if !live { self.clients[index] = .none }
+        }
+        if !self.quitting { self.accept(state) }
+        return self.quitting && (!quit_waiting || now() >= self.quit_deadline)
+    }
+    mutating func accept(_ state: borrowing State) {
+        switch self.endpoint.accept() {
+        case .ok(let accepted):
+            self.accept_failed = false
+            var slot = -1
+            for index in 0..<self.clients.count() {
+                if case .none = borrow self.clients[index] {
+                    if slot < 0 { slot = index }
+                }
+            }
+            // A full monitor closes the new connection by dropping it.
+            if slot < 0 { return }
+            let net.AcceptedStream(stream: stream, peer: _) = consume accepted
+            var client = monitor_connection.client(consume stream, token: self.next_token)
+            self.next_token &+= 1
+            client.enqueue(monitor_schema.greeting(.network_switch))
+            client.enqueue(status_message(0, state, now()))
+            self.clients[slot] = .some(consume client)
+        case .err(let failure):
+            if !retryable(failure) && !self.accept_failed {
+                report("monitor: could not accept a client; will retry")
+                self.accept_failed = true
+            }
+        }
+    }
+    public mutating func close() {
+        for index in 0..<self.clients.count() {
+            if let client = inout self.clients[index] { client.pointee.flush() }
+        }
+    }
+}
+func monitor_server(_ directory: core.Array<u8>) -> Result<Server, StaticString> {
+    let endpoint = host_monitor.open(directory)?
+    var clients = core.buffer<Optional<monitor_connection.Client>>(capacity: client_limit)
+    for _ in 0..<client_limit { clients.append(.none) }
+    return .ok(Server(endpoint: consume endpoint, clients: consume clients))
+}

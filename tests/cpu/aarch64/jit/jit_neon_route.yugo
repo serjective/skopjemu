@@ -1,0 +1,290 @@
+import cpu.aarch64
+import cpu.aarch64.jit as aarch64_jit
+import core
+import jit.host as host_jit
+import jit.aarch64 as jit_aarch64
+import jit.dispatch as jit_dispatch
+import jit.ir as jit_ir
+import jit.ir.optimize as jit_ir_optimize
+import jit.vector.route as jit_vector_route
+import base.memory
+import neon_route_fixture
+import raw
+import test
+import machines.user_mode
+
+const fp_enabled: u64 = 3 << 20 // CPACR_EL1.FPEN permits EL0/EL1 SIMD.
+const seeded_status: u64 = (1 << 27) | (1 << 7) | 31 // FPSR.QC, IDC and all five cumulative arithmetic flags.
+const seeded_nzcv: u64 = 10 << 28 // Routing must preserve integer N|C.
+func load_vector(_ program: inout jit_ir.Program, _ slot: Int) -> Int {
+    let low = program.load(slot * 8)
+    let high = program.load((slot + 1) * 8)
+    return program.emit(.vector_pack, low, high)
+}
+func store_vector(_ program: inout jit_ir.Program, _ slot: Int, _ vector: Int) {
+    let low = program.emit(.vector_low, vector)
+    let high = program.emit(.vector_high, vector)
+    program.store(slot * 8, low)
+    program.store((slot + 1) * 8, high)
+}
+struct Environment { let control: u64; let status: u64 }
+unsafe func environment() -> Environment {
+    let values = asm("mrs {control}, fpcr\nmrs {status}, fpsr", control: out u64, status: out u64)
+    return Environment(control: values.0, status: values.1)
+}
+unsafe func install(_ value: Environment) {
+    asm("msr fpcr, {control}\nmsr fpsr, {status}", control: in value.control, status: in value.status)
+}
+
+func routing_matches(_ budget: Int) {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    test.expect_ok(ram.write(memory.ram_base + 4, 4, 0x14000000)) // B .
+    // Distinct bytes across both halves, sign boundaries and FP special encodings.
+    // These are payloads: routing must never interpret them as floating point.
+    let patterns: [u64; 4] = [0x0706050403020100,0x8ffedcba9876ff80,0x7f80004380000001,0xfedcba9876543210]
+    for word in neon_route_fixture.words {
+        for source in [1,31] {
+            for destination in [0,1,2,31] {
+                let instruction = (word & ~u32(31 << 5)) | (u32(source) << 5) | u32(destination)
+                test.expect_ok(ram.write(memory.ram_base, 4, u64(instruction)))
+                for sample in 0..<4 {
+                    let initial_status: u64 = if sample & 1 == 0 { 0 } else { seeded_status }
+                    var reference = aarch64.interpreter(entry: memory.ram_base, stack: 0x123456789abcdef0, dtb: 0)
+                    reference.cpu.cpacr = fp_enabled
+                    reference.cpu.fpcr = u64(sample * 5) << 22 // Includes FZ/DN and every rounding mode.
+                    reference.cpu.fpsr = initial_status
+                    reference.cpu.pstate |= seeded_nzcv
+                    for register in 0..<32 {
+                        reference.cpu.v[register] = aarch64.Vector(low: patterns[(sample + register) % 4], high: patterns[(sample + register + 1) % 4])
+                        if register < 31 { reference.cpu.x[register] = patterns[(sample + register) % 4] }
+                    }
+                    var compiled = test.expect_ok(aarch64_jit.create(reference, policy: .error))
+                    let expected = reference.run(&ram, budget: budget)
+                    let actual = compiled.run(&ram, budget: budget)
+                    assert(user_mode.same_exit(actual, expected) && user_mode.same_cpu(compiled.machine.cpu, reference.cpu))
+                    assert(compiled.statistics.helpers == 0 && compiled.statistics.fallback == 0)
+                    assert(compiled.machine.cpu.fpsr == initial_status)
+                }
+            }
+        }
+    }
+}
+@test func routing_forms_match_all_lanes_aliases_and_zero_registers_in_single_step() { routing_matches(1) }
+@test func routing_forms_match_all_lanes_aliases_and_zero_registers_in_blocks() { routing_matches(2) }
+
+// Context qwords 0/1 are PC/FPSR. All other offsets are local to each test.
+func execute(_ program: borrowing jit_ir.Program, _ state: inout core.Buffer<u64>, promote: Bool, vectors: u64) {
+    let optimized = test.expect_ok(jit_ir_optimize.optimize(program, state_bytes: state.count() * 8, cache_state: promote))
+    let words = test.expect_ok(jit_aarch64.emit(optimized, state_bytes: state.count() * 8,
+        link: .some(jit_dispatch.Block(instructions: 1, key_offset: 0))))
+    var code = test.expect_ok(host_jit.allocate())
+    let entry = test.expect_ok(code.publish(words.span()))
+    var links = core.buffer_repeating<jit_dispatch.Entry>(jit_dispatch.Entry(host_entry: nil), count: jit_dispatch.slots)
+    unsafe {
+        let entries = links.mutable_span()
+        let values = state.mutable_span()
+        var frame = jit_dispatch.Frame(entries: raw.as_const(&entries[0]), ram: nil, store_guards: nil,
+            epoch: 1, remaining: 1, fp_allowed: 1, fp_control: 15 << 22, fp_status: seeded_status, fp_status_offset: 8)
+        let saved = environment()
+        let sentinel = Environment(control: 1 << 22, status: 2) // Host +infinity rounding and DZC.
+        install(sentinel)
+        code.execute_linked(entry, state: raw.erase(&values[0]), frame: &frame)
+        let restored = environment()
+        install(saved)
+        assert(restored.control == sentinel.control && restored.status == sentinel.status)
+        assert(frame.executed == 1 && frame.native_vector == vectors && frame.fp_active == 0)
+    }
+    assert(state[0] == 4 && state[1] == seeded_status)
+}
+
+@test func routing_spills_preserve_both_halves_and_insert_old_destinations() {
+    for bits in [8,16,32,64] {
+        for promote in [false,true] {
+            var program = jit_ir.program()
+            let _ = program.emit(.fp_guard)
+            var inputs: [Int; 26] = [0; 26]
+            var results: [Int; 26] = [0; 26]
+            // All inputs/results remain live until every route has executed.
+            // 26 vectors exceed the shared 21-register scalar/vector pool.
+            for index in 0..<26 { inputs[index] = load_vector(&program, 2 + index * 2) }
+            for index in 0..<26 {
+                let descriptor = test.expect_some(jit_vector_route.descriptor(jit_vector_route.Shape(operation: .insert,
+                    element_bits: bits, lanes: 128 / bits, index: index % (128 / bits), source_lane: (index * 3) % (128 / bits))))
+                results[index] = program.emit(.vector_route, inputs[index], inputs[25 - index], value: descriptor)
+            }
+            for index in 0..<26 {
+                store_vector(&program, 54 + index * 2, results[index])
+                store_vector(&program, 106 + index * 2, inputs[index])
+            }
+            let pc = program.constant(4)
+            program.store(0, pc)
+            // Two scalar qwords, then 26 input/result/preserved-input Q values.
+            var state = core.buffer_repeating<u64>(0, count: 158)
+            state[1] = seeded_status
+            for index in 0..<26 {
+                state[2 + index * 2] = 0x1122334455667788 ^ (u64(index) * 0x0101010101010101)
+                state[3 + index * 2] = 0xffeeddccbbaa9988 ^ (u64(index) * 0x0101010101010101)
+            }
+            execute(program, &state, promote: promote, vectors: 26)
+            for index in 0..<26 {
+                var expected = aarch64.Vector(low: state[2 + index * 2], high: state[3 + index * 2])
+                let source = aarch64.Vector(low: state[2 + (25 - index) * 2], high: state[3 + (25 - index) * 2])
+                expected.put(index % (128 / bits), bits: bits, source.lane((index * 3) % (128 / bits), bits: bits))
+                assert(state[54 + index * 2] == expected.low && state[55 + index * 2] == expected.high)
+                assert(state[106 + index * 2] == state[2 + index * 2] && state[107 + index * 2] == state[3 + index * 2])
+            }
+        }
+    }
+}
+
+@test func insert_survives_reusing_a_dying_right_source_register() {
+    var program = jit_ir.program()
+    let _ = program.emit(.fp_guard)
+    let old = load_vector(&program, 2)
+    let source = load_vector(&program, 4)
+    let descriptor = test.expect_some(jit_vector_route.descriptor(jit_vector_route.Shape(operation: .insert,
+        element_bits: 64, lanes: 2, index: 0, source_lane: 1)))
+    let result = program.emit(.vector_route, old, source, value: descriptor)
+    store_vector(&program, 6, result)
+    store_vector(&program, 8, old) // Keeping left live forces the allocator to reuse right.
+    let pc = program.constant(4)
+    program.store(0, pc)
+    var state = core.buffer_repeating<u64>(0, count: 10)
+    state[1] = seeded_status
+    state[2] = 0x1122334455667788
+    state[3] = 0x99aabbccddeeff00
+    state[4] = 0x0123456789abcdef
+    state[5] = 0xfedcba9876543210
+    execute(program, &state, promote: false, vectors: 1)
+    assert(state[6] == state[5] && state[7] == state[3])
+    assert(state[8] == state[2] && state[9] == state[3])
+}
+
+@test func pure_routing_cse_and_dead_elimination_preserve_access_guards() {
+    let duplicate = test.expect_some(jit_vector_route.descriptor(jit_vector_route.Shape(operation: .duplicate,
+        element_bits: 32, lanes: 4, index: 3)))
+    var program = jit_ir.program()
+    let source = load_vector(&program, 2)
+    let first = program.emit(.vector_route, source, source, value: duplicate)
+    let second = program.emit(.vector_route, source, source, value: duplicate)
+    store_vector(&program, 4, first)
+    store_vector(&program, 6, second)
+    let pc = program.constant(4)
+    program.store(0, pc)
+    let optimized = test.expect_ok(jit_ir_optimize.optimize(program, state_bytes: 64, cache_state: false))
+    var routes = 0
+    for node in optimized.nodes.span() { if node.operation == .vector_route { routes += 1 } }
+    assert(routes == 1)
+    // Internal pure routing is valid without a guest FP environment. Standalone
+    // guest entries rely on Engine.fp_native for the separate access check.
+    let words = test.expect_ok(jit_aarch64.emit(optimized, state_bytes: 64))
+    var code = test.expect_ok(host_jit.allocate())
+    let entry = test.expect_ok(code.publish(words.span()))
+    var state: [u64; 8] = [0,seeded_status,0x1122334455667788,0x7f80004399aabbcc,0,0,0,0]
+    unsafe {
+        let saved = environment()
+        let sentinel = Environment(control: 15 << 22, status: seeded_status)
+        install(sentinel)
+        code.execute(entry, state: raw.erase(&state))
+        let restored = environment()
+        install(saved)
+        assert(restored.control == sentinel.control && restored.status == sentinel.status)
+    }
+    for slot in 4..<8 { assert(state[slot] == 0x7f8000437f800043) } // sNaN is an uninterpreted payload.
+    assert(state[0] == 4 && state[1] == seeded_status)
+    var dead = jit_ir.program()
+    let _ = dead.emit(.fp_guard, value: 0)
+    let input = load_vector(&dead, 2)
+    let _ = dead.emit(.vector_route, input, input, value: duplicate)
+    let next = dead.constant(4)
+    dead.store(0, next)
+    let pruned = test.expect_ok(jit_ir_optimize.optimize(dead, state_bytes: 32))
+    var guards = 0
+    for node in pruned.nodes.span() {
+        assert(node.operation != .vector_route)
+        if node.operation == .fp_guard { guards += 1 }
+    }
+    assert(guards == 1)
+}
+
+@test func routing_descriptors_reject_reserved_fields_and_wrong_operand_classes() {
+    for value in [u64(7),u64(1) << 15,u64(3) | (u64(1) << 5),u64(1) << 11,(u64(1) << 5) | (u64(1) << 6)] {
+        // Unknown tag, reserved high bit, scalar ZIP, unused DUP source lane,
+        // and the scalar+128-bit alias all fail before executable publication.
+        test.expect_none(jit_vector_route.decode(value))
+    }
+    for operation in [jit_vector_route.Operation.duplicate,jit_vector_route.Operation.insert,jit_vector_route.Operation.extract] {
+        test.expect_none(jit_vector_route.descriptor(jit_vector_route.Shape(operation: operation, element_bits: 8, lanes: 16, index: 16)))
+    }
+    test.expect_none(jit_vector_route.descriptor(jit_vector_route.Shape(operation: .insert, element_bits: 16, lanes: 4, index: 0)))
+    test.expect_none(jit_vector_route.descriptor(jit_vector_route.Shape(operation: .extract, element_bits: 32, lanes: 4, index: 0)))
+    let descriptor = test.expect_some(jit_vector_route.descriptor(jit_vector_route.Shape(operation: .zip, element_bits: 32, lanes: 4, index: 1)))
+    var program = jit_ir.program()
+    let integer = program.constant(0)
+    let _ = program.emit(.vector_route, integer, integer, value: descriptor)
+    test.expect_err(jit_ir.validate(program, state_bytes: 16))
+}
+
+@test func discarded_gp_moves_still_trap_and_failed_loads_preserve_inserted_lanes() {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    // LLVM: ADD X4; UMOV XZR,V1.D[0]; INS V0.D[1],V2.D[0]; LDR Q0,[X3],#16; B .
+    let words: [u32; 5] = [0x91000484,0x4e083c3f,0x6e180440,0x3cc10460,0x14000000]
+    for index in 0..<5 { test.expect_ok(ram.write(memory.ram_base + u64(index * 4), 4, u64(words[index]))) }
+    test.expect_ok(ram.protect(memory.Range(base: memory.ram_base, bytes: 4096), permissions: 5)) // RX code only.
+    for allowed in [false,true] {
+        var reference = aarch64.interpreter(entry: memory.ram_base, stack: 0, dtb: 0)
+        reference.cpu.user_environment = true
+        reference.cpu.pstate = seeded_nzcv
+        reference.cpu.cpacr = if allowed { fp_enabled } else { 0 }
+        reference.cpu.fpsr = seeded_status
+        reference.cpu.x[3] = memory.ram_base + 0x8000 // Backed, but inaccessible user page.
+        reference.cpu.v[0] = aarch64.Vector(low: 0x1122334455667788, high: 0x99aabbccddeeff00)
+        reference.cpu.v[1] = aarch64.Vector(low: 0x7f8000437f800043, high: 0x0123456789abcdef)
+        reference.cpu.v[2] = aarch64.Vector(low: 0xfedcba9876543210, high: 0x7f8000437f800043)
+        var compiled = test.expect_ok(aarch64_jit.create(reference, policy: .error))
+        let expected = reference.run(&ram, budget: 16)
+        let actual = compiled.run(&ram, budget: 16)
+        assert(user_mode.same_exit(actual, expected) && user_mode.same_cpu(compiled.machine.cpu, reference.cpu))
+        assert(actual.kind == .guest_trap && compiled.machine.cpu.x[4] == 1)
+        assert(compiled.machine.cpu.x[3] == memory.ram_base + 0x8000 && compiled.machine.cpu.fpsr == seeded_status)
+        assert(compiled.machine.cpu.v[0].low == 0x1122334455667788)
+        if allowed {
+            assert(actual.pc == memory.ram_base + 12 && compiled.machine.cpu.v[0].high == 0xfedcba9876543210)
+            assert(compiled.statistics.block_vector == 1 && compiled.statistics.memory_exits == 1)
+        } else {
+            assert(actual.pc == memory.ram_base + 4 && actual.value >> 26 == 7) // FP/Advanced SIMD access trap.
+            assert(compiled.machine.cpu.v[0].high == 0x99aabbccddeeff00 && compiled.statistics.fp_exits == 1)
+            assert(compiled.statistics.block_vector == 0)
+        }
+    }
+}
+
+@test func mixed_routing_gp_and_q_memory_loops_obey_exact_budgets() {
+    var reference_ram = test.expect_ok(memory.allocate(1024 * 1024))
+    var actual_ram = test.expect_ok(memory.allocate(1024 * 1024))
+    // Independently assembled DUP/INS/EXT/ZIP1/UZP2/TRN1/INS/UMOV/STR Q;
+    // ADD X5; SUBS X9; B.NE loop; B . GP changes force fresh lane values.
+    let words: [u32; 13] = [0x4e040ca0,0x4e1c1cc0,0x6e002001,0x4e813802,0x4e815843,0x4e832844,0x6e1f6404,0x0e1c3c87,0x3d800144,0x910004a5,0xf1000529,0x54fffea1,0x14000000]
+    for index in 0..<13 {
+        test.expect_ok(reference_ram.write(memory.ram_base + u64(index * 4), 4, u64(words[index])))
+        test.expect_ok(actual_ram.write(memory.ram_base + u64(index * 4), 4, u64(words[index])))
+    }
+    var reference = aarch64.interpreter(entry: memory.ram_base, stack: 0, dtb: 0)
+    reference.cpu.cpacr = fp_enabled
+    reference.cpu.fpcr = 15 << 22
+    reference.cpu.fpsr = seeded_status
+    reference.cpu.x[5] = 3
+    reference.cpu.x[6] = 0x89abcdef
+    reference.cpu.x[9] = 79
+    reference.cpu.x[10] = memory.ram_base + 0x8000
+    var compiled = test.expect_ok(aarch64_jit.create(reference, policy: .error))
+    for budget in [1,2,3,7,17,64,129,256,1024,2048] {
+        let expected = reference.run(&reference_ram, budget: budget)
+        let actual = compiled.run(&actual_ram, budget: budget)
+        assert(user_mode.same_exit(actual, expected) && user_mode.same_cpu(compiled.machine.cpu, reference.cpu))
+        assert(user_mode.same_memory(actual_ram, reference_ram))
+    }
+    assert(compiled.machine.cpu.x[5] == 82 && compiled.machine.cpu.fpsr == seeded_status)
+    assert(compiled.statistics.block_vector > 300 && compiled.statistics.native_memory > 60 && compiled.statistics.linked_blocks > 0)
+    assert(compiled.statistics.fallback == 0 && compiled.statistics.fp_exits == 0)
+}

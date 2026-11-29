@@ -1,0 +1,461 @@
+import base.checkpoint
+import base.diagnostics
+import core
+import base.memory
+import devices.pci
+import devices.usb
+import firmware
+import base.lifecycle
+import devices.usb_media
+
+struct Port {
+    var peripheral: usb.Peripheral
+    var generation: u64 = 0 // changes on unplug; old slots cannot target a replacement
+    var blocked: Bool = false // host flush owns storage completion while true
+    let attached: Bool = true // physical presence survives guest power-off
+    var status: u32
+    var notify: Bool = true
+}
+struct Endpoint: checkpoint.Record {
+    public func valid_checkpoint() -> Bool {
+        return self.state <= endpoint_stopped && self.kind <= 7 && self.maximum_payload >= 0 &&
+            self.maximum_payload <= 1024 // USB2 single-transaction payload bound
+    }
+
+    var state: u32 = endpoint_disabled
+    var kind: u32 = 0
+    var ring: Ring = Ring()
+    var scheduled: Bool = false
+    var interval_us: u64 = 0 // periodic service interval, zero for control/bulk
+    var next_service_us: u64 = 0
+    var maximum_payload: Int = 0 // single-transaction isoch Max ESIT Payload
+    var iso_started: Bool = false
+    // A USB NAK leaves this whole TRB untransferred. Retain its independent
+    // address/length so Stop Endpoint cannot report zero bytes remaining.
+    var pending_transfer: Optional<Trb> = .none
+}
+struct Slot: checkpoint.Record {
+    public func valid_checkpoint() -> Bool { return self.state <= slot_configured && self.port >= 0 && self.port <= maximum_ports }
+
+    var state: u32 = slot_disabled
+    var port: Int = 0 // one-based root port, meaningful after Address Device
+    var generation: u64 = 0 // root-port incarnation captured by Address Device
+    var context: u64 = 0 // guest output Device Context, valid even at GPA0
+    var endpoints: [Endpoint; endpoint_count] = [Endpoint(); endpoint_count]
+}
+public struct Controller: pci.Device {
+    public mutating func checkpoint(_ archive: inout checkpoint.Archive) -> Result<(), StaticString> {
+        archive.tag("xhci")?
+        if let _ = self.last_error { return .err("cannot suspend a failed USB controller") }
+        archive.expect(self.ports.count())?
+        archive.expect(self.slots.count())?
+        for index in 0..<self.ports.count() {
+            if self.ports[index].blocked { return .err("USB media change is still pending") }
+            archive.expect(self.ports[index].attached)?
+            archive.field(&self.ports[index].generation)?
+            archive.field(&self.ports[index].status)?
+            archive.field(&self.ports[index].notify)?
+            self.ports[index].peripheral.checkpoint(&archive)?
+        }
+        archive.field(&self.slots)?
+        self.msix.checkpoint(&archive)?
+        archive.field(&self.command)?
+        archive.field(&self.status)?
+        archive.field(&self.configured_slots)?
+        archive.field(&self.dcbaap)?
+        archive.field(&self.command_control)?
+        archive.field(&self.command_ring)?
+        archive.field(&self.command_running)?
+        archive.field(&self.command_stop)?
+        archive.field(&self.event_ring)?
+        archive.field(&self.events)?
+        archive.field(&self.event_index)?
+        archive.field(&self.iman)?
+        archive.field(&self.busy)?
+        archive.field(&self.interrupt_queued)?
+        archive.field(&self.level_asserted)?
+        archive.field(&self.moderation)?
+        archive.field(&self.moderation_until)?
+        archive.field(&self.now_us)?
+        archive.field(&self.active_us)?
+        archive.field(&self.cursor)?
+        if self.slots.count() != maximum_slots + 1 || self.configured_slots < 0 || self.configured_slots > maximum_slots ||
+            self.event_index < 0 || self.event_index > self.events.count() ||
+            self.cursor < 0 || self.cursor >= maximum_slots * (endpoint_count - 1) { return .err("invalid saved xHCI state") }
+        for slot in self.slots.span() {
+            if slot.port < 0 || slot.port > self.ports.count() { return .err("invalid saved USB port") }
+        }
+        return .ok(())
+    }
+
+    var media: Optional<usb_media.Channel> = .none
+    var ports: core.Buffer<Port>
+    // Heap storage avoids large by-value endpoint-array temporaries on O0 worker stacks.
+    var slots: core.Buffer<Slot>
+    var msix: pci.Msix
+    var command: u32 = 0
+    var status: u32 = status_halted
+    var configured_slots: Int = 0
+    var dcbaap: u64 = 0
+    var command_control: u64 = 0 // CRCR pointer bits read as zero.
+    var command_ring: Ring = Ring()
+    var command_running: Bool = false
+    var command_stop: Bool = false
+    var event_ring: EventRing = EventRing()
+    var events: core.Buffer<Trb>
+    var event_index: Int = 0
+    var iman: u32 = 0
+    var busy: Bool = false
+    var interrupt_queued: Bool = false
+    var level_asserted: Bool = false
+    var moderation: u32 = 4000 // IMODI in250-ns units, reset1ms
+    var moderation_until: u64 = 0 // quarter-microsecond clock ticks
+    var now_us: u64 = 0
+    var active_us: u64 = 0 // MFINDEX only advances while Run/Stop=1
+    var cursor: Int = 0 // round-robin slot/endpoint scheduling
+    var last_error: Optional<StaticString>
+    public func capture_state(_ report: inout diagnostics.Report, requester: u64) {
+        report.group("xhci", requester)
+        report.value("USBCMD", u64(self.command))
+        report.value("USBSTS", u64(self.status))
+        report.value("DCBAAP", u64(self.dcbaap))
+        report.value("CRCR", u64(self.command_control))
+        report.value("IMAN", u64(self.iman))
+        report.value("IMOD", u64(self.moderation))
+        report.value("moderation_until", u64(self.moderation_until))
+        report.value("now_us", u64(self.now_us))
+        report.value("active_us", u64(self.active_us))
+        report.value("cursor", u64(self.cursor))
+        report.flag("command_running", self.command_running)
+        report.flag("command_stop", self.command_stop)
+        report.flag("busy", self.busy)
+        report.flag("interrupt_queued", self.interrupt_queued)
+        report.flag("level_asserted", self.level_asserted)
+        report.value("command_dequeue_gpa", self.command_ring.address)
+        report.flag("command_cycle", self.command_ring.cycle)
+        report.value("pending_events", u64(self.events.count() - self.event_index))
+        report.value("ERSTBA", self.event_ring.table)
+        report.value("ERSTSZ", u64(self.event_ring.size))
+        report.value("ERDP", self.event_ring.dequeue)
+        report.value("event_index", self.event_ring.cursor.index)
+        report.flag("event_cycle", self.event_ring.cursor.cycle)
+        report.flag("event_full", self.event_ring.cursor.full)
+        report.flag("event_ipe", self.event_ring.interrupt_pending_enable)
+        if let enqueue = self.event_ring.enqueue { report.value("event_enqueue_gpa", enqueue) }
+        for index in 0..<self.ports.count() {
+            report.group("xhci", requester)
+            report.value("PORTSC", u64(self.ports[index].status), index: u64(index + 1))
+            self.ports[index].peripheral.capture_state(&report)
+        }
+        report.group("xhci.endpoint", requester)
+        for slot in 1..<self.slots.count() {
+            for endpoint in 1..<endpoint_count {
+                // Flat diagnostic index = slot * 32 + DCI (xHCI's 5-bit DCI).
+                // This is a report key, never a guest context address.
+                let index = u64(slot * endpoint_count + endpoint)
+                let state = self.slots[slot].endpoints[endpoint]
+                if state.state == endpoint_disabled { continue }
+                report.value("state", u64(state.state), index: index)
+                report.value("dequeue_gpa", state.ring.address, index: index)
+                report.flag("cycle", state.ring.cycle, index: index)
+                report.flag("scheduled", state.scheduled, index: index)
+                report.value("interval_us", state.interval_us, index: index)
+                report.value("next_service_us", state.next_service_us, index: index)
+                if let pending = state.pending_transfer {
+                    report.value("pending_trb_gpa", pending.address, index: index)
+                    report.value("pending_bytes", u64(pending.length()), index: index)
+                }
+            }
+        }
+        self.msix.capture_state(&report, requester)
+    }
+
+    public func diagnostic() -> Optional<StaticString> { return self.last_error }
+    public mutating func attach(_ peripheral: usb.Peripheral) {
+        assert(self.ports.count() < maximum_ports && self.command & run_stop == 0)
+        let speed: u32 = if peripheral.speed() == .high { 3 } else { 1 } // xHCI default USB2 PSIV
+        self.ports.append(Port(peripheral: consume peripheral,
+            status: port_connected | port_power | port_connect_change | (speed << 10)))
+    }
+    public mutating func attach_at(_ port: Int, _ peripheral: usb.Peripheral) {
+        assert(port >= 1 && port <= maximum_ports && self.command & run_stop == 0)
+        while self.ports.count() < port {
+            self.ports.append(Port(peripheral: usb.disconnected(), attached: false, status: 0, notify: false))
+        }
+        assert(self.ports[port - 1].status & port_connected == 0)
+        let speed: u32 = if peripheral.speed() == .high { 3 } else { 1 }
+        self.ports[port - 1] = Port(peripheral: consume peripheral,
+            status: port_connected | port_power | port_connect_change | (speed << 10))
+    }
+    // Reserve stable root ports even when empty, so guest PP writes persist.
+    public mutating func reserve_ports(_ count: Int) {
+        assert(count >= 0 && count <= maximum_ports)
+        while self.ports.count() < count {
+            self.ports.append(Port(peripheral: usb.disconnected(), attached: false,
+                status: port_power, notify: false))
+        }
+    }
+    public mutating func connect_at(_ port: Int, _ peripheral: usb.Peripheral) -> Bool {
+        if port < 1 || port > self.ports.count() || self.ports[port - 1].attached { return false }
+        let index = port - 1
+        let previous = self.ports[index].status
+        let powered = previous & port_power != 0
+        let speed: u32 = if peripheral.speed() == .high { 3 } else { 1 } // USB2 PSIV
+        let status = previous | (if powered { port_connected | port_connect_change | (speed << 10) } else { 0 })
+        self.ports[index] = Port(peripheral: consume peripheral, generation: self.ports[index].generation,
+            status: status, notify: powered)
+        if powered { self.status |= status_port_change }
+        return true
+    }
+    public mutating func disconnect_at(_ port: Int) -> Bool {
+        if port < 1 || port > self.ports.count() || !self.ports[port - 1].attached { return false }
+        let index = port - 1
+        let old = self.ports[index].status
+        let connected = old & port_connected != 0
+        let speed_mask: u32 = 15 << 10 // PORTSC.Port Speed [13:10]
+        let cleared = port_connected | port_enabled | port_reset | port_link_mask | speed_mask
+        let status = (old & ~cleared) | (if connected { port_connect_change } else { 0 })
+        self.ports[index] = Port(peripheral: usb.disconnected(), generation: (self.ports[index].generation &+ 1),
+            attached: false, status: status, notify: connected)
+        if connected { self.status |= status_port_change }
+        return true
+    }
+    func slot_connected(_ slot: Int) -> Bool {
+        let port = self.slots[slot].port - 1
+        return port >= 0 && port < self.ports.count() && self.ports[port].attached &&
+            self.slots[slot].generation == self.ports[port].generation
+    }
+    public mutating func manage_disk(_ channel: usb_media.Channel) {
+        self.reserve_ports(disk_port)
+        self.media = .some(channel)
+    }
+    public mutating func pause(_ paused: Bool) {
+        for index in 0..<self.ports.count() { self.ports[index].peripheral.pause(paused) }
+    }
+    public func next_poll_microseconds() -> Optional<u64> {
+        if self.command & run_stop == 0 { return .none }
+        // Completion backpressure needs a guest ERDP/ERST update, not a host
+        // timer. Repeated immediate wakeups cannot make progress in this state.
+        if self.event_ring.size == 0 || self.event_ring.cursor.full { return .none }
+        var earliest: Optional<u64> = .none
+        for slot in 1..<self.slots.count() {
+            let port_index = self.slots[slot].port - 1
+            if port_index < 0 || port_index >= self.ports.count() { continue }
+            if !self.slot_connected(slot) || self.ports[port_index].blocked { continue }
+            let port_status = self.ports[port_index].status
+            let ready_flags = port_enabled | port_power // PORTSC.PED and PP
+            if port_status & ready_flags != ready_flags || port_status & port_link_mask != 0 { continue }
+            for endpoint in borrow self.slots[slot].endpoints {
+                let state = endpoint.pointee
+                if state.state != endpoint_running || !state.scheduled || !state.iso_started { continue }
+                // active_us excludes controller halt time; translate its next
+                // ESIT back into the board's pause-adjusted machine clock.
+                let remaining = if state.next_service_us > self.active_us { state.next_service_us - self.active_us } else { 0 }
+                let deadline = self.now_us + remaining
+                if let previous = earliest { earliest = .some(core.min(previous, deadline)) }
+                else { earliest = .some(deadline) }
+            }
+        }
+        return earliest
+    }
+    public mutating func begin_retirement() {
+        for index in 0..<self.ports.count() { self.ports[index].peripheral.begin_retirement() }
+    }
+    public mutating func poll_retirement() -> Result<lifecycle.Retirement, StaticString> {
+        var result = lifecycle.Retirement.retired
+        for index in 0..<self.ports.count() {
+            if self.ports[index].peripheral.poll_retirement()? == .pending { result = .pending }
+        }
+        return .ok(result)
+    }
+    public mutating func access(_ bar: Int, _ offset: u64, _ width: Int, _ write: Bool, _ value: u64, _ ram: borrowing any memory.Dma) -> Result<u64, StaticString> {
+        return access_registers(&self, bar, offset, width, write, value, ram)
+    }
+    public func identity() -> pci.Identity {
+        // The virtual xHCI identity uses Red Hat vendor 1b36h and device 000Dh.
+        // The PCI class and programming interface select the generic guest driver.
+        return pci.Identity(vendor: 0x1b36, device: 0x000d, class_code: 0x0c0330, revision: 1)
+    }
+    public func bar(_ index: Int) -> pci.BarDefinition {
+        return if index == 0 { pci.BarDefinition(bytes: bar_bytes, wide: true) } else { pci.BarDefinition() }
+    }
+    public func capabilities() -> core.Array<u8> {
+        var bytes = core.buffer<u8>(capacity: 12)
+        bytes.append(pci.msix_capability_id)
+        bytes.append(0)
+        firmware.little(&bytes, u64(self.msix.control()), 2)
+        firmware.little(&bytes, msix_table, 4) // table and PBA in BAR0
+        firmware.little(&bytes, msix_pending, 4)
+        return core.freeze(consume bytes)
+    }
+    public mutating func config_access(_ offset: u64, _ width: Int, _ write: Bool, _ value: u64, _ ram: borrowing any memory.Dma) -> Result<Optional<u64>, StaticString> {
+        if offset < 0x40 || offset >= 0x44 { return .ok(.none) }
+        let shift = (offset - 0x40) * 8
+        let mask = ((u64(1) << u64(width * 8)) - 1) << shift
+        let old = u64(pci.msix_capability_id) | (u64(self.msix.control()) << 16)
+        if write {
+            let next = (old & ~mask) | ((value << shift) & mask)
+            self.msix.set_control(u16(truncating: next >> 16))
+        }
+        return .ok(.some(if write { 0 } else { (old & mask) >> shift }))
+    }
+    func interrupt_enabled() -> Bool { return self.command & interrupt_enable != 0 && self.iman & interrupter_enable != 0 }
+    public func irq() -> Bool {
+        return !self.msix.is_enabled() && self.interrupt_enabled() && self.level_asserted
+    }
+    public mutating func next_message() -> Optional<pci.Message> {
+        if !self.interrupt_enabled() { return .none }
+        if let message = self.msix.next_message() {
+            // MSI delivery clears IP; EHB remains set until software updates ERDP.
+            self.iman &= ~interrupter_pending
+            self.interrupt_queued = false
+            return .some(message)
+        }
+        return .none
+    }
+    mutating func interrupt() {
+        // Events arriving under EHB may be consumed by the current handler; do not
+        // relatch IP after it advances ERDP to the producer pointer.
+        let quarter_microseconds = self.now_us * 4 // IMOD uses 250-ns units
+        if self.event_ring.interrupt_pending_enable && !self.busy && self.iman & interrupter_pending == 0 &&
+            quarter_microseconds >= self.moderation_until {
+            self.iman |= interrupter_pending
+            self.busy = true
+            // EINT records an IP transition, not TRB arrival. Otherwise Linux can reject
+            // the MSI as spurious and leave EHB set, suppressing later completions.
+            self.status |= status_event_interrupt
+            self.moderation_until = quarter_microseconds + u64(self.moderation)
+        }
+        if !self.interrupt_enabled() || self.iman & interrupter_pending == 0 { return }
+        self.level_asserted = !self.msix.is_enabled()
+        if self.msix.is_enabled() && !self.interrupt_queued {
+            self.msix.signal(0)
+            self.interrupt_queued = true
+        }
+    }
+    public mutating func tick(_ microseconds: u64) {
+        if microseconds >= self.now_us && self.command & run_stop != 0 { self.active_us += microseconds - self.now_us }
+        self.now_us = microseconds
+        for index in 0..<self.ports.count() {
+            self.ports[index].peripheral.poll(microseconds / 1000)
+            if let reason = self.ports[index].peripheral.diagnostic() { self.fail(reason) }
+        }
+        self.interrupt()
+    }
+    mutating func fail(_ reason: StaticString) {
+        self.last_error = .some(reason)
+        self.status |= status_system_error | status_halted
+        self.command &= ~run_stop
+        self.command_running = false
+    }
+    mutating func flush_events(_ ram: inout any memory.Dma) -> Result<Bool, StaticString> {
+        while self.event_index < self.events.count() {
+            let event = self.events[self.event_index]
+            if let posted = self.event_ring.post(event, &ram)? {
+                self.interrupt()
+                if !posted { return .ok(false) }
+                self.event_index += 1
+            } else { return .ok(false) }
+        }
+        self.events.clear()
+        self.event_index = 0
+        return .ok(true)
+    }
+    public mutating func poll(_ ram: inout any memory.Dma) {
+        poll_media(&self)
+        if self.command & run_stop == 0 { return }
+        switch self.process(&ram) {
+        case .ok(_): {}
+        case .err(let reason): self.fail(reason)
+        }
+        self.interrupt()
+    }
+    mutating func process(_ ram: inout any memory.Dma) -> Result<(), StaticString> {
+        if !self.flush_events(&ram)? { return .ok(()) }
+        for index in 0..<self.ports.count() {
+            if self.ports[index].notify {
+                self.events.append(Trb(parameter: u64(index + 1) << 24,
+                    status: completion_success << 24, control: event_port_change << 10))
+                self.ports[index].notify = false
+                if !self.flush_events(&ram)? { return .ok(()) }
+            }
+        }
+        // Every work item is bounded, and pending events stop new DMA. Keeping
+        // command and transfer budgets small preserves pause/reset latency.
+        for _ in 0..<16 {
+            if !self.command_running { break }
+            if self.command_stop {
+                self.events.append(Trb(parameter: self.command_ring.address, status: completion_command_stopped << 24, control: event_command << 10))
+                self.command_running = false
+                self.command_stop = false
+            } else {
+                if let command = self.command_ring.next(ram)? {
+                    let event = execute_command(&self, command, &ram)?
+                    self.events.append(event)
+                } else { break } // CRR stays set until Stop/Abort, even on an empty ring
+            }
+            if !self.flush_events(&ram)? { return .ok(()) }
+        }
+        let endpoint_positions = maximum_slots * (endpoint_count - 1)
+        for _ in 0..<endpoint_positions {
+            let position = self.cursor
+            self.cursor = (self.cursor + 1) % endpoint_positions
+            let slot = position / (endpoint_count - 1) + 1
+            let endpoint = position % (endpoint_count - 1) + 1
+            if self.slots[slot].endpoints[endpoint].scheduled {
+                if is_isochronous(self.slots[slot].endpoints[endpoint].kind) {
+                    // Catch up already scheduled intervals without making the
+                    // next deadline depend on host polling jitter. Bound work
+                    // and stop immediately when completion space is exhausted.
+                    for _ in 0..<16 {
+                        if !isochronous_transfer(&self, slot, endpoint, &ram)? { break }
+                        if !self.flush_events(&ram)? { return .ok(()) }
+                    }
+                } else { transfer(&self, slot, endpoint, &ram)? }
+                if !self.flush_events(&ram)? { return .ok(()) }
+            }
+        }
+        return .ok(())
+    }
+    mutating func reset_controller() {
+        self.command = 0
+        self.status = status_halted
+        self.configured_slots = 0
+        self.dcbaap = 0
+        self.command_control = 0
+        self.command_ring = Ring()
+        self.command_running = false
+        self.command_stop = false
+        self.event_ring = EventRing()
+        self.events.clear()
+        self.event_index = 0
+        self.iman = 0
+        self.busy = false
+        self.interrupt_queued = false
+        self.level_asserted = false
+        self.msix.clear_pending()
+        self.moderation = 4000
+        self.moderation_until = 0
+        self.active_us = 0
+        self.cursor = 0
+        self.last_error = .none
+        for slot in 0...maximum_slots { self.slots[slot] = Slot() }
+        // HCRST leaves USB2 devices intact; guest root-port resets cancel class I/O.
+        for index in 0..<self.ports.count() {
+            if self.ports[index].status & port_connected == 0 { continue }
+            let speed = self.ports[index].status & (15 << 10)
+            self.ports[index].status = port_connected | port_power | port_connect_change | speed
+            self.ports[index].notify = true
+        }
+    }
+    public mutating func reset() {
+        self.reset_controller()
+        self.msix = pci.msix(1) // full PCI/bus reset also resets MSI-X programming
+        for index in 0..<self.ports.count() { self.ports[index].peripheral.reset() }
+    }
+}
+public func controller() -> Controller {
+    return Controller(ports: core.buffer<Port>(capacity: maximum_ports),
+        slots: core.buffer_repeating<Slot>(Slot(), count: maximum_slots + 1), msix: pci.msix(1),
+        events: core.buffer<Trb>(capacity: 260), last_error: .none)
+}

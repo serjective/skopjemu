@@ -1,0 +1,97 @@
+import core
+import system
+import time
+import base.checkpoint
+import devices.fat16
+import devices.storage
+import devices.media
+import host.folder_snapshot as folder_snapshot
+import host.temporary as host_temporary
+
+public struct Prepared {
+    public let image: Unique<any storage.Image & Send>
+    public let capacity: Int
+    public let entries: Int
+}
+// An unlinked, private snapshot has no persistent external identity to restore.
+// Its owner is retained by the ordinary storage worker until every request retires.
+struct SnapshotImage: storage.Image {
+    var temporary: system.TemporaryFile
+    mutating func checkpoint(_ archive: inout checkpoint.Archive) -> Result<(), StaticString> {
+        return .err("persistent checkpoints with folder drives are not supported")
+    }
+    mutating func read_at(_ destination: WriteSpan<u8>, offset: Int) -> Result<Int, system.Error> {
+        return self.temporary.file().pointee.read_at(consume destination, offset: offset)
+    }
+    mutating func write_at(_ source: ReadSpan<u8>, offset: Int) -> Result<Int, system.Error> {
+        return .err(system.Error(kind: .permission, native_code: 0))
+    }
+    // The image is immutable and private: guest flushes have no writes to commit.
+    mutating func sync() -> Result<(), system.Error> { return .ok(()) }
+}
+func modified(_ seconds: Int) -> u32 {
+    // FAT has no timezone field. Use UTC, round seconds down to two-second
+    // precision, and clamp to FAT's 1980..2107 calendar range deterministically.
+    const first_second: Int = 315532800 // 1980-01-01T00:00:00Z.
+    const last_second: Int = 4354819198 // 2107-12-31T23:59:58Z.
+    guard case .ok(let instant) = time.timestamp(seconds: core.max(first_second, core.min(seconds, last_second))) else { return 0x00210000 }
+    guard case .ok(let calendar) = time.date_time(instant, offset: time.utc()) else { return 0x00210000 }
+    let date = ((calendar.date.year() - 1980) << 9) | (calendar.date.month() << 5) | calendar.date.day()
+    let clock = (calendar.time.hour() << 11) | (calendar.time.minute() << 5) | (calendar.time.second() / 2)
+    return (u32(date) << 16) | u32(clock)
+}
+
+public func prepare_with_progress(_ path: ReadSpan<u8>, _ progress: media.Progress) -> Result<Prepared, StaticString> {
+    let tree = folder_snapshot.scan(path, progress: progress)?
+    var entries = core.buffer<fat16.Entry>(capacity: tree.entries.count())
+    for i in 0..<tree.entries.count() {
+        progress.check()?
+        let entry = tree.entries[i]
+        let name: fat16.Name
+        switch fat16.name(entry.name.span()) {
+        case .err(let message): return .err(folder_snapshot.failure(message, tree.path(i).span()))
+        case .ok(let value): name = value
+        }
+        entries.append(fat16.Entry(parent: entry.parent, directory: entry.directory, size: u64(entry.size),
+            name: name, modified: modified(entry.modified_seconds),
+            first_child: entry.first_child, child_count: entry.child_count))
+    }
+    for entry in tree.entries.span() {
+        progress.check()?
+        if !entry.directory { continue }
+        var names = core.buffer<fat16.Name>(capacity: entry.child_count)
+        for i in entry.first_child..<(entry.first_child + entry.child_count) { names.append(entries[i].name) }
+        fat16.assign_names(&names)?
+        for i in 0..<entry.child_count {
+            let index = entry.first_child + i
+            let previous = entries[index]
+            entries[index] = fat16.Entry(parent: previous.parent, directory: previous.directory, size: previous.size,
+                name: names[i], modified: previous.modified, first_child: previous.first_child, child_count: previous.child_count)
+        }
+    }
+    let layout = fat16.layout(entries.span())?
+    var temporary = host_temporary.open()?
+    guard case .ok(_) = temporary.file().pointee.resize(size: layout.capacity_bytes()) else { return .err("could not size folder image") }
+    folder_snapshot.write_all(&temporary.file().pointee, fat16.headers(layout).span(), offset: 0)?
+    var offsets = core.buffer<Int>(capacity: entries.count())
+    for i in 0..<entries.count() {
+        progress.check()?
+        let offset = if i == 0 { layout.root_sector() * fat16.sector_bytes }
+            else if layout.allocation[i].cluster != 0 { layout.offset(layout.allocation[i].cluster) } else { 0 }
+        offsets.append(offset)
+        if entries[i].directory {
+            folder_snapshot.write_all(&temporary.file().pointee, fat16.directory(entries.span(), layout, i).span(), offset: offset)?
+        }
+    }
+    tree.copy_contents(&temporary.file().pointee, offsets: offsets.span(), progress: progress)?
+    unsafe { let _ = system.write(2, core.string_bytes("folder-drive: read-only snapshot ready\n")) }
+    return .ok(Prepared(image: Unique<any storage.Image & Send>(core.unique(SnapshotImage(temporary: consume temporary))),
+        capacity: layout.capacity_bytes(), entries: entries.count() - 1))
+}
+public func prepare(_ path: ReadSpan<u8>) -> Result<Prepared, StaticString> {
+    return prepare_with_progress(path, media.progress())
+}
+public func open(_ path: ReadSpan<u8>) -> Result<storage.Disk, StaticString> {
+    let Prepared(image: image, capacity: capacity, entries: _) = prepare(path)?
+    return storage.start_image(consume image, capacity: capacity, writable: false)
+}

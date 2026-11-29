@@ -1,0 +1,128 @@
+import core
+import base.memory
+import devices.usb
+
+const frame_us: u64 = 1000
+const frame_id_shift: u32 = 20 // Isoch.FrameID occupies TRB control bits 30:20
+const frame_id_mask: u64 = 2047 // Isoch.FrameID is 11 bits, wraps every 2048 ms
+const valid_frame_window: u64 = 1024 // Half-wrap window keeps frame ordering unambiguous.
+// Host scheduling can make Windows stream restarts late. Accept TDs up to 32 ms
+// late to retain their PCM packets. Older TDs still report Missed Service.
+const late_start_tolerance_frames: u64 = 32
+func is_isochronous(_ kind: u32) -> Bool { return kind == isochronous_in_type || kind == isochronous_out_type }
+func is_iso_payload(_ kind: u32) -> Bool { return kind == trb_isochronous || kind == trb_normal }
+
+// CFC=0 uses FrameID only to establish or resynchronize a stream; later TDs
+// occupy consecutive ESITs. None means the initial frame is too late or ambiguous.
+func first_service(_ first: Trb, _ now_us: u64, _ interval_us: u64) -> Optional<u64> {
+    let next_interval_us = (now_us / interval_us + 1) * interval_us
+    if first.control & trb_start_asap != 0 { return .some(next_interval_us) }
+    let frame = u64(first.control >> frame_id_shift) & frame_id_mask
+    let current = (now_us / frame_us) & frame_id_mask
+    let frames_ahead = (frame &+ (frame_id_mask + 1) &- current) & frame_id_mask
+    if frames_ahead != 0 && frames_ahead < valid_frame_window {
+        // ESITs below one frame begin at that frame's first microframe.
+        return .some(now_us / frame_us * frame_us + frames_ahead * frame_us)
+    }
+    // The frame is current or past; its service opportunity has begun.
+    let frames_late = (current &+ (frame_id_mask + 1) &- frame) & frame_id_mask
+    if frames_late <= late_start_tolerance_frames { return .some(next_interval_us) }
+    return .none
+}
+func complete_missed_isochronous_transfer(_ controller: inout Controller, _ slot: Int,
+                                         _ endpoint: Int, _ td: borrowing Descriptor) {
+    // Skipping forces an error at the first TRB but must honor later IOC bits;
+    // otherwise software waits forever for a consumed Event Data cookie.
+    for index in 0..<td.trbs.count() {
+        let trb = td.trbs[index]
+        if index != 0 && trb.control & trb_completion_interrupt == 0 { continue }
+        if trb.kind() == trb_event_data {
+            // A skipped TD retains the opaque cookie but transfers no bytes.
+            controller.events.append(transfer_event(trb.parameter, 0, completion_missed_service,
+                slot, endpoint, data: true))
+        } else {
+            // Without ED, length is the residue of this buffer, not the TD.
+            // Errors request an interrupt even when the TRB sets BEI.
+            controller.events.append(transfer_event(trb.address, trb.length(), completion_missed_service,
+                slot, endpoint))
+        }
+    }
+}
+func isochronous_transfer(_ controller: inout Controller, _ slot: Int, _ endpoint_index: Int,
+                         _ ram: inout any memory.Dma) -> Result<Bool, StaticString> {
+    var endpoint = controller.slots[slot].endpoints[endpoint_index]
+    if endpoint.state != endpoint_running || !endpoint.scheduled { return .ok(false) }
+    let port = controller.slots[slot].port - 1
+    if port < 0 || port >= controller.ports.count() { return .err("isochronous endpoint has no root port") }
+    if !controller.slot_connected(slot) || controller.ports[port].blocked { return .ok(false) }
+    let port_status = controller.ports[port].status
+    if port_status & (port_enabled | port_power) != port_enabled | port_power || port_status & port_link_mask != 0 { return .ok(false) }
+    let now = controller.active_us
+    if endpoint.iso_started && now < endpoint.next_service_us { return .ok(false) }
+    guard case .some(let td) = descriptor(endpoint, ram)? else {
+        // Even if resynchronization skipped every TD, an empty ring must emit starvation
+        // or software can wait forever for drainage. HCIVERSION=1.0 permits a zero pointer.
+        let code = if endpoint.kind == isochronous_in_type { completion_ring_overrun } else { completion_ring_underrun }
+        controller.events.append(transfer_event(0, 0, code, slot, endpoint_index))
+        endpoint.iso_started = false
+        endpoint.scheduled = false
+        controller.slots[slot].endpoints[endpoint_index] = endpoint
+        return .ok(true)
+    }
+    if !ram.contains(controller.slots[slot].context, device_context_bytes) { return .err("xHCI output context outside RAM") }
+    if td.error != 0 {
+        let bad = td.trbs[td.trbs.count() - 1]
+        transfer_failure(&controller, slot, endpoint_index, bad.address, td.error, &ram)?
+        return .ok(true)
+    }
+    if !endpoint.iso_started {
+        if let deadline = first_service(td.trbs[0], now, endpoint.interval_us) {
+            endpoint.next_service_us = deadline
+            endpoint.iso_started = true
+            endpoint.pending_transfer = .some(td.trbs[0])
+            controller.slots[slot].endpoints[endpoint_index] = endpoint
+            return .ok(false)
+        }
+        // Late initial TD: consume without USB effects and continue searching
+        // for a valid start frame. Payload ranges were checked by descriptor().
+        complete_missed_isochronous_transfer(&controller, slot, endpoint_index, td)
+        controller.slots[slot].endpoints[endpoint_index].ring = td.after
+        store_endpoint(controller, slot, endpoint_index, &ram)?
+        return .ok(true)
+    }
+    var output = core.buffer<u8>(capacity: if td.incoming { 0 } else { td.bytes })
+    if !td.incoming {
+        for trb in borrow td.trbs {
+            if is_iso_payload(trb.pointee.kind()) {
+                ram.append_bytes(trb.pointee.parameter, count: trb.pointee.length(), to: &output)?
+            }
+        }
+    }
+    let address = u8(endpoint_index / 2) | (if td.incoming { usb.direction_in } else { 0 })
+    let reply = controller.ports[port].peripheral.isochronous(address, output.span(), maximum: td.bytes,
+        microseconds: endpoint.next_service_us)
+    switch reply {
+    case .accepted:
+        if td.incoming { return .err("isochronous IN returned an OUT acknowledgement") }
+        complete_transfer(&controller, slot, endpoint_index, td, td.bytes)
+    case .data(let input):
+        if !td.incoming || input.count() > td.bytes { return .err("invalid isochronous response extent") }
+        var copied = 0
+        let bytes = input.span()
+        for trb in borrow td.trbs {
+            if !is_iso_payload(trb.pointee.kind()) { continue }
+            let count = core.min(trb.pointee.length(), input.count() - copied)
+            if count != 0 { ram.copy(bytes[copied..<copied + count], at: trb.pointee.parameter)? }
+            copied += count
+        }
+        complete_transfer(&controller, slot, endpoint_index, td, input.count())
+    case .error:
+        controller.events.append(transfer_event(td.trbs[0].address, td.bytes, completion_transaction_error, slot, endpoint_index))
+    }
+    endpoint.ring = td.after
+    endpoint.pending_transfer = .none
+    endpoint.next_service_us += endpoint.interval_us
+    controller.slots[slot].endpoints[endpoint_index] = endpoint
+    store_endpoint(controller, slot, endpoint_index, &ram)?
+    return .ok(true)
+}

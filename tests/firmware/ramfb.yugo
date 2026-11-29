@@ -1,0 +1,361 @@
+import core
+import test
+import base.memory
+import firmware
+import frontend.display
+
+// Inject a partial append failure after an earlier tile has already changed.
+// This models a DMA failure without weakening the real port's range validation.
+struct FailingAppend: memory.Dma {
+    var port: memory.DevicePort
+    var failure_address: Optional<u64> = .none
+    func contains(_ address: u64, _ count: u64) -> Bool { return self.port.contains(address, count) }
+    func read(_ address: u64, _ width: Int) -> Result<u64, StaticString> { return self.port.read(address, width) }
+    mutating func write(_ address: u64, _ width: Int, _ value: u64) -> Result<(), StaticString> { return self.port.write(address, width, value) }
+    func read_into(_ address: u64, _ destination: WriteSpan<u8>) -> Result<(), StaticString> { return self.port.read_into(address, consume destination) }
+    func append_bytes(_ address: u64, count: Int, to destination: inout core.Buffer<u8>) -> Result<(), StaticString> {
+        if let failure = self.failure_address {
+            if address == failure {
+                self.port.append_bytes(address, count: count / 2, to: &destination)?
+                return .err("injected partial ramfb row")
+            }
+        }
+        return self.port.append_bytes(address, count: count, to: &destination)
+    }
+    mutating func copy(_ source: ReadSpan<u8>, at address: u64) -> Result<(), StaticString> { return self.port.copy(source, at: address) }
+    mutating func clear(_ address: u64, count: u64) -> Result<(), StaticString> { return self.port.clear(address, count: count) }
+    func load_acquire(_ address: u64, width: memory.PublicationWidth) -> Result<u64, StaticString> { return self.port.load_acquire(address, width: width) }
+    mutating func store_release(_ address: u64, width: memory.PublicationWidth, value: u64) -> Result<(), StaticString> {
+        return self.port.store_release(address, width: width, value: value)
+    }
+}
+
+const ram_bytes: Int = 1024 * 1024
+const descriptor_gpa: u64 = 4096
+const config_gpa: u64 = 8192
+const pixels_gpa: u64 = 16384
+const config_selector: u64 = 0x20 // first named fw_cfg file
+const select_write: u64 = 0x18 // DMA SELECT(bit3) + WRITE(bit4)
+const dma_failed: u64 = 0x01000000 // big-endian DMA ERROR, read as little endian
+func big(_ ram: inout memory.Ram, _ address: u64, _ count: Int, _ value: u64) {
+    for index in 0..<count { test.expect_ok(ram.write(address + u64(index), 1, value >> u64((count - index - 1) * 8) & 255)) }
+}
+func configure(_ ram: inout memory.Ram, _ address: u64, _ width: u64, _ height: u64, _ stride: u64) {
+    big(&ram, config_gpa, 8, address)
+    big(&ram, config_gpa + 8, 4, 0x34325258) // DRM XRGB8888, independent ABI fixture
+    big(&ram, config_gpa + 12, 4, 0) // flags must be zero
+    big(&ram, config_gpa + 16, 4, width)
+    big(&ram, config_gpa + 20, 4, height)
+    big(&ram, config_gpa + 24, 4, stride)
+}
+func submit(_ cfg: inout firmware.FwCfg, _ ram: inout memory.Ram, _ control: u64, _ length: u64, _ source: u64) -> u64 {
+    big(&ram, descriptor_gpa, 4, control)
+    big(&ram, descriptor_gpa + 4, 4, length)
+    big(&ram, descriptor_gpa + 8, 8, source)
+    // BE descriptor address 0x1000 through the low half of the DMA register.
+    test.expect_ok(cfg.access(20, 4, true, 0x00100000, &memory.dma_mut(&ram).pointee))
+    return test.expect_ok(ram.read(descriptor_gpa, 4))
+}
+func zero_ram() -> memory.Ram {
+    let ranges: [memory.Range; 1] = [memory.Range(base: 0, bytes: u64(ram_bytes))]
+    return test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+}
+func config_device(_ output: display.Port) -> firmware.FwCfg {
+    var cfg = firmware.fw_cfg()
+    cfg.add_writable("etc/ramfb", count: 28, Unique<any firmware.WritableFile>(core.unique(firmware.ramfb(output))))
+    cfg.finish()
+    return consume cfg
+}
+func finish_large_scan(_ cfg: inout firmware.FwCfg, _ ram: inout memory.Ram, microseconds: u64) {
+    // Independent upper bound: a 3072x3072 frame has 576 128x128 tiles;
+    // four tiles per checkpoint require at most 144 polls. Keeping guest time
+    // fixed completes this scan without starting another sample interval.
+    for _ in 0..<144 { test.expect_ok(cfg.poll(&memory.dma_mut(&ram).pointee, microseconds: microseconds)) }
+}
+@test func ramfb_dma_write_validation_and_zero_address() {
+    var ram = zero_ram()
+    let output = display.port()
+    var cfg = config_device(output)
+    // A strided 2x2 image starting at GPA zero; row padding is not scanout.
+    configure(&ram, 0, 2, 2, 12)
+    test.expect_ok(ram.write(0, 8, 0x0088776600332211)) // two BGRA/X pixels
+    test.expect_ok(ram.write(12, 8, 0x00ffeedd00ccbbaa))
+    assert(submit(&cfg, &ram, config_selector << 16 | select_write, 28, config_gpa) == 0)
+    test.expect_ok(cfg.poll(&memory.dma_mut(&ram).pointee, microseconds: 0))
+    let first = test.expect_some(display.capture(output.snapshot()))
+    assert(first.width == 2 && first.height == 2)
+    assert(first.pixels[0] == 0x11 && first.pixels[8] == 0xaa && first.pixels[15] == 0)
+    let revision = output.snapshot().revision
+    assert(submit(&cfg, &ram, config_selector << 16 | select_write, 28, u64(ram_bytes) - 8) == dma_failed)
+    configure(&ram, 0, 2, 2, 4)
+    assert(submit(&cfg, &ram, config_selector << 16 | select_write, 28, config_gpa) == dma_failed)
+    configure(&ram, u64(ram_bytes) - 4, 2, 2, 8)
+    assert(submit(&cfg, &ram, config_selector << 16 | select_write, 28, config_gpa) == dma_failed)
+    cfg.select(u16(config_selector))
+    assert(cfg.read(8) == 0) // rejected config never replaces the valid GPA zero
+    assert(cfg.read(4) == 0x58523234) // big-endian XR24 file read as a byte stream
+    test.expect_ok(cfg.poll(&memory.dma_mut(&ram).pointee, microseconds: 20000))
+    assert(output.snapshot().revision == revision) // unchanged pixels do not publish
+    // EOF truncation rejects the whole write and preserves its stream offset.
+    cfg.select(u16(config_selector))
+    let _ = cfg.read(8)
+    let _ = cfg.read(8)
+    let _ = cfg.read(8)
+    assert(submit(&cfg, &ram, 16, 8, config_gpa) == dma_failed)
+    assert(cfg.read(4) == 0x0c000000) // old 12-byte stride at file offset24
+    cfg.reset()
+    if let _ = output.snapshot().surface { assert(false) }
+    cfg.select(u16(config_selector))
+    assert(cfg.read(8) == 0 && cfg.read(8) == 0 && cfg.read(8) == 0 && cfg.read(4) == 0)
+    test.expect_ok(cfg.poll(&memory.dma_mut(&ram).pointee, microseconds: 40000))
+    if let _ = output.snapshot().surface { assert(false) }
+}
+@test func ramfb_tiles_sampling_mode_change_and_source_routing() {
+    var ram = zero_ram()
+    let router = display.router()
+    var cfg = config_device(router.fallback)
+    // Two horizontal tiles; changing only the last pixel must preserve tile0.
+    configure(&ram, pixels_gpa, 129, 1, 129 * 4)
+    assert(submit(&cfg, &ram, config_selector << 16 | select_write, 28, config_gpa) == 0)
+    test.expect_ok(cfg.poll(&memory.dma_mut(&ram).pointee, microseconds: 0))
+    let first = router.snapshot()
+    let first_surface = test.expect_some(first.surface)
+    test.expect_ok(ram.write(pixels_gpa + 128 * 4, 4, 0x00776655))
+    test.expect_ok(cfg.poll(&memory.dma_mut(&ram).pointee, microseconds: 1000)) // before next sample
+    assert(router.snapshot().revision == first.revision)
+    test.expect_ok(cfg.poll(&memory.dma_mut(&ram).pointee, microseconds: 20000))
+    let second = router.snapshot()
+    let second_surface = test.expect_some(second.surface)
+    assert(second.revision != first.revision && second_surface.identity == first_surface.identity)
+    assert(second_surface.tiles[0].revision == first_surface.tiles[0].revision)
+    assert(second_surface.tiles[1].revision != first_surface.tiles[1].revision)
+    assert(first_surface.tiles[1].pixels[0] == 0) // old immutable snapshot survives DMA
+    let gpu_identity = router.primary.new_identity()
+    assert(gpu_identity != second_surface.identity)
+    let gpu = display.Surface(identity: gpu_identity, revision: 1, width: second_surface.width,
+        height: second_surface.height, tiles: second_surface.tiles)
+    router.primary.publish_surface(gpu)
+    let guest = router.snapshot()
+    assert(test.expect_some(guest.surface).identity == gpu_identity && guest.revision != second.revision)
+    let hidden_revision = router.fallback.snapshot().revision
+    test.expect_ok(ram.write(pixels_gpa, 4, 0x00abcdef))
+    test.expect_ok(cfg.poll(&memory.dma_mut(&ram).pointee, microseconds: 40000))
+    assert(router.snapshot().revision == guest.revision) // firmware cannot overwrite GPU
+    assert(router.fallback.snapshot().revision == hidden_revision) // no hidden framebuffer copies
+    router.primary.clear()
+    let fallback = router.snapshot()
+    assert(test.expect_some(fallback.surface).identity == first_surface.identity && fallback.revision != guest.revision)
+    test.expect_ok(cfg.poll(&memory.dma_mut(&ram).pointee, microseconds: 40000))
+    assert(router.fallback.snapshot().revision != hidden_revision) // sampling resumes after reveal
+    configure(&ram, pixels_gpa, 2, 2, 8)
+    assert(submit(&cfg, &ram, config_selector << 16 | select_write, 28, config_gpa) == 0)
+    test.expect_ok(cfg.poll(&memory.dma_mut(&ram).pointee, microseconds: 40000))
+    assert(test.expect_some(router.snapshot().surface).identity != first_surface.identity)
+    router.clear()
+    if let _ = router.snapshot().surface { assert(false) }
+}
+
+@test func ramfb_large_desktop_modes_keep_extent_and_failed_mode_atomicity() {
+    // Includes the visible frame and a small metadata prefix, independently of
+    // the emulator's dimension constant. No guest CPU or real firmware needed.
+    let ranges: [memory.Range; 1] = [memory.Range(base: 0, bytes: 64 * 1024 * 1024)]
+    var ram = test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+    let output = display.port()
+    var cfg = config_device(output)
+    for size in [display.Size(width: 2560, height: 1440), display.Size(width: 2880, height: 1800)] {
+        let row_bytes = size.width * 4
+        let frame_bytes = row_bytes * size.height
+        configure(&ram, pixels_gpa, u64(size.width), u64(size.height), u64(row_bytes))
+        // Distinct corner channels detect stride, row order and truncation.
+        let offsets: [Int; 4] = [0, row_bytes - 4, frame_bytes - row_bytes, frame_bytes - 4]
+        for i in 0..<4 { test.expect_ok(ram.write(pixels_gpa + u64(offsets[i]), 4, u64(i + 1) * 0x00112233)) }
+        assert(submit(&cfg, &ram, config_selector << 16 | select_write, 28, config_gpa) == 0)
+        finish_large_scan(&cfg, &ram, microseconds: 0)
+        let captured = test.expect_some(display.capture(output.snapshot()))
+        assert(captured.width == size.width && captured.height == size.height)
+        assert(captured.pixels.count() == frame_bytes)
+        for i in 0..<4 {
+            assert(captured.pixels[offsets[i]] == u8((i + 1) * 0x33))
+            assert(captured.pixels[offsets[i] + 1] == u8((i + 1) * 0x22))
+            assert(captured.pixels[offsets[i] + 2] == u8((i + 1) * 0x11))
+        }
+        let revision = output.snapshot().revision
+        // Both axes reject one past the new bound before changing the old mode.
+        configure(&ram, pixels_gpa, 3073, u64(size.height), 3073 * 4)
+        assert(submit(&cfg, &ram, config_selector << 16 | select_write, 28, config_gpa) == dma_failed)
+        configure(&ram, pixels_gpa, u64(size.width), 3073, u64(row_bytes))
+        assert(submit(&cfg, &ram, config_selector << 16 | select_write, 28, config_gpa) == dma_failed)
+        finish_large_scan(&cfg, &ram, microseconds: 20000)
+        assert(output.snapshot().revision == revision)
+    }
+}
+
+@test func ramfb_bounded_scan_publishes_complete_frames_and_discards_partial_failures() {
+    // Nine horizontal tiles require three checkpoints, including a one-pixel
+    // final tile. Failure on tile five must not be visited by the first poll.
+    const width: Int = 1025
+    var stopped = zero_ram()
+    configure(&stopped, pixels_gpa, u64(width), 1, u64(width * 4))
+    let configuration = test.expect_ok(memory.dma(stopped).pointee.snapshot(config_gpa, count: 28))
+    var ram = FailingAppend(port: memory.into_concurrent(consume stopped).device_port())
+    let output = display.port()
+    var scanout = firmware.ramfb(output)
+    test.expect_ok(scanout.apply(configuration.bytes(), memory.dma(ram).pointee))
+    test.expect_ok(scanout.poll(memory.dma(ram).pointee, microseconds: 0))
+    if let _ = output.snapshot().surface { test.fail("partial or cancelled frame was published") }
+    test.expect_ok(scanout.poll(memory.dma(ram).pointee, microseconds: 1))
+    if let _ = output.snapshot().surface { test.fail("partial or cancelled frame was published") }
+    test.expect_ok(scanout.poll(memory.dma(ram).pointee, microseconds: 2))
+    let original = output.snapshot()
+    assert(test.expect_some(original.surface).tiles.count() == 9)
+    test.expect_ok(ram.write(pixels_gpa, 4, 0x00112233))
+    test.expect_ok(ram.write(pixels_gpa + u64((width - 1) * 4), 4, 0x00445566))
+    ram.failure_address = .some(pixels_gpa + 4 * 128 * 4)
+    test.expect_ok(scanout.poll(memory.dma(ram).pointee, microseconds: 20000))
+    assert(output.snapshot().revision == original.revision)
+    test.expect_err(scanout.poll(memory.dma(ram).pointee, microseconds: 20001))
+    assert(output.snapshot().revision == original.revision)
+    // A fresh pass must resample tile zero, rather than retain partial work
+    // prepared before the failure. The old published snapshot is immutable.
+    ram.failure_address = .none
+    test.expect_ok(ram.write(pixels_gpa, 4, 0x00778899))
+    for time in 40000..<40002 {
+        test.expect_ok(scanout.poll(memory.dma(ram).pointee, microseconds: u64(time)))
+        assert(output.snapshot().revision == original.revision)
+    }
+    test.expect_ok(scanout.poll(memory.dma(ram).pointee, microseconds: 40002))
+    let updated = test.expect_some(display.capture(output.snapshot()))
+    assert(updated.width == width && updated.height == 1)
+    assert(updated.pixels[0] == 0x99 && updated.pixels[(width - 1) * 4] == 0x66)
+    assert(test.expect_some(display.capture(original)).pixels[0] == 0)
+    test.expect_ok(scanout.poll(memory.dma(ram).pointee, microseconds: 60000))
+    scanout.reset()
+    test.expect_ok(scanout.poll(memory.dma(ram).pointee, microseconds: 80000))
+    if let _ = output.snapshot().surface { test.fail("partial or cancelled frame was published") }
+}
+
+@test func ramfb_mode_change_and_hidden_source_cancel_partial_scans() {
+    var ram = zero_ram()
+    let router = display.router()
+    var cfg = config_device(router.fallback)
+    configure(&ram, pixels_gpa, 1025, 1, 1025 * 4)
+    assert(submit(&cfg, &ram, config_selector << 16 | select_write, 28, config_gpa) == 0)
+    test.expect_ok(cfg.poll(&memory.dma_mut(&ram).pointee, microseconds: 0))
+    // A valid mode change cancels the old incomplete desktop. The new 2x2
+    // surface must contain only its own geometry and stride interpretation.
+    configure(&ram, pixels_gpa, 2, 2, 8)
+    assert(submit(&cfg, &ram, config_selector << 16 | select_write, 28, config_gpa) == 0)
+    test.expect_ok(cfg.poll(&memory.dma_mut(&ram).pointee, microseconds: 1))
+    let small = test.expect_some(router.snapshot().surface)
+    assert(small.width == 2 && small.height == 2 && small.tiles.count() == 1)
+    configure(&ram, pixels_gpa, 1025, 1, 1025 * 4)
+    assert(submit(&cfg, &ram, config_selector << 16 | select_write, 28, config_gpa) == 0)
+    test.expect_ok(cfg.poll(&memory.dma_mut(&ram).pointee, microseconds: 2))
+    let primary = display.Surface(identity: router.primary.new_identity(), revision: 1,
+        width: small.width, height: small.height, tiles: small.tiles)
+    router.primary.publish_surface(primary)
+    test.expect_ok(cfg.poll(&memory.dma_mut(&ram).pointee, microseconds: 3))
+    test.expect_ok(ram.write(pixels_gpa, 4, 0x00abcdef))
+    router.primary.clear()
+    for time in 4..<7 { test.expect_ok(cfg.poll(&memory.dma_mut(&ram).pointee, microseconds: u64(time))) }
+    let revealed = test.expect_some(display.capture(router.snapshot()))
+    assert(revealed.width == 1025 && revealed.pixels[0] == 0xef)
+}
+
+@test func ramfb_in_place_comparison_finds_last_row_changes_and_reuses_unchanged_tiles() {
+    // One full 128x128 tile plus a one-pixel-wide edge tile, read through the
+    // concurrent port's in-place comparison. A change confined to the final
+    // pixel of the full tile's last row must be found; the edge tile is reused.
+    const width: Int = 129
+    const height: Int = 128
+    const pixel_bytes: Int = 4 // XRGB8888
+    var stopped = zero_ram()
+    configure(&stopped, pixels_gpa, u64(width), u64(height), u64(width * pixel_bytes))
+    let configuration = test.expect_ok(memory.dma(stopped).pointee.snapshot(config_gpa, count: 28))
+    var ram = memory.into_concurrent(consume stopped).device_port()
+    let output = display.port()
+    var scanout = firmware.ramfb(output)
+    test.expect_ok(scanout.apply(configuration.bytes(), memory.dma(ram).pointee))
+    test.expect_ok(scanout.poll(memory.dma(ram).pointee, microseconds: 0))
+    let original = output.snapshot()
+    let original_surface = test.expect_some(original.surface)
+    assert(original_surface.tiles.count() == 2)
+    test.expect_ok(scanout.poll(memory.dma(ram).pointee, microseconds: 20000))
+    assert(output.snapshot().revision == original.revision) // unchanged frame publishes nothing
+    const changed_pixel: u64 = 0x00a1b2c3 // distinct R,G,B bytes, little endian
+    let last_row = height - 1
+    let last_column = 127 // final pixel of the full tile
+    test.expect_ok(ram.write(pixels_gpa + u64((last_row * width + last_column) * pixel_bytes), pixel_bytes, changed_pixel))
+    test.expect_ok(scanout.poll(memory.dma(ram).pointee, microseconds: 40000))
+    let updated = output.snapshot()
+    let updated_surface = test.expect_some(updated.surface)
+    assert(updated.revision != original.revision)
+    assert(updated_surface.tiles[0].revision != original_surface.tiles[0].revision)
+    assert(updated_surface.tiles[1].revision == original_surface.tiles[1].revision)
+    let frame = test.expect_some(display.capture(updated))
+    let offset = (last_row * width + last_column) * pixel_bytes
+    assert(frame.pixels[offset] == 0xc3 && frame.pixels[offset + 1] == 0xb2 && frame.pixels[offset + 2] == 0xa1)
+}
+@test func ramfb_reused_scratch_preserves_edges_snapshots_and_failed_frame() {
+    // Independent expectation: 128x128 tiles give four different tile shapes,
+    // ending with a one-pixel corner. Row padding must never become pixels.
+    const width: Int = 129
+    const height: Int = 129
+    const pixel_bytes: Int = 4 // XRGB8888
+    const row_bytes: Int = width * pixel_bytes
+    const stride_bytes: Int = row_bytes + 12 // three pixels' worth of ignored padding
+    var stopped = zero_ram()
+    configure(&stopped, pixels_gpa, u64(width), u64(height), u64(stride_bytes))
+    let configuration = test.expect_ok(memory.dma(stopped).pointee.snapshot(config_gpa, count: 28))
+    for row in 0..<height {
+        for byte in 0..<stride_bytes {
+            test.expect_ok(stopped.write(pixels_gpa + u64(row * stride_bytes + byte), 1,
+                u64(u8(truncating: row * 17 + byte * 37))))
+        }
+    }
+    var ram = FailingAppend(port: memory.into_concurrent(consume stopped).device_port())
+    let output = display.port()
+    var scanout = firmware.ramfb(output)
+    test.expect_ok(scanout.apply(configuration.bytes(), memory.dma(ram).pointee))
+    test.expect_ok(scanout.poll(memory.dma(ram).pointee, microseconds: 0))
+    let original = output.snapshot()
+    let original_surface = test.expect_some(original.surface)
+    // A fully unchanged pass leaves scratch available for the next scan.
+    test.expect_ok(scanout.poll(memory.dma(ram).pointee, microseconds: 20000))
+    assert(output.snapshot().revision == original.revision)
+    const changed_pixel: u64 = 0x99aabbcc // distinct X,R,G,B channels, little endian
+    test.expect_ok(ram.write(pixels_gpa, pixel_bytes, changed_pixel))
+    test.expect_ok(ram.write(pixels_gpa + 128 * 4, pixel_bytes, changed_pixel))
+    test.expect_ok(ram.write(pixels_gpa + u64(128 * stride_bytes + 128 * 4), pixel_bytes, changed_pixel))
+    ram.failure_address = .some(pixels_gpa + u64(stride_bytes + 128 * 4))
+    test.expect_err(scanout.poll(memory.dma(ram).pointee, microseconds: 40000))
+    assert(output.snapshot().revision == original.revision)
+    ram.failure_address = .none
+    test.expect_ok(scanout.poll(memory.dma(ram).pointee, microseconds: 60000))
+    let updated = output.snapshot()
+    let updated_surface = test.expect_some(updated.surface)
+    assert(updated.revision != original.revision && updated_surface.identity == original_surface.identity)
+    for index in 0..<4 {
+        if index == 2 { assert(updated_surface.tiles[index].revision == original_surface.tiles[index].revision) }
+        else { assert(updated_surface.tiles[index].revision != original_surface.tiles[index].revision) }
+    }
+    test.expect_ok(scanout.poll(memory.dma(ram).pointee, microseconds: 80000))
+    assert(output.snapshot().revision == updated.revision)
+    scanout.reset()
+    if let _ = output.snapshot().surface { assert(false) }
+    // Reusing and resetting scratch cannot mutate any previously published tile.
+    let before = test.expect_some(display.capture(original))
+    let after = test.expect_some(display.capture(updated))
+    assert(after.pixels.count() == width * height * pixel_bytes)
+    for row in 0..<height {
+        for byte in 0..<row_bytes {
+            let old_value = u8(truncating: row * 17 + byte * 37)
+            assert(before.pixels[row * row_bytes + byte] == old_value)
+            let top_corners = row == 0 && (byte < pixel_bytes || byte >= 128 * pixel_bytes)
+            let bottom_corner = row == 128 && byte >= 128 * pixel_bytes
+            let changed = top_corners || bottom_corner
+            let expected = if changed { u8(truncating: changed_pixel >> u64((byte % pixel_bytes) * 8)) } else { old_value }
+            assert(after.pixels[row * row_bytes + byte] == expected)
+        }
+    }
+}

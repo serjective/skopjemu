@@ -1,0 +1,242 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import x86_page_fixture as paged
+import test
+
+const entry: u64 = paged.code_physical
+const kernel_entry: u64 = entry+256
+const user_return: u64 = entry+512
+const kernel_stack: u64 = 0x12003 // Unaligned and never dereferenced by the transition.
+const user_stack: u64 = 0x13005
+const noncanonical: u64 = 0x0000800000000000 // First address outside positive 48-bit canonical space.
+const negative_canonical: u64 = 0xffff800000000000
+const entry_msr: u32 = 0x176
+const stack_msr: u32 = 0x175
+const code_msr: u32 = 0x174
+
+func configured(_ mode: x86.Mode, ia32e: Bool) -> x86.Interpreter {
+    var engine = x86.interpreter(entry: entry,mode: mode)
+    // EFER.SCE deliberately stays clear: SYSENTER/SYSEXIT do not depend on it.
+    engine.cpu.controls = .some(x86.ControlRegisters(efer: if ia32e { x86.efer_lma | x86.efer_lme } else { 0 }))
+    engine.cpu.sysenter = x86.FastSystemCallRegisters(cs: 8,esp: kernel_stack,eip: kernel_entry)
+    return consume engine
+}
+func instruction(_ operation: x86.Operation, width: Int = 4) -> x86.Instruction {
+    return x86.Instruction(operation: operation,source: x86.Operand(width: width),length: 2)
+}
+func protection(_ error: x86.CpuError) {
+    switch error {
+    case .guest(let fault): assert(fault.vector == 13 && fault.error_code == .some(u32(0)))
+    default: assert(false)
+    }
+}
+func unchanged(_ actual: x86.Cpu, _ previous: x86.Cpu) {
+    assert(actual.rip == previous.rip && actual.retired == previous.retired && actual.mode == previous.mode)
+    assert(actual.privilege == previous.privilege && actual.cs.selector == previous.cs.selector && actual.ss.selector == previous.ss.selector)
+    assert(actual.flags.read() == previous.flags.read() && actual.flags.operation == previous.flags.operation)
+    assert(actual.ss_inhibit == previous.ss_inhibit)
+    for register in 0..<16 { assert(actual.gpr[register] == previous.gpr[register]) }
+}
+@test func sysenter_sysexit_decode_fixed_widths_prefix_order_lock_and_truncation() {
+    for mode in [x86.Mode.real16,.protected32,.long64] {
+        for opcode in [u8(0x34),0x35] { // 0F34 SYSENTER; 0F35 SYSEXIT, both no ModR/M.
+            for prefix in [u8(0x66),0x67,0x65,0xf2,0xf3] {
+                let bytes = [prefix,u8(0x0f),opcode]
+                let decoded = test.expect_ok(x86.decode(bytes[0..<3],mode: mode))
+                assert(decoded.operation == (if opcode == 0x34 { .fast_system_call } else { .fast_system_return }))
+                assert(decoded.length == 3)
+                if opcode == 0x35 { assert(decoded.source.width == 4) }
+                assert(test.expect_err(x86.decode(bytes[0..<2],mode: mode)) == .need_byte)
+            }
+            let locked = [u8(0xf0),0x0f,opcode]
+            assert(test.expect_err(x86.decode(locked[0..<3],mode: mode)) == .invalid)
+        }
+    }
+    let wide = [u8(0x66),0x48,0x0f,0x35] // Effective REX.W wins; 66 never selects a 16-bit return.
+    let canceled = [u8(0x48),0x66,0x0f,0x35] // Later legacy prefix cancels REX.W.
+    assert(test.expect_ok(x86.decode(wide[0..<4])).source.width == 8)
+    assert(test.expect_ok(x86.decode(canceled[0..<4])).source.width == 4)
+}
+@test func sysenter_msrs_store_cs_low_dword_and_validate_addresses_atomically_in_all_code_modes() {
+    let ram = paged.ram()
+    for mode in [x86.Mode.protected32,.long64] {
+        var engine = configured(mode,ia32e: mode == .long64)
+        for value in [u64(0),0x1234abcd,0xfeedface98760008,~u64(0)] {
+            test.expect_ok(x86.write_msr(&engine.cpu,ram,selector: code_msr,value: value))
+            assert(test.expect_ok(x86.read_msr(engine.cpu,selector: code_msr)) == value & 0xffffffff)
+        }
+        for selector in [entry_msr,stack_msr] {
+            for value in [u64(0),noncanonical-1,negative_canonical,~u64(0)] {
+                test.expect_ok(x86.write_msr(&engine.cpu,ram,selector: selector,value: value))
+                protection(test.expect_err(x86.write_msr(&engine.cpu,ram,selector: selector,value: noncanonical)))
+                assert(test.expect_ok(x86.read_msr(engine.cpu,selector: selector)) == value)
+            }
+        }
+        engine.cpu.privilege = 3
+        for selector in [code_msr,entry_msr,stack_msr] {
+            protection(test.expect_err(x86.read_msr(engine.cpu,selector: selector)))
+            protection(test.expect_err(x86.write_msr(&engine.cpu,ram,selector: selector,value: 0)))
+        }
+        assert(engine.cpu.sysenter.cs == 0xffffffff && engine.cpu.sysenter.eip == ~u64(0) && engine.cpu.sysenter.esp == ~u64(0))
+    }
+}
+@test func sysenter_uses_lma_not_cs_width_and_installs_fixed_caches_without_memory_access() {
+    var ram = paged.ram()
+    for ia32e in [false,true] {
+        for mode in [x86.Mode.protected32,.long64] {
+            if !ia32e && mode == .long64 { continue }
+            for privilege in [u8(0),1,2,3] {
+                for selector in [u32(4),11,0x1234ffff] { // TI without index, nonzero RPL, and wrapping SS.
+                    var engine = configured(mode,ia32e: ia32e)
+                    engine.cpu.privilege = privilege
+                    engine.cpu.sysenter = x86.FastSystemCallRegisters(cs: selector,esp: negative_canonical+kernel_stack,eip: negative_canonical)
+                    engine.cpu.gdtr.base = noncanonical
+                    engine.cpu.tr.valid = false
+                    for register in 0..<16 { engine.cpu.gpr[register] = u64(register+100) }
+                    let preserved = x86.trap_flag | x86.nested_task_flag | x86.direction_flag | x86.carry_flag | 2
+                    engine.cpu.flags.set(preserved | x86.virtual_mode_flag | x86.interrupt_flag | x86.resume_flag)
+                    engine.cpu.ss_inhibit = true
+                    test.expect_ok(x86.execute(&engine.cpu,&ram,instruction(.fast_system_call)))
+                    let cpu = engine.cpu
+                    assert(cpu.rip == (if ia32e { negative_canonical } else { 0 }))
+                    assert(cpu.gpr[4] == (if ia32e { negative_canonical+kernel_stack } else { kernel_stack }))
+                    assert(cpu.mode == (if ia32e { .long64 } else { .protected32 }) && cpu.privilege == 0)
+                    let code = u16(truncating: selector) & 0xfffc
+                    assert(cpu.cs.selector == code && cpu.ss.selector == code &+ 8)
+                    assert(cpu.cs.long_code == ia32e && cpu.cs.default32 == !ia32e && cpu.ss.default32)
+                    assert(cpu.cs.base == 0 && cpu.ss.base == 0 && cpu.cs.limit == 0xffffffff && cpu.ss.limit == 0xffffffff)
+                    assert(cpu.cs.executable && cpu.cs.readable && !cpu.cs.writable && cpu.ss.writable)
+                    assert(cpu.cs.usable && cpu.ss.usable && cpu.cs.privilege == 0 && cpu.ss.privilege == 0)
+                    assert(cpu.flags.read() == preserved && !cpu.ss_inhibit && cpu.retired == 1)
+                    for register in 0..<16 { if register != 4 { assert(cpu.gpr[register] == u64(register+100)) } }
+                }
+            }
+        }
+    }
+}
+@test func sysexit_truncates_only_32_bit_returns_and_preserves_data_segments_and_lazy_flags() {
+    var ram = paged.ram()
+    for ia32e in [false,true] {
+        for width in [4,8] {
+            if width == 8 && !ia32e { continue }
+            for selector in [u32(4),11,0x1234fff7] {
+                var engine = configured(if ia32e { .long64 } else { .protected32 },ia32e: ia32e)
+                engine.cpu.sysenter.cs = selector
+                engine.cpu.gpr[1] = (if width == 8 { negative_canonical } else { noncanonical })+user_stack
+                engine.cpu.gpr[2] = (if width == 8 { negative_canonical } else { noncanonical })+user_return
+                engine.cpu.gdtr.base = noncanonical
+                engine.cpu.ds.selector = 16
+                engine.cpu.gs.base = 0xabcdef
+                engine.cpu.flags.set(x86.interrupt_flag | x86.direction_flag | 2)
+                engine.cpu.flags.defer_arithmetic(x86.flags_add,width: 1,left: 255,right: 1,result: 0)
+                let previous = engine.cpu
+                test.expect_ok(x86.execute(&engine.cpu,&ram,instruction(.fast_system_return,width: width)))
+                let cpu = engine.cpu
+                assert(cpu.rip == previous.gpr[2] & x86.width_mask(width) && cpu.gpr[4] == previous.gpr[1] & x86.width_mask(width))
+                assert(cpu.privilege == 3 && cpu.mode == (if width == 8 { .long64 } else { .protected32 }))
+                let code = (u16(truncating: selector) &+ (if width == 8 { u16(32) } else { 16 })) | 3
+                assert(cpu.cs.selector == code && cpu.ss.selector == code &+ 8)
+                assert(cpu.cs.long_code == (width == 8) && cpu.cs.default32 == (width == 4) && cpu.ss.default32)
+                assert(cpu.cs.privilege == 3 && cpu.ss.privilege == 3 && cpu.cs.base == 0 && cpu.ss.base == 0)
+                assert(cpu.flags.read() == previous.flags.read() && cpu.flags.operation == previous.flags.operation)
+                assert(cpu.ds.selector == 16 && cpu.gs.base == 0xabcdef)
+                assert(cpu.gpr[1] == previous.gpr[1] && cpu.gpr[2] == previous.gpr[2])
+            }
+        }
+    }
+}
+@test func fast_system_failures_preserve_old_privilege_flags_stack_and_retirement() {
+    var ram = paged.ram()
+    for operation in [x86.Operation.fast_system_call,.fast_system_return] {
+        for reason in 0..<10 {
+            var engine = configured(.long64,ia32e: true)
+            engine.cpu.flags.set(x86.resume_flag | x86.interrupt_flag | 3)
+            engine.cpu.ss_inhibit = true
+            engine.cpu.gpr[4] = user_stack
+            if reason < 4 { engine.cpu.sysenter.cs = u32(reason) | 0x12340000 }
+            else if reason == 4 { engine.cpu.controls = .some(x86.ControlRegisters(cr0: x86.cr0_et)) }
+            else if operation == .fast_system_call { continue }
+            else if reason == 5 { engine.cpu.privilege = 3 }
+            else if reason == 6 { engine.cpu.flags.set(x86.virtual_mode_flag | 2) }
+            else if reason == 7 { engine.cpu.gpr[1] = noncanonical }
+            else if reason == 8 { engine.cpu.gpr[2] = noncanonical }
+            else {
+                engine.cpu.gpr[1] = noncanonical
+                engine.cpu.gpr[2] = noncanonical
+            }
+            let previous = engine.cpu
+            protection(test.expect_err(x86.execute(&engine.cpu,&ram,instruction(operation,width: 8))))
+            unchanged(engine.cpu,previous)
+        }
+        var raw = x86.interpreter(entry: entry)
+        switch test.expect_err(x86.execute(&raw.cpu,&ram,instruction(operation))) {
+        case .unsupported(_): {}
+        default: assert(false)
+        }
+        if operation == .fast_system_return {
+            raw.cpu.privilege = 3
+            protection(test.expect_err(x86.execute(&raw.cpu,&ram,instruction(operation))))
+        }
+    }
+}
+@test func strict_jit_reenters_across_sysenter_sysexit_at_every_budget_boundary() {
+    for profile in 0..<3 { // Legacy32, compatibility32 -> long64 -> compatibility32, long64 throughout.
+        for cut in 1...5 {
+            var ram = paged.ram()
+            let user: [u8;5] = [0x80,0xc3,1,0x0f,0x34] // ADD BL,1; SYSENTER.
+            let kernel: [u8;3] = [0x83,0xd6,0] // ADC ESI,0 consumes the carry across entry.
+            let back: [u8;3] = [0x83,0xd7,0] // ADC EDI,0 after return must use kernel flags.
+            let exit32: [u8;2] = [0x0f,0x35]
+            let exit64: [u8;3] = [0x48,0x0f,0x35]
+            test.expect_ok(ram.copy(user[0..<5],at: entry))
+            test.expect_ok(ram.copy(kernel[0..<3],at: kernel_entry))
+            if profile == 2 { test.expect_ok(ram.copy(exit64[0..<3],at: kernel_entry+3)) }
+            else { test.expect_ok(ram.copy(exit32[0..<2],at: kernel_entry+3)) }
+            test.expect_ok(ram.copy(back[0..<3],at: user_return))
+            var reference = configured(if profile == 2 { .long64 } else { .protected32 },ia32e: profile != 0)
+            reference.cpu.privilege = 3
+            reference.cpu.gpr[1] = user_stack
+            reference.cpu.gpr[2] = user_return
+            reference.cpu.gpr[3] = 255
+            var jit = test.expect_ok(x86_jit.create(configured(.long64,ia32e: true),fallback: .error))
+            jit.machine.cpu = reference.cpu
+            for budget in [cut,5-cut] {
+                if budget == 0 { continue }
+                assert(reference.run(&ram,budget: budget).kind == .timeslice)
+                assert(jit.run(&ram,budget: budget).kind == .timeslice)
+                unchanged(jit.machine.cpu,reference.cpu)
+            }
+            assert(jit.machine.cpu.privilege == 3 && jit.machine.cpu.gpr[4] == user_stack && jit.machine.cpu.gpr[6] == 1)
+            assert(jit.machine.cpu.gpr[7] == 0 && jit.machine.cpu.retired == 5)
+            assert(jit.statistics.native_instructions == 3 && jit.statistics.system_helpers == 2 && jit.statistics.fallback_instructions == 0)
+            // SYSENTER/SYSEXIT are not barriers: each changes CPL, so the context
+            // check before the next native entry retires links and RAM windows.
+            assert(!x86.native_context_barrier(instruction(.fast_system_call)) && !x86.native_context_barrier(instruction(.fast_system_return)))
+            assert(jit.statistics.retirements_barrier == 0 && jit.statistics.retirements_context >= 2)
+        }
+    }
+}
+@test func fast_transition_target_fetch_is_checked_at_new_cpl_after_committing_entry_or_return() {
+    for returning in [false,true] {
+        var ram = paged.ram()
+        let bytes: [u8;3] = [0x48,0x0f,if returning { 0x35 } else { 0x34 }]
+        test.expect_ok(ram.copy(bytes[0..<3],at: paged.code_physical))
+        var reference = paged.engine(&ram,.long64)
+        reference.cpu.controls = .some(x86.ControlRegisters(efer: x86.efer_lma | x86.efer_lme))
+        reference.cpu.privilege = if returning { 0 } else { 3 }
+        let missing = paged.data_linear+paged.page_bytes
+        reference.cpu.sysenter = x86.FastSystemCallRegisters(cs: 8,esp: missing,eip: missing)
+        reference.cpu.gpr[1] = missing
+        reference.cpu.gpr[2] = missing
+        var jit = test.expect_ok(x86_jit.create(configured(.long64,ia32e: true),fallback: .error))
+        jit.machine.cpu = reference.cpu
+        assert(reference.run(&ram,budget: 1).kind == .timeslice && jit.run(&ram,budget: 1).kind == .timeslice)
+        unchanged(jit.machine.cpu,reference.cpu)
+        assert(jit.machine.cpu.retired == 1 && jit.machine.cpu.rip == missing && jit.machine.cpu.gpr[4] == missing)
+        assert(jit.machine.cpu.privilege == (if returning { 3 } else { 0 }))
+        let expected = reference.run(&ram,budget: 1)
+        let actual = jit.run(&ram,budget: 1)
+        assert(actual.kind == .guest_trap && actual.value == 14 && actual.pc == missing && expected.kind == actual.kind)
+        assert(jit.machine.cpu.retired == 1 && jit.statistics.system_helpers == 1)
+    }
+}

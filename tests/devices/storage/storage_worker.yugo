@@ -1,0 +1,214 @@
+import base.checkpoint
+import core
+import base.diagnostics
+import devices.storage
+import sync
+import system
+import test
+
+const sector_bytes: Int = 512 // independent block-interface expectation
+const deadline_ns: Int = 5 * 1000 * 1000 * 1000
+const retry_ns: Int = 100000 // 100 us observer retry, never a performance assertion
+// Nonzero payloads distinguish accepted writes from the image's initial zeros.
+const reset_marker: u8 = 73
+const shutdown_marker: u8 = 91
+struct State {
+    var calls: core.Buffer<storage.Operation>
+    var permits: Int = 0
+    var value: u8 = 0
+    var destroyed: Bool = false
+}
+struct Control { let state: Mutex<State>; let changed: sync.Condvar }
+func control(_ permits: Int = 0) -> sync.Shared<Control> {
+    return sync.shared(Control(state: core.mutex(State(calls: core.buffer<storage.Operation>(capacity: 8),
+        permits: permits)), changed: sync.condvar()))
+}
+func now_ns() -> Int { unsafe { return sync.monotonic_nanoseconds() } }
+func pause(_ nanoseconds: Int = retry_ns) {
+    unsafe { let _ = system.os_clock().sleep(seconds: 0, nanoseconds: nanoseconds) }
+}
+func enter(_ control: sync.Shared<Control>, _ operation: storage.Operation) {
+    let locked = core.lock_mutex(control.pointee.state)
+    locked.pointee.calls.append(operation)
+    control.pointee.changed.notify_all()
+    var waiting = { [] (state: borrowing State) -> Bool in return state.permits < state.calls.count() }
+    let _ = control.pointee.changed.wait_while(consume locked, control.pointee.state, &waiting)
+}
+struct GatedImage: storage.Image {
+    mutating func checkpoint(_ archive: inout checkpoint.Archive) -> Result<(), StaticString> {
+        if !archive.restoring() { let _ = self.sync() }
+        return archive.expect(core.lock_mutex(self.control.pointee.state).pointee.value)
+    }
+
+    let control: sync.Shared<Control>
+    mutating func read_at(_ destination: WriteSpan<u8>, offset: Int) -> Result<Int, system.Error> {
+        enter(self.control, .read)
+        let state = core.lock_mutex(self.control.pointee.state)
+        for i in 0..<destination.count { destination[i] = state.pointee.value }
+        return .ok(destination.count)
+    }
+    mutating func write_at(_ source: ReadSpan<u8>, offset: Int) -> Result<Int, system.Error> {
+        enter(self.control, .write)
+        core.lock_mutex(self.control.pointee.state).pointee.value = source[0]
+        return .ok(source.count)
+    }
+    mutating func sync() -> Result<(), system.Error> { enter(self.control, .flush); return .ok(()) }
+    deinit { core.lock_mutex(self.control.pointee.state).pointee.destroyed = true }
+}
+func disk(_ control: sync.Shared<Control>) -> storage.Disk {
+    let image = Unique<any storage.Image & Send>(core.unique(GatedImage(control: control)))
+    return test.expect_ok(storage.start_image(consume image, capacity: sector_bytes, writable: true))
+}
+func request(_ operation: storage.Operation, _ value: u8 = 0, _ stable: Bool = false) -> storage.Request {
+    let count = if operation == .flush { 0 } else { sector_bytes }
+    let bytes = core.buffer_repeating(value, count: if operation == .write { count } else { 0 })
+    return storage.Request(operation: operation, count: count, bytes: sync.freeze(consume bytes), stable: stable)
+}
+func wait_entered(_ control: sync.Shared<Control>, _ calls: Int) {
+    let deadline = now_ns() + deadline_ns
+    while core.lock_mutex(control.pointee.state).pointee.calls.count() < calls {
+        assert(now_ns() < deadline)
+        pause()
+    }
+}
+func allow(_ control: sync.Shared<Control>, _ calls: Int) {
+    let state = core.lock_mutex(control.pointee.state)
+    state.pointee.permits = calls
+    control.pointee.changed.notify_all()
+}
+func complete(_ port: inout storage.Port) -> storage.Completion {
+    let deadline = now_ns() + deadline_ns
+    while true {
+        if let result = port.poll() { return result }
+        assert(now_ns() < deadline)
+        pause()
+    }
+}
+func no_completion(_ port: inout storage.Port) {
+    if let _ = port.poll() { assert(false) }
+}
+func busy(_ port: borrowing storage.Port) -> Bool {
+    // The existing diagnostic snapshot lets us observe retirement without
+    // consuming a completion or submitting a request that could replace it.
+    var report = diagnostics.report()
+    port.capture_state(&report, "fixture")
+    for value in report.span() { if value.name == "busy" { return value.value != 0 } }
+    assert(false)
+    return true
+}
+
+@test func reset_preserves_write_and_flush_order_before_new_io() {
+    let control = control()
+    let disk = disk(control)
+    var port = test.expect_some(disk.port())
+    // Gate the actual Image calls, so reset definitely races accepted I/O,
+    // independently of whether submit woke a sleeping or still-running worker.
+    assert(port.submit(request(.write, reset_marker, true)))
+    wait_entered(control, 1)
+    port.reset()
+    no_completion(&port)
+    assert(!port.submit(request(.read)))
+    allow(control, 1)
+    wait_entered(control, 2)
+    assert(!port.submit(request(.read))) // stable write still owes its flush
+    no_completion(&port)
+    allow(control, 2)
+    let deadline = now_ns() + deadline_ns
+    while busy(port) {
+        assert(now_ns() < deadline)
+        pause()
+    }
+    no_completion(&port) // retired old generation must never be delivered
+    assert(port.submit(request(.read)))
+    wait_entered(control, 3)
+    no_completion(&port)
+    allow(control, 3)
+    let result = complete(&port)
+    assert(result.success && result.bytes.count() == sector_bytes)
+    for value in result.bytes.span() { assert(value == reset_marker) }
+    let state = core.lock_mutex(control.pointee.state)
+    assert(state.pointee.calls.count() == 3)
+    assert(state.pointee.calls[0] == .write && state.pointee.calls[1] == .flush && state.pointee.calls[2] == .read)
+}
+
+@test func repeated_submissions_and_idle_shutdown_do_not_lose_wakes() {
+    let iterations = 128 // repeated completion -> wait/submit race, with periodic idle gaps
+    let control = control(iterations)
+    var surviving_port: Optional<storage.Port> = .none
+    {
+        let disk = disk(control)
+        var port = test.expect_some(disk.port())
+        for i in 0..<iterations {
+            if i % 16 == 0 { pause(2 * 1000 * 1000) } // give the worker time to sleep
+            assert(port.submit(request(.read)))
+            let result = complete(&port)
+            assert(result.success && result.bytes.count() == sector_bytes)
+            no_completion(&port)
+        }
+        surviving_port = .some(port)
+        pause(2 * 1000 * 1000)
+    } // joining an idle worker must wake it, without another request
+    assert(core.lock_mutex(control.pointee.state).pointee.destroyed)
+    var port = test.expect_some(surviving_port)
+    assert(!port.submit(request(.read)))
+}
+
+@test func shutdown_drains_accepted_stable_writes_and_explicit_flushes() {
+    for iteration in 0..<32 {
+        let control = control(2)
+        {
+            let disk = disk(control)
+            var port = test.expect_some(disk.port())
+            // Drop immediately: stop may precede request pickup or race a host
+            // call. Both paths must finish before the image/lock is released.
+            assert(port.submit(if iteration % 2 == 0 { request(.write, shutdown_marker, true) } else { request(.flush) }))
+        }
+        let state = core.lock_mutex(control.pointee.state)
+        assert(state.pointee.destroyed)
+        if iteration % 2 == 0 {
+            assert(state.pointee.value == shutdown_marker && state.pointee.calls.count() == 2)
+            assert(state.pointee.calls[0] == .write && state.pointee.calls[1] == .flush)
+        } else { assert(state.pointee.calls.count() == 1 && state.pointee.calls[0] == .flush) }
+    }
+}
+
+// Runs on its own thread, so the saved bytes return as a thread-safe array.
+func save_port(_ source: storage.Port) -> Result<sync.Array<u8>, StaticString> {
+    var port = source
+    var archive = checkpoint.saving()
+    port.checkpoint(&archive)?
+    return .ok(sync.share_array(archive.finish()?))
+}
+@test func checkpoint_drains_a_write_and_preserves_its_unconsumed_completion() {
+    let original = control()
+    var saved = storage.empty_payload()
+    {
+        let disk = disk(original)
+        var port = test.expect_some(disk.port())
+        assert(port.submit(request(.write, reset_marker)))
+        wait_entered(original, 1)
+        // The image write is definitely blocked when the checkpoint starts.
+        let writer = core.spawn(save_port, port)
+        allow(original, 2) // accepted write, followed by checkpoint's flush
+        saved = test.expect_ok(core.join(consume writer))
+        let completion = test.expect_some(port.poll())
+        assert(completion.success && completion.bytes.count() == 0)
+        no_completion(&port)
+    }
+    let reopened = control(1)
+    core.lock_mutex(reopened.pointee.state).pointee.value = reset_marker
+    let disk = disk(reopened)
+    var port = test.expect_some(disk.port())
+    var archive = test.expect_ok(checkpoint.restoring(sync.local_array(consume saved)))
+    test.expect_ok(port.checkpoint(&archive))
+    let _ = test.expect_ok(archive.finish())
+    let completion = test.expect_some(port.poll())
+    assert(completion.success && completion.bytes.count() == 0)
+    no_completion(&port)
+    assert(core.lock_mutex(reopened.pointee.state).pointee.calls.count() == 0)
+    assert(port.submit(request(.read)))
+    let read = complete(&port)
+    assert(read.success && read.bytes.count() == sector_bytes && read.bytes[0] == reset_marker)
+    let source = core.lock_mutex(original.pointee.state)
+    assert(source.pointee.calls.count() == 2 && source.pointee.calls[0] == .write && source.pointee.calls[1] == .flush)
+}

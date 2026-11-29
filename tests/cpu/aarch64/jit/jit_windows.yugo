@@ -1,0 +1,212 @@
+import cpu.aarch64
+import cpu.aarch64.jit as aarch64_jit
+import base.memory
+import test
+import machines.user_mode
+
+const page_bytes: u64 = 4096 // AArch64 JIT cache granule, independent of host pages
+const data_page: u64 = memory.ram_base + 0x8000 // separate physical page from code
+const fp_enabled: u64 = 3 << 20 // CPACR_EL1.FPEN[21:20]=11
+const read_write: u64 = 6 // ELF PF_R | PF_W
+const read_execute: u64 = 5 // ELF PF_R | PF_X
+
+func copy_permissions(_ ram: inout memory.Ram) {
+    test.expect_ok(ram.protect(memory.Range(base: memory.ram_base, bytes: page_bytes), permissions: read_execute))
+    // One 64-byte RW window surrounded by readable neighbors. Split that
+    // window thirteen bytes in, so D/Q transfers also cross a segment boundary.
+    // Insert its second segment first to exercise unsorted loader metadata.
+    let window_offset: u64 = 64
+    let window_bytes: u64 = 64
+    let split_offset: u64 = 13
+    let window = data_page + window_offset
+    let end_offset = window_offset + window_bytes
+    test.expect_ok(ram.protect(memory.Range(base: data_page, bytes: window_offset), permissions: 4))
+    test.expect_ok(ram.protect(memory.Range(base: data_page + end_offset, bytes: page_bytes - end_offset), permissions: 4))
+    test.expect_ok(ram.protect(memory.Range(base: window + split_offset, bytes: window_bytes - split_offset), permissions: read_write))
+    test.expect_ok(ram.protect(memory.Range(base: window, bytes: split_offset), permissions: read_write))
+}
+
+@test func partial_page_copy_windows_retain_reads_writes_and_links() {
+    // Independently LLVM-assembled LDR/STR X0, S0, D0, Q0, and LDP/STP Q0,Q7.
+    // Loads use X1; stores use X3. The source and destination share a tiny ELF
+    // segment, not the same address. One window must cover both to avoid churn.
+    let loads: [u32; 5] = [0xf9400020, 0xbd400020, 0xfd400020, 0x3dc00020, 0xad401c20]
+    let stores: [u32; 5] = [0xf9000060, 0xbd000060, 0xfd000060, 0x3d800060, 0xad001c60]
+    let widths: [Int; 5] = [8, 4, 8, 16, 32]
+    for transfer in 0..<5 {
+        var expected_ram = test.expect_ok(memory.allocate(1024 * 1024))
+        var actual_ram = test.expect_ok(memory.allocate(1024 * 1024))
+        copy_permissions(&expected_ram)
+        copy_permissions(&actual_ram)
+        let source = data_page + 64
+        let destination = source + 32
+        // ADD X4,X4,#1; SUBS X2,X2,#1; B.NE back four instructions; B . .
+        let words: [u32; 6] = [loads[transfer], stores[transfer], 0x91000484, 0xf1000442, 0x54ffff81, 0x14000000]
+        for index in 0..<6 {
+            test.expect_ok(expected_ram.write(memory.ram_base + u64(index * 4), 4, u64(words[index])))
+            test.expect_ok(actual_ram.write(memory.ram_base + u64(index * 4), 4, u64(words[index])))
+        }
+        for index in 0..<32 {
+            test.expect_ok(expected_ram.write(source + u64(index), 1, u64(index + 1)))
+            test.expect_ok(actual_ram.write(source + u64(index), 1, u64(index + 1)))
+        }
+        var reference = aarch64.interpreter(entry: memory.ram_base, stack: 0, dtb: 0)
+        reference.cpu.user_environment = true
+        reference.cpu.pstate = 0 // EL0t
+        reference.cpu.cpacr = fp_enabled
+        reference.cpu.x[1] = source
+        reference.cpu.x[2] = 79
+        reference.cpu.x[3] = destination
+        var compiled = test.expect_ok(aarch64_jit.create(reference, policy: .error))
+        for budget in [1, 2, 3, 5, 17, 64, 129, 256] {
+            let expected = reference.run(&expected_ram, budget: budget)
+            let actual = compiled.run(&actual_ram, budget: budget)
+            assert(user_mode.same_exit(actual, expected) && user_mode.same_cpu(compiled.machine.cpu, reference.cpu))
+            assert(user_mode.same_memory(actual_ram, expected_ram))
+        }
+        assert(compiled.machine.cpu.x[4] == 79)
+        for index in 0..<32 {
+            let expected: u64 = if index < widths[transfer] { u64(index + 1) } else { 0 }
+            assert(test.expect_ok(actual_ram.read(destination + u64(index), 1)) == expected)
+        }
+        assert(compiled.statistics.native_memory > 100 && compiled.statistics.linked_blocks > 0)
+        assert(compiled.statistics.memory_exits < 16 && compiled.statistics.fallback == 0)
+    }
+}
+
+func gap_permissions(_ ram: inout memory.Ram, denied: Bool, store: Bool) {
+    test.expect_ok(ram.protect(memory.Range(base: memory.ram_base, bytes: page_bytes), permissions: read_execute))
+    test.expect_ok(ram.protect(memory.Range(base: data_page, bytes: 32), permissions: read_write))
+    test.expect_ok(ram.protect(memory.Range(base: data_page + 40, bytes: 56), permissions: read_write))
+    if denied {
+        // The missing permission, rather than missing backing, must stop a
+        // window. Give the intervening bytes only the opposite data permission.
+        test.expect_ok(ram.protect(memory.Range(base: data_page + 32, bytes: 8), permissions: if store { 4 } else { 2 }))
+    }
+}
+
+@test func expanded_windows_stop_at_holes_and_permission_boundaries() {
+    for denied in [false, true] {
+        for store in [false, true] {
+            for warm_above in [false, true] {
+                var expected_ram = test.expect_ok(memory.allocate(1024 * 1024))
+                var actual_ram = test.expect_ok(memory.allocate(1024 * 1024))
+                gap_permissions(&expected_ram, denied: denied, store: store)
+                gap_permissions(&actual_ram, denied: denied, store: store)
+                // LDR X0,[X1]; LDR X2,[X1,#8]; LDP/STP X5,X6,[X3],#16.
+                // The second warm load uses a different address. The pair's
+                // first element is valid; its second meets the hole/denial.
+                let transfer: u32 = if store { 0xa8811865 } else { 0xa8c11865 }
+                let words: [u32; 3] = [0xf9400020, 0xf9400422, transfer]
+                for index in 0..<3 {
+                    test.expect_ok(expected_ram.write(memory.ram_base + u64(index * 4), 4, u64(words[index])))
+                    test.expect_ok(actual_ram.write(memory.ram_base + u64(index * 4), 4, u64(words[index])))
+                }
+                for index in 0..<12 {
+                    test.expect_ok(expected_ram.write(data_page + u64(index * 8), 8, u64(index + 17)))
+                    test.expect_ok(actual_ram.write(data_page + u64(index * 8), 8, u64(index + 17)))
+                }
+                var reference = aarch64.interpreter(entry: memory.ram_base, stack: 0, dtb: 0)
+                reference.cpu.user_environment = true
+                reference.cpu.pstate = 0 // EL0t
+                // Warm either side to exercise the guard's lower and upper
+                // bounds, even with another permitted range beyond the gap.
+                reference.cpu.x[1] = data_page + (if warm_above { 64 } else { 0 })
+                reference.cpu.x[3] = data_page + 24
+                reference.cpu.x[5] = 123
+                reference.cpu.x[6] = 456
+                var compiled = test.expect_ok(aarch64_jit.create(reference, policy: .error))
+                let expected = reference.run(&expected_ram, budget: 32)
+                let actual = compiled.run(&actual_ram, budget: 32)
+                assert(user_mode.same_exit(actual, expected) && user_mode.same_cpu(compiled.machine.cpu, reference.cpu))
+                assert(user_mode.same_memory(actual_ram, expected_ram))
+                assert(actual.kind == .guest_trap && actual.pc == memory.ram_base + 8 && actual.address == data_page + 32)
+                assert(compiled.machine.cpu.x[3] == data_page + 24 && compiled.machine.cpu.ticks == 3)
+                assert(compiled.machine.cpu.x[5] == 123 && compiled.machine.cpu.x[6] == 456)
+                assert(compiled.statistics.native_memory == 1 && compiled.statistics.memory_exits == 2)
+            }
+        }
+    }
+}
+
+@test func expanded_windows_expire_before_replacing_ram_and_permissions() {
+    var original_ram = test.expect_ok(memory.allocate(1024 * 1024))
+    var replacement_ram = test.expect_ok(memory.allocate(1024 * 1024))
+    // Same addresses and code, different host storage and a shorter permission
+    // range. A stopped owner may supply this replacement at the next run.
+    test.expect_ok(original_ram.protect(memory.Range(base: memory.ram_base, bytes: page_bytes), permissions: read_execute))
+    test.expect_ok(replacement_ram.protect(memory.Range(base: memory.ram_base, bytes: page_bytes), permissions: read_execute))
+    test.expect_ok(original_ram.protect(memory.Range(base: data_page, bytes: 64), permissions: read_write))
+    test.expect_ok(replacement_ram.protect(memory.Range(base: data_page, bytes: 8), permissions: read_write))
+    let words: [u32; 3] = [0xf9400020, 0xf9400422, 0x14000000] // LDR X0,[X1]; LDR X2,[X1,#8]; B .
+    for index in 0..<3 {
+        test.expect_ok(original_ram.write(memory.ram_base + u64(index * 4), 4, u64(words[index])))
+        test.expect_ok(replacement_ram.write(memory.ram_base + u64(index * 4), 4, u64(words[index])))
+    }
+    test.expect_ok(original_ram.write(data_page, 8, 17))
+    test.expect_ok(original_ram.write(data_page + 8, 8, 29))
+    test.expect_ok(replacement_ram.write(data_page, 8, 53))
+    var machine = aarch64.interpreter(entry: memory.ram_base, stack: 0, dtb: 0)
+    machine.cpu.user_environment = true
+    machine.cpu.pstate = 0 // EL0t
+    machine.cpu.x[1] = data_page
+    var compiled = test.expect_ok(aarch64_jit.create(machine, policy: .error))
+    assert(compiled.run(&original_ram, budget: 3).kind == .timeslice)
+    assert(compiled.machine.cpu.x[0] == 17 && compiled.machine.cpu.x[2] == 29)
+    assert(compiled.statistics.native_memory == 1 && compiled.statistics.memory_exits == 1)
+    compiled.machine.cpu.pc = memory.ram_base
+    var reference = compiled.machine
+    let expected = reference.run(&replacement_ram, budget: 32)
+    let actual = compiled.run(&replacement_ram, budget: 32)
+    assert(user_mode.same_exit(actual, expected) && user_mode.same_cpu(compiled.machine.cpu, reference.cpu))
+    assert(actual.kind == .guest_trap && actual.address == data_page + 8)
+    assert(compiled.machine.cpu.x[0] == 53 && compiled.machine.cpu.x[2] == 29)
+    assert(compiled.statistics.native_memory == 1 && compiled.statistics.memory_exits == 3)
+}
+
+@test func native_windows_keep_ram_watchable_and_never_store_to_a_watched_page() {
+    // Native RAM windows use guarded host pointers: running them must not
+    // export raw pointers (which would disable every RAM witness), completed
+    // native stores must be reported, and a watched page never takes a native
+    // store. Code page: LDR X0,[X1]; ADD X0,X0,#1; STR X0,[X1]; SUBS X2,X2,#1;
+    // B.NE back four; B . (LLVM-assembled independently of the JIT encoder).
+    let words: [u32; 6] = [0xf9400020, 0x91000400, 0xf9000020, 0xf1000442, 0x54ffff81, 0x14000000]
+    for watch_data in [false, true] {
+        var expected_ram = test.expect_ok(memory.allocate(1024 * 1024))
+        var actual_ram = test.expect_ok(memory.allocate(1024 * 1024))
+        for index in 0..<6 {
+            test.expect_ok(expected_ram.write(memory.ram_base + u64(index * 4), 4, u64(words[index])))
+            test.expect_ok(actual_ram.write(memory.ram_base + u64(index * 4), 4, u64(words[index])))
+        }
+        // A watched data page models code or page tables another owner
+        // tracks: its first native-path store must use Ram.write instead.
+        var data_witness: Optional<memory.PageWitness> = .none
+        if watch_data { data_witness = actual_ram.watch_page(data_page, bytes: 8) }
+        var reference = aarch64.interpreter(entry: memory.ram_base, stack: 0, dtb: 0)
+        reference.cpu.pstate = 0 // EL0t
+        reference.cpu.x[1] = data_page
+        reference.cpu.x[2] = 200
+        var compiled = test.expect_ok(aarch64_jit.create(reference, policy: .error))
+        let revision_before = actual_ram.mutation_revision()
+        for budget in [1, 2, 7, 64, 256, 1024] {
+            let expected = reference.run(&expected_ram, budget: budget)
+            let actual = compiled.run(&actual_ram, budget: budget)
+            assert(user_mode.same_exit(actual, expected) && user_mode.same_cpu(compiled.machine.cpu, reference.cpu))
+            // Compare through checked reads: user_mode.same_memory exports raw
+            // host pointers, which would itself disable RAM witnesses.
+            assert(test.expect_ok(actual_ram.read(data_page, 8)) == test.expect_ok(expected_ram.read(data_page, 8)))
+        }
+        assert(compiled.machine.cpu.x[2] == 0 && test.expect_ok(actual_ram.read(data_page, 8)) == 200)
+        // Still watchable: a raw export would make every new watch fail.
+        if let _ = actual_ram.watch_page(memory.ram_base + 2 * page_bytes, bytes: 8) {} else { assert(false) }
+        assert(actual_ram.mutation_revision() > revision_before)
+        if watch_data {
+            // The first store retired the watch through the canonical path.
+            guard let witness = borrow data_witness else { assert(false); return }
+            assert(!witness.pointee.unchanged(actual_ram, at: data_page))
+        } else {
+            assert(compiled.statistics.native_memory > 100)
+        }
+        assert(compiled.statistics.fallback == 0)
+    }
+}

@@ -1,0 +1,264 @@
+import cpu.x86
+import raw
+import jit.ir as jit_ir
+
+struct FpuArithmeticConstants {
+    // These are IR node indices, shared by operand and result guards. Reusing
+    // their constants preserves room for three arithmetic operations per block.
+    var zero: Int
+    var one: Int
+    var exponent_mask: Int
+    var sign_mask: Int
+    var normal_limit: Int
+    var integer_shift: Int
+}
+func fpu_normal_or_zero(_ program: inout jit_ir.Program, value: FpuRegisterValues, exponent: Int,
+                        is_zero: Int, constants: FpuArithmeticConstants) -> Int {
+    // Normal exponents are 1..32766 and require the explicit integer bit.
+    // Subtract-one/range comparison rejects exponent zero and all-ones.
+    let exponent_index = program.emit(.subtract,exponent,constants.one)
+    let normal_exponent = program.emit(.less_unsigned,exponent_index,constants.normal_limit)
+    let integer = program.emit(.shift_right,value.significand,constants.integer_shift)
+    let normal = program.emit(.bit_and,normal_exponent,integer)
+    return program.emit(.bit_or,normal,is_zero)
+}
+struct FpuArithmeticInputs {
+    var destination: Int
+    var occupied: Int
+    var left: FpuRegisterValues
+    var right: FpuRegisterValues
+}
+func lower_fpu_arithmetic_real_source(_ program: inout jit_ir.Program, source: Int, width: Int, prefix: Int) -> FpuRegisterValues {
+    let format = x86.float_comparison_format(width)
+    let fraction_bits = x86.fpu_load_fraction_bits(width)
+    let fraction = immediate(&program,.bit_and,source,format.minimum_normal-1)
+    let shifted_exponent = immediate(&program,.shift_right,source,fraction_bits)
+    let exponent = immediate(&program,.bit_and,shifted_exponent,format.infinity>>fraction_bits)
+    let exponent_index = immediate(&program,.subtract,exponent,1)
+    let normal = immediate(&program,.less_unsigned,exponent_index,(format.infinity>>fraction_bits)-1)
+    let magnitude = immediate(&program,.bit_and,source,~format.sign)
+    let is_zero = immediate(&program,.equal,magnitude,0)
+    let ready = program.emit(.bit_or,normal,is_zero)
+    // Exact arithmetic only accepts normal/zero sources. Recover every NaN,
+    // infinity and subnormal before conversion can lose its exception class.
+    let _ = program.emit(.predicate_guard,ready,value: u64(prefix))
+    let zero = program.constant(0)
+    let shifted_fraction = immediate(&program,.shift_left,fraction,63-fraction_bits)
+    let with_integer = immediate(&program,.bit_or,shifted_fraction,x86.fpu_integer_bit)
+    let significand = program.emit(.select,is_zero,zero,third: with_integer)
+    let normal_exponent = immediate(&program,.add,exponent,x86.fpu_exponent_bias-x86.fpu_load_bias(width))
+    let result_exponent = program.emit(.select,is_zero,zero,third: normal_exponent)
+    let negative = immediate(&program,.shift_right,source,u64(width*8-1))
+    let sign = immediate(&program,.shift_left,negative,15)
+    let sign_exponent = program.emit(.bit_or,sign,result_exponent)
+    return FpuRegisterValues(significand: significand,sign_exponent: sign_exponent)
+}
+func lower_fpu_arithmetic_inputs(_ program: inout jit_ir.Program, _ instruction: x86.Instruction,
+                                 top: Int, tags: Int, next: u64, prefix: Int) -> FpuArithmeticInputs {
+    let reverse = x86.fpu_arithmetic_reverse(instruction.operation)
+    if instruction.source.kind == .memory {
+        let empty = fpu_register_empty(&program,tags: tags,physical: top)
+        let first = load_fpu_register(&program,physical: top)
+        let raw_source = read(&program,instruction.source,next: next,prefix: prefix)
+        let converted = if x86.fpu_integer_source_arithmetic(instruction.operation) {
+            lower_fpu_integer_value(&program,source: raw_source,width: instruction.source.width).value
+        } else { lower_fpu_arithmetic_real_source(&program,source: raw_source,width: instruction.source.width,prefix: prefix) }
+        let occupied = immediate(&program,.equal,empty,0)
+        // Conversion retains all source bits. A guarded RAM read and any
+        // exceptional conversion recover before saved pointers or stack writes.
+        return FpuArithmeticInputs(destination: top,occupied: occupied,
+            left: if reverse { converted } else { first },
+            right: if reverse { first } else { converted })
+    }
+    let selected = adjacent_fpu_register(&program,top: top,distance: instruction.fpu_register)
+    let writes_top = x86.fpu_arithmetic_writes_top(instruction.operation)
+    let destination = if writes_top { top } else { selected }
+    let source = if writes_top { selected } else { top }
+    let left_slot = if reverse { source } else { destination }
+    let right_slot = if reverse { destination } else { source }
+    let left_empty = fpu_register_empty(&program,tags: tags,physical: left_slot)
+    let right_empty = fpu_register_empty(&program,tags: tags,physical: right_slot)
+    let either_empty = program.emit(.bit_or,left_empty,right_empty)
+    let occupied = immediate(&program,.equal,either_empty,0)
+    let left = load_fpu_register(&program,physical: left_slot)
+    let right = load_fpu_register(&program,physical: right_slot)
+    return FpuArithmeticInputs(destination: destination,occupied: occupied,left: left,right: right)
+}
+func lower_fpu_arithmetic(_ program: inout jit_ir.Program, _ instruction: x86.Instruction,
+                          pc: u64, next: u64, prefix: Int, controls: Optional<x86.ControlRegisters>) {
+    if x86.fpu_access_disabled(controls,wait: false) {
+        let denied = program.constant(0)
+        let _ = program.emit(.predicate_guard,denied,value: u64(prefix))
+    }
+    let base = fpu_offset()
+    let constants = FpuArithmeticConstants(zero: program.constant(0),one: program.constant(1),
+        exponent_mask: program.constant(x86.fpu_exponent_mask),sign_mask: program.constant(x86.fpu_sign),
+        normal_limit: program.constant(x86.fpu_exponent_mask-1),integer_shift: program.constant(63))
+    let zero = constants.zero
+    let status_offset = base+raw.offset_of<x86.FpuState>("status")
+    let tags_offset = base+raw.offset_of<x86.FpuState>("tags")
+    let control = program.load(base+raw.offset_of<x86.FpuState>("control"))
+    let old_status = program.load(status_offset)
+    let pending = immediate(&program,.bit_and,old_status,x86.fpu_exception_summary)
+    let clear = program.emit(.equal,pending,zero)
+    let precision = immediate(&program,.bit_and,control,u64(3)<<x86.fpu_precision_shift)
+    let reserved_precision = immediate(&program,.equal,precision,u64(1)<<x86.fpu_precision_shift)
+    let defined_precision = program.emit(.equal,reserved_precision,zero)
+    let environment = program.emit(.bit_and,clear,defined_precision)
+    // Reserved PC=01 must recover before even reading a memory source. Other
+    // precisions are allowed only when the final significand fits exactly.
+    let _ = program.emit(.predicate_guard,environment,value: u64(prefix))
+    let shifted_top = immediate(&program,.shift_right,old_status,x86.fpu_top_shift)
+    let top = immediate(&program,.bit_and,shifted_top,7)
+    let old_tags = program.load(tags_offset)
+    let operands = lower_fpu_arithmetic_inputs(&program,instruction,top: top,tags: old_tags,next: next,prefix: prefix)
+    let destination = operands.destination
+    let left = operands.left
+    let right = operands.right
+    let left_exponent = program.emit(.bit_and,left.sign_exponent,constants.exponent_mask)
+    let right_exponent = program.emit(.bit_and,right.sign_exponent,constants.exponent_mask)
+    let left_bits = program.emit(.bit_or,left.significand,left_exponent)
+    let right_bits = program.emit(.bit_or,right.significand,right_exponent)
+    let left_zero = program.emit(.equal,left_bits,zero)
+    let right_zero = program.emit(.equal,right_bits,zero)
+    var finite = 0
+    if instruction.source.kind == .memory {
+        // The guarded real converter and exact integer converter both prove
+        // the source normal-or-zero. Only the live ST(0) still needs this test.
+        let reverse = x86.fpu_arithmetic_reverse(instruction.operation)
+        finite = fpu_normal_or_zero(&program,value: if reverse { right } else { left },
+            exponent: if reverse { right_exponent } else { left_exponent },
+            is_zero: if reverse { right_zero } else { left_zero },constants: constants)
+    } else {
+        let left_ready = fpu_normal_or_zero(&program,value: left,exponent: left_exponent,is_zero: left_zero,constants: constants)
+        let right_ready = fpu_normal_or_zero(&program,value: right,exponent: right_exponent,is_zero: right_zero,constants: constants)
+        finite = program.emit(.bit_and,left_ready,right_ready)
+    }
+    let inputs_ready = program.emit(.bit_and,finite,operands.occupied)
+    let _ = program.emit(.predicate_guard,inputs_ready,value: u64(prefix))
+    let left_sign = program.emit(.bit_and,left.sign_exponent,constants.sign_mask)
+    var right_sign = program.emit(.bit_and,right.sign_exponent,constants.sign_mask)
+    let either_zero = program.emit(.bit_or,left_zero,right_zero)
+    var result_zero = zero
+    var significand = zero
+    var exponent = zero
+    var sign = zero
+    if x86.fpu_arithmetic_divide(instruction.operation) {
+        let divisor_nonzero = program.emit(.equal,right_zero,zero)
+        // Zero divisors recover for #Z or invalid before native division.
+        let _ = program.emit(.predicate_guard,divisor_nonzero,value: u64(prefix))
+        let reversed = program.emit(.reverse_bits,right.significand)
+        let divisor_twos = program.emit(.leading_zero,reversed)
+        let odd_divisor = program.emit(.shift_right,right.significand,divisor_twos)
+        let quotient = program.emit(.divide_unsigned,left.significand,odd_divisor)
+        let reconstructed = program.emit(.multiply,quotient,odd_divisor)
+        let remainder = program.emit(.subtract,left.significand,reconstructed)
+        let exact_quotient = program.emit(.equal,remainder,zero)
+        // A quotient has a terminating binary expansion exactly when the
+        // divisor's odd part divides the dividend significand. Division cannot
+        // enlarge that integer quotient, so all of it fits u64. Other ratios recover.
+        let _ = program.emit(.predicate_guard,exact_quotient,value: u64(prefix))
+        let quotient_shift = program.emit(.leading_zero,quotient)
+        // CLZ(0)=64; IR masks shift counts, so a zero dividend stays zero.
+        // Final zero handling below discards its provisional exponent.
+        significand = program.emit(.shift_left,quotient,quotient_shift)
+        let exponent_difference = program.emit(.subtract,left_exponent,right_exponent)
+        let normalization_shift = program.emit(.add,divisor_twos,quotient_shift)
+        let unscaled_exponent = program.emit(.subtract,exponent_difference,normalization_shift)
+        // J is bit 63: undo the divisor's removed powers of two and the
+        // quotient's left normalization, then restore the extended bias.
+        exponent = immediate(&program,.add,unscaled_exponent,x86.fpu_exponent_bias+63)
+        sign = program.emit(.bit_xor,left_sign,right_sign)
+        result_zero = left_zero
+    } else if x86.fpu_arithmetic_multiply(instruction.operation) {
+        let product_low = program.emit(.multiply,left.significand,right.significand)
+        let product_high = program.emit(.high_unsigned,left.significand,right.significand)
+        let high_integer = program.emit(.shift_right,product_high,constants.integer_shift)
+        // Normal significands produce a 128-bit product whose leading bit is
+        // 126 or 127. Normalize both halves together so bit 63 of the low half
+        // can become the retained significand's final bit without losing it.
+        let shifted_high = program.emit(.shift_left,product_high,constants.one)
+        let low_carry = program.emit(.shift_right,product_low,constants.integer_shift)
+        let normalized_high = program.emit(.bit_or,shifted_high,low_carry)
+        significand = program.emit(.select,high_integer,product_high,third: normalized_high)
+        let shifted_low = program.emit(.shift_left,product_low,constants.one)
+        let discarded = program.emit(.select,high_integer,product_low,third: shifted_low)
+        let exact_product = program.emit(.equal,discarded,zero)
+        // Every discarded product bit must be zero. Reduced-PC precision is
+        // checked on the normalized significand below; inexact products recover.
+        let _ = program.emit(.predicate_guard,exact_product,value: u64(prefix))
+        let exponent_sum = program.emit(.add,left_exponent,right_exponent)
+        let biased_exponent = immediate(&program,.subtract,exponent_sum,x86.fpu_exponent_bias)
+        exponent = program.emit(.add,biased_exponent,high_integer)
+        sign = program.emit(.bit_xor,left_sign,right_sign)
+        result_zero = either_zero
+    } else {
+        if !x86.fpu_arithmetic_add(instruction.operation) {
+            right_sign = program.emit(.bit_xor,right_sign,constants.sign_mask)
+        }
+        let equal_significands = program.emit(.equal,left.significand,right.significand)
+        let equal_exponents = program.emit(.equal,left_exponent,right_exponent)
+        let equal_magnitudes = program.emit(.bit_and,equal_significands,equal_exponents)
+        let exact_sum = program.emit(.bit_or,equal_magnitudes,either_zero)
+        let _ = program.emit(.predicate_guard,exact_sum,value: u64(prefix))
+        let same_signs = program.emit(.equal,left_sign,right_sign)
+        let opposite_signs = program.emit(.equal,same_signs,zero)
+        let both_nonzero = program.emit(.equal,either_zero,zero)
+        let double = program.emit(.bit_and,both_nonzero,same_signs)
+        let cancelled = program.emit(.bit_and,both_nonzero,opposite_signs)
+        let both_zero = program.emit(.bit_and,left_zero,right_zero)
+        result_zero = program.emit(.bit_or,cancelled,both_zero)
+        significand = program.emit(.select,left_zero,right.significand,third: left.significand)
+        let retained_exponent = program.emit(.select,left_zero,right_exponent,third: left_exponent)
+        exponent = program.emit(.add,retained_exponent,double)
+        let rounding = immediate(&program,.bit_and,control,u64(3)<<x86.fpu_rounding_shift)
+        let round_negative = immediate(&program,.equal,rounding,x86.float_round_negative<<x86.fpu_rounding_shift)
+        let cancellation_sign = immediate(&program,.shift_left,round_negative,15)
+        let zero_sign = program.emit(.select,same_signs,left_sign,third: cancellation_sign)
+        let nonzero_sign = program.emit(.select,left_zero,right_sign,third: left_sign)
+        sign = program.emit(.select,result_zero,zero_sign,third: nonzero_sign)
+    }
+    let exponent_index = program.emit(.subtract,exponent,constants.one)
+    let normal_exponent = program.emit(.less_unsigned,exponent_index,constants.normal_limit)
+    let range_ready = program.emit(.bit_or,normal_exponent,result_zero)
+    let _ = program.emit(.predicate_guard,range_ready,value: u64(prefix))
+    significand = program.emit(.select,result_zero,zero,third: significand)
+    exponent = program.emit(.select,result_zero,zero,third: exponent)
+    // PC controls significand precision, not the extended exponent range.
+    // Check the computed result: cancellation/equal-significand division can
+    // be exact at a lower precision even when neither input fits that precision.
+    let precision_24 = program.emit(.equal,precision,zero)
+    let precision_53 = immediate(&program,.equal,precision,u64(2)<<x86.fpu_precision_shift)
+    let discarded_24 = program.constant((u64(1)<<40)-1) // 64-24 low padding bits.
+    let discarded_53 = program.constant((u64(1)<<11)-1) // 64-53 low padding bits.
+    let double_mask = program.emit(.select,precision_53,discarded_53,third: zero)
+    let discarded_mask = program.emit(.select,precision_24,discarded_24,third: double_mask)
+    let discarded = program.emit(.bit_and,significand,discarded_mask)
+    let exact_precision = program.emit(.equal,discarded,zero)
+    let _ = program.emit(.predicate_guard,exact_precision,value: u64(prefix))
+    let sign_exponent = program.emit(.bit_or,sign,exponent)
+    store_fpu_register(&program,physical: destination,value: FpuRegisterValues(significand: significand,sign_exponent: sign_exponent))
+    var tags = replace_fpu_tag(&program,tags: old_tags,physical: destination,tag: result_zero)
+    var status = immediate(&program,.bit_and,old_status,~x86.fpu_condition_one)
+    if x86.fpu_arithmetic_pops(instruction.operation) {
+        // Commit the result before emptying old ST(0), even when they alias.
+        let empty_tag = program.constant(x86.fpu_tag_empty)
+        tags = replace_fpu_tag(&program,tags: tags,physical: top,tag: empty_tag)
+        let following = adjacent_fpu_register(&program,top: top,distance: 1)
+        status = replace_fpu_top(&program,status: status,top: following)
+    }
+    program.store(tags_offset,tags)
+    program.store(status_offset,status)
+    let pointer = program.constant(pc)
+    let selector = program.load16(segment_selector_offset(.cs))
+    program.store(base+raw.offset_of<x86.FpuState>("instruction_pointer"),pointer)
+    program.store(base+raw.offset_of<x86.FpuState>("instruction_selector"),selector)
+    if instruction.source.kind == .memory {
+        // FDP retains the segment offset before linear translation, including
+        // address-size wrapping. GPRs and segment caches are still unchanged.
+        let data_pointer = address(&program,instruction.source.address,next: next,segment: false)
+        let data_selector = program.load16(segment_selector_offset(x86.selected_segment(instruction.source.address)))
+        program.store(base+raw.offset_of<x86.FpuState>("data_pointer"),data_pointer)
+        program.store(base+raw.offset_of<x86.FpuState>("data_selector"),data_selector)
+    }
+}

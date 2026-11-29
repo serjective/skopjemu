@@ -1,0 +1,277 @@
+import cpu.aarch64
+import cpu.aarch64.jit as aarch64_jit
+import core
+import jit.host as host_jit
+import jit.host.vector as host_jit_vector
+import jit.aarch64 as jit_aarch64
+import jit.dispatch as jit_dispatch
+import jit.ir as jit_ir
+import jit.ir.optimize as jit_ir_optimize
+import base.memory
+import neon_shift_fixture
+import jit.vector.shift as jit_vector_shift
+import raw
+import test
+import machines.user_mode
+
+const fp_enabled: u64 = 3 << 20 // CPACR_EL1.FPEN permits EL0/EL1 SIMD.
+const saturation: u64 = 1 << 27 // FPSR.QC, sticky across integer and FP operations.
+const seeded_status: u64 = 2 // FPSR.DZC, unrelated to the integer fixtures.
+const data_offset: u64 = 0x8000 // RAM scratch separated from the executable page.
+
+struct Environment { let control: u64; let status: u64 }
+unsafe func environment() -> Environment {
+    let values = asm("mrs {control}, fpcr\nmrs {status}, fpsr", control: out u64, status: out u64)
+    return Environment(control: values.0, status: values.1)
+}
+unsafe func install(_ value: Environment) {
+    asm("msr fpcr, {control}\nmsr fpsr, {status}", control: in value.control, status: in value.status)
+}
+func load_vector(_ program: inout jit_ir.Program, _ offset: Int) -> Int {
+    let low = program.load(offset)
+    let high = program.load(offset + 8)
+    return program.emit(.vector_pack, low, high)
+}
+func store_vector(_ program: inout jit_ir.Program, _ offset: Int, _ value: Int) {
+    let low = program.emit(.vector_low, value)
+    let high = program.emit(.vector_high, value)
+    program.store(offset, low)
+    program.store(offset + 8, high)
+}
+// Context qwords 0/1 hold PC/FPSR. The remaining layout belongs to each test.
+func execute(_ program: borrowing jit_ir.Program, _ state: inout core.Buffer<u64>, promote: Bool,
+             vectors: u64, scalars: u64 = 0) {
+    let optimized = test.expect_ok(jit_ir_optimize.optimize(program, state_bytes: state.count() * 8, cache_state: promote))
+    let words = test.expect_ok(jit_aarch64.emit(optimized, state_bytes: state.count() * 8,
+        link: .some(jit_dispatch.Block(instructions: 1, key_offset: 0))))
+    var code = test.expect_ok(host_jit.allocate())
+    let entry = test.expect_ok(code.publish(words.span()))
+    var links = core.buffer_repeating<jit_dispatch.Entry>(jit_dispatch.Entry(host_entry: nil), count: jit_dispatch.slots)
+    unsafe {
+        let entries = links.mutable_span()
+        let values = state.mutable_span()
+        var frame = jit_dispatch.Frame(entries: raw.as_const(&entries[0]), ram: nil, store_guards: nil,
+            epoch: 1, remaining: 1, fp_allowed: 1, fp_control: (1 << 24) | (1 << 25),
+            fp_status: seeded_status, fp_status_offset: 8)
+        let saved = environment()
+        let sentinel = Environment(control: (1 << 26) | (1 << 22), status: 1 << 7) // AHP, +inf, IDC.
+        install(sentinel)
+        code.execute_linked(entry, state: raw.erase(&values[0]), frame: &frame)
+        let restored = environment()
+        install(saved)
+        assert(restored.control == sentinel.control && restored.status == sentinel.status)
+        assert(frame.executed == 1 && frame.fp_active == 0)
+        assert(frame.native_vector == vectors && frame.native_float == scalars)
+    }
+    assert(state[0] == 4)
+}
+
+
+@test func variable_shifts_use_every_signed_low_byte_count_and_ignore_upper_count_bits() {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    test.expect_ok(ram.write(memory.ram_base + 4, 4, 0x14000000)) // B .
+    for form in neon_shift_fixture.forms {
+        if !form.variable { continue }
+        test.expect_ok(ram.write(memory.ram_base, 4, u64(form.word)))
+        var reference = aarch64.interpreter(entry: memory.ram_base, stack: 0, dtb: 0)
+        reference.cpu.cpacr = fp_enabled
+        reference.cpu.pstate |= 10 << 28
+        var compiled = test.expect_ok(aarch64_jit.create(reference, policy: .error))
+        let limit = if form.bits == 64 { ~u64(0) } else { (u64(1) << u64(form.bits)) - 1 }
+        let sign = u64(1) << u64(form.bits - 1)
+        let values: [u64; 6] = [0,1,limit,sign,sign - 1,sign + 1]
+        for count in 0..<256 {
+            for sample in 0..<6 {
+                reference.cpu.pc = memory.ram_base
+                reference.cpu.fpsr = if sample & 1 == 0 { 0 } else { saturation | seeded_status }
+                reference.cpu.v[0] = aarch64.Vector(low: ~u64(0), high: ~u64(0))
+                for lane in 0..<(128 / form.bits) {
+                    reference.cpu.v[1].put(lane, bits: form.bits, values[(sample + lane) % 6])
+                    let poisoned = u64(count) | (if sample & 1 == 0 { limit & ~u64(255) } else { 0 })
+                    reference.cpu.v[2].put(lane, bits: form.bits, poisoned)
+                }
+                compiled.machine.cpu = reference.cpu
+                let expected = reference.run(&ram, budget: 2)
+                let actual = compiled.run(&ram, budget: 2)
+                assert(user_mode.same_exit(actual, expected) && user_mode.same_cpu(compiled.machine.cpu, reference.cpu))
+            }
+        }
+        assert(compiled.statistics.helpers == 0 && compiled.statistics.fallback == 0)
+    }
+}
+
+@test func dead_saturating_shifts_retain_qc() {
+    for promote in [false,true] {
+        for signed_to_unsigned in [false,true] {
+            var program = jit_ir.program()
+            let _ = program.emit(.fp_guard)
+            let source = load_vector(&program, 16)
+            let descriptor = test.expect_some(jit_vector_shift.descriptor(jit_vector_shift.Shape(operation: .left,
+                element_bits: 8, lanes: 16, signed: true, saturating: true, unsigned_output: signed_to_unsigned, amount: 1)))
+            let _ = program.emit(.vector_shift, source, source, value: descriptor)
+            let pc = program.constant(4)
+            program.store(0, pc)
+            var state = core.buffer_repeating<u64>(0, count: 4)
+            state[2] = 0x7f807f807f807f80 // Positive and negative saturation; the vector result is dead.
+            state[3] = state[2]
+            execute(program, &state, promote: promote, vectors: 1)
+            assert(state[1] == seeded_status | saturation)
+        }
+    }
+}
+
+@test func standalone_saturating_shifts_restore_host_state_and_use_exact_context_offsets() {
+    let shape = jit_vector_shift.Shape(operation: .left, element_bits: 16, lanes: 1,
+        signed: true, saturating: true, amount: 1)
+    // Q sources/destination deliberately start eight bytes past 16-byte alignment.
+    // Slots: FPCR=0, right=1..2, source=3..4, destination=5..6, FPSR=7, PC=8.
+    let context = host_jit_vector.Context(left: 24, right: 8, destination: 40, control: 0, status: 56, pc: 64)
+    let words = test.expect_ok(host_jit_vector.emit_shift(shape, context: context, state_bytes: 72))
+    var code = test.expect_ok(host_jit.allocate())
+    let entry = test.expect_ok(code.publish(words.span()))
+    var state: [u64; 9] = [15 << 22,0x1122334455667788,0x99aabbccddeeff00,0xdeadbeef12347fff,
+        0xfedcba9876543210,~u64(0),~u64(0),seeded_status,0x1000]
+    unsafe {
+        let saved = environment()
+        let sentinel = Environment(control: (1 << 26) | (1 << 22), status: 1 << 7)
+        install(sentinel)
+        code.execute(entry, state: raw.erase(&state))
+        let restored = environment()
+        install(saved)
+        assert(restored.control == sentinel.control && restored.status == sentinel.status)
+    }
+    assert(state[5] == 0x7fff && state[6] == 0 && state[7] == seeded_status | saturation && state[8] == 0x1004)
+    assert(state[3] == 0xdeadbeef12347fff && state[4] == 0xfedcba9876543210)
+    assert(state[1] == 0x1122334455667788 && state[2] == 0x99aabbccddeeff00)
+    for offset in [-1,64,4096] {
+        let invalid = host_jit_vector.Context(left: offset, right: 8, destination: 40, control: 0, status: 56, pc: 64)
+        test.expect_err(host_jit_vector.emit_shift(shape, context: invalid, state_bytes: 72))
+    }
+    let misaligned_status = host_jit_vector.Context(left: 24, right: 8, destination: 40, control: 0, status: 57, pc: 64)
+    test.expect_err(host_jit_vector.emit_shift(shape, context: misaligned_status, state_bytes: 72))
+}
+
+@test func accumulating_shift_spills_preserve_sources_and_old_destinations() {
+    for operation in [jit_vector_shift.Operation.accumulate,jit_vector_shift.Operation.insert_left,jit_vector_shift.Operation.insert_right] {
+        for promote in [false,true] {
+            var program = jit_ir.program()
+            let _ = program.emit(.fp_guard)
+            var inputs: [Int; 26] = [0; 26]
+            var results: [Int; 26] = [0; 26]
+            // All inputs/results stay live: 26 exceeds the 21-register SIMD pool.
+            for index in 0..<26 { inputs[index] = load_vector(&program, 16 + index * 16) }
+            let descriptor = test.expect_some(jit_vector_shift.descriptor(jit_vector_shift.Shape(operation: operation,
+                element_bits: 64, lanes: 2, signed: false, amount: 4)))
+            for index in 0..<26 { results[index] = program.emit(.vector_shift, inputs[index], inputs[(index + 1) % 26], value: descriptor) }
+            for index in 0..<26 {
+                store_vector(&program, 432 + index * 16, results[index])
+                store_vector(&program, 848 + index * 16, inputs[index])
+            }
+            let pc = program.constant(4)
+            program.store(0, pc)
+            var state = core.buffer_repeating<u64>(0, count: 158)
+            for index in 0..<52 { state[index + 2] = 0xf123456789abc000 | u64(index) }
+            execute(program, &state, promote: promote, vectors: 26)
+            for index in 0..<26 {
+                for half in 0..<2 {
+                    let source = state[2 + index * 2 + half]
+                    let previous = state[2 + ((index + 1) % 26) * 2 + half]
+                    var expected = previous &+ (source >> 4)
+                    if operation == .insert_left { expected = (previous & 15) | (source << 4) }
+                    else if operation == .insert_right { expected = (previous & 0xf000000000000000) | (source >> 4) }
+                    assert(state[54 + index * 2 + half] == expected)
+                    assert(state[106 + index * 2 + half] == source)
+                }
+            }
+            assert(state[1] == seeded_status)
+        }
+    }
+}
+
+@test func shift_descriptors_reject_reserved_aliases_shapes_and_missing_guards() {
+    for invalid in [u64(7),u64(1) << 18,u64(1) << 11,(u64(1) << 5) | (u64(1) << 6)] {
+        // Unknown operation, reserved bit, variable count, scalar+wide alias.
+        test.expect_none(jit_vector_shift.decode(invalid))
+    }
+    test.expect_none(jit_vector_shift.descriptor(jit_vector_shift.Shape(operation: .left, element_bits: 8, lanes: 16, signed: false, amount: 8)))
+    test.expect_none(jit_vector_shift.descriptor(jit_vector_shift.Shape(operation: .right, element_bits: 64, lanes: 2, signed: true, amount: 0)))
+    test.expect_none(jit_vector_shift.descriptor(jit_vector_shift.Shape(operation: .right, element_bits: 64, lanes: 2, signed: true, amount: 65)))
+    test.expect_none(jit_vector_shift.descriptor(jit_vector_shift.Shape(operation: .insert_left, element_bits: 8, lanes: 16, signed: true)))
+    test.expect_none(jit_vector_shift.descriptor(jit_vector_shift.Shape(operation: .variable, element_bits: 32, lanes: 1, signed: true)))
+    test.expect_none(jit_vector_shift.descriptor(jit_vector_shift.Shape(operation: .variable, element_bits: 32, lanes: 4, signed: true, saturating: true, unsigned_output: true)))
+    let descriptor = test.expect_some(jit_vector_shift.descriptor(jit_vector_shift.Shape(operation: .left, element_bits: 8, lanes: 16, signed: false)))
+    var program = jit_ir.program()
+    let vector = load_vector(&program, 0)
+    let _ = program.emit(.vector_shift, vector, vector, value: descriptor)
+    test.expect_err(jit_ir.validate(program, state_bytes: 16))
+    var wrong_class = jit_ir.program()
+    let _ = wrong_class.emit(.fp_guard)
+    let integer = wrong_class.constant(0)
+    let _ = wrong_class.emit(.vector_shift, integer, integer, value: descriptor)
+    test.expect_err(jit_ir.validate(wrong_class, state_bytes: 16))
+}
+
+@test func accumulated_lanes_and_qc_survive_a_later_fault_or_access_denial() {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    // LLVM: ADD X4; SQSHL V0.16B,V1.16B,#1; SLI V2.16B,V0.16B,#3;
+    // LDR Q2,[X3],#16; B . A failed load must retain both inserted halves.
+    let words: [u32; 5] = [0x91000484,0x4f097420,0x6f0b5402,0x3cc10462,0x14000000]
+    for index in 0..<5 { test.expect_ok(ram.write(memory.ram_base + u64(index * 4), 4, u64(words[index]))) }
+    test.expect_ok(ram.protect(memory.Range(base: memory.ram_base, bytes: 4096), permissions: 5)) // RX only.
+    for allowed in [false,true] {
+        var reference = aarch64.interpreter(entry: memory.ram_base, stack: 0, dtb: 0)
+        reference.cpu.user_environment = true
+        reference.cpu.pstate = 10 << 28 // N|C; shifts must preserve NZCV.
+        reference.cpu.cpacr = if allowed { fp_enabled } else { 0 }
+        reference.cpu.fpsr = seeded_status
+        reference.cpu.x[3] = memory.ram_base + data_offset // Backed but inaccessible user data.
+        reference.cpu.v[1] = aarch64.Vector(low: 0x7f7f7f7f7f7f7f7f, high: 0x8080808080808080)
+        reference.cpu.v[2] = aarch64.Vector(low: 0x0101010101010101, high: 0x0707070707070707)
+        var compiled = test.expect_ok(aarch64_jit.create(reference, policy: .error))
+        let expected = reference.run(&ram, budget: 16)
+        let actual = compiled.run(&ram, budget: 16)
+        assert(user_mode.same_exit(actual, expected) && user_mode.same_cpu(compiled.machine.cpu, reference.cpu))
+        assert(actual.kind == .guest_trap && compiled.machine.cpu.x[4] == 1)
+        assert(compiled.machine.cpu.x[3] == memory.ram_base + data_offset)
+        if allowed {
+            assert(actual.pc == memory.ram_base + 12 && compiled.machine.cpu.fpsr == seeded_status | saturation)
+            assert(compiled.machine.cpu.v[2].low == 0xf9f9f9f9f9f9f9f9 && compiled.machine.cpu.v[2].high == 0x0707070707070707)
+            assert(compiled.statistics.block_vector == 2 && compiled.statistics.memory_exits == 1)
+        } else {
+            assert(actual.pc == memory.ram_base + 4 && actual.value >> 26 == 7) // FP/Advanced SIMD trap.
+            assert(compiled.machine.cpu.fpsr == seeded_status && compiled.machine.cpu.v[2].low == 0x0101010101010101)
+            assert(compiled.statistics.block_vector == 0 && compiled.statistics.fp_exits == 1)
+        }
+    }
+}
+
+@test func linked_shift_insert_accumulate_and_q_memory_obey_exact_budgets() {
+    var reference_ram = test.expect_ok(memory.allocate(1024 * 1024))
+    var actual_ram = test.expect_ok(memory.allocate(1024 * 1024))
+    // LLVM: SSHL/SQRSHL/SRSHR/SQSHLU; MOV; SRI/SLI/URSRA; STR Q7;
+    // SUBS X9; B.NE loop; B . Includes full-width rounded accumulation.
+    let words: [u32; 12] = [0x4e624423,0x4e625c24,0x4f1f2425,0x6f116426,0x4ea11c27,0x6f1c44a7,
+        0x6f1354c7,0x6f103487,0x3d800147,0xf1000529,0x54fffec1,0x14000000]
+    for index in 0..<12 {
+        test.expect_ok(reference_ram.write(memory.ram_base + u64(index * 4), 4, u64(words[index])))
+        test.expect_ok(actual_ram.write(memory.ram_base + u64(index * 4), 4, u64(words[index])))
+    }
+    var reference = aarch64.interpreter(entry: memory.ram_base, stack: 0, dtb: 0)
+    reference.cpu.cpacr = fp_enabled
+    reference.cpu.fpcr = 15 << 22
+    reference.cpu.fpsr = seeded_status
+    reference.cpu.x[9] = 79
+    reference.cpu.x[10] = memory.ram_base + data_offset
+    reference.cpu.v[1] = aarch64.Vector(low: 0xffff80017fff0001, high: 0x800000037ffe0000)
+    reference.cpu.v[2] = aarch64.Vector(low: 0x7fff80017f1080f0, high: 0x0080007f00ff0001) // Poisoned count upper bytes.
+    var compiled = test.expect_ok(aarch64_jit.create(reference, policy: .error))
+    for budget in [1,2,3,7,17,64,129,256,1024,2048] {
+        let expected = reference.run(&reference_ram, budget: budget)
+        let actual = compiled.run(&actual_ram, budget: budget)
+        assert(user_mode.same_exit(actual, expected) && user_mode.same_cpu(compiled.machine.cpu, reference.cpu))
+        assert(user_mode.same_memory(actual_ram, reference_ram))
+    }
+    assert(compiled.machine.cpu.x[9] == 0 && compiled.machine.cpu.fpsr == seeded_status | saturation)
+    assert(compiled.statistics.block_vector > 500 && compiled.statistics.native_memory > 100 && compiled.statistics.linked_blocks > 0)
+    assert(compiled.statistics.fallback == 0 && compiled.statistics.fp_exits == 0)
+}

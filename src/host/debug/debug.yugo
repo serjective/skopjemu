@@ -1,0 +1,109 @@
+import hv
+
+const oslar_el1: u64 = 0x8084 // S2_0_C1_C0_4: OS lock access
+const oslsr_el1: u64 = 0x808c // S2_0_C1_C1_4: OS lock status
+const osdlr_el1: u64 = 0x809c // S2_0_C1_C3_4: OS double lock
+const mdccint_el1: u64 = 0x8010 // S2_0_C0_C2_0: debug communications interrupt
+const mdscr_el1: u64 = 0x8012 // S2_0_C0_C2_2: monitor debug system control
+const debug_bank_mask: u64 = 0xff80 // retain op0/op1/CRn, exclude CRm/op2
+const debug_bank: u64 = 0x8000 // S2_0_C0_Cn_{4..7}: breakpoint/watchpoint banks
+const breakpoint_all_bytes: u64 = 15 << 5 // DBGBCR.BAS[8:5] is RES1 for AArch64-only; all instruction bytes
+const monitor_enable: u64 = 1 << 15 // MDSCR.MDE, breakpoint/watchpoint events
+const kernel_enable: u64 = 1 << 13 // MDSCR.KDE, debug exceptions at EL1
+const step_enable: u64 = 1 // MDSCR.SS, software-step state machine
+const debug_mask: u64 = 1 << 9 // PSTATE.D masks current-EL debug exceptions
+
+public func validate_emulation(_ cpu: u64, memory_access: Bool) -> Result<(), StaticString> {
+    var saved: u64 = 0
+    unsafe {
+        if hv.hv_vcpu_get_reg(cpu, hv.HV_REG_CPSR, &saved) != hv.HV_SUCCESS {
+            return .err("read HVF debug-emulation privilege")
+        }
+    }
+    let user = saved & 12 == 0 // PSTATE.EL[3:2]; EL0 cannot mask a higher-EL debug exception
+    if !user && saved & debug_mask != 0 { return .ok(()) }
+    let control = storage(cpu, mdscr_el1, true, 0)?
+    if !user && control & kernel_enable == 0 { return .ok(()) }
+    // A host-completed instruction does not pass through hardware retirement.
+    // Until we synthesize its Software Step exception, advancing PC would skip
+    // a debugger-visible boundary. Reject before PC/device/PMU side effects.
+    if control & step_enable != 0 {
+        return .err("guest single-step of host-emulated instructions is unsupported")
+    }
+    if memory_access && control & monitor_enable != 0 {
+        let features = storage(cpu, u64(hv.HV_SYS_REG_ID_AA64DFR0_EL1), true, 0)?
+        let count = Int((features >> 20) & 15) + 1 // WRPs[23:20]
+        for index in 0..<count {
+            let selector = debug_bank | (u64(index) << 3) | 7 // DBGWCR<n>_EL1
+            if storage(cpu, selector, true, 0)? & 1 != 0 {
+                // Stage-2 aborts precede the watchpoint on emulated MMIO. Do not
+                // guess virtual-address, linking, masking or privilege matches.
+                // This initial profile conservatively rejects any enabled slot.
+                return .err("MMIO with enabled guest watchpoints is unsupported")
+            }
+        }
+    }
+    return .ok(())
+}
+
+public func initialize(_ cpu: u64) -> Result<(), StaticString> {
+    // Apple's APIs correspond to MDCR_EL2.TDA/TDE. False permits guest register
+    // accesses and routes debug exceptions to guest EL1 rather than host exits.
+    // CPU_ON reuses a handle: clear all advertised slots, not just slot zero.
+    let _ = storage(cpu, mdscr_el1, false, 0)?
+    let features = storage(cpu, u64(hv.HV_SYS_REG_ID_AA64DFR0_EL1), true, 0)?
+    let breakpoints = Int((features >> 12) & 15) + 1 // BRPs[15:12], count minus one
+    let watchpoints = Int((features >> 20) & 15) + 1 // WRPs[23:20], count minus one
+    for index in 0..<breakpoints {
+        // DBGBVR<n>/DBGBCR<n>: CRm=n, op2=4/5; adjacent banks stride by eight.
+        let value_selector = debug_bank | (u64(index) << 3) | 4
+        let _ = storage(cpu, value_selector + 1, false, breakpoint_all_bytes)?
+        let _ = storage(cpu, value_selector, false, 0)?
+    }
+    for index in 0..<watchpoints {
+        // DBGWVR<n>/DBGWCR<n>: CRm=n, op2=6/7.
+        let value_selector = debug_bank | (u64(index) << 3) | 6
+        let _ = storage(cpu, value_selector + 1, false, 0)?
+        let _ = storage(cpu, value_selector, false, 0)?
+    }
+    unsafe {
+        if hv.hv_vcpu_set_trap_debug_reg_accesses(cpu, false) != hv.HV_SUCCESS {
+            return .err("allow guest debug-register accesses")
+        }
+        if hv.hv_vcpu_set_trap_debug_exceptions(cpu, false) != hv.HV_SUCCESS {
+            return .err("route debug exceptions to guest EL1")
+        }
+    }
+    return .ok(())
+}
+
+public func handles(_ reg: u64) -> Bool {
+    return reg == oslar_el1 || reg == oslsr_el1 || reg == osdlr_el1 || reg == mdccint_el1 || reg == mdscr_el1 ||
+        (reg & debug_bank_mask == debug_bank && reg & 7 >= 4)
+}
+public func access(_ cpu: u64, _ reg: u64, _ read: Bool, _ value: u64) -> Result<u64, StaticString> {
+    if reg == mdscr_el1 || (reg & debug_bank_mask == debug_bank && reg & 7 >= 4) {
+        // These accesses now execute in hardware, including privilege checks.
+        // An unexpected trap means the configured host contract was not honored;
+        // do not bypass guest privilege checks by forwarding it as host storage.
+        return .err("unexpected trapped guest hardware-debug register")
+    }
+    // No OS-lock mechanism or debug communications channel is exposed. Report
+    // OSLM=0 in OSLSR and permit only quiescing writes. Nonzero unsupported
+    // requests fail explicitly instead of enabling unimplemented behavior.
+    if reg == oslsr_el1 && !read { return .err("OSLSR_EL1 is read-only") }
+    if reg == oslar_el1 && read { return .err("OSLAR_EL1 is write-only") }
+    if !read && value != 0 { return .err("guest OS debug locks/communications are unsupported") }
+    return .ok(0)
+}
+func storage(_ cpu: u64, _ reg: u64, _ read: Bool, _ value: u64) -> Result<u64, StaticString> {
+    var result: u64 = 0
+    unsafe {
+        if read {
+            if hv.hv_vcpu_get_sys_reg(cpu, u16(reg), &result) != 0 { return .err("read HVF debug register") }
+        } else {
+            if hv.hv_vcpu_set_sys_reg(cpu, u16(reg), value) != 0 { return .err("write HVF debug register") }
+        }
+    }
+    return .ok(result)
+}

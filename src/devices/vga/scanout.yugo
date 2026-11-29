@@ -1,0 +1,167 @@
+import core
+import frontend.display
+import sync
+
+// Pixel storage order is selected by the board, independently of the CPU's
+// current byte order and the little-endian register/VRAM access transport.
+public enum ByteOrder: core.Equatable { case little; case big }
+const attribute_mode: Int = 0x10
+const attribute_planes: Int = 0x12 // AR12 bits3:0 independently enable display planes3:0.
+const attribute_color_page: Int = 0x14
+const attribute_page_select: u8 = 1 << 7 // AR10[7]: color-page bits1:0 replace palette bits5:4.
+const opaque_alpha: u8 = 255 // Portable frames ignore alpha; use a deterministic opaque value.
+const planar_colors: Int = 16 // Four display planes select one attribute palette entry.
+
+func planar_color(_ registers: borrowing Registers, _ index: u8) -> Color {
+    let palette = registers.attribute[Int(index)]
+    let page = registers.attribute[attribute_color_page]
+    let dac_index: u8
+    if registers.attribute[attribute_mode] & attribute_page_select != 0 {
+        dac_index = (page << 4) | (palette & 15)
+    } else {
+        dac_index = ((page & 12) << 4) | (palette & 63)
+    }
+    // The 16-color path always expands six-bit DAC components, even when
+    // DISPI's eight-bit DAC flag is set. Indexed256 uses that flag separately.
+    return registers.color(dac_index)
+}
+
+// A region is rendered under one worker borrow: register writes cannot race
+// it. Resolve the attribute/DAC mapping once, without retaining a cache that
+// could survive direct register-bank replacement between publication polls.
+func planar_palette(_ registers: borrowing Registers) -> [Color; planar_colors] {
+    var colors = [Color(red: 0, green: 0, blue: 0); planar_colors]
+    for index in 0..<planar_colors { colors[index] = planar_color(registers, u8(index)) }
+    return colors
+}
+func indexed_palette(_ device: borrowing Device) -> [Color; palette_entries] {
+    var colors = [Color(red: 0, green: 0, blue: 0); palette_entries]
+    let eight_bit = device.bochs.eight_bit_dac()
+    for index in 0..<palette_entries { colors[index] = device.registers.color(u8(index), eight_bit: eight_bit) }
+    return colors
+}
+
+func render_blank_region(_ region: display.Region, _ pixels: inout core.Buffer<u8>) {
+    var batch = bgra_batch()
+    for _ in 0..<region.width * region.height { batch.append(Color(red: 0, green: 0, blue: 0), &pixels) }
+    batch.flush(&pixels)
+}
+
+func render_planar_row(_ device: borrowing Device, _ row: u64, _ region: display.Region,
+                       horizontal_repeat: Int, _ colors: borrowing [Color; planar_colors],
+                       _ batch: inout BgraBatch, _ pixels: inout core.Buffer<u8>) {
+    let enabled = device.registers.attribute[attribute_planes]
+    let group_pixels = 8 * horizontal_repeat // Four plane bytes encode eight source pixels, bit7 first.
+    let right = region.x + region.width
+    var x = region.x
+    while x < right {
+        let group_x = x / group_pixels * group_pixels
+        let address = row + u64(x / group_pixels * plane_count)
+        // Read each plane once per group, not once per output pixel. Scanout
+        // reads wrap legacy VRAM without disturbing CPU latches; normalized
+        // VBE rows already fit in VRAM and use these same interleaved bytes.
+        let plane0 = if enabled & 1 != 0 { scan_byte(device, address) } else { u8(0) }
+        let plane1 = if enabled & 2 != 0 { scan_byte(device, address + 1) } else { u8(0) }
+        let plane2 = if enabled & 4 != 0 { scan_byte(device, address + 2) } else { u8(0) }
+        let plane3 = if enabled & 8 != 0 { scan_byte(device, address + 3) } else { u8(0) }
+        let end = core.min(right, group_x + group_pixels)
+        while x < end {
+            let bit = u8(7 - (x - group_x) / horizontal_repeat)
+            let low = ((plane0 >> bit) & 1) | (((plane1 >> bit) & 1) << 1)
+            let high = (((plane2 >> bit) & 1) << 2) | (((plane3 >> bit) & 1) << 3)
+            batch.append(colors[Int(low | high)], &pixels)
+            x += 1
+        }
+    }
+}
+
+func packed_color(_ device: borrowing Device, _ offset: Int, _ depth: Int) -> Color {
+    if depth == 15 || depth == 16 {
+        let first = u16(device.vram[offset])
+        let second = u16(device.vram[offset + 1])
+        let pixel = if device.framebuffer_order == .little { first | (second << 8) } else { (first << 8) | second }
+        // Left-align RGB555 and RGB565 channels in eight-bit output. Fill the
+        // unused low bits with zeros to keep the capture independent of host rendering.
+        let red_shift = if depth == 15 { 7 } else { 8 }
+        let green_shift = if depth == 15 { 2 } else { 3 }
+        let green_mask: u16 = if depth == 15 { 0xf8 } else { 0xfc }
+        return Color(red: u8((pixel >> u16(red_shift)) & 0xf8),
+            green: u8((pixel >> u16(green_shift)) & green_mask), blue: u8((pixel << 3) & 0xf8))
+    }
+    if device.framebuffer_order == .little {
+        return Color(red: device.vram[offset + 2], green: device.vram[offset + 1], blue: device.vram[offset])
+    }
+    // Packed24 is RGB; packed32 is XRGB. The X byte is not guest alpha.
+    let red_offset = offset + (if depth == 32 { 1 } else { 0 })
+    return Color(red: device.vram[red_offset], green: device.vram[red_offset + 1], blue: device.vram[red_offset + 2])
+}
+
+// The VRAM bytes a renderer reads from one source row for a tile's columns:
+// `bytes` bytes starting `offset` bytes past the row address. Publication
+// re-renders a tile only when one of these was written (publication.yugo).
+struct RowSpan {
+    let offset: u64
+    let bytes: u64
+}
+// Plane groups `first` through `last`, four interleaved plane bytes each.
+func plane_group_span(_ first: Int, _ last: Int) -> RowSpan {
+    return RowSpan(offset: u64(first * plane_count), bytes: u64((last - first + 1) * plane_count))
+}
+// What render_region reads from each VBE row for `region`'s columns.
+func vbe_row_span(_ mode: Mode, _ region: display.Region) -> RowSpan {
+    let first = region.x
+    let last = region.x + region.width - 1
+    if mode.bits_per_pixel == 4 { return plane_group_span(first / 8, last / 8) } // render_planar_row, no repeat.
+    let storage_bytes = if mode.bits_per_pixel == 15 { 2 } else { mode.bits_per_pixel / 8 }
+    return RowSpan(offset: u64(first * storage_bytes), bytes: u64(region.width * storage_bytes))
+}
+
+func render_vbe(_ device: borrowing Device, _ mode: Mode) -> display.Frame {
+    // VBE normalization bounds both the output allocation and every source
+    // row in VRAM. The immutable result owns its pixels; subsequent guest
+    // writes/reset cannot alter a frame already handed to the frontend.
+    var pixels = core.buffer<u8>(capacity: mode.width * mode.height * display.bytes_per_pixel)
+    render_region(device, mode, display.Region(x: 0, y: 0, width: mode.width, height: mode.height), &pixels)
+    return display.Frame(width: mode.width, height: mode.height, pixels: sync.freeze(consume pixels))
+}
+
+func render_region(_ device: borrowing Device, _ mode: Mode, _ region: display.Region, _ pixels: inout core.Buffer<u8>) {
+    // Internal callers derive complete regions from normalized VBE geometry.
+    // The tile sampler reuses scratch storage and bounds work between polls.
+    if device.registers.attribute_index & attribute_palette_enable == 0 {
+        render_blank_region(region, &pixels)
+        return
+    }
+    if mode.bits_per_pixel == 4 {
+        let colors = planar_palette(device.registers)
+        var batch = bgra_batch()
+        for y in region.y..<region.y + region.height {
+            let row = mode.start_byte + u64(y * mode.stride_bytes)
+            render_planar_row(device, row, region, horizontal_repeat: 1, colors, &batch, &pixels)
+        }
+        batch.flush(&pixels)
+        return
+    }
+    if mode.bits_per_pixel == 8 {
+        let colors = indexed_palette(device)
+        var batch = bgra_batch()
+        for y in region.y..<region.y + region.height {
+            let row = Int(mode.start_byte) + y * mode.stride_bytes
+            for x in region.x..<region.x + region.width {
+                batch.append(colors[Int(device.vram[row + x])], &pixels)
+            }
+        }
+        batch.flush(&pixels)
+        return
+    }
+    let storage_bytes = if mode.bits_per_pixel == 15 { 2 } else { mode.bits_per_pixel / 8 }
+    var batch = bgra_batch()
+    for y in region.y..<region.y + region.height {
+        let row_start = Int(mode.start_byte) + y * mode.stride_bytes
+        for x in region.x..<region.x + region.width {
+            let color = packed_color(device, row_start + x * storage_bytes, mode.bits_per_pixel)
+            batch.append(color, &pixels)
+        }
+    }
+    batch.flush(&pixels)
+}

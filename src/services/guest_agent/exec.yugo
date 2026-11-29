@@ -1,0 +1,187 @@
+import core
+import base.json_wire
+import base.base64
+import sync
+
+// QGA cannot terminate guest-exec processes. A host timeout must report
+// that the process may still be running.
+public const maximum_exec_arguments: Int = 64
+public const maximum_exec_argument_bytes: Int = 4096
+public const maximum_exec_input_bytes: Int = 32 * 1024
+// QGA returns all captured output in one guest-exec-status reply. This bounds
+// the host's buffering of that single reply; larger output fails explicitly.
+public const maximum_exec_reply_bytes: Int = 192 * 1024
+// Decoded stdout plus stderr returned to a monitor client. Base64 expansion
+// keeps the result below the monitor's 128-KiB per-connection reply bound.
+public const maximum_exec_output_bytes: Int = 64 * 1024
+public const exec_status_interval_ns: Int = 200 * 1000 * 1000 // between guest-exec-status polls
+public struct ExecRequest {
+    public let path: sync.Array<u8>
+    public let arguments: sync.Array<sync.Array<u8>> // argv[1...]; argv[0] is QGA's `path`
+    public let environment: sync.Array<sync.Array<u8>> // NAME=VALUE entries
+    public let input: sync.Array<u8> // bytes for the process's standard input
+    public let timeout_ns: Int
+}
+public struct ExecResult {
+    public var pid: Optional<u64> = .none
+    public var exited: Bool = false
+    public var exit_code: Optional<i64> = .none
+    public var signal: Optional<i64> = .none
+    public var stdout: sync.Array<u8>
+    public var stderr: sync.Array<u8>
+    public var stdout_truncated: Bool = false // QGA reached its own capture limit
+    public var stderr_truncated: Bool = false
+    public var host_truncated: Bool = false // this host shortened output for the monitor reply
+}
+public func exec_result() -> ExecResult { return ExecResult(stdout: sync.share_array(empty_bytes()), stderr: sync.share_array(empty_bytes())) }
+public func validate_exec(_ request: ExecRequest) -> Result<(), StaticString> {
+    if request.path.count() == 0 { return .err("argv[0] must name a program") }
+    if request.arguments.count() + 1 > maximum_exec_arguments || request.environment.count() > maximum_exec_arguments {
+        return .err("argv and env are limited to 64 entries each")
+    }
+    if request.input.count() > maximum_exec_input_bytes { return .err("input is limited to 32 KiB") }
+    if request.path.count() > maximum_exec_argument_bytes { return .err("argv entries are limited to 4096 bytes") }
+    for index in 0..<request.arguments.count() {
+        if request.arguments[index].count() > maximum_exec_argument_bytes { return .err("argv entries are limited to 4096 bytes") }
+    }
+    for index in 0..<request.environment.count() {
+        let entry = request.environment[index]
+        if entry.count() > maximum_exec_argument_bytes { return .err("env entries are limited to 4096 bytes") }
+        var named = false
+        for byte in entry.span() { if byte == b'=' { named = true } }
+        if !named || entry[0] == b'=' { return .err("env entries must be NAME=VALUE") }
+    }
+    // The guest receives C strings: an embedded NUL would silently cut an argument.
+    for byte in request.path.span() { if byte == 0 { return .err("argv entries must not contain NUL") } }
+    for index in 0..<request.arguments.count() {
+        for byte in request.arguments[index].span() { if byte == 0 { return .err("argv entries must not contain NUL") } }
+    }
+    for index in 0..<request.environment.count() {
+        for byte in request.environment[index].span() { if byte == 0 { return .err("env entries must not contain NUL") } }
+    }
+    if request.timeout_ns <= 0 { return .err("timeout must be positive") }
+    return .ok(())
+}
+func strings(_ bytes: inout core.Buffer<u8>, _ values: borrowing sync.Array<sync.Array<u8>>) {
+    bytes.append(b'[')
+    for index in 0..<values.count() {
+        if index != 0 { bytes.append(b',') }
+        json_wire.quote(&bytes, values[index].span())
+    }
+    bytes.append(b']')
+}
+// {"execute":"guest-exec","id":N,"arguments":{"path":...,"arg":[...],
+// "env":[...],"input-data":base64,"capture-output":true}}. `capture-output`
+// true selects separate stdout/stderr capture in every QGA version.
+func exec_frame(_ request: ExecRequest, _ id: u64) -> core.Array<u8> {
+    var bytes = core.buffer<u8>(capacity: 256 + request.input.count() * 2)
+    json_wire.text(&bytes, "{\"execute\":\"guest-exec\",\"id\":")
+    json_wire.number(&bytes, id)
+    json_wire.text(&bytes, ",\"arguments\":{\"path\":")
+    json_wire.quote(&bytes, request.path.span())
+    json_wire.text(&bytes, ",\"arg\":")
+    strings(&bytes, request.arguments)
+    if request.environment.count() != 0 {
+        json_wire.text(&bytes, ",\"env\":")
+        strings(&bytes, request.environment)
+    }
+    if request.input.count() != 0 {
+        json_wire.text(&bytes, ",\"input-data\":")
+        json_wire.quote(&bytes, base64.encode(request.input.span()).span())
+    }
+    json_wire.text(&bytes, ",\"capture-output\":true}}\n")
+    return core.freeze(consume bytes)
+}
+func exec_status_frame(_ pid: u64, _ id: u64) -> core.Array<u8> {
+    var bytes = core.buffer<u8>(capacity: 96)
+    json_wire.text(&bytes, "{\"execute\":\"guest-exec-status\",\"id\":")
+    json_wire.number(&bytes, id)
+    json_wire.text(&bytes, ",\"arguments\":{\"pid\":")
+    json_wire.number(&bytes, pid)
+    json_wire.text(&bytes, "}}\n")
+    return core.freeze(consume bytes)
+}
+// guest-exec returns {"pid": int}.
+public func exec_pid(_ value: core.Array<u8>) -> Result<u64, StaticString> {
+    var reader = json_wire.Reader(bytes: value)
+    if !reader.take(b'{') { return .err("guest-exec result must be an object") }
+    var pid: Optional<u64> = .none
+    while true {
+        let key = reader.string()?
+        if !reader.take(b':') { return .err("missing guest-exec result colon") }
+        if equal(key.span(), "pid") {
+            if let _ = pid { return .err("duplicate guest-exec pid") }
+            pid = .some(reader.unsigned()?)
+        } else { reader.value()? }
+        if reader.take(b'}') { break }
+        if !reader.take(b',') { return .err("missing guest-exec result separator") }
+    }
+    reader.whitespace()
+    guard let number = pid else { return .err("guest-exec result has no pid") }
+    if reader.index != value.count() { return .err("trailing guest-exec result data") }
+    return .ok(number)
+}
+func signed_integer(_ reader: inout json_wire.Reader) -> Result<i64, StaticString> {
+    reader.whitespace()
+    let negative = reader.index < reader.bytes.count() && reader.bytes[reader.index] == b'-'
+    if negative { reader.index += 1 }
+    let magnitude = reader.unsigned()?
+    let largest_positive = u64(i64.max_value)
+    if magnitude > largest_positive { return .err("guest exit status exceeds the 64-bit range") }
+    return .ok(if negative { -i64(magnitude) } else { i64(magnitude) })
+}
+func truncate_into(_ bytes: core.Array<u8>, _ budget: inout Int, _ truncated: inout Bool) -> core.Array<u8> {
+    if bytes.count() <= budget {
+        budget -= bytes.count()
+        return bytes
+    }
+    truncated = true
+    var kept = core.buffer<u8>(capacity: budget)
+    for index in 0..<budget { kept.append(bytes[index]) }
+    budget = 0
+    return core.freeze(consume kept)
+}
+// guest-exec-status: {"exited":bool, "exitcode"?:int, "signal"?:int,
+// "out-data"?:base64, "err-data"?:base64, "out-truncated"?:bool,
+// "err-truncated"?:bool}. Unknown fields from newer agents are skipped.
+public func exec_status(_ value: core.Array<u8>, pid: u64) -> Result<ExecResult, StaticString> {
+    var reader = json_wire.Reader(bytes: value)
+    reader.value()? // whole-value depth/node validation before field decoding
+    reader = json_wire.Reader(bytes: value)
+    if !reader.take(b'{') { return .err("guest-exec-status result must be an object") }
+    var result = exec_result()
+    result.pid = .some(pid)
+    var have_exited = false
+    var stdout = empty_bytes()
+    var stderr = empty_bytes()
+    while true {
+        let key = reader.string()?
+        if !reader.take(b':') { return .err("missing guest-exec-status colon") }
+        if equal(key.span(), "exited") {
+            have_exited = true
+            result.exited = reader.boolean()?
+        } else if equal(key.span(), "exitcode") {
+            result.exit_code = .some(signed_integer(&reader)?)
+        } else if equal(key.span(), "signal") {
+            result.signal = .some(signed_integer(&reader)?)
+        } else if equal(key.span(), "out-data") {
+            stdout = base64.decode(reader.string()?.span(), maximum: maximum_exec_reply_bytes)?
+        } else if equal(key.span(), "err-data") {
+            stderr = base64.decode(reader.string()?.span(), maximum: maximum_exec_reply_bytes)?
+        } else if equal(key.span(), "out-truncated") {
+            result.stdout_truncated = reader.boolean()?
+        } else if equal(key.span(), "err-truncated") {
+            result.stderr_truncated = reader.boolean()?
+        } else { reader.value()? }
+        if reader.take(b'}') { break }
+        if !reader.take(b',') { return .err("missing guest-exec-status separator") }
+    }
+    reader.whitespace()
+    if !have_exited || reader.index != value.count() { return .err("incomplete guest-exec-status result") }
+    var budget = maximum_exec_output_bytes
+    var truncated = false
+    result.stdout = sync.share_array(truncate_into(consume stdout, &budget, &truncated))
+    result.stderr = sync.share_array(truncate_into(consume stderr, &budget, &truncated))
+    result.host_truncated = truncated
+    return .ok(result)
+}

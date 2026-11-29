@@ -1,0 +1,282 @@
+import core
+import raw
+import nativevmem
+import jit.dispatch as jit_dispatch
+import jit.memory as jit_memory
+import jit.host.memory as host_jit_memory
+import jit.host.scalar as host_jit_scalar
+
+// CPU leases are disjoint: publishing code must not alter instructions
+// another CPU is executing. MAP_JIT reservations acquire backing on write.
+public const cache_bytes: Int = 32 * 1024 * 1024 // One slot, and the default lease.
+const arena_slots: Int = 64 // one allocation bit per slot
+const arena_bytes: Int = cache_bytes * arena_slots
+// Every block reaches the shared routines at the start of its lease with BL,
+// whose signed 26-bit word offset (imm26, Arm ARM A64 BL) spans +-128 MiB:
+// four slots at most.
+public const maximum_lease_slots: Int = 4
+// Recycle regions only after retiring native links; a link may still target discarded code.
+public const code_regions: Int = 8
+// The region size of a one-slot lease; a lease of n slots has regions n
+// times as large (Code.region_size_bytes).
+public const region_bytes: Int = cache_bytes / code_regions
+// Reserve a host page in region zero for shared routines that must survive block-code recycling.
+public const routine_area_bytes: Int = 16 * 1024
+struct CodeArena {
+    var pointer: *mut Void
+    var occupied: u64 = 0
+}
+// The pointer is only accessed under arena_lock; leases retain their mapping
+// until release. No guest pointers, CPU state or generated-code policy cross it.
+unsafe extension CodeArena: Send {}
+let arena_lock: Mutex<CodeArena> = core.mutex(CodeArena(pointer: nil))
+
+public struct Code {
+    private let pointer: *mut u8
+    private let slot: Int // The first arena slot of this lease.
+    private let slots: Int // Contiguous arena slots leased, 1...maximum_lease_slots.
+    private let lease_bytes: Int // slots * cache_bytes.
+    private let lease_region_bytes: Int // lease_bytes / code_regions.
+    // Absolute end of published code in the region being filled. While the
+    // lease fills in order this is also the total published size.
+    private var used: Int = 0
+    private var region: Int = 0
+    // True after the first recycle: publication then never advances into a
+    // region it has not explicitly recycled.
+    private var wrapped: Bool = false
+    private var generations: [u64; code_regions] = [0; code_regions]
+    // All-zero RAM fast table for frames that supply none (Frame.ram_fast 0):
+    // tag zero never matches, so every guarded access takes the exact cold
+    // path. Fixed size and never mutated while generated code runs.
+    private var empty_fast: core.Buffer<jit_memory.FastEntry>
+    // Lease offsets of the shared routines, by slot (host_jit_scalar
+    // fp_return_routine_slot, host_jit_memory.exact_check_slot), or -1 before
+    // installation. Immutable after allocation.
+    private var routine_offsets: core.Buffer<Int>
+    public func used_bytes() -> Int { return self.used }
+    public func capacity_bytes() -> Int { return self.lease_bytes }
+    public func region_size_bytes() -> Int { return self.lease_region_bytes }
+    // The first publication offset of each region.
+    func region_start(_ region: Int) -> Int {
+        return region * self.lease_region_bytes + (if region == 0 { routine_area_bytes } else { 0 })
+    }
+    deinit {
+        let locked = core.lock_mutex(arena_lock)
+        locked.pointee.occupied &= ~lease_mask(slot: self.slot, slots: self.slots)
+        if locked.pointee.occupied == 0 {
+            unsafe { let _ = nativevmem.munmap(locked.pointee.pointer, UInt(arena_bytes)) }
+            locked.pointee.pointer = nil
+        }
+    }
+    // Only call after the owner has returned from every generated block and
+    // discarded all cache entries. A reset never leaves callable old offsets.
+    public mutating func clear() {
+        self.used = self.region_start(0) // The shared routines stay published.
+        self.region = 0
+        self.wrapped = false
+        for index in 0..<code_regions { self.generations[index] &+= 1 }
+    }
+    // The generation of the region holding `offset`; a block published there
+    // is current only while this is unchanged.
+    public func generation(_ offset: Int) -> u64 { return self.generations[offset / self.lease_region_bytes] }
+    // Whether publish(words) succeeds without clearing or recycling.
+    public func fits(_ word_count: Int) -> Bool {
+        let bytes = word_count * 4 // A64 instruction words are always four bytes
+        if bytes == 0 || bytes > self.lease_region_bytes { return false }
+        if bytes <= (self.region + 1) * self.lease_region_bytes - self.used { return true }
+        return !self.wrapped && self.region + 1 < code_regions
+    }
+    // Make the oldest region current and empty. Only call after the owner
+    // has returned from every generated block and retired every native link:
+    // links and cached blocks may target the region.
+    public mutating func recycle_oldest_region() {
+        self.wrapped = true
+        self.region = (self.region + 1) % code_regions
+        self.generations[self.region] &+= 1
+        self.used = self.region_start(self.region)
+    }
+    public mutating func publish(_ words: ReadSpan<u32>) -> Result<Int, StaticString> {
+        if !self.fits(words.count) { return .err("JIT code cache is full") }
+        for index in 0..<words.count {
+            if !self.valid_call(words[index]) { return .err("JIT block calls an unknown shared routine") }
+        }
+        let bytes = words.count * 4 // A64 instruction words are always four bytes
+        if bytes > (self.region + 1) * self.lease_region_bytes - self.used {
+            // Sequential fill: blocks never straddle regions.
+            self.region += 1
+            self.used = self.region_start(self.region)
+        }
+        let offset = self.used
+        unsafe { self.write(at: offset, words) }
+        self.used += bytes
+        return .ok(offset)
+    }
+    unsafe func write(at offset: Int, _ words: ReadSpan<u32>) {
+        let destination = raw.offset(self.pointer, by: offset)
+        // No fallible operation or generated-code call occurs in this
+        // thread-local write window. Restore execute permission first.
+        nativevmem.pthread_jit_write_protect_np(0)
+        for index in 0..<words.count {
+            let word = self.relocated(words[index], at: offset + index * 4)
+            raw.write_unaligned(raw.cast<u8, u32>(raw.offset(destination, by: index * 4)), value: word)
+        }
+        nativevmem.pthread_jit_write_protect_np(1)
+        nativevmem.sys_icache_invalidate(raw.erase(destination), UInt(words.count * 4))
+    }
+    // Whether a word is either not a shared-routine call, or calls a routine
+    // this lease has published.
+    func valid_call(_ word: u32) -> Bool {
+        if word & host_jit_scalar.routine_call_mask != host_jit_scalar.routine_call { return true }
+        let slot = Int(word & host_jit_scalar.routine_call_slots)
+        return slot < host_jit_memory.routine_slots && self.routine_offsets[slot] >= 0
+    }
+    // A shared-routine call (BL #slot, host_jit_scalar.call_routine) written
+    // at lease offset `at` becomes a BL to that routine: imm26 is the signed
+    // distance in words. A lease is at most maximum_lease_slots * 32 MiB =
+    // 128 MiB, and blocks follow the routines, so BL's -128 MiB reach suffices.
+    // Every other word is unchanged.
+    func relocated(_ word: u32, at offset: Int) -> u32 {
+        if word & host_jit_scalar.routine_call_mask != host_jit_scalar.routine_call { return word }
+        let target = self.routine_offsets[Int(word & host_jit_scalar.routine_call_slots)]
+        let distance = (target - offset) / 4 // Negative: routines precede every block.
+        return host_jit_scalar.routine_call | (u32(truncating: distance) & host_jit_scalar.routine_call_slots)
+    }
+    // Publish every shared routine into the reserved area and record its
+    // offset. Called once, before any block is published or executed.
+    mutating func install_routines() {
+        var offset = 0
+        let returning = host_jit_scalar.fp_return_routine()
+        offset = self.install_routine(host_jit_scalar.fp_return_routine_slot, returning.span(), at: offset)
+        for index in 0..<host_jit_memory.exact_check_routines {
+            let store = index % 2 == 1
+            let index_bits = index / 2 + 1
+            let routine = host_jit_memory.exact_check_routine(store: store, index_bits: index_bits)
+            offset = self.install_routine(host_jit_memory.exact_check_slot(store: store, index_bits: index_bits), routine.span(), at: offset)
+        }
+        self.used = self.region_start(0)
+    }
+    // Publish one routine at `offset` and record it; returns the next offset.
+    // Routines contain no shared-routine calls of their own.
+    mutating func install_routine(_ slot: Int, _ words: ReadSpan<u32>, at offset: Int) -> Int {
+        assert(offset + words.count * 4 <= routine_area_bytes)
+        assert(self.routine_offsets[slot] < 0) // Each slot is filled exactly once.
+        for index in 0..<words.count { assert(words[index] & host_jit_scalar.routine_call_mask != host_jit_scalar.routine_call) }
+        unsafe { self.write(at: offset, words) }
+        self.routine_offsets[slot] = offset
+        return offset + words.count * 4
+    }
+    public unsafe func execute(_ offset: Int, state: *mut Void) {
+        assert(offset >= 0 && offset < self.lease_bytes && offset % 4 == 0)
+        enter(raw.as_const(raw.offset(self.pointer, by: offset)), state)
+    }
+    // The caller keeps this Code lease alive and retires all dispatch entries
+    // before clearing or dropping it. No writable executable pointer escapes.
+    public unsafe func entry_address(_ offset: Int) -> *u8 {
+        assert(offset >= 0 && offset < self.lease_bytes && offset % 4 == 0)
+        return raw.as_const(raw.offset(self.pointer, by: offset))
+    }
+    // The inverse of entry_address: the lease offset of a published dispatch
+    // target, so a runtime can enter a live link through execute_linked
+    // without keeping a second record of the block it targets.
+    public unsafe func entry_offset(_ address: *u8) -> Int {
+        let base: UInt = raw.address(raw.as_const(self.pointer))
+        let target: UInt = raw.address(address)
+        assert(target >= base)
+        let offset = Int(target - base)
+        assert(offset < self.lease_bytes && offset % 4 == 0)
+        return offset
+    }
+    public unsafe func execute_linked(_ offset: Int, state: *mut Void, frame: *mut jit_dispatch.Frame) {
+        // Pure frames use a zero table and impossible tag so every access takes the exact RAM path.
+        if frame.pointee.ram_fast == 0 { self.supply_empty_fast_table(frame) }
+        enter_linked(self.entry_address(offset), state, frame)
+    }
+    @cold unsafe func supply_empty_fast_table(_ frame: *mut jit_dispatch.Frame) {
+        let empty = self.empty_fast.span()
+        frame.pointee.ram_fast = u64(raw.address(&empty[0]))
+        frame.pointee.ram_tag = jit_memory.no_fast_table_tag
+    }
+}
+// The occupancy bits of `slots` contiguous arena slots starting at `slot`.
+func lease_mask(slot: Int, slots: Int) -> u64 {
+    return ((u64(1) << u64(slots)) - 1) << u64(slot)
+}
+public func allocate(slots: Int = 1) -> Result<Code, StaticString> {
+    if slots < 1 || slots > maximum_lease_slots { return .err("JIT code lease must span one to four arena slots") }
+    let locked = core.lock_mutex(arena_lock)
+    unsafe {
+        if nativevmem.pthread_jit_write_protect_supported_np() == 0 {
+            return .err("host does not support protected JIT publication")
+        }
+        if locked.pointee.pointer == nil {
+            let mapping = nativevmem.mmap(nil, UInt(arena_bytes), nativevmem.PROT_READ | nativevmem.PROT_WRITE | nativevmem.PROT_EXEC,
+                nativevmem.MAP_PRIVATE | nativevmem.MAP_ANON | nativevmem.MAP_JIT, -1, 0)
+            // mmap(2) failure is MAP_FAILED, the all-ones pointer, not null.
+            let numeric: UInt = raw.address(raw.as_const(raw.from_void<u8>(mapping)))
+            if numeric == 0xffffffffffffffff { return .err("could not allocate protected JIT code arena") }
+            locked.pointee.pointer = mapping
+        }
+        for slot in 0..<(arena_slots - slots + 1) {
+            let bits = lease_mask(slot: slot, slots: slots)
+            if locked.pointee.occupied & bits == 0 {
+                locked.pointee.occupied |= bits
+                let base = raw.from_void<u8>(locked.pointee.pointer)
+                var code = Code(pointer: raw.offset(base, by: slot * cache_bytes), slot: slot, slots: slots,
+                    lease_bytes: slots * cache_bytes, lease_region_bytes: slots * region_bytes,
+                    empty_fast: core.buffer_repeating<jit_memory.FastEntry>(jit_memory.FastEntry(), count: jit_memory.slots),
+                    routine_offsets: core.buffer_repeating<Int>(-1, count: host_jit_memory.routine_slots))
+                code.install_routines()
+                return .ok(consume code)
+            }
+        }
+    }
+    return .err("all host JIT code-arena leases are in use")
+}
+// Narrow ABI boundary: generated entries take a state pointer in X0, obey the
+// Darwin arm64 C ABI, and return to this function's original caller via X30.
+@naked @export("C", name: "skopjemu_jit_enter")
+unsafe func enter(_ entry: *u8, _ state: *mut Void) {
+    asm("""
+        mov x16, x0
+        mov x0, x1
+        br x16
+        """)
+}
+@naked @export("C", name: "skopjemu_jit_enter_linked")
+unsafe func enter_linked(_ entry: *u8, _ state: *mut Void, _ frame: *mut jit_dispatch.Frame) {
+    // Chain ABI: X19=remaining, X20=executed, X21=blocks, X22=epoch,
+    // X23=entries, X24=RAM fast table, X25=RAM epoch tag. Save Darwin
+    // callee-saved registers once per native entry, keeping SP 16-byte
+    // aligned. Every generated RET reaches the local commit stub after
+    // releasing spills and restoring any guest FP environment. A call to a
+    // shared routine saves and restores X30 around its BL (Frame.ram_link), so
+    // X30 holds this stub's address whenever generated code returns. Frame
+    // byte offsets below are checked by host_jit_link.begin(): entries=0,
+    // epoch=24, remaining=32, executed=48, blocks=56, ram_fast=200,
+    // ram_tag=208. X1 stays live throughout. X24/X25 are read-only for the
+    // whole chain.
+    asm("""
+        stp x19, x20, [sp, #-64]!
+        stp x21, x22, [sp, #16]
+        stp x23, x24, [sp, #32]
+        stp x25, x30, [sp, #48]
+        mov x16, x0
+        mov x0, x1
+        mov x1, x2
+        ldr x19, [x1, #32]
+        ldp x20, x21, [x1, #48]
+        ldr x22, [x1, #24]
+        ldr x23, [x1]
+        ldp x24, x25, [x1, #200]
+        adr x30, 1f
+        br x16
+        1:
+        str x19, [x1, #32]
+        stp x20, x21, [x1, #48]
+        ldp x25, x30, [sp, #48]
+        ldp x23, x24, [sp, #32]
+        ldp x21, x22, [sp, #16]
+        ldp x19, x20, [sp], #64
+        ret
+        """)
+}

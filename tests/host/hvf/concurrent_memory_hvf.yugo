@@ -1,0 +1,169 @@
+import core
+import system
+import sync
+import base.memory
+import base.loader
+import machines.virt.cli
+import hv
+import raw
+import cpu.aarch64
+import test
+import devices.virtio
+
+const mailbox: u64 = memory.ram_base + 65536 // above the normal DTB reservation
+const request_sequence: u64 = mailbox
+const response_sequence: u64 = mailbox + 8
+const input_address: u64 = mailbox + 65
+const output_address: u64 = mailbox + 145
+const payload_bytes: Int = 64
+const round_count: u64 = 256
+const deadline_ns: Int = 10 * 1000 * 1000 * 1000 // bounded fixture, not a speed requirement
+enum Outcome: core.Equatable {
+    case completed
+    case canceled
+    case failed
+}
+struct Job {
+    let mapping: memory.MappingLease
+    let entry: u64
+    let rounds: u64
+    let queued: Bool
+    let ready: sync.Sender<u64>
+    let result: sync.Sender<Outcome>
+    let release: sync.Receiver<Bool>
+    let exited: sync.Shared<sync.Atomic<Bool>>
+}
+func owner(_ job: Job) -> Int {
+    // The lease outlives all deferred HVF cleanup, including failure/cancellation.
+    // This test's one VM/vCPU lives entirely on its owner thread.
+    unsafe {
+        assert(hv.hv_vm_create(nil) == hv.HV_SUCCESS)
+        defer { assert(hv.hv_vm_destroy() == hv.HV_SUCCESS) }
+        let range = job.mapping.region_range(0)
+        let flags = u64(hv.HV_MEMORY_READ | hv.HV_MEMORY_WRITE | hv.HV_MEMORY_EXEC)
+        assert(hv.hv_vm_map(raw.erase(job.mapping.host_pointer(0)), range.base, range.bytes, flags) == hv.HV_SUCCESS)
+        defer { assert(hv.hv_vm_unmap(range.base, range.bytes) == hv.HV_SUCCESS) }
+        var cpu: u64 = 0
+        var exit: *mut hv.hv_vcpu_exit_t = nil
+        assert(hv.hv_vcpu_create(&cpu, &exit, nil) == hv.HV_SUCCESS)
+        defer { assert(hv.hv_vcpu_destroy(cpu) == hv.HV_SUCCESS) }
+        assert(hv.hv_vcpu_set_reg(cpu, hv.HV_REG_PC, job.entry) == hv.HV_SUCCESS)
+        assert(hv.hv_vcpu_set_reg(cpu, hv.HV_REG_CPSR, aarch64.pstate_reset) == hv.HV_SUCCESS)
+        assert(hv.hv_vcpu_set_sys_reg(cpu, hv.HV_SYS_REG_SCTLR_EL1, aarch64.sctlr_res1) == hv.HV_SUCCESS)
+        assert(hv.hv_vcpu_set_sys_reg(cpu, hv.HV_SYS_REG_CNTV_CTL_EL0, 0) == hv.HV_SUCCESS)
+        assert(hv.hv_vcpu_set_reg(cpu, hv.HV_REG_X0, mailbox) == hv.HV_SUCCESS)
+        assert(hv.hv_vcpu_set_reg(cpu, hv.HV_REG_X1, job.rounds) == hv.HV_SUCCESS)
+        assert(hv.hv_vcpu_set_reg(cpu, hv.HV_REG_X2, if job.queued { 1 } else { 0 }) == hv.HV_SUCCESS)
+        test.expect_ok(job.ready.send(cpu))
+        let ran = hv.hv_vcpu_run(cpu)
+        var result: u64 = 1
+        assert(hv.hv_vcpu_get_reg(cpu, hv.HV_REG_X0, &result) == hv.HV_SUCCESS)
+        let exception_class_shift: u64 = 26 // ESR_EL2.EC occupies bits [31:26]
+        let hvc_class: u64 = 0x16 // HVC instruction from AArch64
+        var outcome: Outcome = .failed
+        if ran == hv.HV_SUCCESS {
+            if exit.pointee.reason == hv.HV_EXIT_REASON_CANCELED {
+                outcome = .canceled
+            } else if exit.pointee.reason == hv.HV_EXIT_REASON_EXCEPTION &&
+                exit.pointee.exception.syndrome >> exception_class_shift == hvc_class && result == 0 {
+                outcome = .completed
+            }
+        }
+        job.exited.pointee.store(true, ordering: .releasing)
+        test.expect_ok(job.result.send(outcome))
+        // Keep the handle valid until the coordinator has finished cancellation.
+        // A late cancellation cannot target an already-destroyed/reused handle.
+        let _ = job.release.recv()
+    }
+    return 0
+}
+func now() -> Int { unsafe { return sync.monotonic_nanoseconds() } }
+func transfer(_ ram: memory.ConcurrentRam, _ exited: sync.Shared<sync.Atomic<Bool>>, _ rounds: u64) -> Bool {
+    var bytes: [u8; payload_bytes] = [0; payload_bytes]
+    for sequence in u64(1)..<rounds + 1 {
+        for index in 0..<payload_bytes { bytes[index] = u8(truncating: sequence ^ u64(index)) }
+        test.expect_ok(ram.write_from(input_address, bytes[0..<payload_bytes]))
+        test.expect_ok(ram.store_release(request_sequence, width: .doubleword, value: sequence))
+        let deadline = now() + deadline_ns
+        while test.expect_ok(ram.load_acquire(response_sequence, width: .doubleword)) != sequence {
+            if now() >= deadline || exited.pointee.load(ordering: .acquiring) {
+                // The final HVC can race this observation; check publication once more.
+                if test.expect_ok(ram.load_acquire(response_sequence, width: .doubleword)) != sequence {
+                    return false
+                }
+            }
+            sync.yield_thread()
+        }
+        let response = test.expect_ok(ram.snapshot(output_address, count: payload_bytes))
+        for index in 0..<payload_bytes {
+            if response.bytes()[index] != ~bytes[index] { return false }
+        }
+    }
+    return true
+}
+func transfer_queue(_ ram: memory.ConcurrentRam, _ exited: sync.Shared<sync.Atomic<Bool>>, _ rounds: u64) -> Bool {
+    var port = ram.device_port()
+    var queue = virtio.queue()
+    queue.size = 2 // one readable descriptor followed by one device-writable descriptor
+    queue.ready = true
+    queue.descriptors = mailbox + 0x100
+    queue.available = mailbox + 0x200
+    queue.used = mailbox + 0x300
+    var response: [u8; payload_bytes] = [0; payload_bytes]
+    for sequence in u64(1)..<rounds + 1 {
+        let deadline = now() + deadline_ns
+        while true {
+            test.expect_ok(queue.take(memory.dma(port).pointee))
+            if let _ = queue.pending { break }
+            if now() >= deadline || exited.pointee.load(ordering: .acquiring) { return false }
+            sync.yield_thread()
+        }
+        let chain = test.expect_some(queue.pending)
+        let captured = test.expect_ok(chain.capture(memory.dma(port).pointee, 0, payload_bytes))
+        for index in 0..<payload_bytes {
+            let expected = u8(truncating: sequence ^ u64(index))
+            if captured.bytes()[index] != expected { return false }
+            response[index] = ~expected
+        }
+        test.expect_ok(chain.scatter(&memory.dma_mut(&port).pointee, 0, response[0..<payload_bytes]))
+        let _ = test.expect_ok(queue.complete(&memory.dma_mut(&port).pointee, chain.head, u32(payload_bytes)))
+    }
+    return true
+}
+func check(_ image: sync.Array<u8>, cancel: Bool, queued: Bool = false) -> Bool {
+    var stopped = test.expect_ok(memory.allocate(1024 * 1024))
+    let loaded = test.expect_ok(loader.load(&stopped, image.span()))
+    let ram = memory.into_concurrent(consume stopped)
+    let (ready_send, ready_receive) = sync.channel<u64>(capacity: 1)
+    let (result_send, result_receive) = sync.channel<Outcome>(capacity: 1)
+    let (release_send, release_receive) = sync.channel<Bool>(capacity: 1)
+    let exited = sync.shared(sync.atomic(false))
+    let thread = core.spawn<Job, Int>(owner, Job(mapping: ram.mapping_lease(), entry: loaded,
+        rounds: round_count, queued: queued, ready: consume ready_send, result: consume result_send,
+        release: consume release_receive, exited: exited))
+    var cpu = test.expect_some(ready_receive.recv())
+    let rounds = if cancel { u64(8) } else { round_count }
+    let transferred = if queued { transfer_queue(ram, exited, rounds) } else { transfer(ram, exited, rounds) }
+    if cancel || !transferred {
+        unsafe { assert(hv.hv_vcpus_exit(&cpu, 1) == hv.HV_SUCCESS) }
+    }
+    let outcome = test.expect_some(result_receive.recv())
+    test.expect_ok(release_send.send(true))
+    assert(core.join(consume thread) == 0)
+    return transferred && outcome == (if cancel { Outcome.canceled } else { Outcome.completed })
+}
+func main() -> Int {
+    let arguments = test.expect_ok(system.Environment.arguments(allocator: core.allocator()))
+    if arguments.count() != 2 {
+        print("concurrent-memory-hvf GUEST.elf")
+        return 2
+    }
+    let image = test.expect_ok(cli.read_image(arguments[1].span(), 1024 * 1024))
+    if !check(image, cancel: false) || !check(image, cancel: true) ||
+        !check(image, cancel: false, queued: true) || !check(image, cancel: true, queued: true) {
+        print("concurrent memory HVF FAIL")
+        return 1
+    }
+    print("concurrent memory HVF PASS: payloads, virtqueue DMA, cancellation and mapping lifetime")
+    return 0
+}

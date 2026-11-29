@@ -1,0 +1,505 @@
+import core
+import base.memory
+import base.mapped_memory
+import base.diagnostics
+import base.execution
+
+public enum ExceptionPolicy: core.Equatable { case exit; case deliver }
+
+// A bounded direct-mapped decode cache. Hash collisions replace entries;
+// Matching requires the byte-addressed PC, decode defaults and hidden CS
+// context. Only successful, unpaged, single-page ordinary RAM fetches qualify.
+const decoded_slots: Int = 1024
+struct CachedInstruction {
+    var pc: u64 = 0
+    var mode: Mode = .long64
+    var cs_base: u64 = 0
+    var cs_limit: u64 = 0
+    var default32: Bool = false
+    var linear: u64 = 0
+    var instruction: Instruction = Instruction()
+    var family: ExecutionFamily = .general // execution_family(instruction.operation), computed once.
+    var bytes: [u8; maximum_instruction_bytes] = [0; maximum_instruction_bytes]
+    var witness: Optional<memory.PageWitness> = .none
+    func matches(_ cpu: borrowing Cpu) -> Bool {
+        // Equal hidden limits preserve the successful byte-by-byte fetch's
+        // authorization, including the entire instruction and offset boundary.
+        // The visible selector does not select bytes or decode defaults.
+        return self.pc == cpu.rip && self.mode == cpu.mode &&
+               self.cs_base == cpu.cs.base && self.cs_limit == cpu.cs.limit &&
+               self.default32 == cpu.cs.default32
+    }
+}
+// Whether `entry` still supplies the instruction at the CPU's PC: same key and
+// an unchanged source page. Takes the entry by borrow so callers test it in
+// place; copying it out (a 360-byte Instruction, and a witness whose shared
+// owner is retained and released) cost every interpreted instruction.
+func decoded_entry_current(_ entry: borrowing CachedInstruction, _ cpu: borrowing Cpu, _ ram: borrowing memory.Ram) -> Bool {
+    if !entry.matches(cpu) { return false }
+    guard let witness = borrow entry.witness else { return false }
+    return witness.pointee.unchanged(ram, at: ram.cpu_address(entry.linear))
+}
+public func fetch_exit(_ pc: u64, _ error: CpuError) -> execution.Exit {
+    switch error {
+    case .external_fpu_wait: return execution.Exit(kind: .idle,pc: pc)
+    case .guest(let fault):
+        // Observation policy exposes the architectural trap to the adapter.
+        // Delivery policy instead completes it through the shared IDT path.
+        return execution.Exit(kind: .guest_trap, virtual_address: fault.address,
+            value: fault.vector, argument2: if let code = fault.error_code { u64(code) } else { 0 }, pc: pc)
+    case .unsupported(let message), .host(let message): return execution.fault(pc, 0, message)
+    }
+}
+public struct Interpreter: execution.Backend {
+    public var cpu: Cpu
+    public var exception_policy: ExceptionPolicy = .exit
+    public var device_memory: Bool = false // System owners opt in; freestanding fixtures remain RAM-only.
+    public var exception_entries: u64 = 0 // Successful original or replacement IDT entries, not retired instructions.
+    private var decoded: core.Buffer<CachedInstruction>
+    private var pending: Optional<PendingPort> = .none
+    private var pending_mmio: Optional<PendingMmio> = .none
+    private var queued_mmio: Optional<PendingMmio> = .none // Second bus access of MOVS or unlocked logical RMW.
+    private var paused: Bool = false
+    private var closed: Bool = false
+    private var irq: Bool = false
+    private var interrupt_pending: Bool = false
+    private var local_interrupt: Bool = false
+    private var nmi_interrupt: Bool = false
+    private var attempts: u64 = 0
+    public var decode_hits: u64 = 0
+    public var decode_misses: u64 = 0
+    public func capabilities() -> execution.Capabilities { return execution.Capabilities(precise_instructions: true, deterministic_time: true) }
+    public func pc() -> u64 { return self.cpu.rip }
+    public func counter() -> u64 { return self.attempts }
+    public func frequency() -> u64 { return timestamp_frequency }
+    public mutating func account(_ count: Int) {
+        self.attempts &+= u64(count)
+        self.cpu.timestamp &+= u64(count) &* self.cpu.timestamp_work_scale
+    }
+    public mutating func set_irq(_ asserted: Bool) { self.irq = asserted }
+    public func irq_asserted() -> Bool {
+        // Borrow the local APIC in place: it is 192 bytes, and the JIT asks
+        // this before every native entry.
+        if let apic = borrow self.cpu.local_apic { if apic.pointee.pending() || apic.pointee.nmi_pending() { return true } }
+        return self.irq
+    }
+    public mutating func advance_idle(_ deadline: u64) {
+        if deadline > self.attempts {
+            self.cpu.timestamp &+= (deadline-self.attempts) &* self.cpu.timestamp_work_scale
+            self.attempts = deadline
+        }
+    }
+    public mutating func pause(_ paused: Bool) -> Result<(), StaticString> {
+        self.paused = paused
+        return .ok(())
+    }
+    public mutating func close() -> Result<(), StaticString> {
+        self.closed = true
+        self.pending = .none
+        self.pending_mmio = .none
+        self.queued_mmio = .none
+        self.interrupt_pending = false
+        return .ok(())
+    }
+    public mutating func map_readonly(_ region: borrowing mapped_memory.Region, executable: Bool) -> Result<(), StaticString> {
+        return .err("x86 ROM mapping is not implemented")
+    }
+    public mutating func unmap_readonly(_ base: u64, _ size: u64) -> Result<(), StaticString> { return .err("x86 ROM mapping is not implemented") }
+    public mutating func capture_state(_ report: inout diagnostics.Report) -> Result<(), StaticString> {
+        report.group("x86")
+        report.value("rip", self.cpu.rip)
+        report.value("rflags", self.cpu.flags.read())
+        report.value("mxcsr", self.cpu.mxcsr)
+        report.value("cpl", u64(self.cpu.privilege))
+        report.value("cr2", self.cpu.paging.cr2)
+        report.value("cr3", self.cpu.paging.root)
+        report.value("cs", u64(self.cpu.cs.selector))
+        report.value("cs_base", self.cpu.cs.base)
+        report.value("cs_limit", self.cpu.cs.limit)
+        report.value("ss", u64(self.cpu.ss.selector))
+        report.value("ss_base", self.cpu.ss.base)
+        report.value("ss_limit", self.cpu.ss.limit)
+        report.value("stack_address_bytes", u64(stack_width(self.cpu)))
+        report.value("ss_inhibit", if self.cpu.ss_inhibit { 1 } else { 0 })
+        report.value("sti_inhibit", if self.cpu.sti_inhibit { 1 } else { 0 })
+        report.value("shutdown", if self.cpu.shutdown { 1 } else { 0 })
+        report.value("exception_entries", self.exception_entries)
+        report.value("tr", u64(self.cpu.tr.selector))
+        report.value("tr_base", self.cpu.tr.base)
+        report.value("tr_limit", self.cpu.tr.limit)
+        report.value("tr_valid", if self.cpu.tr.valid { 1 } else { 0 })
+        report.value("ds", u64(self.cpu.ds.selector))
+        report.value("ds_base", self.cpu.ds.base)
+        report.value("es", u64(self.cpu.es.selector))
+        report.value("fs", u64(self.cpu.fs.selector))
+        report.value("fs_base", self.cpu.fs.base)
+        report.value("gs", u64(self.cpu.gs.selector))
+        report.value("gs_base", self.cpu.gs.base)
+        report.value("gdtr_base", self.cpu.gdtr.base)
+        report.value("gdtr_limit", u64(self.cpu.gdtr.limit))
+        report.value("idtr_base", self.cpu.idtr.base)
+        report.value("idtr_limit", u64(self.cpu.idtr.limit))
+        if let controls = self.cpu.controls {
+            report.value("cr0", controls.cr0)
+            report.value("cr4", controls.cr4)
+            report.value("efer", controls.efer)
+        }
+        report.value("retired", self.cpu.retired)
+        report.value("star", self.cpu.syscall.star)
+        report.value("lstar", self.cpu.syscall.lstar)
+        report.value("fmask", self.cpu.syscall.fmask)
+        report.value("kernel_gs_base", self.cpu.syscall.kernel_gs_base)
+        report.value("attempts", self.attempts)
+        report.value("tsc", self.cpu.timestamp)
+        for index in 0..<16 { report.value("gpr", self.cpu.gpr[index], index: u64(index)) }
+        for index in 0..<16 {
+            report.value("xmm_low", self.cpu.xmm[index].low, index: u64(index))
+            report.value("xmm_high", self.cpu.xmm[index].high, index: u64(index))
+        }
+        return .ok(())
+    }
+    public mutating func ready() -> Optional<execution.Exit> {
+        if self.closed { return .some(execution.fault(self.pc(), 0, "x86 backend is closed")) }
+        // Presence tests only: binding the payloads would copy them on every
+        // instruction this check precedes.
+        if core.is_some(self.pending) { return .some(execution.fault(self.pc(), 0, "x86 port completion is pending")) }
+        if core.is_some(self.pending_mmio) { return .some(execution.fault(self.pc(), 0, "x86 MMIO completion is pending")) }
+        if self.interrupt_pending { return .some(execution.fault(self.pc(), 0, "x86 interrupt acknowledgment is pending")) }
+        if self.paused { return .some(execution.Exit(kind: .timeslice, pc: self.pc())) }
+        if let write = self.queued_mmio {
+            // Finish an already-started memory instruction before admitting an
+            // interrupt or another instruction. This is no additional CPU
+            // work unit; only the destination completion commits CPU results.
+            self.pending_mmio = .some(write)
+            self.queued_mmio = .none
+            return .some(mmio_exit(self.cpu, write))
+        }
+        if self.cpu.shutdown { return .some(self.shutdown_exit()) }
+        // The local APIC (192 bytes) is read in place, never copied.
+        if !self.cpu.nmi_blocked && !self.cpu.ss_inhibit {
+            let nmi_pending = if let apic = borrow self.cpu.local_apic { apic.pointee.nmi_pending() } else { false }
+            if nmi_pending {
+                self.interrupt_pending = true
+                self.nmi_interrupt = true
+                self.local_interrupt = false
+                return .some(execution.Exit(kind: .interrupt_acknowledge, pc: self.pc(), interrupt_source: .local_nmi))
+            }
+        }
+        let local_pending = if let apic = borrow self.cpu.local_apic { apic.pointee.pending() } else { false }
+        if (self.irq || local_pending) && self.cpu.flags.read() & interrupt_flag != 0 && !self.cpu.ss_inhibit && !self.cpu.sti_inhibit {
+            self.interrupt_pending = true
+            self.local_interrupt = local_pending
+            self.nmi_interrupt = false
+            return .some(execution.Exit(kind: .interrupt_acknowledge, pc: self.pc(),
+                interrupt_source: if self.local_interrupt { .local } else { .external }))
+        }
+        if self.cpu.halted { return .some(execution.Exit(kind: .idle, pc: self.pc())) }
+        if self.cpu.flags.stored & trap_flag != 0 { return .some(execution.fault(self.pc(), 0, "x86 debug exception delivery is not implemented")) }
+        return .none
+    }
+    func shutdown_exit() -> execution.Exit {
+        return execution.Exit(kind: .cpu_shutdown, pc: self.pc(), detail: "x86 CPU shutdown after failed double-fault delivery")
+    }
+    mutating func enter_guest_exception(_ ram: inout memory.Ram, _ fault: GuestFault,
+                                       return_pc: u64, software: Bool = false) -> execution.Exit {
+        let original_pc = self.pc()
+        switch deliver_exception(&self.cpu, &ram, fault, return_pc: return_pc,
+                                 source: if software { .software } else { .fault }) {
+        case .err(let error): return fetch_exit(original_pc, error)
+        case .ok(let delivered):
+            switch delivered {
+            case .shutdown: return self.shutdown_exit()
+            case .entered:
+                // INT n/INT3/INTO retire only if their own delivery succeeds. A fault
+                // replacing it keeps the original instruction restartable.
+                if software { self.cpu.retire_instruction() }
+            case .replaced: {}
+            }
+            self.exception_entries &+= 1
+            return execution.Exit(kind: .cpu_local, pc: self.pc())
+        }
+    }
+    public mutating func handle_error(_ ram: inout memory.Ram, _ error: CpuError) -> execution.Exit {
+        // Includes instruction-fetch faults between partial REP iterations.
+        if case .guest(_) = error { fault_string_comparison(&self.cpu) }
+        if self.exception_policy == .deliver {
+            if case .guest(let fault) = error {
+                return self.enter_guest_exception(&ram, fault, return_pc: self.pc())
+            }
+        }
+        return fetch_exit(self.pc(), error)
+    }
+    public mutating func fetch(_ ram: inout memory.Ram) -> Result<Instruction, CpuError> {
+        let fetched = self.fetch_observed(&ram)?
+        return .ok(fetched.instruction)
+    }
+    public mutating func fetch_observed(_ ram: inout memory.Ram) -> Result<FetchedInstruction, CpuError> {
+        let pc = self.cpu.rip
+        if self.cpu.mode == .long64 && !canonical(pc) { return .err(.guest(GuestFault(vector: 13, error_code: .some(0), address: .some(pc)))) }
+        let slot = Int((pc ^ (pc >> 10)) & u64(decoded_slots - 1))
+        let cacheable = self.cpu.paging.mode == .disabled
+        // Reapply board address lines before checking the physical source.
+        // Memory masks preserve every offset within a tracking page, so a
+        // single-page instruction remains contiguous even with A20 disabled.
+        // ROM/PAM never receive a RAM page witness; paging still uses the
+        // canonical walker for permissions and accessed-bit side effects.
+        if cacheable && decoded_entry_current(self.decoded[slot], self.cpu, ram) {
+            self.decode_hits &+= 1
+            let physical = ram.cpu_address(self.decoded[slot].linear)
+            return .ok(FetchedInstruction(instruction: self.decoded[slot].instruction, bytes: self.decoded[slot].bytes,
+                linear: self.decoded[slot].linear, first: Translation(physical: physical),
+                last: Translation(physical: physical + u64(self.decoded[slot].instruction.length - 1))))
+        }
+        self.decode_misses &+= 1
+        var bytes: [u8; maximum_instruction_bytes] = [0; maximum_instruction_bytes]
+        var observed = FetchedInstruction()
+        for count in 1..<(maximum_instruction_bytes + 1) {
+            // EIP may wrap after an instruction, never within it; fetch also enforces the hidden CS limit.
+            let limit = width_mask(if self.cpu.mode == .long64 { 8 } else { 4 })
+            let byte_offset = u64(count - 1)
+            if pc > limit || byte_offset > limit - pc {
+                return .err(.guest(GuestFault(vector: 13, error_code: .some(0))))
+            }
+            let address = code_linear(self.cpu, offset: pc + byte_offset, bytes: 1)?
+            let user = self.cpu.privilege == 3
+            let translated = translate(&self.cpu.paging, &ram, linear: address, access: .execute, user: user)?
+            if !ram.cpu_contains(translated.physical, 1, access: .execute) { return .err(.host("x86 instruction fetch reaches unbacked or nonexecutable physical memory")) }
+            switch ram.cpu_read(translated.physical, 1) {
+            case .err(let message): return .err(.host(message))
+            case .ok(let value): bytes[count - 1] = u8(value)
+            }
+            if count == 1 {
+                observed.linear = address
+                observed.first = translated
+            } else if address / page_bytes != observed.linear / page_bytes ||
+                      translated.physical != observed.first.physical + byte_offset {
+                observed.single_page = false
+            }
+            observed.last = translated
+            switch decode(bytes[0..<count], mode: self.cpu.mode, default32: .some(self.cpu.cs.default32)) {
+            case .err(let error):
+                if error == .need_byte { continue }
+                if error == .invalid { return .err(.guest(GuestFault(vector: 6))) } // #UD.
+                if error == .too_long { return .err(.guest(GuestFault(vector: 13, error_code: .some(0)))) } // #GP(0).
+                return .err(.unsupported("x86 instruction family is not implemented"))
+            case .ok(let instruction):
+                // Cross-page instructions execute correctly but do not cache
+                // until both page witnesses can be retained together.
+                if cacheable && observed.single_page {
+                    let witness = ram.watch_page(observed.first.physical, bytes: instruction.length)
+                    self.decoded[slot] = CachedInstruction(pc: pc, mode: self.cpu.mode,
+                        cs_base: self.cpu.cs.base, cs_limit: self.cpu.cs.limit, default32: self.cpu.cs.default32,
+                        linear: observed.linear, instruction: instruction, family: execution_family(instruction.operation),
+                        bytes: bytes, witness: witness)
+                }
+                observed.instruction = instruction
+                observed.bytes = bytes
+                return .ok(observed)
+            }
+        }
+        return .err(.guest(GuestFault(vector: 13, error_code: .some(0))))
+    }
+    public mutating func step_decoded(_ ram: inout memory.Ram, _ instruction: borrowing Instruction) -> execution.Exit {
+        return self.step_classified(&ram, instruction, family: execution_family(instruction.operation))
+    }
+    // `family` must be execution_family(instruction.operation); a decoded-cache
+    // hit supplies the one computed when the entry was filled.
+    mutating func step_classified(_ ram: inout memory.Ram, _ instruction: borrowing Instruction,
+                                  family: ExecutionFamily) -> execution.Exit {
+        // Port/software-event paths below do not call execute(). A changed
+        // instruction cannot carry an earlier repeated comparison into them.
+        if !comparing_string(instruction.operation) { self.cpu.string_comparison.active = false }
+        let pc = self.pc()
+        let next = next_instruction_pointer(self.cpu, length: instruction.length)
+        if self.device_memory {
+            switch prepare_mmio(&self.cpu, &ram, instruction, next: next) {
+            case .err(let error): return self.handle_error(&ram, error)
+            case .ok(let prepared):
+                if let pending = prepared {
+                    self.pending_mmio = .some(pending)
+                    return mmio_exit(self.cpu, pending)
+                }
+            }
+        }
+        if port_operation(instruction.operation) {
+            switch prepare_port(&self.cpu,&ram,instruction,next: next) {
+            case .ok(let prepared):
+                guard let pending = prepared else {
+                    return encoded_exit(.cpu_local,pc: pc,instruction: instruction) // Zero-count REP has already retired.
+                }
+                var event = encoded_exit(if input_port_operation(instruction.operation) { .port_read } else { .port_write },pc: pc,instruction: instruction)
+                event.address = pending.port
+                event.width = instruction.destination.width
+                event.value = pending.value
+                self.pending = .some(pending)
+                return event
+            case .err(let error):
+                // Permission and INS/OUTS memory faults precede the device event
+                // and the deferred-completion state. No partial index commits.
+                var event = self.handle_error(&ram,error)
+                event.instruction_bytes = encoded_exit(.fault,pc: pc,instruction: instruction).instruction_bytes
+                return event
+            }
+        }
+        // OF=0 must not consult the IDT, TSS or stack, even if those would
+        // fault. OF=1 has INT3-style software entry (including gate DPL),
+        // not an ordinary CPU fault whose saved PC/RF differ.
+        let overflow = instruction.operation == .interrupt_overflow && self.cpu.flags.read() & overflow_flag != 0
+        if instruction.operation == .software_interrupt {
+            // Only CD ib is IOPL-sensitive. INT3 and INTO still use the
+            // protected IDT and its DPL check without this monitor trap.
+            switch check_virtual_iopl(self.cpu) {
+            case .ok(_): {}
+            case .err(let error): return self.handle_error(&ram, error)
+            }
+        }
+        if instruction.operation == .invalid || instruction.operation == .breakpoint || instruction.operation == .software_interrupt || overflow {
+            let software = instruction.operation != .invalid
+            var vector: u64 = 6 // #UD for the decoded invalid operation.
+            if instruction.operation == .software_interrupt { vector = instruction.source.immediate }
+            else if overflow { vector = overflow_vector }
+            else if software { vector = 3 } // INT3's #BP.
+            if self.exception_policy == .deliver {
+                return self.enter_guest_exception(&ram, GuestFault(vector: vector),
+                    return_pc: if software { next } else { pc }, software: software)
+            }
+            var event = encoded_exit(.guest_trap, pc: pc, instruction: instruction)
+            event.value = vector
+            if software {
+                // Observation policy exposes the requested software event
+                // without consulting the IDT, just as for the INT3 adapter.
+                self.cpu.rip = next
+                self.cpu.retire_instruction()
+            }
+            return event
+        }
+        switch execute_classified(&self.cpu, &ram, instruction, family: family) {
+        case .err(let error):
+            var event = self.handle_error(&ram, error)
+            event.instruction_bytes = encoded_exit(.fault, pc: pc, instruction: instruction).instruction_bytes
+            return event
+        case .ok(_):
+            // Give the system owner each FERR# transition before executing
+            // another x87 instruction, including a nonwaiting error clear.
+            if legacy_fpu_boundary(self.cpu,instruction) { return encoded_exit(.progress,pc: pc,instruction: instruction) }
+            if instruction.operation == .interrupt_return || instruction.operation == .system_call || instruction.operation == .system_return || instruction.operation == .pop_flags {
+                if let stopped = self.ready() { return stopped }
+            }
+            // Instruction bytes are diagnostics for exits an owner reports;
+            // the ordinary continue result is discarded at once (run, Jit).
+            if self.cpu.halted { return encoded_exit(.idle, pc: pc, instruction: instruction) }
+            return execution.Exit(kind: .cpu_local, pc: pc)
+        }
+    }
+    public mutating func run(_ ram: inout memory.Ram, budget: Int) -> execution.Exit {
+        if let event = self.ready() { return event }
+        for _ in 0..<core.max(0, budget) {
+            // IF may have changed or a one-instruction shadow may have expired
+            // during the preceding work unit. Admission precedes fetch/account.
+            if let event = self.ready() { return event }
+            self.account(1)
+            if let slot = self.decoded_hit(ram) {
+                // One copy: step_classified mutates this owner, so the cached
+                // entry cannot stay borrowed while it runs. (Lending the cache
+                // buffer out for the step instead cost 50% more: replacing a
+                // Buffer owner is not a bare handle swap.)
+                self.decode_hits &+= 1
+                let instruction = self.decoded[slot].instruction
+                let event = self.step_classified(&ram, instruction, family: self.decoded[slot].family)
+                if event.kind != .cpu_local { return event }
+                continue
+            }
+            switch self.fetch(&ram) {
+            case .err(let error):
+                let event = self.handle_error(&ram, error)
+                if event.kind != .cpu_local { return event }
+            case .ok(let instruction):
+                let event = self.step_decoded(&ram, instruction)
+                if event.kind != .cpu_local { return event }
+            }
+        }
+        return execution.Exit(kind: .timeslice, pc: self.pc())
+    }
+    // The decoded-cache slot holding a current entry for the CPU's PC, or
+    // .none. A noncanonical 64-bit PC never hits, so fetch_observed still
+    // reports its #GP first. Only unpaged fetches are cached.
+    func decoded_hit(_ ram: borrowing memory.Ram) -> Optional<Int> {
+        if self.cpu.paging.mode != .disabled { return .none }
+        let pc = self.cpu.rip
+        if self.cpu.mode == .long64 && !canonical(pc) { return .none }
+        let slot = Int((pc ^ (pc >> 10)) & u64(decoded_slots - 1))
+        if !decoded_entry_current(self.decoded[slot], self.cpu, ram) { return .none }
+        return .some(slot)
+    }
+    public mutating func complete_interrupt(_ ram: inout memory.Ram, vector: u8) -> Result<(), StaticString> {
+        if !self.interrupt_pending { return .err("x86 has no admitted external interrupt") }
+        // INTA has already consumed the controller's cause. Entry may fault,
+        // but must not permit the owner to replay the acknowledgment/completion.
+        self.interrupt_pending = false
+        var delivered_vector = vector
+        if self.nmi_interrupt {
+            guard let apic = inout self.cpu.local_apic else { return .err("admitted NMI lost its controller") }
+            apic.pointee.acknowledge_nmi()
+            self.cpu.nmi_blocked = true
+            delivered_vector = 2
+        }
+        if self.local_interrupt {
+            guard let apic = inout self.cpu.local_apic else { return .err("admitted local interrupt lost its controller") }
+            delivered_vector = apic.pointee.acknowledge()
+        }
+        self.local_interrupt = false
+        self.nmi_interrupt = false
+        let return_pc = self.cpu.rip
+        switch deliver_exception(&self.cpu, &ram, GuestFault(vector: u64(delivered_vector)),
+                                 return_pc: return_pc, source: .external) {
+        case .ok(let delivery):
+            if case .shutdown = delivery {} else { self.exception_entries &+= 1 }
+            return .ok(())
+        case .err(let error):
+            switch error {
+            case .host(let message), .unsupported(let message): return .err(message)
+            case .guest(_): return .err("external interrupt escalation left an undelivered guest fault")
+            case .external_fpu_wait: return .err("interrupt entry unexpectedly waited for the FPU")
+            }
+        }
+    }
+    public mutating func complete(_ value: u64) -> Result<(), StaticString> {
+        if let pending = self.pending_mmio {
+            if let _ = pending.destination { return .err("x86 string MMIO completion requires guest RAM") }
+            if let write = mmio_destination_write(pending, value: value) { self.queued_mmio = .some(write) }
+            else { complete_mmio(&self.cpu, pending, value: value) }
+            self.pending_mmio = .none
+            return .ok(())
+        }
+        guard let pending = self.pending else { return .err("x86 has no pending port operation") }
+        if let _ = pending.destination { return .err("x86 string input completion requires guest RAM") }
+        complete_port(&self.cpu,pending,value: value)
+        self.pending = .none
+        return .ok(())
+    }
+    public mutating func complete_with_ram(_ ram: inout memory.Ram, _ value: u64) -> Result<(), StaticString> {
+        if let pending = self.pending_mmio {
+            if let destination = pending.destination { store_port_input(&ram, destination, value: value)? }
+            if let write = mmio_destination_write(pending, value: value) { self.queued_mmio = .some(write) }
+            else { complete_mmio(&self.cpu, pending, value: value) }
+            self.pending_mmio = .none
+            return .ok(())
+        }
+        guard let pending = self.pending else { return .err("x86 has no pending port operation") }
+        if let destination = pending.destination { store_port_input(&ram,destination,value: value)? }
+        complete_port(&self.cpu,pending,value: value)
+        self.pending = .none
+        return .ok(())
+    }
+}
+public func interpreter(entry: u64 = 0, mode: Mode = .long64, exceptions: ExceptionPolicy = .exit, profile: Profile = .x64) -> Interpreter {
+    assert(profile.supports(mode))
+    // Flat protected-mode entry has PE=1, ET=1 and paging off. This is direct
+    // loader entry, not the hardware reset vector. Raw long-mode fixtures keep
+    // their synthetic identity addressing without fabricating CR0.PG/EFER.LMA.
+    let controls: Optional<ControlRegisters> = if mode == .protected32 { .some(protected_controls) } else { .none }
+    let cpu = if mode == .real16 { real_mode_cpu(entry: entry, profile: profile) }
+              else { Cpu(rip: entry, mode: mode, controls: controls, profile: profile) }
+    return Interpreter(cpu: cpu, exception_policy: exceptions,
+                       decoded: core.buffer_repeating<CachedInstruction>(CachedInstruction(), count: decoded_slots))
+}

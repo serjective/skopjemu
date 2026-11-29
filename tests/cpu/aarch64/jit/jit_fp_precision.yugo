@@ -1,0 +1,214 @@
+import cpu.aarch64
+import cpu.aarch64.jit as aarch64_jit
+import core
+import jit.host as host_jit
+import jit.aarch64 as jit_aarch64
+import jit.dispatch as jit_dispatch
+import jit.float as jit_float
+import jit.ir as jit_ir
+import jit.ir.optimize as jit_ir_optimize
+import base.memory
+import raw
+import base.softfp
+import test
+import machines.user_mode
+
+const fp_access: u64 = 3 << 20 // CPACR_EL1.FPEN=11
+const seeded_status: u64 = (1 << 27) | 2 // FPSR.QC | DZC
+const alternative_half: u64 = 1 << 26 // FPCR.AHP: half exponent 31 is finite
+const flush_default_nan: u64 = (1 << 24) | (1 << 25) // FPCR.FZ | DN; neither flushes H subnormals
+
+struct Environment { let control: u64; let status: u64 }
+unsafe func environment() -> Environment {
+    let values = asm("mrs {control}, fpcr\nmrs {status}, fpsr", control: out u64, status: out u64)
+    return Environment(control: values.0, status: values.1)
+}
+unsafe func install(_ state: Environment) {
+    asm("msr fpcr, {control}\nmsr fpsr, {status}", control: in state.control, status: in state.status)
+}
+
+@test func precision_conversion_ir_validates_formats_guards_and_scalar_classes() {
+    // S->H is descriptor 1. Tag 3, identity S->S, and high bits are invalid.
+    let descriptors: [u64; 7] = [1,3,12,5,16,1,1]
+    for scenario in 0..<7 {
+        var program = jit_ir.program()
+        if scenario != 0 { let _ = program.emit(.fp_guard) }
+        let bits = program.constant(0)
+        let scalar = program.emit(.fp_from_bits, bits)
+        let result = program.emit(.fp_convert, if scenario == 5 { bits } else { scalar }, value: descriptors[scenario])
+        if scenario == 6 { program.store(0, result) }
+        test.expect_err(jit_ir.validate(program, state_bytes: 8))
+    }
+    for precision in [softfp.Precision.half, softfp.Precision.single, softfp.Precision.double] {
+        test.expect_none(jit_float.precision_conversion_descriptor(source: precision, target: precision))
+    }
+}
+
+@test func all_precision_bridges_spill_keep_dead_status_and_restore_host_environment() {
+    let precisions: [softfp.Precision; 3] = [.half,.single,.double]
+    let one_half: [u64; 3] = [0x3e00,0x3fc00000,0x3ff8000000000000] // exact 1.5
+    let nan: [u64; 3] = [0x7c42,0x7f800042,0x7ff0000000000042] // signaling payloads
+    for source in 0..<3 {
+        for target in 0..<3 {
+            if source == target { continue }
+            for promote in [false, true] {
+                let descriptor = test.expect_some(jit_float.precision_conversion_descriptor(source: precisions[source], target: precisions[target]))
+                var program = jit_ir.program()
+                let _ = program.emit(.fp_guard)
+                var inputs: [Int; 26] = [0; 26]
+                var results: [Int; 26] = [0; 26]
+                for index in 0..<26 {
+                    let bits = program.load(index * 8)
+                    inputs[index] = program.emit(.fp_from_bits, bits)
+                }
+                for index in 0..<26 {
+                    results[index] = program.emit(.fp_convert, inputs[index], value: descriptor)
+                }
+                // Keep original values and converted results live together to
+                // force scalar input/result spills, including H-valued pieces.
+                for index in 0..<26 {
+                    let original = program.emit(.fp_to_bits, inputs[index])
+                    let result = program.emit(.fp_to_bits, results[index])
+                    program.store((26 + index) * 8, original)
+                    program.store((52 + index) * 8, result)
+                }
+                let nan_bits = program.constant(nan[source])
+                let dead_input = program.emit(.fp_from_bits, nan_bits)
+                let _ = program.emit(.fp_convert, dead_input, value: descriptor)
+                let pc = program.constant(4)
+                program.store(78 * 8, pc) // Three groups of 26 values, PC and FPSR.
+                let optimized = test.expect_ok(jit_ir_optimize.optimize(program, state_bytes: 80 * 8, cache_state: promote))
+                let words = test.expect_ok(jit_aarch64.emit(optimized, state_bytes: 80 * 8,
+                    link: .some(jit_dispatch.Block(instructions: 1, key_offset: 78 * 8))))
+                var code = test.expect_ok(host_jit.allocate())
+                let entry = test.expect_ok(code.publish(words.span()))
+                var links = core.buffer_repeating<jit_dispatch.Entry>(jit_dispatch.Entry(host_entry: nil), count: jit_dispatch.slots)
+                var state: [u64; 80] = [0; 80]
+                for index in 0..<26 { state[index] = one_half[source] }
+                unsafe {
+                    let entries = links.mutable_span()
+                    var frame = jit_dispatch.Frame(entries: raw.as_const(&entries[0]), ram: nil, store_guards: nil,
+                        epoch: 1, remaining: 1, fp_allowed: 1, fp_control: flush_default_nan,
+                        fp_status: seeded_status, fp_status_offset: 79 * 8)
+                    let saved = environment()
+                    let sentinel = Environment(control: alternative_half | (1 << 22), status: 1 << 7)
+                    install(sentinel)
+                    code.execute_linked(entry, state: raw.erase(&state), frame: &frame)
+                    let restored = environment()
+                    install(saved)
+                    assert(restored.control == sentinel.control && restored.status == sentinel.status)
+                    assert(frame.native_float == 27 && frame.executed == 1 && frame.fp_active == 0)
+                    assert(frame.fp_status == seeded_status | 1) // Dead signaling NaN conversion retained IOC.
+                }
+                for index in 0..<26 {
+                    assert(state[index + 26] == one_half[source] && state[index + 52] == one_half[target])
+                }
+                assert(state[78] == 4 && state[79] == seeded_status | 1)
+            }
+        }
+    }
+}
+
+@test func precision_conversions_match_canonical_controls_and_aliases() {
+    // FCVT H0,S1; H0,D1; S0,H1; S0,D1; D0,H1; D0,S1, independently assembled.
+    let forms: [u32; 6] = [0x1e23c020,0x1e63c020,0x1ee24020,0x1e624020,0x1ee2c020,0x1e22c020]
+    let sources: [Int; 6] = [1,2,0,2,0,1] // H=0/S=1/D=2 for fixture tables only
+    let half: [u64; 8] = [0x8000,1,0x3c01,0x7bff,0x7c00,0x7c42,0x7e43,0x7fff]
+    let single: [u64; 8] = [0x80000000,1,0x33000000,0x3f801000,0x477ff000,0x7f800000,0x7f800042,0x7fc00043]
+    let double: [u64; 8] = [0x8000000000000000,1,0x3690000000000000,0x3ff0000010000000,
+        0x40effe0000000000,0x7ff0000000000000,0x7ff0000000000042,0x7ff8000000000043]
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    for form in 0..<6 {
+        for destination in [0,1,31] {
+            test.expect_ok(ram.write(memory.ram_base, 4, u64(forms[form] | u32(destination))))
+            test.expect_ok(ram.write(memory.ram_base + 4, 4, 0x14000000)) // B .
+            for sample in 0..<8 {
+                var bits = double[sample]
+                if sources[form] == 0 { bits = half[sample] | 0xdeadbeef12340000 }
+                else if sources[form] == 1 { bits = single[sample] | 0xdeadbeef00000000 }
+                for control in 0..<32 {
+                    var reference = aarch64.interpreter(entry: memory.ram_base, stack: 0, dtb: 0)
+                    reference.cpu.cpacr = fp_access
+                    reference.cpu.fpcr = u64(control) << 22 // RMode, FZ, DN, AHP
+                    reference.cpu.fpsr = seeded_status
+                    reference.cpu.pstate |= u64(10) << 28
+                    for register in 0..<32 { reference.cpu.v[register] = aarch64.Vector(low: 123, high: 456) }
+                    reference.cpu.v[1].low = bits
+                    var compiled = test.expect_ok(aarch64_jit.create(reference, policy: .error))
+                    let expected = reference.run(&ram, budget: 2)
+                    let actual = compiled.run(&ram, budget: 2)
+                    assert(user_mode.same_exit(actual, expected) && user_mode.same_cpu(compiled.machine.cpu, reference.cpu))
+                    assert(compiled.statistics.block_float == 1 && compiled.statistics.helpers == 0)
+                    assert(compiled.machine.cpu.v[destination].high == 0)
+                }
+            }
+        }
+    }
+}
+
+struct Case {
+    let word: u32
+    let input: u64
+    let control: u64
+    let result: u64
+    let flags: u64
+}
+@test func half_alternative_format_payloads_ties_and_underflow_have_independent_expectations() {
+    let cases: [Case; 9] = [
+        Case(word: 0x1ee24020, input: 0x7c00, control: 0, result: 0x7f800000, flags: 0), // IEEE H infinity
+        Case(word: 0x1ee24020, input: 0x7c00, control: alternative_half, result: 0x47800000, flags: 0), // AHP 65536
+        Case(word: 0x1ee2c020, input: 1, control: flush_default_nan, result: 0x3e70000000000000, flags: 0), // H 2^-24 never flushed by FZ
+        Case(word: 0x1e23c020, input: 0xffc00042, control: alternative_half, result: 0x8000, flags: 1), // AHP NaN -> signed zero/IOC
+        Case(word: 0x1e63c020, input: 0x7ff0000000000000, control: alternative_half, result: 0x7fff, flags: 1), // AHP infinity -> max finite/IOC
+        Case(word: 0x1e23c020, input: 0x3f801000, control: 0, result: 0x3c00, flags: 16), // Halfway: nearest-even 1
+        Case(word: 0x1e23c020, input: 0x3f801000, control: 1 << 22, result: 0x3c01, flags: 16), // Toward +infinity
+        Case(word: 0x1e624020, input: 0xb690000000000000, control: 0, result: 0x80000000, flags: 24), // -2^-150: UFC|IXC
+        Case(word: 0x1e624020, input: 0xb690000000000000, control: 1 << 24, result: 0x80000000, flags: 8) // FZ output: UFC only
+    ]
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    for fixture in cases {
+        test.expect_ok(ram.write(memory.ram_base, 4, u64(fixture.word)))
+        test.expect_ok(ram.write(memory.ram_base + 4, 4, 0x14000000))
+        var reference = aarch64.interpreter(entry: memory.ram_base, stack: 0, dtb: 0)
+        reference.cpu.cpacr = fp_access
+        reference.cpu.fpcr = fixture.control
+        reference.cpu.fpsr = seeded_status
+        reference.cpu.v[1].low = fixture.input
+        var compiled = test.expect_ok(aarch64_jit.create(reference, policy: .error))
+        let _ = compiled.run(&ram, budget: 2)
+        assert(compiled.machine.cpu.v[0].low == fixture.result && compiled.machine.cpu.fpsr == seeded_status | fixture.flags)
+        assert(compiled.statistics.block_float == 1 && compiled.statistics.helpers == 0)
+    }
+}
+
+@test func precision_conversion_recovers_before_access_denial_and_failed_memory() {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    // ADD X4,#1; FCVT H0,S1; LDR XZR,[X3],#8; B .
+    let words: [u32; 4] = [0x91000484,0x1e23c020,0xf840847f,0x14000000]
+    for index in 0..<4 { test.expect_ok(ram.write(memory.ram_base + u64(index * 4), 4, u64(words[index]))) }
+    test.expect_ok(ram.protect(memory.Range(base: memory.ram_base, bytes: 4096), permissions: 5))
+    for enabled in [false, true] {
+        var reference = aarch64.interpreter(entry: memory.ram_base, stack: 0, dtb: 0)
+        reference.cpu.user_environment = true
+        reference.cpu.pstate = 0
+        reference.cpu.cpacr = if enabled { fp_access } else { 0 }
+        reference.cpu.fpsr = seeded_status
+        reference.cpu.v[0] = aarch64.Vector(low: 123, high: 456)
+        reference.cpu.v[1].low = 0x7f800042 // sNaN narrows to quiet H NaN with IOC
+        reference.cpu.x[3] = memory.ram_base + 0x8000
+        var compiled = test.expect_ok(aarch64_jit.create(reference, policy: .error))
+        let expected = reference.run(&ram, budget: 16)
+        let actual = compiled.run(&ram, budget: 16)
+        assert(user_mode.same_exit(actual, expected) && user_mode.same_cpu(compiled.machine.cpu, reference.cpu))
+        assert(actual.kind == .guest_trap && compiled.machine.cpu.x[4] == 1 && compiled.machine.cpu.x[3] == memory.ram_base + 0x8000)
+        if enabled {
+            assert(actual.pc == memory.ram_base + 8 && compiled.machine.cpu.fpsr == seeded_status | 1)
+            assert(compiled.machine.cpu.v[0].low == 0x7e00 && compiled.machine.cpu.v[0].high == 0)
+            assert(compiled.statistics.block_float == 1 && compiled.statistics.memory_exits == 1)
+        } else {
+            assert(actual.pc == memory.ram_base + 4 && actual.value >> 26 == 7)
+            assert(compiled.machine.cpu.v[0].low == 123 && compiled.machine.cpu.v[0].high == 456)
+            assert(compiled.machine.cpu.fpsr == seeded_status && compiled.statistics.fp_exits == 1 && compiled.statistics.block_float == 0)
+        }
+    }
+}

@@ -1,0 +1,127 @@
+import cpu.aarch64
+import cpu.aarch64.jit as aarch64_jit
+import base.memory
+import test
+import machines.user_mode
+
+const fp_enabled: u64 = 3 << 20 // CPACR_EL1.FPEN[21:20]=11, all implemented levels
+const data_offset: u64 = 0x8000 // separate physical page from code
+// All four halves differ, including their top bits. Values are raw bits; Q
+// memory must neither interpret them as floating point nor clear upper halves.
+const payload: [u64; 4] = [0x7ff0000000000042, 0x8877665544332211, 0xfff0000000000089, 0x123456789abcdef0]
+
+@test func q_literal_uses_pc_without_checking_the_stack() {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    let literal = memory.ram_base + 32 // sixteen-byte-aligned PC-relative data
+    // Independently assembled LDR D0,[X1]; LDR Q0,PC+28; B . .
+    let words: [u32; 3] = [0xfd400020, 0x9c0000e0, 0x14000000]
+    for index in 0..<3 { test.expect_ok(ram.write(memory.ram_base + u64(index * 4), 4, u64(words[index]))) }
+    test.expect_ok(ram.write(literal, 8, payload[0]))
+    test.expect_ok(ram.write(literal + 8, 8, payload[1]))
+    var machine = aarch64.interpreter(entry: memory.ram_base, stack: 1, dtb: 0)
+    machine.cpu.cpacr = fp_enabled
+    machine.cpu.sctlr |= 1 << 3 // SCTLR_EL1.SA; deliberately bad SP is irrelevant to literals
+    machine.cpu.x[1] = literal
+    var compiled = test.expect_ok(aarch64_jit.create(machine, policy: .error))
+    assert(compiled.run(&ram, budget: 3).kind == .timeslice)
+    assert(compiled.machine.cpu.pc == memory.ram_base + 8 && compiled.machine.cpu.sp == 1)
+    assert(compiled.machine.cpu.v[0].low == payload[0] && compiled.machine.cpu.v[0].high == payload[1])
+    assert(compiled.statistics.native_memory == 2 && compiled.statistics.memory_exits == 1)
+}
+
+@test func q_memory_loops_match_independent_ram_at_exact_budgets() {
+    for pair in [false, true] {
+        var expected_ram = test.expect_ok(memory.allocate(1024 * 1024))
+        var actual_ram = test.expect_ok(memory.allocate(1024 * 1024))
+        let source = memory.ram_base + data_offset
+        let destination = source + 64 // distinct complete 32-byte source/destination spans
+        // LDR Q0,[X1]; STR Q0,[X3]; ADD X4,X4,#1; SUBS X2,X2,#1;
+        // B.NE back four; B . . LLVM-assembled, independent of production IR.
+        var words: [u32; 6] = [0x3dc00020, 0x3d800060, 0x91000484, 0xf1000442, 0x54ffff81, 0x14000000]
+        if pair {
+            words[0] = 0xad401c20 // LDP Q0,Q7,[X1]
+            words[1] = 0xad001c60 // STP Q0,Q7,[X3]
+        }
+        for index in 0..<6 {
+            test.expect_ok(expected_ram.write(memory.ram_base + u64(index * 4), 4, u64(words[index])))
+            test.expect_ok(actual_ram.write(memory.ram_base + u64(index * 4), 4, u64(words[index])))
+        }
+        for index in 0..<4 {
+            test.expect_ok(expected_ram.write(source + u64(index * 8), 8, payload[index]))
+            test.expect_ok(actual_ram.write(source + u64(index * 8), 8, payload[index]))
+        }
+        var reference = aarch64.interpreter(entry: memory.ram_base, stack: 0, dtb: 0)
+        reference.cpu.x[1] = source
+        reference.cpu.x[2] = 79
+        reference.cpu.x[3] = destination
+        reference.cpu.cpacr = fp_enabled
+        reference.cpu.fpcr = (1 << 24) | (1 << 25) // FZ/DN must not affect raw transfers
+        reference.cpu.fpsr = 1 << 27 // retain sticky FPSR.QC
+        var compiled = test.expect_ok(aarch64_jit.create(reference, policy: .error))
+        for budget in [1, 2, 3, 5, 17, 64, 129, 256] {
+            let expected = reference.run(&expected_ram, budget: budget)
+            let actual = compiled.run(&actual_ram, budget: budget)
+            assert(user_mode.same_exit(actual, expected) && user_mode.same_cpu(compiled.machine.cpu, reference.cpu))
+            assert(user_mode.same_memory(actual_ram, expected_ram))
+        }
+        assert(compiled.machine.cpu.x[4] == 79 && compiled.machine.cpu.fpsr == 1 << 27)
+        for index in 0..<4 {
+            let expected = if index < (if pair { 4 } else { 2 }) { payload[index] } else { 0 }
+            assert(test.expect_ok(actual_ram.read(destination + u64(index * 8), 8)) == expected)
+        }
+        assert(compiled.machine.cpu.v[0].low == payload[0] && compiled.machine.cpu.v[0].high == payload[1])
+        assert(compiled.statistics.native_memory > 200 && compiled.statistics.linked_blocks > 0)
+        assert(compiled.statistics.fallback == 0 && compiled.statistics.fp_exits == 0)
+    }
+}
+
+@test func q_faults_preserve_all_pieces_writeback_and_prior_fp_flags() {
+    // An eight-byte window denies the high half of one Q. Sixteen/twenty-four
+    // byte windows deny the first/last half of the second Q in a pair.
+    for allowed in [8, 16, 24] {
+        for store in [false, true] {
+            var expected_ram = test.expect_ok(memory.allocate(1024 * 1024))
+            var actual_ram = test.expect_ok(memory.allocate(1024 * 1024))
+            let data = memory.ram_base + data_offset
+            var transfer: u32 = if store { 0x3c81043f } else { 0x3cc1043f } // STR/LDR Q31,[X1],#16
+            if allowed > 8 { transfer = if store { 0xac811c3f } else { 0xacc11c3f } } // STP/LDP Q31,Q7,[X1],#32
+            // Warm the largest complete register that fits: D for an eight-byte
+            // window, Q for a pair's first sixteen bytes. A guard that only
+            // checks one Q must not let the second register through. FDIV
+            // D3,D1,D2 raises DZC immediately before the failing transfer.
+            let warm: u32 = if allowed == 8 { 0xfd400020 } else { 0x3dc00020 } // LDR D0/Q0,[X1]
+            let words: [u32; 4] = [warm, warm, 0x1e621823, transfer]
+            for index in 0..<4 {
+                test.expect_ok(expected_ram.write(memory.ram_base + u64(index * 4), 4, u64(words[index])))
+                test.expect_ok(actual_ram.write(memory.ram_base + u64(index * 4), 4, u64(words[index])))
+                test.expect_ok(expected_ram.write(data + u64(index * 8), 8, payload[index]))
+                test.expect_ok(actual_ram.write(data + u64(index * 8), 8, payload[index]))
+            }
+            let code = memory.Range(base: memory.ram_base, bytes: 4096)
+            let window = memory.Range(base: data, bytes: u64(allowed))
+            test.expect_ok(expected_ram.protect(code, permissions: 5)) // ELF R/X
+            test.expect_ok(actual_ram.protect(code, permissions: 5))
+            test.expect_ok(expected_ram.protect(window, permissions: 6)) // exact ELF R/W range
+            test.expect_ok(actual_ram.protect(window, permissions: 6))
+            var reference = aarch64.interpreter(entry: memory.ram_base, stack: 0, dtb: 0)
+            reference.cpu.user_environment = true
+            reference.cpu.pstate = 0 // EL0t
+            reference.cpu.cpacr = fp_enabled
+            reference.cpu.x[1] = data
+            reference.cpu.v[1].low = 0x3ff0000000000000 // binary64 1.0 / V2's zero => +infinity
+            reference.cpu.v[31] = aarch64.Vector(low: 123, high: 456)
+            reference.cpu.v[7] = aarch64.Vector(low: 789, high: 987)
+            var compiled = test.expect_ok(aarch64_jit.create(reference, policy: .error))
+            let expected = reference.run(&expected_ram, budget: 32)
+            let actual = compiled.run(&actual_ram, budget: 32)
+            assert(user_mode.same_exit(actual, expected) && user_mode.same_cpu(compiled.machine.cpu, reference.cpu))
+            assert(user_mode.same_memory(actual_ram, expected_ram))
+            assert(actual.kind == .guest_trap && actual.pc == memory.ram_base + 12 && actual.address == data + u64(allowed))
+            assert(compiled.machine.cpu.x[1] == data && compiled.machine.cpu.ticks == 4)
+            assert(compiled.machine.cpu.v[31].low == 123 && compiled.machine.cpu.v[31].high == 456)
+            assert(compiled.machine.cpu.v[7].low == 789 && compiled.machine.cpu.v[7].high == 987)
+            assert(compiled.machine.cpu.v[3].low == 0x7ff0000000000000 && compiled.machine.cpu.fpsr == 2) // FPSR.DZC
+            assert(compiled.statistics.native_memory == (if allowed == 8 { 1 } else { 2 }) && compiled.statistics.memory_exits == 2)
+        }
+    }
+}

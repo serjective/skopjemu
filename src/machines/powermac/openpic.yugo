@@ -1,0 +1,328 @@
+import core
+import sync
+
+// KeyLargo OpenPIC 1.2, one CPU, 64 external sources, four IPIs and four timers.
+// OpenPIC 1.2 and Linux asm/mpic.h describe the register layout. The
+// KeyLargo profile uses little-endian MMIO register words.
+// CPU endianness conversion belongs to the backend, not this controller.
+public const openpic_window_bytes: u64 = 0x40000
+const external_sources: Int = 64
+const ipi_sources: Int = 4
+const timer_sources: Int = 4
+const first_timer_source: Int = external_sources + ipi_sources
+const source_count: Int = first_timer_source + timer_sources
+const timer_base: u64 = 0x1100 // Four TCCR/TBCR/TVPR/TDR groups, stride 0x40.
+const timer_stride: u64 = 0x40
+const timer_current_register: u64 = 0
+const timer_base_register: u64 = 0x10
+const timer_vector_register: u64 = 0x20
+const timer_destination_register: u64 = 0x30
+const source_base: u64 = 0x10000 // IVPR then IDR at +0x10, one 0x20-byte pair/source.
+const source_stride: u64 = 0x20
+const cpu_base: u64 = 0x20000 // CPU0 window; no other CPU is advertised.
+const ipi_vector_base: u64 = 0x10a0 // Four IVPRs, spaced 16 bytes apart.
+const ipi_dispatch_base: u64 = 0x40 // CPU-relative IPIDR0..3.
+const register_stride: u64 = 0x10
+const task_priority: u64 = 0x80 // CPU CTPR: lower four bits, interrupts must exceed it.
+const processor_id: u64 = 0x90
+const acknowledge: u64 = 0xa0
+const end_of_interrupt: u64 = 0xb0
+const block_revision: u64 = 0x0000 // BRR1, absent on KeyLargo.
+const feature_reporting: u64 = 0x1000 // FRR source count, CPU count and revision.
+const global_configuration: u64 = 0x1020 // GCR reset and legacy PIC mode.
+const vendor_identification: u64 = 0x1080 // VIR.
+const processor_initialization: u64 = 0x1090 // PIR processor reset outputs.
+const spurious_vector: u64 = 0x10e0 // SPVE.
+const timer_frequency: u64 = 0x10f0 // TFRR, in Hz.
+const maximum_priority: u32 = 15 // Four-bit priority, reset CTPR masks every source.
+const vector_mask: u32 = 0xff // KeyLargo provides eight vector bits.
+const priority_mask: u32 = maximum_priority << 16 // IVPR[19:16]; zero never interrupts.
+const masked: u32 = 1 << 31
+const activity: u32 = 1 << 30 // Read-only pending, unmasked source indication.
+const distributed: u32 = 1 << 29 // KeyLargo reset value; fixed CPU0 delivery after programming.
+const polarity: u32 = 1 << 23 // Retained guest control; inputs carry logical assertion, not pin voltage.
+const level_sensitive: u32 = 1 << 22
+const writable_vector: u32 = masked | priority_mask | polarity | level_sensitive | vector_mask
+const controller_reset: u32 = 1 << 31 // GCR reset self-clears synchronously in this functional model.
+const mixed_mode: u32 = 1 << 29 // GCR 8259 pass-through disabled. No legacy 8259 input is attached.
+const feature_report: u32 = (63 << 16) | 2 // FRR: last source=63, last CPU=0, revision=1.2.
+const timer_frequency_hz: u32 = 4160000 // Fixed virtual-board oscillator, matching TFRR.
+// Reduce ticks/us to 104/25 for the board oscillator and carry the
+// fractional phase across polls.
+const timer_clock_group_us: u64 = 25
+const timer_ticks_per_group: u64 = 104
+const maximum_clock_groups: u64 = 0xffffffffffffffff / timer_ticks_per_group
+
+struct InterruptSource {
+    var vector: u32 = masked | distributed
+    var destination: Bool = false
+    var asserted: Bool = false
+    var pending: Bool = false
+    var servicing: Bool = false
+    func priority() -> u32 { return (self.vector & priority_mask) >> 16 }
+    func level() -> Bool { return self.vector & level_sensitive != 0 }
+    func active() -> Bool { return self.pending && self.vector & masked == 0 }
+}
+
+// Only the resulting CPU pin crosses the PCI endpoint's ownership boundary.
+// Controller registers and queues stay with the machine worker's board wiring.
+public struct InterruptLine {
+    private let state: sync.Shared<Mutex<Bool>>
+    public func asserted() -> Bool { return core.lock_mutex(self.state.pointee).pointee }
+    func set(_ asserted: Bool) { core.lock_mutex(self.state.pointee).pointee = asserted }
+}
+public func interrupt_line() -> InterruptLine { return InterruptLine(state: sync.shared(core.mutex(false))) }
+
+public struct OpenPic {
+    private var sources: [InterruptSource; source_count] = [InterruptSource(); source_count]
+    private var timers: [OpenPicTimer; timer_sources] = [OpenPicTimer(); timer_sources]
+    private var last_microseconds: u64 = 0
+    private var timer_phase: u64 = 0 // Fractional tick numerator, always <25.
+    private var configuration: u32 = 0
+    private var spurious: u32 = vector_mask
+    private var threshold: u32 = maximum_priority
+    private var output: Bool = false
+    public func irq() -> Bool { return self.output }
+
+    mutating func advance_timers(_ ticks: u64) -> Bool {
+        var expired = false
+        for index in 0..<timer_sources {
+            if self.timers[index].advance(ticks) {
+                let source = first_timer_source + index
+                // OpenPIC 1.2 sections 3.2 and 4.2.8: masked expiries do not
+                // generate requests, and an expiry during service is lost.
+                // Counting/toggle still advance; an existing request coalesces.
+                if self.sources[source].vector & masked == 0 && !self.sources[source].servicing {
+                    self.sources[source].pending = true
+                    expired = true
+                }
+            }
+        }
+        return expired
+    }
+    public mutating func tick(_ microseconds: u64) {
+        if microseconds <= self.last_microseconds { return }
+        let elapsed = microseconds - self.last_microseconds
+        self.last_microseconds = microseconds
+        var groups = elapsed / timer_clock_group_us
+        var expired = false
+        // Splitting whole groups bounds multiplication even across a jump to
+        // u64's final microsecond. At most five chunks, never one per expiry.
+        while groups != 0 {
+            let chunk = core.min(groups, maximum_clock_groups)
+            expired = self.advance_timers(chunk * timer_ticks_per_group) || expired
+            groups -= chunk
+        }
+        let fractional_ticks = (elapsed % timer_clock_group_us) * timer_ticks_per_group + self.timer_phase
+        expired = self.advance_timers(fractional_ticks / timer_clock_group_us) || expired
+        self.timer_phase = fractional_ticks % timer_clock_group_us
+        if expired { self.refresh() }
+    }
+    public func next_timer_deadline_microseconds() -> Optional<u64> {
+        var earliest: Optional<u64> = .none
+        for index in 0..<timer_sources {
+            if !self.timers[index].running() { continue }
+            // Round up to the board's microsecond scheduling resolution. Counts
+            // remain in oscillator ticks; a deadline never fires them early.
+            let numerator = u64(self.timers[index].current) * timer_clock_group_us - self.timer_phase
+            let delay = (numerator + timer_ticks_per_group - 1) / timer_ticks_per_group
+            if delay > 0xffffffffffffffff - self.last_microseconds { continue }
+            let deadline = self.last_microseconds + delay
+            if let previous = earliest { earliest = .some(core.min(previous, deadline)) }
+            else { earliest = .some(deadline) }
+        }
+        return earliest
+    }
+    mutating func reset_timers() {
+        self.timers = [OpenPicTimer(); timer_sources]
+        for index in first_timer_source..<source_count { self.sources[index].vector = masked }
+        // Hardware reset does not rewind the board oscillator or its phase.
+        // A newly constructed controller starts at time zero instead.
+    }
+
+    func servicing_source() -> Int {
+        var selected = -1
+        var priority: u32 = 0
+        for index in 0..<source_count {
+            if self.sources[index].servicing && (selected < 0 || self.sources[index].priority() > priority) {
+                selected = index
+                priority = self.sources[index].priority()
+            }
+        }
+        return selected
+    }
+    func pending_source() -> Int {
+        let servicing = self.servicing_source()
+        var priority = self.threshold
+        if servicing >= 0 { priority = core.max(priority, self.sources[servicing].priority()) }
+        var selected = -1
+        for index in 0..<source_count {
+            let source = self.sources[index]
+            // Equal priorities do not preempt. Lowest source number wins ties
+            // among pending interrupts, independently of their vector numbers.
+            if source.active() && source.destination && !source.servicing && source.priority() > priority {
+                selected = index
+                priority = source.priority()
+            }
+        }
+        return selected
+    }
+    mutating func refresh() { self.output = self.pending_source() >= 0 }
+
+    public mutating func set_input(_ index: Int, asserted: Bool) -> Result<(), StaticString> {
+        if index < 0 || index >= external_sources { return .err("invalid OpenPIC external source") }
+        if self.sources[index].asserted == asserted { return .ok(()) }
+        self.sources[index].asserted = asserted
+        if self.sources[index].level() { self.sources[index].pending = asserted }
+        else if asserted { self.sources[index].pending = true }
+        // Edge assertions coalesce in one latch, including while masked. A
+        // repeated sample of the same high input is not another edge.
+        self.refresh()
+        return .ok(())
+    }
+    public mutating func reset() {
+        self.sources = [InterruptSource(); source_count]
+        self.reset_timers()
+        self.configuration = 0
+        self.spurious = vector_mask
+        self.threshold = maximum_priority
+        self.output = false
+    }
+    mutating func software_reset() {
+        // GCR resets the controller, not the connected devices. Preserve pin
+        // levels, discard queued edges/service state, and mask every source.
+        for index in 0..<source_count {
+            let asserted = self.sources[index].asserted
+            self.sources[index] = InterruptSource(asserted: asserted)
+        }
+        self.reset_timers()
+        self.configuration = 0
+        self.spurious = vector_mask
+        self.threshold = maximum_priority
+        self.output = false
+    }
+    mutating func vector_access(_ index: Int, _ write: Bool, _ value: u32) -> Result<u32, StaticString> {
+        if !write { return .ok(self.sources[index].vector | (if self.sources[index].active() { activity } else { 0 })) }
+        if index >= external_sources && value & (level_sensitive | polarity) != 0 {
+            return .err("OpenPIC IPIs/timers require edge semantics without polarity control")
+        }
+        self.sources[index].vector = value & writable_vector
+        if self.sources[index].level() { self.sources[index].pending = self.sources[index].asserted }
+        self.refresh()
+        return .ok(0)
+    }
+    mutating func timer_access(_ offset: u64, _ write: Bool, _ value: u32) -> Result<u32, StaticString> {
+        let index = Int(offset / timer_stride)
+        let source = first_timer_source + index
+        switch offset % timer_stride {
+        case timer_current_register: return .ok(if write { 0 } else { self.timers[index].current_register() })
+        case timer_base_register:
+            if !write { return .ok(self.timers[index].base) }
+            self.timers[index].write_base(value)?
+        case timer_vector_register: return self.vector_access(source, write, value)
+        case timer_destination_register:
+            if !write { return .ok(if self.sources[source].destination { 1 } else { 0 }) }
+            self.sources[source].destination = value & 1 != 0
+            self.refresh()
+        default: return .err("invalid OpenPIC timer register")
+        }
+        return .ok(0)
+    }
+    mutating func source_access(_ offset: u64, _ write: Bool, _ value: u32) -> Result<u32, StaticString> {
+        let index = Int(offset / source_stride)
+        if offset % source_stride == 0 { return self.vector_access(index, write, value) }
+        if write {
+            // Only CPU0 exists: destination bits for absent CPUs are reserved.
+            self.sources[index].destination = value & 1 != 0
+            self.refresh()
+            return .ok(0)
+        }
+        return .ok(if self.sources[index].destination { 1 } else { 0 })
+    }
+    mutating func cpu_access(_ offset: u64, _ write: Bool, _ value: u32) -> Result<u32, StaticString> {
+        if offset >= ipi_dispatch_base && offset < task_priority {
+            if !write { return .ok(0xffffffff) } // Write-only dispatch register.
+            let index = external_sources + Int((offset - ipi_dispatch_base) / register_stride)
+            if value & 1 != 0 {
+                self.sources[index].destination = true
+                self.sources[index].pending = true
+                self.refresh()
+            }
+            return .ok(0)
+        }
+        switch offset {
+        case task_priority:
+            if !write { return .ok(self.threshold) }
+            self.threshold = value & maximum_priority
+            self.refresh()
+        case processor_id: return .ok(0) // CPU0, read-only; writes are ignored.
+        case acknowledge:
+            if write { return .ok(0) } // IACK is read-only.
+            let index = self.pending_source()
+            if index < 0 { return .ok(self.spurious) }
+            let vector = self.sources[index].vector & vector_mask
+            self.sources[index].servicing = true
+            if !self.sources[index].level() { self.sources[index].pending = false }
+            self.refresh()
+            return .ok(vector)
+        case end_of_interrupt:
+            if !write { return .ok(0) }
+            let index = self.servicing_source()
+            if index >= 0 { self.sources[index].servicing = false }
+            // A still-asserted level becomes eligible again after EOI. Edge
+            // arrivals during service retain their single pending latch.
+            self.refresh()
+        default: return .err("unsupported OpenPIC CPU register")
+        }
+        return .ok(0)
+    }
+    mutating func global_access(_ offset: u64, _ write: Bool, _ value: u32) -> Result<u32, StaticString> {
+        switch offset {
+        case block_revision: return .ok(if write { 0 } else { 0xffffffff }) // BRR1 absent on KeyLargo.
+        case feature_reporting: return .ok(if write { 0 } else { feature_report }) // FRR, read-only.
+        case global_configuration: // GCR: reset or mode selection.
+            if !write { return .ok(self.configuration) }
+            if value & controller_reset != 0 { self.software_reset() }
+            else { self.configuration = value & mixed_mode }
+        case vendor_identification: return .ok(0) // VIR: generic vendor, read-only.
+        case processor_initialization: // PIR drives processor reset, not an ordinary IRQ.
+            if write && value != 0 { return .err("OpenPIC processor reset requests are unsupported") }
+            return .ok(0)
+        case spurious_vector: // SPVE: vector returned for an empty/blocked IACK.
+            if !write { return .ok(self.spurious) }
+            self.spurious = value & vector_mask
+        case timer_frequency: // TFRR reports a fixed oscillator, not a programmable divider.
+            if write && value != timer_frequency_hz { return .err("changing OpenPIC timer frequency is unsupported") }
+            return .ok(if write { 0 } else { timer_frequency_hz })
+        default: return .err("unsupported OpenPIC global or timer register")
+        }
+        return .ok(0)
+    }
+    public mutating func access(_ offset: u64, width: Int, write: Bool, value: u64 = 0) -> Result<u64, StaticString> {
+        if width != 4 || offset >= openpic_window_bytes || offset % register_stride != 0 {
+            return .err("OpenPIC requires a 32-bit register-base access")
+        }
+        let word = u32(truncating: value)
+        if offset >= timer_base && offset - timer_base < u64(timer_sources) * timer_stride {
+            return .ok(u64(self.timer_access(offset - timer_base, write, word)?))
+        }
+        if offset >= source_base && offset - source_base < u64(external_sources) * source_stride {
+            return .ok(u64(self.source_access(offset - source_base, write, word)?))
+        }
+        if offset >= cpu_base && offset - cpu_base <= end_of_interrupt {
+            return .ok(u64(self.cpu_access(offset - cpu_base, write, word)?))
+        }
+        if offset >= ipi_dispatch_base && offset <= end_of_interrupt {
+            return .ok(u64(self.cpu_access(offset, write, word)?)) // Current CPU alias is CPU0.
+        }
+        if offset >= ipi_vector_base && offset - ipi_vector_base < u64(ipi_sources) * register_stride {
+            return .ok(u64(self.vector_access(external_sources + Int((offset - ipi_vector_base) / register_stride), write, word)?))
+        }
+        return .ok(u64(self.global_access(offset, write, word)?))
+    }
+}
+public func openpic() -> OpenPic {
+    var pic = OpenPic()
+    pic.reset()
+    return consume pic
+}

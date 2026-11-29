@@ -1,0 +1,383 @@
+import base.checkpoint
+import base.diagnostics
+import base.mapped_memory
+import base.execution
+import base.memory
+import base.performance
+import cpu.aarch64.pmu as aarch64_pmu
+
+public func mask(_ bits: Int) -> u64 {
+    // Avoid shifting u64 by its full width when requesting all register bits.
+    if bits == 64 { return 0xffffffffffffffff }
+    return (u64(1) << u64(bits)) - 1
+}
+public func sext(_ value: u64, _ bits: Int) -> u64 {
+    let shift = 64 - bits
+    return u64(truncating: i64(truncating: value << u64(shift)) >> shift)
+}
+func ror(_ value: u64, _ amount: Int, _ bits: Int) -> u64 {
+    let shift = amount % bits
+    if shift == 0 { return value & mask(bits) }
+    return ((value >> u64(shift)) | (value << u64(bits - shift))) & mask(bits)
+}
+public struct Cpu: checkpoint.Record {
+    // Execution-environment metadata, not an architectural control register.
+    // EL0 in system mode still enters EL1 vectors normally.
+    public var user_environment: Bool = false
+    public var v: [Vector; 32] = [Vector(); 32]
+    public var fpcr: u64 = 0
+    public var fpsr: u64 = 0
+    public var cpacr: u64 = 0 // CPACR_EL1.FPEN resets to trapping FP/SIMD
+    // X0..X30 are stored; encoding 31 selects ZR or a banked SP per instruction.
+    public var x: [u64; 31] = [0; 31]
+    // sp is the EL1 bank; SP_EL0 is selected by EL0t/EL1t.
+    public var sp: u64 = 0
+    public var sp0: u64 = 0
+    public var sctlr: u64 = sctlr_res1
+    public var tcr: u64 = 0
+    public var ttbr0: u64 = 0
+    public var ttbr1: u64 = 0
+    public var mair: u64 = 0
+    public var cntkctl: u64 = 0
+    public var pc: u64 = 0
+    public var pstate: u64 = pstate_reset
+    public var vbar: u64 = 0
+    public var elr: u64 = 0
+    public var spsr: u64 = 0
+    public var esr: u64 = 0
+    public var far: u64 = 0
+    public var ticks: u64 = 0
+    // Do not count instructions that generate synchronous exceptions as retired.
+    public var instruction_faulted: Bool = false
+    public func reg(_ index: Int, sp: Bool = false) -> u64 {
+        if index == 31 { return if sp { if self.pstate & 1 != 0 { self.sp } else { self.sp0 } } else { 0 } }
+        return self.x[index]
+    }
+    public mutating func put(_ index: Int, _ value: u64, bits: Int = 64, sp: Bool = false) {
+        let result = value & mask(bits)
+        if index == 31 {
+            if sp { if self.pstate & 1 != 0 { self.sp = result } else { self.sp0 = result } }; return
+        }
+        self.x[index] = result
+    }
+    public func user() -> Bool { return self.pstate & 12 == 0 }
+    public mutating func irq() { let at = self.pc; enter_exception(&self, at, vector_irq) }
+    public mutating func synchronous(_ ec: u64, _ iss: u64, _ next: u64) {
+        self.instruction_faulted = true
+        self.esr = (ec << 26) | esr_instruction_32 | iss
+        if self.user_environment {
+            self.elr = next
+            self.spsr = self.pstate
+            return
+        }
+        enter_exception(&self, next, 0)
+    }
+    public mutating func abort(_ fault: MemoryFault, _ access: AccessKind) {
+        let ec: u64 = (if access == .fetch { ec_instruction_abort_lower } else { ec_data_abort_lower }) + (if self.user() { 0 } else { 1 })
+        self.far = fault.address
+        self.synchronous(ec, u64(fault.status) | (if access == .write { iss_write } else { 0 }), self.pc)
+    }
+    public func condition(_ code: Int) -> Bool {
+        let n = self.pstate & pstate_n != 0
+        let z = self.pstate & pstate_z != 0
+        let c = self.pstate & pstate_c != 0
+        let v = self.pstate & pstate_v != 0
+        var answer = false
+        // Condition pairs EQ/NE, CS/CC, MI/PL, VS/VC, HI/LS, GE/LT, GT/LE.
+        // Low bit inverts the base condition; AL/NV (14/15) both hold in A64.
+        switch code >> 1 {
+        case 0: answer = z
+        case 1: answer = c
+        case 2: answer = n
+        case 3: answer = v
+        case 4: answer = c && !z
+        case 5: answer = n == v
+        case 6: answer = n == v && !z
+        default: answer = true
+        }
+        if code & 1 != 0 && code != 15 { return !answer }
+        return answer
+    }
+    mutating func flags(_ left: u64, _ right: u64, _ result: u64, bits: Int, subtract: Bool) {
+        let top = u64(1) << u64(bits - 1)
+        let n = result & top != 0
+        let z = result == 0
+        let carry = if subtract { left >= right } else { result < left }
+        let overflow = if subtract { ((left ^ right) & (left ^ result) & top) != 0 } else { ((~(left ^ right)) & (left ^ result) & top) != 0 }
+        self.pstate &= pstate_low_controls
+        if n { self.pstate |= pstate_n }; if z { self.pstate |= pstate_z }
+        if carry { self.pstate |= pstate_c }; if overflow { self.pstate |= pstate_v }
+    }
+}
+public struct Interpreter: execution.Backend {
+    public mutating func checkpoint(_ archive: inout checkpoint.Archive) -> Result<(), StaticString> {
+        archive.tag("aarch64-software")?
+        archive.expect(self.pmu_enabled)?
+        archive.field(&self.cpu)?
+        archive.field(&self.pmu)?
+        archive.field(&self.pending_privilege)?
+        archive.field(&self.pending)?
+        archive.field(&self.destination)?
+        archive.field(&self.load_bits)?
+        archive.field(&self.extend_bits)?
+        archive.field(&self.irq_line)?
+        if self.cpu.user_environment || self.destination < 0 || self.destination > 31 ||
+            (self.load_bits != 32 && self.load_bits != 64) ||
+            (self.extend_bits != 0 && self.extend_bits != 8 && self.extend_bits != 16 && self.extend_bits != 32) {
+            return .err("invalid saved interpreter completion")
+        }
+        return .ok(())
+    }
+
+    public mutating func discard_ram(_ ram: inout memory.Ram, _ range: memory.Range) -> Result<(), StaticString> {
+        unsafe { return ram.discard(range) }
+    }
+
+    public mutating func map_readonly(_ region: borrowing mapped_memory.Region, executable: Bool) -> Result<(), StaticString> { return .err("interpreter firmware mappings are unsupported") }
+    public mutating func unmap_readonly(_ base: u64, _ size: u64) -> Result<(), StaticString> { return .err("interpreter firmware mappings are unsupported") }
+    public var cpu: Cpu
+    public var pmu_enabled: Bool = false
+    public var pmu: aarch64_pmu.State
+    var pending_privilege: performance.Privilege = .kernel
+    public func performance_interrupt(_ cpu: Int) -> Bool {
+        assert(cpu == 0)
+        return self.pmu_enabled && self.pmu.irq()
+    }
+    func privilege() -> performance.Privilege { return if self.cpu.user() { .user } else { .kernel } }
+    mutating func retired(_ privilege: performance.Privilege) {
+        if self.pmu_enabled { self.pmu.observe(performance.Sample(privilege: privilege, retired: 1)) }
+    }
+    var pending: Bool = false
+    var destination: Int = 31
+    var load_bits: Int = 64
+    var extend_bits: Int = 0
+    var irq_line: Bool = false
+    public mutating func capture_state(_ report: inout diagnostics.Report) -> Result<(), StaticString> {
+        report.group("aarch64.cpu")
+        for index in 0..<31 { report.value("X", self.cpu.x[index], index: u64(index)) }
+        report.value("PC", self.cpu.pc)
+        report.value("PSTATE", self.cpu.pstate)
+        for index in 0..<32 {
+            report.value("V.low", self.cpu.v[index].low, index: u64(index))
+            report.value("V.high", self.cpu.v[index].high, index: u64(index))
+        }
+        report.value("FPCR", self.cpu.fpcr)
+        report.value("FPSR", self.cpu.fpsr)
+        report.value("CPACR_EL1", self.cpu.cpacr)
+        report.value("SP_EL0", self.cpu.sp0)
+        report.value("SP_EL1", self.cpu.sp)
+        report.value("SCTLR_EL1", self.cpu.sctlr)
+        report.value("TCR_EL1", self.cpu.tcr)
+        report.value("TTBR0_EL1", self.cpu.ttbr0)
+        report.value("TTBR1_EL1", self.cpu.ttbr1)
+        report.value("MAIR_EL1", self.cpu.mair)
+        report.value("CNTKCTL_EL1", self.cpu.cntkctl)
+        report.value("VBAR_EL1", self.cpu.vbar)
+        report.value("ELR_EL1", self.cpu.elr)
+        report.value("SPSR_EL1", self.cpu.spsr)
+        report.value("ESR_EL1", self.cpu.esr)
+        report.value("FAR_EL1", self.cpu.far)
+        report.flag("irq", self.irq_line)
+        report.flag("pending_completion", self.pending)
+        self.pmu.capture_state(&report, 0)
+        return .ok(())
+    }
+    public func capabilities() -> execution.Capabilities { return execution.Capabilities(precise_instructions: true, deterministic_time: true, performance_mode: if self.pmu_enabled { .virtual_pmu } else { .none }) }
+    public func pc() -> u64 { return self.cpu.pc }
+    public func counter() -> u64 { return self.cpu.ticks }
+    // Model clock: one tick per attempted instruction, advertised as 24 MHz.
+    public func frequency() -> u64 { return 24000000 }
+    public mutating func set_irq(_ asserted: Bool) { self.irq_line = asserted }
+    public mutating func advance_idle(_ deadline: u64) { if deadline > self.cpu.ticks { self.cpu.ticks = deadline } }
+    public mutating func pause(_ enabled: Bool) -> Result<(), StaticString> { return .ok(()) }
+    public mutating func close() -> Result<(), StaticString> { return .ok(()) }
+    public mutating func complete(_ value: u64) -> Result<(), StaticString> {
+        if !self.pending { return .err("completion without a pending instruction") }
+        let result = if self.extend_bits > 0 { sext(value, self.extend_bits) } else { value }
+        self.cpu.put(self.destination, result, bits: self.load_bits)
+        self.cpu.pc &+= 4
+        self.pending = false
+        // Deferred MMIO/system/firmware instructions retire only after successful
+        // completion. Failed board accesses never contribute INST_RETIRED.
+        self.retired(self.pending_privilege)
+        return .ok(())
+    }
+    mutating func defer_access(_ kind: execution.Kind, _ address: u64, _ value: u64,
+                                _ width: Int, _ rt: Int, _ bits: Int, _ extend: Int) -> execution.Exit {
+        self.pending_privilege = self.privilege()
+        self.pending = true; self.destination = rt; self.load_bits = bits; self.extend_bits = extend
+        return execution.Exit(kind: kind, address: address, value: value, width: width, pc: self.cpu.pc)
+    }
+    // One attempt boundary for both software engines. Fetch faults consume a
+    // tick, but compiler lookahead never calls this function or changes state.
+    public mutating func prepare_instruction(_ ram: borrowing memory.Ram) -> Result<u32, execution.Exit> {
+        if self.pending { return .err(execution.fault(self.cpu.pc, 0, "uncompleted instruction")) }
+        if self.irq_line && (self.cpu.user() || self.cpu.pstate & pstate_irq_mask == 0) { self.cpu.irq() }
+        if self.pmu_enabled { self.pmu.observe(performance.Sample(privilege: self.privilege(), cycles: 1)) }
+        self.cpu.ticks &+= 1
+        self.cpu.instruction_faulted = false
+        if self.cpu.pstate & pstate_il != 0 {
+            self.cpu.synchronous(ec_illegal_state, 0, self.cpu.pc)
+            return .err(self.exception_event())
+        }
+        if self.cpu.pc & 3 != 0 {
+            self.cpu.far = self.cpu.pc
+            self.cpu.synchronous(ec_pc_alignment, 0, self.cpu.pc)
+            return .err(self.exception_event())
+        }
+        var physical: u64 = 0
+        switch translate(self.cpu, ram, self.cpu.pc, .fetch) {
+        case .err(let error):
+            switch error {
+            case .abort(let fault):
+                self.cpu.abort(fault, .fetch)
+                return .err(self.exception_event())
+            case .unsupported(let detail): return .err(execution.fault(self.cpu.pc, 0, detail))
+            }
+        case .ok(let translated): physical = translated.address
+        }
+        switch ram.read(physical, 4) {
+        case .err(let error): return .err(execution.fault(self.cpu.pc, 0, error))
+        case .ok(let value): return .ok(u32(value))
+        }
+    }
+    // The caller has already charged the attempt and fetched this instruction.
+    // Pending accesses retire only in complete(), never here or in a JIT exit.
+    public mutating func execute_fetched(_ instruction: u32, _ ram: inout memory.Ram) -> execution.Exit {
+        let privilege = self.privilege()
+        let event = self.step(instruction, &ram)
+        if self.cpu.user_environment && self.cpu.instruction_faulted { return self.exception_event(instruction) }
+        if !self.pending && !self.cpu.instruction_faulted && event.kind != .fault { self.retired(privilege) }
+        return event
+    }
+    public func exception_event(_ instruction: u32 = 0) -> execution.Exit {
+        if !self.cpu.user_environment { return execution.Exit(kind: .progress) }
+        return execution.Exit(kind: .guest_trap, address: self.cpu.far, value: self.cpu.esr,
+            pc: self.cpu.pc, instruction: instruction, detail: "user architectural trap")
+    }
+    public mutating func execute_fp_fetched(_ instruction: FpInstruction, word: u32) -> execution.Exit {
+        let privilege = self.privilege()
+        execute_fp(&self.cpu, instruction)
+        if self.cpu.instruction_faulted { return self.exception_event(word) }
+        self.retired(privilege)
+        return execution.Exit(kind: .progress)
+    }
+    public mutating func execute_simd_fetched(_ instruction: SimdInstruction, word: u32) -> execution.Exit {
+        let privilege = self.privilege()
+        execute_simd(&self.cpu, instruction)
+        if self.cpu.instruction_faulted { return self.exception_event(word) }
+        self.retired(privilege)
+        return execution.Exit(kind: .progress)
+    }
+    public mutating func retire_compiled() { self.retired(self.privilege()) }
+    public mutating func retire_block(_ count: u64) {
+        assert(count > 0)
+        // prepare_instruction charged the first attempt. Native exit counts
+        // include only completed instructions, never a failing RAM/FP guard, and
+        // cannot cross privilege changes. PMU IRQ routing stays batch-bounded.
+        self.cpu.ticks &+= count - 1
+        if self.pmu_enabled {
+            self.pmu.observe(performance.Sample(privilege: self.privilege(), cycles: count - 1, retired: count))
+        }
+    }
+    public mutating func execute_memory_fetched(_ instruction: DecodedMemory, word: u32, _ ram: inout memory.Ram) -> execution.Exit {
+        let privilege = self.privilege()
+        let event = execute_memory(&self, &ram, instruction, fast_ram: true)
+        if self.cpu.instruction_faulted { return self.exception_event(word) }
+        if !self.pending && event.kind != .fault { self.retired(privilege) }
+        return event
+    }
+    public mutating func execute_vector_memory_fetched(_ instruction: VectorMemory, word: u32, _ ram: inout memory.Ram) -> execution.Exit {
+        let privilege = self.privilege()
+        let event = execute_vector_memory(&self, &ram, instruction)
+        if self.cpu.instruction_faulted { return self.exception_event(word) }
+        if event.kind != .fault { self.retired(privilege) }
+        return event
+    }
+    public mutating func execute_system_fetched(_ instruction: DecodedSystem, word: u32) -> execution.Exit {
+        let privilege = self.privilege()
+        let event = execute_system(&self, instruction, word: word)
+        if self.cpu.instruction_faulted { return self.exception_event(word) }
+        if !self.pending && event.kind != .fault { self.retired(privilege) }
+        return event
+    }
+    public mutating func run(_ ram: inout memory.Ram, budget: Int) -> execution.Exit {
+        if self.pending { return execution.fault(self.cpu.pc, 0, "uncompleted instruction") }
+        for _ in 0..<budget {
+            var event = execution.Exit(kind: .progress)
+            switch self.prepare_instruction(ram) {
+            case .err(let fault): event = fault
+            case .ok(let instruction): event = self.execute_fetched(instruction, &ram)
+            }
+            if event.kind != .progress { return event }
+        }
+        return execution.Exit(kind: .timeslice, pc: self.cpu.pc)
+    }
+    mutating func step(_ op: u32, _ ram: inout memory.Ram) -> execution.Exit {
+        let at = self.cpu.pc
+        if integer(&self.cpu, op) { self.cpu.pc &+= 4; return execution.Exit(kind: .progress) }
+        // ADR/ADRP: immhi[23:5]:immlo[30:29] is signed 21 bits; bit 31
+        // selects a PC-relative byte offset or a page-relative 4 KiB offset.
+        if op & 0x1f000000 == 0x10000000 {
+            let immediate = sext(u64(((op >> 5) & 0x7ffff) << 2 | ((op >> 29) & 3)), 21)
+            let value = if op & 0x80000000 != 0 { (at & ~u64(4095)) &+ (immediate << 12) } else { at &+ immediate }
+            self.cpu.put(Int(op & 31), value); self.cpu.pc &+= 4; return execution.Exit(kind: .progress)
+        }
+        // B/BL: signed imm26[25:0] counts instructions; bit 31 links to X30.
+        if op & 0x7c000000 == 0x14000000 {
+            if op & 0x80000000 != 0 { self.cpu.x[30] = at &+ 4 }
+            self.cpu.pc = at &+ (sext(u64(op & 0x03ffffff), 26) << 2)
+            return execution.Exit(kind: .progress)
+        }
+        // BR/BLR/RET: Rn[9:5] supplies the address; all remaining bits fixed.
+        if op & 0xfffffc1f == 0xd61f0000 || op & 0xfffffc1f == 0xd63f0000 || op & 0xfffffc1f == 0xd65f0000 {
+            let address = self.cpu.reg(Int((op >> 5) & 31))
+            if op & 0xfffffc1f == 0xd63f0000 { self.cpu.x[30] = at &+ 4 }
+            self.cpu.pc = address; return execution.Exit(kind: .progress)
+        }
+        // B.cond: cond[3:0], signed imm19[23:5] scaled by four.
+        if op & 0xff000010 == 0x54000000 {
+            self.cpu.pc = at &+ (if self.cpu.condition(Int(op & 15)) { sext(u64((op >> 5) & 0x7ffff), 19) << 2 } else { 4 })
+            return execution.Exit(kind: .progress)
+        }
+        // CBZ/CBNZ: sf[31] sets width, op[24] negates zero test, imm19[23:5].
+        if op & 0x7e000000 == 0x34000000 {
+            let bits = if op & 0x80000000 != 0 { 64 } else { 32 }
+            let zero = self.cpu.reg(Int(op & 31)) & mask(bits) == 0
+            let take = zero != (op & 0x01000000 != 0)
+            self.cpu.pc = at &+ (if take { sext(u64((op >> 5) & 0x7ffff), 19) << 2 } else { 4 })
+            return execution.Exit(kind: .progress)
+        }
+        // TBZ/TBNZ: tested bit b5[31]:b40[23:19], op[24], signed imm14[18:5].
+        if op & 0x7e000000 == 0x36000000 {
+            let bit = Int((op >> 19) & 31) + (if op & 0x80000000 != 0 { 32 } else { 0 })
+            let zero = self.cpu.reg(Int(op & 31)) & (u64(1) << u64(bit)) == 0
+            self.cpu.pc = at &+ (if zero != (op & 0x01000000 != 0) { sext(u64((op >> 5) & 0x3fff), 14) << 2 } else { 4 })
+            return execution.Exit(kind: .progress)
+        }
+        if let event = self.memory_instruction(op, &ram) { return event }
+        if let decoded = decode_vector_memory(op) { return execute_vector_memory(&self, &ram, decoded) }
+        if let decoded = decode_fp(op) {
+            execute_fp(&self.cpu, decoded)
+            return execution.Exit(kind: .progress)
+        }
+        if let decoded = decode_simd(op) {
+            execute_simd(&self.cpu, decoded)
+            return execution.Exit(kind: .progress)
+        }
+        if let event = self.system_instruction(op) { return event }
+        return execution.fault(at, op, "unsupported AArch64 instruction")
+    }
+    mutating func memory_instruction(_ op: u32, _ ram: inout memory.Ram) -> Optional<execution.Exit> {
+        return memory_step(&self, op, &ram)
+    }
+    mutating func system_instruction(_ op: u32) -> Optional<execution.Exit> {
+        return system_step(&self, op)
+    }
+
+}
+public func interpreter(entry: u64, stack: u64, dtb: u64, pmu: Bool = false) -> Interpreter {
+    var cpu = Cpu(sp: stack, pc: entry)
+    cpu.x[0] = dtb
+    return Interpreter(cpu: cpu, pmu_enabled: pmu, pmu: aarch64_pmu.state())
+}

@@ -1,0 +1,95 @@
+import core
+import system
+import host.filelock as host_filelock
+
+// Bound descriptor ownership, recursion and metadata retained by a single
+// attachment. The leaf is included in this limit; all ancestors are read-only.
+const image_chain_limit: Int = 16
+const image_path_limit: Int = 4095 // host path bytes, excluding any NUL terminator
+struct ImageOpenContext {
+    var identities: core.Buffer<host_filelock.Identity>
+    var depth: Int = 1
+    var inspect: Bool = false // open parents with allocation probes (inspection tools)
+    // Number of backing layers to open below the leaf. Header-only rebase
+    // can leave the chain closed to repair a missing backing reference.
+    // Commit stops above the image it writes.
+    var parent_layers: Int = image_chain_limit
+}
+struct BackingImage {
+    var image: Unique<any Image & Send>
+    let capacity: u64
+
+    mutating func read_into(_ destination: WriteSpan<u8>, _ offset: u64) -> Result<(), system.Error> {
+        // QCOW2 allows a child larger than its parent. Uncovered parent bytes
+        // read as zero, including the padding of a final COW allocation cluster.
+        for index in 0..<destination.count { destination[index] = 0 }
+        if offset >= self.capacity { return .ok(()) }
+        let count = Int(core.min(u64(destination.count), self.capacity - offset))
+        var done = 0
+        while done < count {
+            switch self.image.pointee.read_at(inout destination[done..<count], offset: Int(offset) + done) {
+            case .err(let error):
+                if error.kind == .interrupted { continue }
+                return .err(error)
+            case .ok(let amount):
+                if amount <= 0 || amount > count - done { return .err(image_error(.other)) }
+                done += amount
+            }
+        }
+        return .ok(())
+    }
+    // State of the parent's bytes one layer deeper. A child may be larger
+    // than its parent: bytes past the parent's end read as zeros and belong to
+    // the child's own layer for allocation reporting.
+    mutating func block_status(_ offset: u64, _ limit: u64) -> Result<BlockStatus, system.Error> {
+        if offset >= self.capacity { return .ok(unallocated_status(limit, 0)) }
+        let found = self.image.pointee.block_status(offset, core.min(limit, self.capacity - offset))?
+        return .ok(BlockStatus(bytes: found.bytes, depth: found.depth + 1, present: found.present, zero: found.zero,
+            data: found.data, host_offset: found.host_offset, compressed: found.compressed))
+    }
+}
+
+func image_parent_path(_ child: Optional<core.Array<u8>>, _ parent: ReadSpan<u8>) -> Result<core.Array<u8>, StaticString> {
+    if parent.count == 0 || parent.count > image_path_limit { return .err("invalid backing image path length") }
+    for byte in parent { if byte == 0 { return .err("backing image path contains NUL") } }
+    var path = core.buffer<u8>(capacity: parent.count)
+    if parent[0] != b'/' {
+        guard let location = child else { return .err("relative backing image requires the child file location") }
+        var directory_bytes = 0
+        for index in 0..<location.count() {
+            if location[index] == b'/' { directory_bytes = index + 1 }
+        }
+        if directory_bytes + parent.count > image_path_limit { return .err("resolved backing image path is too long") }
+        for index in 0..<directory_bytes { path.append(location[index]) }
+    }
+    for byte in parent { path.append(byte) }
+    return .ok(core.freeze(consume path))
+}
+
+func image_open_parent(_ path: core.Array<u8>, _ format: Format,
+                      _ context: inout ImageOpenContext) -> Result<OpenedImage, StaticString> {
+    if context.depth >= image_chain_limit { return .err("disk backing chain exceeds 16 images") }
+    var probe: Optional<host_filelock.AllocationProbe> = .none
+    var file: system.File
+    let identity: host_filelock.Identity
+    if context.inspect {
+        let opened = host_filelock.open_inspected(path.span(), writable: false)?
+        let host_filelock.Inspected(file: inspected, identity: found, probe: allocation) = consume opened
+        file = consume inspected
+        identity = found
+        probe = .some(consume allocation)
+    } else {
+        let opened = host_filelock.open_identified(path.span(), writable: false)?
+        let host_filelock.Opened(file: identified, identity: found) = consume opened
+        file = consume identified
+        identity = found
+    }
+    for ancestor in context.identities.span() {
+        if ancestor == identity { return .err("disk backing chain contains a file identity cycle") }
+    }
+    context.identities.append(identity)
+    context.depth += 1
+    // A shared lock remains owned by the decoded parent. No ancestor is ever
+    // replayed, repaired or written as a side effect of opening the leaf.
+    return decode_image_at(consume file, format, .read_only, .some(path), consume probe, &context)
+}

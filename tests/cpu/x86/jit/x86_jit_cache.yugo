@@ -1,0 +1,198 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import base.memory
+import test
+
+// These addresses cancel byte-offset and page-number bits in the folded
+// source hash (pc ^ pc/4096) for up to 16,384 metadata sets (131,072 slots in
+// eight ways): entry k sits on page 4k at byte offset 4k, so the fold leaves
+// k * 16384. They exercise real collisions without consulting cache internals.
+const collision_stride: u64 = 16388
+const retained_collisions: Int = 8 // The supported metadata set retains eight independent keys.
+const ram_bytes: u64 = 262144 // Nine colliding source pages, including address zero.
+func fixture() -> memory.Ram {
+    let ranges = [memory.Range(base: 0, bytes: ram_bytes)]
+    var ram = test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+    for index in 0..<(retained_collisions + 1) {
+        // MOV EAX,index+1; JMP back to MOV. One-unit budgets use a single
+        // instruction entry; two-unit budgets use a complete native block.
+        let code: [u8; 7] = [0xb8, u8(index + 1), 0, 0, 0, 0xeb, 0xf9]
+        test.expect_ok(ram.copy(code[0..<7], at: u64(index) * collision_stride))
+    }
+    return consume ram
+}
+func run_block(_ jit: inout x86_jit.Jit, _ ram: inout memory.Ram, index: Int, budget: Int, expected: u64) {
+    let entry = u64(index) * collision_stride
+    jit.machine.cpu.rip = entry
+    let before = jit.machine.cpu.retired
+    assert(jit.run(&ram, budget: budget).kind == .timeslice)
+    assert(jit.machine.cpu.gpr[0] == expected && jit.machine.cpu.retired == before + u64(budget))
+    assert(jit.pc() == entry + (if budget == 1 { 5 } else { 0 }))
+}
+@test func colliding_native_blocks_stay_warm_for_full_and_single_instruction_budgets() {
+    for mode in [x86.Mode.protected32, .long64] {
+        for budget in [1, 2] {
+            var ram = fixture()
+            var jit = test.expect_ok(x86_jit.create(x86.interpreter(mode: mode), fallback: .error))
+            for index in 0..<retained_collisions { run_block(&jit, &ram, index: index, budget: budget, expected: u64(index + 1)) }
+            let compiled = jit.statistics.compilations
+            assert(compiled == u64(retained_collisions))
+            for _ in 0..<8 {
+                for index in 0..<retained_collisions { run_block(&jit, &ram, index: index, budget: budget, expected: u64(index + 1)) }
+            }
+            assert(jit.statistics.compilations == compiled && jit.statistics.cache_evictions == 0)
+            assert(jit.statistics.fallback_instructions == 0)
+        }
+    }
+}
+// End the bank's link epoch without changing code: rewriting a source byte
+// with its own value is a watched write to a page the bank's links depend on.
+// Cached blocks revalidate their unchanged source at their next lookup
+// (identical_source_writes_revalidate_both_budget_variants_but_raw_exports_cannot),
+// so afterwards only a site whose block was replaced compiles again.
+func retire_links_keeping_blocks(_ ram: inout memory.Ram, index: Int) {
+    let immediate = u64(index) * collision_stride + 1 // MOV EAX,imm32's low immediate byte.
+    test.expect_ok(ram.write(immediate, 1, u64(index + 1)))
+}
+@test func full_collision_sets_replace_the_least_recently_used_block() {
+    var ram = fixture()
+    var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+    for index in 0..<retained_collisions { run_block(&jit, &ram, index: index, budget: 2, expected: u64(index + 1)) }
+    // A direct entry through index 0's link protects the oldest insertion
+    // as a lookup would.
+    run_block(&jit, &ram, index: 0, budget: 2, expected: 1)
+    run_block(&jit, &ram, index: retained_collisions, budget: 2, expected: u64(retained_collisions + 1))
+    assert(jit.statistics.compilations == u64(retained_collisions + 1) && jit.statistics.cache_evictions == 1)
+    // Index 1's block left the table, but its link stays live for the
+    // epoch: the run loop still enters that code directly, without a lookup
+    // or a recompilation, and must not touch the way's new block.
+    let direct_entries = jit.statistics.direct_entries
+    run_block(&jit, &ram, index: 1, budget: 2, expected: 2)
+    assert(jit.statistics.compilations == u64(retained_collisions + 1) && jit.statistics.direct_entries == direct_entries + 1)
+    retire_links_keeping_blocks(&ram, index: retained_collisions)
+    for index in 0..<(retained_collisions + 1) {
+        if index != 1 { run_block(&jit, &ram, index: index, budget: 2, expected: u64(index + 1)) }
+    }
+    assert(jit.statistics.compilations == u64(retained_collisions + 1)) // Only index 1's block was replaced.
+    run_block(&jit, &ram, index: 1, budget: 2, expected: 2)
+    assert(jit.statistics.compilations == u64(retained_collisions + 2) && jit.statistics.cache_evictions == 2)
+}
+@test func adaptive_admission_replaces_the_same_least_recently_used_way() {
+    // Adaptive admission checks a site's set before the fetch, and a cold
+    // first visit must leave the set alone. The compiling visit then
+    // replaces the least recently used way, exactly as eager admission does.
+    var ram = fixture()
+    var jit = test.expect_ok(x86_jit.create(x86.interpreter(), policy: .adaptive))
+    for index in 0..<retained_collisions {
+        run_block(&jit, &ram, index: index, budget: 2, expected: u64(index + 1)) // First visit runs cold.
+        run_block(&jit, &ram, index: index, budget: 2, expected: u64(index + 1)) // Second visit compiles.
+    }
+    assert(jit.statistics.compilations == u64(retained_collisions) && jit.statistics.cache_evictions == 0)
+    run_block(&jit, &ram, index: 0, budget: 2, expected: 1) // Protect the oldest insertion with a recent hit.
+    run_block(&jit, &ram, index: retained_collisions, budget: 2, expected: u64(retained_collisions + 1))
+    assert(jit.statistics.compilations == u64(retained_collisions) && jit.statistics.cache_evictions == 0)
+    run_block(&jit, &ram, index: retained_collisions, budget: 2, expected: u64(retained_collisions + 1))
+    assert(jit.statistics.compilations == u64(retained_collisions + 1) && jit.statistics.cache_evictions == 1)
+    // Index 1's live link outlives its block, as under eager admission.
+    retire_links_keeping_blocks(&ram, index: retained_collisions)
+    for index in 0..<(retained_collisions + 1) {
+        if index != 1 { run_block(&jit, &ram, index: index, budget: 2, expected: u64(index + 1)) }
+    }
+    assert(jit.statistics.compilations == u64(retained_collisions + 1)) // Only index 1's block was replaced.
+    // Colliding sites may also share admission-history slots, which loses
+    // history: a revisit is admitted on its first or second visit. Either way
+    // it compiles once, replacing an occupied way.
+    for _ in 0..<2 { run_block(&jit, &ram, index: 1, budget: 2, expected: 2) }
+    assert(jit.statistics.compilations == u64(retained_collisions + 2) && jit.statistics.cache_evictions == 2)
+}
+@test func retained_collision_ways_revalidate_code_and_both_budget_variants() {
+    var ram = fixture()
+    var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+    for budget in [1, 2] {
+        for index in 0..<retained_collisions { run_block(&jit, &ram, index: index, budget: budget, expected: u64(index + 1)) }
+    }
+    let compiled = jit.statistics.compilations
+    assert(compiled == u64(retained_collisions * 2))
+    // Edit only MOV's immediate on one retained source page. Both compiled
+    // variants must observe it; the other colliding pages remain reusable.
+    test.expect_ok(ram.write(2 * collision_stride + 1, 1, 29))
+    for budget in [1, 2] {
+        for index in 0..<retained_collisions {
+            run_block(&jit, &ram, index: index, budget: budget, expected: if index == 2 { 29 } else { u64(index + 1) })
+        }
+    }
+    assert(jit.statistics.compilations == compiled + 2 && jit.statistics.invalidations == 2)
+    assert(jit.statistics.cache_evictions == 0 && jit.statistics.fallback_instructions == 0)
+}
+
+@test func mixed_code_data_page_renews_source_watches_without_recompiling_each_store() {
+    var ram = fixture()
+    const segment_base: u64 = 0x1000
+    const data_offset: u64 = 0x0200 // Same tracking page, outside the loop's instruction bytes.
+    // MOV [0200h],AX; INC AX; JMP short back. Every iteration invalidates
+    // the physical code-page watch through a data store before advancing AX.
+    let code: [u8; 6] = [0xa3, 0, 2, 0x40, 0xeb, 0xfa]
+    test.expect_ok(ram.copy(code[0..<6], at: segment_base))
+    var interpreter = x86.interpreter(mode: .real16)
+    interpreter.cpu.cs.base = segment_base
+    interpreter.cpu.ds.base = segment_base
+    var jit = test.expect_ok(x86_jit.create(consume interpreter, fallback: .error))
+    assert(jit.run(&ram, budget: 300).kind == .timeslice)
+    assert(jit.machine.cpu.gpr[0] == 100 && jit.pc() == 0)
+    assert(test.expect_ok(ram.read(segment_base + data_offset, 2)) == 99)
+    assert(jit.statistics.compilations <= 3 && jit.statistics.source_revalidations >= 90)
+    assert(jit.statistics.memory_helpers == 100 && jit.statistics.fallback_instructions == 0)
+    let compiled = jit.statistics.compilations
+    test.expect_ok(ram.write(segment_base + 3, 1, 0x43)) // Replace INC AX with INC BX beyond the first instruction.
+    assert(jit.run(&ram, budget: 30).kind == .timeslice)
+    assert(jit.machine.cpu.gpr[0] == 100 && jit.machine.cpu.gpr[3] == 10)
+    assert(test.expect_ok(ram.read(segment_base + data_offset, 2)) == 100)
+    assert(jit.statistics.compilations > compiled)
+    test.expect_ok(jit.close())
+}
+
+@test func identical_source_writes_revalidate_both_budget_variants_but_raw_exports_cannot() {
+    var ram = fixture()
+    var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+    for budget in [1, 2] { run_block(&jit, &ram, index: 0, budget: budget, expected: 1) }
+    let compiled = jit.statistics.compilations
+    test.expect_ok(ram.write(1, 1, 1)) // Equal bytes still retire the source-page witness.
+    for budget in [1, 2] { run_block(&jit, &ram, index: 0, budget: budget, expected: 1) }
+    assert(jit.statistics.compilations == compiled && jit.statistics.source_revalidations == 2)
+    unsafe { let _ = ram.host_pointer(0) }
+    for budget in [1, 2] { run_block(&jit, &ram, index: 0, budget: budget, expected: 1) }
+    assert(jit.statistics.compilations == compiled + 2 && jit.statistics.source_revalidations == 2)
+    test.expect_ok(jit.close())
+}
+
+@test func recurring_working_set_retains_full_blocks_and_budget_tails() {
+    // 5,120 distinct entry points with both budget variants exceed the former
+    // 4,096-entry metadata capacity while fitting in the executable arena.
+    // Aligned entry points across twenty pages also exercise page-number folding.
+    const entries: Int = 5120
+    const entry_stride: u64 = 16
+    let ranges = [memory.Range(base: 0, bytes: u64(entries) * entry_stride)]
+    var ram = test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+    let code: [u8; 7] = [0xb8, 0, 0, 0, 0, 0xeb, 0xf9] // MOV EAX,imm32; JMP back to MOV.
+    for index in 0..<entries {
+        let entry = u64(index) * entry_stride
+        test.expect_ok(ram.copy(code[0..<7], at: entry))
+        test.expect_ok(ram.write(entry + 1, 4, u64(index + 1)))
+    }
+    var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+    for pass in 0..<2 {
+        for budget in [1, 2] {
+            for index in 0..<entries {
+                let entry = u64(index) * entry_stride
+                jit.machine.cpu.rip = entry
+                assert(jit.run(&ram, budget: budget).kind == .timeslice)
+                assert(jit.machine.cpu.gpr[0] == u64(index + 1))
+                assert(jit.pc() == entry + (if budget == 1 { 5 } else { 0 }))
+            }
+        }
+        assert(jit.statistics.compilations == u64(entries * 2))
+        assert(jit.statistics.cache_evictions == 0 && jit.statistics.flushes == 0)
+        assert(jit.machine.cpu.retired == u64((pass + 1) * entries * 3))
+    }
+    assert(jit.statistics.fallback_instructions == 0)
+}

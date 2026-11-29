@@ -1,0 +1,139 @@
+import core
+import devices.dma_stream
+import devices.ide
+import devices.ide_bmdma
+import base.memory
+import devices.pci
+
+const timing_first: u64 = 0x40
+const slave_timing: u64 = 0x44
+const decode_enable: u16 = 1 << 15 // IDETIM.IDE: command/control block decode.
+const timing_mask: u16 = 0xf3ff // IDETIM[11:10] are reserved; remaining fields select bus timing.
+const bus_master_bar: Int = 4
+const channel_bytes: u64 = 8
+
+struct AdapterChannel {
+    var ata: ide.Channel
+    var dma: ide_bmdma.Engine
+    var timing: u16
+    mutating func observe_irq() { self.dma.observe_irq(self.ata.irq()) }
+    mutating func poll(_ ram: inout any memory.Dma) -> Result<(), StaticString> {
+        self.dma.poll(&ram, &dma_stream.port(&self.ata).pointee)?
+        self.observe_irq()
+        return .ok(())
+    }
+}
+public struct Controller: pci.Device {
+    private var channels: core.Buffer<AdapterChannel>
+    private var slave_timing: u8 = 0
+    private var failure: Optional<StaticString> = .none
+    public func identity() -> pci.Identity { return pci.Identity(vendor: 0x8086, device: 0x7010, class_code: 0x010180) }
+    public func command_bits() -> u16 { return pci.command_io | pci.command_master }
+    public func capabilities() -> core.Array<u8> { return core.freeze(core.buffer<u8>(capacity: 0)) }
+    public func bar(_ index: Int) -> pci.BarDefinition {
+        return if index == bus_master_bar { pci.BarDefinition(bytes: 16, io: true) } else { pci.BarDefinition() }
+    }
+    public func irq() -> Bool { return false } // Compatibility outputs are wired by the board, not PCI INTx.
+    public func wired_irq(_ output: Int) -> Bool {
+        return output >= 0 && output < 2 && self.channels[output].ata.irq()
+    }
+    public func fixed_regions() -> core.Array<pci.FixedRegion> {
+        var regions = core.buffer<pci.FixedRegion>(capacity: 4)
+        regions.append(pci.FixedRegion(space: .io, base: u64(ide.primary_task_port), bytes: 8, enable: .io_command))
+        regions.append(pci.FixedRegion(space: .io, base: u64(ide.primary_control_port), bytes: 1, enable: .io_command, maximum_access_bytes: 1))
+        regions.append(pci.FixedRegion(space: .io, base: u64(ide.secondary_task_port), bytes: 8, enable: .io_command))
+        regions.append(pci.FixedRegion(space: .io, base: u64(ide.secondary_control_port), bytes: 1, enable: .io_command, maximum_access_bytes: 1))
+        return core.freeze(consume regions)
+    }
+    public mutating func fixed_access(_ region: Int, _ offset: u64, _ width: Int, _ write: Bool,
+                                     _ value: u64, _ ram: borrowing any memory.Dma) -> Result<u64, StaticString> {
+        if region < 0 || region >= 4 { return .err("invalid PCI IDE fixed resource") }
+        let index = region / 2
+        if self.channels[index].timing & decode_enable == 0 {
+            return .ok(if write { 0 } else { (u64(1) << u64(width * 8)) - 1 })
+        }
+        let result = if region % 2 == 0 {
+            self.channels[index].ata.taskfile(Int(offset), width: width, write: write, value: value)
+        } else { self.channels[index].ata.control(width: width, write: write, value: value) }
+        self.channels[index].observe_irq()
+        return result
+    }
+    public mutating func config_access(_ offset: u64, _ width: Int, _ write: Bool, _ value: u64,
+                                      _ ram: borrowing any memory.Dma) -> Result<Optional<u64>, StaticString> {
+        if offset < timing_first || offset > slave_timing { return .ok(.none) }
+        var result: u64 = 0
+        for lane in 0..<width {
+            let selected = offset + u64(lane)
+            let byte = u8(truncating: value >> u64(lane * 8))
+            var reply: u8 = 0
+            if selected < slave_timing {
+                let index = Int((selected - timing_first) / 2)
+                let shift = u16((selected % 2) * 8)
+                reply = u8(truncating: self.channels[index].timing >> shift)
+                if write {
+                    let mask = u16(255) << shift
+                    self.channels[index].timing = ((self.channels[index].timing & ~mask) | (u16(byte) << shift)) & timing_mask
+                }
+            } else if selected == slave_timing {
+                reply = self.slave_timing
+                if write { self.slave_timing = byte }
+            }
+            result |= u64(reply) << u64(lane * 8)
+        }
+        // Timing/prefetch controls have readback but do not alter this coherent,
+        // functional model's clock rate. IDE decode enable is implemented above.
+        return .ok(.some(if write { 0 } else { result }))
+    }
+    public mutating func access(_ bar: Int, _ offset: u64, _ width: Int, _ write: Bool, _ value: u64,
+                               _ ram: borrowing any memory.Dma) -> Result<u64, StaticString> {
+        if bar != bus_master_bar || offset >= 16 { return .err("invalid PCI IDE BAR access") }
+        let index = Int(offset / channel_bytes)
+        self.channels[index].observe_irq()
+        return self.channels[index].dma.access(offset % channel_bytes, width: width, write: write, value: value)
+    }
+    public mutating func poll(_ ram: inout any memory.Dma) {
+        if self.failure != .none { return }
+        for index in 0..<2 {
+            if case .err(let error) = self.channels[index].poll(&ram) {
+                self.failure = .some(error)
+                return
+            }
+        }
+    }
+    public mutating func poll_background() -> Result<(), StaticString> {
+        if let failure = self.failure { return .err(failure) }
+        // Host completions and their ATA IRQ must progress even after EOT or
+        // PCI bus-master disable; no guest memory is touched along this path.
+        for index in 0..<2 {
+            self.channels[index].ata.poll()
+            // An ATA command can reach idle before the bus master has observed
+            // its final result. Keep the old medium until both are complete.
+            if !self.channels[index].dma.active() { self.channels[index].ata.poll_media() }
+            self.channels[index].observe_irq()
+        }
+        return .ok(())
+    }
+    public func next_poll_microseconds() -> Optional<u64> {
+        for index in 0..<2 {
+            if self.channels[index].dma.ready(dma_stream.view(self.channels[index].ata).pointee) { return .some(0) }
+        }
+        return .none
+    }
+    public mutating func begin_retirement() { self.reset() }
+    public mutating func reset() {
+        for index in 0..<2 {
+            self.channels[index].dma.reset()
+            self.channels[index].ata.reset()
+            self.channels[index].timing = 0
+        }
+        self.slave_timing = 0
+        self.failure = .none
+    }
+}
+public func controller(_ primary: ide.Channel, _ secondary: ide.Channel, firmware_enabled: Bool = false) -> Controller {
+    var channels = core.buffer<AdapterChannel>(capacity: 2)
+    channels.append(AdapterChannel(ata: consume primary, dma: ide_bmdma.engine(), timing: if firmware_enabled { decode_enable } else { 0 }))
+    channels.append(AdapterChannel(ata: consume secondary, dma: ide_bmdma.engine(), timing: if firmware_enabled { decode_enable } else { 0 }))
+    for index in 0..<2 { channels[index].ata.enable_dma() }
+    return Controller(channels: consume channels)
+}

@@ -1,0 +1,248 @@
+import core
+import raw
+import nativefilelock
+import services.shared_fs
+import sync
+
+public struct Export: shared_fs.Backend {
+    let options: shared_fs.Options
+    var nodes: core.Buffer<Optional<Unique<Node>>>
+    var handles: core.Buffer<Optional<Unique<Handle>>>
+    var next_node: u64 = 2
+    var next_handle: u64 = 1
+    public mutating func reset() {
+        self.handles.clear()
+        // Root authority survives device resets and host pathname replacement.
+        for index in 1..<self.nodes.count() { self.nodes[index] = .none }
+        if let root = inout self.nodes[0] {
+            root.pointee.pointee.opens = 0
+            root.pointee.pointee.lookups = 1
+        }
+        // IDs remain monotonic even across resets, preventing stale handles
+        // from accidentally resolving if malformed guest traffic is replayed.
+    }
+    public mutating func forget(_ value: shared_fs.Forget) {
+        if value.node == shared_fs.root_node { return }
+        guard case .ok(let index) = node_index(self, value.node) else { return }
+        {
+            guard let node = inout self.nodes[index] else { return }
+            node.pointee.pointee.lookups -= core.min(value.count, node.pointee.pointee.lookups)
+        }
+        retire_node(&self, index)
+    }
+    public mutating func perform(_ request: shared_fs.Request) -> Result<shared_fs.Reply, shared_fs.Error> {
+        // Enforce policy here too: injected clients cannot bypass read-only
+        // authority by constructing an already-decoded request directly.
+        if !self.options.writable && mutation(request) { return .err(.read_only) }
+        switch request.operation {
+        case .lookup: return lookup(&self, request)
+        case .getattr:
+            let index = node_index(self, request.node)?
+            if request.handle != 0 { let _ = handle_index(self, request.handle, request.node)? }
+            guard let node = borrow self.nodes[index] else { return .err(.stale) }
+            var result = shared_fs.reply()
+            result.attributes = attributes(node.pointee.pointee, self.options)?
+            return .ok(result)
+        case .open, .opendir: return open_handle(&self, request)
+        case .create, .mkdir, .symlink: return create_child(&self, request)
+        case .release, .releasedir: return release_handle(&self, request)
+        case .read, .write, .flush, .fsync, .fsyncdir, .readdir: return handle_operation(&self, request)
+        case .readlink: return read_link(self, request)
+        case .setattr: return set_attributes(&self, request)
+        case .unlink, .rmdir, .rename: return change_name(&self, request)
+        case .statfs: return filesystem_info(self, request.node)
+        case .access: return access_node(self, request)
+        }
+    }
+}
+func mutation(_ request: shared_fs.Request) -> Bool {
+    switch request.operation {
+    case .create, .mkdir, .symlink, .unlink, .rmdir, .rename, .setattr, .write: return true
+    case .open: return request.flags.write || request.flags.truncate
+    case .access: return request.mode & 2 != 0
+    default: return false
+    }
+}
+func node_index(_ owner: borrowing Export, _ id: u64) -> Result<Int, shared_fs.Error> {
+    for index in 0..<owner.nodes.count() {
+        if let node = borrow owner.nodes[index] { if node.pointee.pointee.id == id { return .ok(index) } }
+    }
+    return .err(.stale)
+}
+func handle_index(_ owner: borrowing Export, _ id: u64, _ node: u64) -> Result<Int, shared_fs.Error> {
+    for index in 0..<owner.handles.count() {
+        if let handle = borrow owner.handles[index] {
+            if handle.pointee.pointee.id == id && handle.pointee.pointee.node == node { return .ok(index) }
+        }
+    }
+    return .err(.bad_handle)
+}
+func spare_node(_ owner: inout Export) -> Result<Int, shared_fs.Error> {
+    for index in 1..<owner.nodes.count() { if let _ = borrow owner.nodes[index] {} else { return .ok(index) } }
+    if owner.nodes.count() >= shared_fs.node_limit { return .err(.file_table_full) }
+    owner.nodes.append(.none)
+    return .ok(owner.nodes.count() - 1)
+}
+func spare_handle(_ owner: inout Export) -> Result<Int, shared_fs.Error> {
+    for index in 0..<owner.handles.count() { if let _ = borrow owner.handles[index] {} else { return .ok(index) } }
+    if owner.handles.count() >= shared_fs.handle_limit { return .err(.handles_full) }
+    owner.handles.append(.none)
+    return .ok(owner.handles.count() - 1)
+}
+func retire_node(_ owner: inout Export, _ index: Int) {
+    if index == 0 { return }
+    var remove = false
+    if let node = borrow owner.nodes[index] { remove = node.pointee.pointee.lookups == 0 && node.pointee.pointee.opens == 0 }
+    if remove { owner.nodes[index] = .none }
+}
+func parent_descriptor(_ owner: borrowing Export, _ id: u64) -> Result<i32, shared_fs.Error> {
+    let index = node_index(owner, id)?
+    guard let node = borrow owner.nodes[index] else { return .err(.stale) }
+    return directory_descriptor(node.pointee.pointee)
+}
+func duplicate_fd(_ value: i32) -> Result<Descriptor, shared_fs.Error> {
+    unsafe {
+        let result = nativefilelock.fcntl(value, nativefilelock.F_DUPFD_CLOEXEC, i32(0))
+        if result < 0 { return .err(last_error()) }
+        return .ok(Descriptor(value: result))
+    }
+}
+func register_node(_ owner: inout Export, _ pin: Descriptor, _ parent: Descriptor,
+                   _ name: core.Array<u8>, _ slot: Int) -> Result<Int, shared_fs.Error> {
+    let info = descriptor_info(pin.value)?
+    if !supported_kind(info) { return .err(.access) }
+    let key = identity(info)
+    for index in 0..<owner.nodes.count() {
+        if let node = inout owner.nodes[index] {
+            if node.pointee.pointee.identity != key { continue }
+            if node.pointee.pointee.lookups == shared_fs.maximum_lookup_count { return .err(.file_table_full) }
+            node.pointee.pointee.lookups += 1
+            // A lookup can discover a host rename or a different hard-link
+            // alias. Future opens verify that this name still names this inode.
+            if index != 0 {
+                node.pointee.pointee.parent = consume parent
+                node.pointee.pointee.name = sync.share_array(name)
+            }
+            return .ok(index)
+        }
+    }
+    if owner.next_node == shared_fs.exhausted_identifier { return .err(.file_table_full) }
+    let id = owner.next_node
+    owner.next_node += 1
+    owner.nodes[slot] = .some(core.unique(Node(id: id, identity: key, pin: consume pin, parent: consume parent, name: sync.share_array(name))))
+    return .ok(slot)
+}
+func lookup(_ owner: inout Export, _ request: shared_fs.Request) -> Result<shared_fs.Reply, shared_fs.Error> {
+    let slot = spare_node(&owner)?
+    let parent = duplicate_fd(parent_descriptor(owner, request.node)?)?
+    let info = child_info(parent.value, request.name.span())?
+    if !supported_kind(info) { return .err(.access) }
+    var flags: i32 = 0
+    unsafe {
+        flags = nativefilelock.O_RDONLY
+        if kind(info) == u32(nativefilelock.S_IFDIR) { flags |= nativefilelock.O_DIRECTORY }
+        if kind(info) == u32(nativefilelock.S_IFLNK) { flags |= nativefilelock.O_SYMLINK }
+    }
+    let pin = open_child(parent.value, request.name.span(), flags)?
+    if identity(descriptor_info(pin.value)?) != identity(info) { return .err(.stale) }
+    let index = register_node(&owner, consume pin, consume parent, request.name, slot)?
+    guard let node = borrow owner.nodes[index] else { return .err(.stale) }
+    var result = shared_fs.reply()
+    result.attributes = attributes(node.pointee.pointee, owner.options)?
+    return .ok(result)
+}
+func reopened(_ node: borrowing Node, _ flags: shared_fs.OpenFlags) -> Result<Descriptor, shared_fs.Error> {
+    var access: i32 = 0
+    unsafe { access = if flags.write { if flags.read { nativefilelock.O_RDWR } else { nativefilelock.O_WRONLY } } else { nativefilelock.O_RDONLY } }
+    unsafe { if flags.append { access |= nativefilelock.O_APPEND } }
+    let file = open_child(node.parent.value, node.name.span(), access)?
+    let info = descriptor_info(file.value)?
+    unsafe { if kind(info) != u32(nativefilelock.S_IFREG) { return .err(.access) } }
+    if identity(info) != node.identity { return .err(.stale) }
+    // Truncate only after confirming type and identity. Never pass O_TRUNC
+    // when reopening a potentially replaced host pathname.
+    if flags.truncate { unsafe { if nativefilelock.ftruncate(file.value, 0) != 0 { return .err(last_error()) } } }
+    return .ok(consume file)
+}
+func publish_handle(_ owner: inout Export, _ index: Int, _ node_index: Int, _ file: Descriptor,
+                    _ stream: Optional<DirectoryStream>, _ flags: shared_fs.OpenFlags) -> Result<shared_fs.Reply, shared_fs.Error> {
+    if owner.next_handle == shared_fs.exhausted_identifier { return .err(.handles_full) }
+    let id = owner.next_handle
+    owner.next_handle += 1
+    var result = shared_fs.reply()
+    {
+        guard let node = inout owner.nodes[node_index] else { return .err(.stale) }
+        result.attributes = attributes(node.pointee.pointee, owner.options)?
+        node.pointee.pointee.opens += 1
+    }
+    result.handle = id
+    owner.handles[index] = .some(core.unique(Handle(id: id, node: result.attributes.inode, file: consume file, directory: consume stream, flags: flags)))
+    return .ok(result)
+}
+func open_handle(_ owner: inout Export, _ request: shared_fs.Request) -> Result<shared_fs.Reply, shared_fs.Error> {
+    let slot = spare_handle(&owner)?
+    let index = node_index(owner, request.node)?
+    let file: Descriptor
+    var stream: Optional<DirectoryStream> = .none
+    {
+        guard let node = borrow owner.nodes[index] else { return .err(.stale) }
+        switch request.operation {
+        case .opendir:
+            let descriptor = directory_descriptor(node.pointee.pointee)?
+            file = duplicate_fd(descriptor)?
+            stream = .some(open_stream(descriptor)?)
+        default: file = reopened(node.pointee.pointee, request.flags)?
+        }
+    }
+    return publish_handle(&owner, slot, index, consume file, consume stream, request.flags)
+}
+func release_handle(_ owner: inout Export, _ request: shared_fs.Request) -> Result<shared_fs.Reply, shared_fs.Error> {
+    let slot = handle_index(owner, request.handle, request.node)?
+    let index = node_index(owner, request.node)?
+    var sync_error: Optional<shared_fs.Error> = .none
+    {
+        guard let handle = borrow owner.handles[slot] else { return .err(.bad_handle) }
+        let is_directory = if let _ = borrow handle.pointee.pointee.directory { true } else { false }
+        switch request.operation {
+        case .releasedir: if !is_directory { return .err(.bad_handle) }
+        default: if is_directory { return .err(.bad_handle) }
+        }
+        if request.flags.sync {
+            unsafe {
+                if nativefilelock.fsync(handle.pointee.pointee.file.value) != 0 { sync_error = .some(last_error()) }
+            }
+        }
+    }
+    owner.handles[slot] = .none
+    {
+        guard let node = inout owner.nodes[index] else { return .err(.stale) }
+        node.pointee.pointee.opens -= 1
+    }
+    retire_node(&owner, index)
+    if let error = sync_error { return .err(error) }
+    return .ok(shared_fs.reply())
+}
+public func open(_ options: shared_fs.Options) -> Result<Export, StaticString> {
+    let path: core.Array<u8>
+    switch terminated(options.path.span()) {
+    case .err(_): return .err("invalid shared-folder host path")
+    case .ok(let value): path = value
+    }
+    let root: Descriptor
+    unsafe {
+        let bytes = path.span()
+        // The configured path is user authority, and may itself be a symlink.
+        // Once opened, all guest operations are relative to the pinned root.
+        let fd = nativefilelock.open(raw.cast_const<u8, i8>(&bytes[0]), nativefilelock.O_RDONLY | nativefilelock.O_DIRECTORY | nativefilelock.O_CLOEXEC)
+        if fd < 0 { return .err("could not open shared-folder directory") }
+        root = Descriptor(value: fd)
+    }
+    let info: nativefilelock.stat
+    let parent: Descriptor
+    switch descriptor_info(root.value) { case .err(_): return .err("could not identify shared-folder root"); case .ok(let value): info = value }
+    switch root.duplicate() { case .err(_): return .err("could not retain shared-folder root"); case .ok(let value): parent = consume value }
+    var nodes = core.buffer<Optional<Unique<Node>>>(capacity: 1)
+    nodes.append(.some(core.unique(Node(id: shared_fs.root_node, identity: identity(info), pin: consume root,
+        parent: consume parent, name: sync.share_array(shared_fs.empty())))))
+    return .ok(Export(options: options, nodes: consume nodes, handles: core.buffer<Optional<Unique<Handle>>>(capacity: 0)))
+}

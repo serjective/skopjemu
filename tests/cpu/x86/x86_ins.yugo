@@ -1,0 +1,340 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import x86_page_fixture as paged
+import base.memory
+import base.execution
+import cpu.aarch64
+import test
+
+const entry: u64 = 0x2000 // Distinct from task metadata and destination RAM.
+const destination: u64 = 0x6003 // Unaligned destination, below the 16-bit address boundary.
+const witness: u64 = 0xfedcba9876543210
+const initial_flags: u64 = 0xad7 // Arithmetic flags, IF and reserved bit 1, with DF initially clear.
+const canary: u64 = 0xa5
+const noncanonical: u64 = 0x0000800000000000 // LA48 bit 47 without sign extension.
+const io_map_field: u64 = 102 // TSS map-base word at 66h.
+const bitmap_offset: u64 = 0x100
+func instruction(_ mode: x86.Mode, width: Int = 1, alternate: Bool = false,
+                 repeated: Bool = false) -> x86.Instruction {
+    var bytes: [u8;4] = [0;4]
+    var length = 0
+    if repeated {
+        bytes[length] = 0xf3
+        length += 1
+    }
+    if alternate {
+        bytes[length] = 0x67
+        length += 1
+    }
+    if width == 2 {
+        bytes[length] = 0x66
+        length += 1
+    }
+    bytes[length] = if width == 1 { 0x6c } else { 0x6d }
+    length += 1
+    return test.expect_ok(x86.decode(bytes[0..<length],mode: mode))
+}
+func advanced(_ original: u64, width: Int, delta: i64) -> u64 {
+    let mask = if width == 8 { ~u64(0) } else { (u64(1)<<u64(width*8))-1 }
+    let changed = (original &+ u64(truncating: delta)) & mask
+    return changed | (if width == 2 { original & ~mask } else { 0 })
+}
+func complete_backend<T: execution.Backend>(_ backend: inout T, _ ram: inout memory.Ram, value: u64) {
+    // Exercise dynamic protocol dispatch, including the JIT forwarding method.
+    test.expect_ok(MutRef<any execution.Backend>(inout backend).pointee.complete_with_ram(&ram,value))
+}
+@test func ins_decode_uses_fixed_es_di_and_ignores_rex_extensions_and_segment_override() {
+    for mode in [x86.Mode.real16,.protected32,.long64] {
+        let bytes: [u8;4] = [0xf3,0x64,0x67,0x6d] // REP FS:INS; FS cannot replace ES.
+        let decoded = test.expect_ok(x86.decode(bytes[0..<4],mode: mode))
+        assert(decoded.operation == .port_string_read && decoded.destination.kind == .memory)
+        assert(decoded.destination.width == (if mode == .real16 { 2 } else { 4 }))
+        assert(decoded.destination.address.segment == .es && decoded.destination.address.base == 7)
+        assert(decoded.second_source.width == (if mode == .protected32 { 2 } else { 4 }))
+        for length in 0..<4 { assert(test.expect_err(x86.decode(bytes[0..<length],mode: mode)) == .need_byte) }
+    }
+    for opcode in [u8(0x6c),0x6d] {
+        let bytes: [u8;4] = [0x65,0x66,0x4f,opcode]
+        let decoded = test.expect_ok(x86.decode(bytes[0..<4]))
+        assert(decoded.destination.width == (if opcode == 0x6c { 1 } else { 2 }))
+        assert(decoded.destination.address.base == 7 && decoded.destination.address.segment == .es)
+        assert(decoded.destination.address.width == 8 && decoded.second_source.register == 1)
+        let locked: [u8;2] = [0xf0,opcode]
+        assert(test.expect_err(x86.decode(locked[0..<2])) == .invalid)
+        let repne: [u8;2] = [0xf2,opcode]
+        assert(test.expect_err(x86.decode(repne[0..<2])) == .unsupported)
+    }
+}
+@test func ins_matrix_defers_memory_and_register_progress_until_exactly_one_completion() {
+    for mode in [x86.Mode.protected32,.long64] {
+        for alternate in [false,true] {
+            let address_width = if mode == .long64 { if alternate { 4 } else { 8 } }
+                else { if alternate { 2 } else { 4 } }
+            let high: u64 = if address_width == 2 { 0x12340000 } else {
+                if mode == .long64 && alternate { 0x1234567800000000 } else { 0 }
+            }
+            for width in [1,2,4] {
+                for reverse in [false,true] {
+                    for repeated in [false,true] {
+                        for native in [false,true] {
+                            var ram = paged.ram()
+                            let decoded = instruction(mode,width: width,alternate: alternate,repeated: repeated)
+                            test.expect_ok(ram.copy(decoded.bytes[0..<decoded.length],at: entry))
+                            for byte in 0..<3*width+8 { test.expect_ok(ram.write(destination-4+u64(byte),1,canary)) }
+                            var engine = x86.interpreter(entry: entry,mode: mode)
+                            engine.cpu.gpr[0] = witness
+                            engine.cpu.gpr[1] = high | 3
+                            engine.cpu.gpr[2] = (witness & ~u64(65535)) | 0xe9
+                            engine.cpu.gpr[6] = witness
+                            engine.cpu.gpr[7] = high | (destination+u64(if reverse { 2*width } else { 0 }))
+                            let flags = initial_flags | (if reverse { x86.direction_flag | x86.resume_flag } else { 0 })
+                            engine.cpu.flags.set(flags)
+                            engine.cpu.ss_inhibit = reverse
+                            engine.cpu.sti_inhibit = reverse
+                            let original = engine.cpu
+                            var jit = test.expect_ok(x86_jit.create(x86.interpreter(),fallback: .error))
+                            jit.machine.cpu = original
+                            let elements = if repeated { 3 } else { 1 }
+                            for index in 0..<elements {
+                                let before = if native { jit.machine.cpu } else { engine.cpu }
+                                let event = if native { jit.run(&ram,budget: 1) } else { engine.run(&ram,budget: 1) }
+                                let pending = if native { jit.machine.cpu } else { engine.cpu }
+                                let cell = destination+u64((if reverse { 2-index } else { index })*width)
+                                assert(event.kind == .port_read && event.address == 0xe9 && event.width == width)
+                                assert(pending.gpr[7] == before.gpr[7] && pending.gpr[1] == before.gpr[1])
+                                assert(pending.rip == entry && pending.retired == 0 && pending.flags.read() == flags)
+                                for byte in 0..<width { assert(test.expect_ok(ram.read(cell+u64(byte),1)) == canary) }
+                                // The register-only API must fail without consuming the pending input.
+                                let no_ram = if native { jit.complete(0) } else { engine.complete(0) }
+                                assert(test.expect_err(no_ram) == "x86 string input completion requires guest RAM")
+                                let blocked = if native { jit.run(&ram,budget: 1) } else { engine.run(&ram,budget: 1) }
+                                assert(blocked.kind == .fault)
+                                let value = witness+u64(index)
+                                if native { complete_backend(&jit,&ram,value: value) }
+                                else { complete_backend(&engine,&ram,value: value) }
+                                for byte in 0..<width {
+                                    assert(test.expect_ok(ram.read(cell+u64(byte),1)) == ((value>>u64(byte*8)) & 255))
+                                }
+                                let actual = if native { jit.machine.cpu } else { engine.cpu }
+                                let finished = index+1 == elements
+                                let delta = i64((index+1)*width) * (if reverse { -1 } else { 1 })
+                                assert(actual.gpr[7] == advanced(original.gpr[7],width: address_width,delta: delta))
+                                assert(actual.gpr[1] == (if repeated { advanced(original.gpr[1],width: address_width,delta: -i64(index+1)) } else { original.gpr[1] }))
+                                assert(actual.gpr[0] == witness && actual.gpr[2] == original.gpr[2] && actual.gpr[6] == witness)
+                                assert(actual.rip == (if finished { entry+u64(decoded.length) } else { entry }))
+                                assert(actual.retired == (if finished { u64(1) } else { 0 }))
+                                assert(actual.flags.read() == (if finished { flags & ~x86.resume_flag } else { flags }))
+                                assert(actual.ss_inhibit == (reverse && !finished) && actual.sti_inhibit == (reverse && !finished))
+                                assert(actual.timestamp == u64(index+1))
+                                let twice = if native { jit.complete_with_ram(&ram,0) } else { engine.complete_with_ram(&ram,0) }
+                                assert(test.expect_err(twice) == "x86 has no pending port operation")
+                            }
+                            assert(test.expect_ok(ram.read(destination-1,1)) == canary)
+                            assert(test.expect_ok(ram.read(destination+u64(3*width),1)) == canary)
+                            assert((if native { jit.counter() } else { engine.counter() }) == u64(elements))
+                            if native {
+                                assert(jit.statistics.fallback_instructions == 0)
+                                assert(jit.statistics.port_helpers == (if reverse { 0 } else { u64(elements) }))
+                                assert(jit.statistics.resume_helpers == (if reverse { u64(elements) } else { 0 }))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+@test func zero_count_checks_permission_but_never_checks_or_narrows_destination() {
+    for mode in [x86.Mode.protected32,.long64] {
+        for native in [false,true] {
+            var ram = paged.ram()
+            var engine = x86.interpreter(entry: entry,mode: mode)
+            let decoded = instruction(mode,alternate: true,repeated: true)
+            test.expect_ok(ram.copy(decoded.bytes[0..<decoded.length],at: entry))
+            engine.cpu.privilege = 3
+            engine.cpu.es.usable = false
+            engine.cpu.gpr[7] = noncanonical
+            engine.cpu.gpr[1] = if mode == .long64 { 0x1234567800000000 } else { 0x12340000 }
+            let original_count = engine.cpu.gpr[1]
+            // Unusable legacy ES still exceeds the JIT's global segment
+            // profile; canonical zero-count admission remains valid there.
+            var jit = test.expect_ok(x86_jit.create(x86.interpreter(),fallback: .allow))
+            jit.machine.cpu = engine.cpu
+            let denied = if native { jit.run(&ram,budget: 1) } else { engine.run(&ram,budget: 1) }
+            assert(denied.kind == .guest_trap && denied.value == 13 && denied.argument2 == 0)
+            // IOPL3 bypasses the invalid TR; zero count then bypasses ES/memory.
+            if native { jit.machine.cpu.flags.stored |= u64(3)<<12 }
+            else { engine.cpu.flags.stored |= u64(3)<<12 }
+            let allowed = if native { jit.run(&ram,budget: 1) } else { engine.run(&ram,budget: 1) }
+            let actual = if native { jit.machine.cpu } else { engine.cpu }
+            assert(allowed.kind == .timeslice && actual.retired == 1 && actual.timestamp == 2)
+            assert(actual.gpr[7] == noncanonical && actual.gpr[1] == original_count)
+        }
+    }
+}
+@test func split_destination_fault_preserves_data_and_prior_rep_progress_until_repaired() {
+    for paging in [x86.PagingMode.legacy32,.pae32,.long64] {
+        for native in [false,true] {
+            var ram = paged.ram()
+            var engine = paged.engine(&ram,paging)
+            let decoded = instruction(engine.cpu.mode,width: 2,repeated: true)
+            test.expect_ok(ram.copy(decoded.bytes[0..<decoded.length],at: paged.code_physical))
+            let start = paged.data_linear+paged.page_bytes-3
+            for byte in 0..<3 { test.expect_ok(ram.write(paged.data_physical+paged.page_bytes-3+u64(byte),1,canary)) }
+            test.expect_ok(ram.write(paged.other_data,1,canary))
+            engine.cpu.gpr[7] = start
+            engine.cpu.gpr[1] = 2
+            engine.cpu.gpr[2] = 0xe9
+            var jit = test.expect_ok(x86_jit.create(x86.interpreter(),fallback: .error))
+            jit.machine.cpu = engine.cpu
+            let first = if native { jit.run(&ram,budget: 1) } else { engine.run(&ram,budget: 1) }
+            assert(first.kind == .port_read && first.width == 2)
+            if native { complete_backend(&jit,&ram,value: 0x1234) } else { complete_backend(&engine,&ram,value: 0x1234) }
+            let fault = if native { jit.run(&ram,budget: 1) } else { engine.run(&ram,budget: 1) }
+            let failed = if native { jit.machine.cpu } else { engine.cpu }
+            assert(fault.kind == .guest_trap && fault.value == 14 && fault.argument2 == 2) // Supervisor write, nonpresent.
+            assert(failed.paging.cr2 == paged.data_linear+paged.page_bytes && failed.gpr[7] == start+2)
+            assert(failed.gpr[1] == 1 && failed.retired == 0 && failed.timestamp == 2)
+            assert(test.expect_ok(ram.read(paged.data_physical+paged.page_bytes-3,2)) == 0x1234)
+            assert(test.expect_ok(ram.read(paged.data_physical+paged.page_bytes-1,1)) == canary)
+            assert(test.expect_ok(ram.read(paged.other_data,1)) == canary)
+            let no_pending = if native { jit.complete_with_ram(&ram,0) } else { engine.complete_with_ram(&ram,0) }
+            assert(test.expect_err(no_pending) == "x86 has no pending port operation")
+            paged.map(&ram,paging,linear: paged.data_linear+paged.page_bytes,physical: paged.other_data)
+            let retry = if native { jit.run(&ram,budget: 1) } else { engine.run(&ram,budget: 1) }
+            assert(retry.kind == .port_read)
+            if native { complete_backend(&jit,&ram,value: 0x5678) } else { complete_backend(&engine,&ram,value: 0x5678) }
+            assert(test.expect_ok(ram.read(paged.data_physical+paged.page_bytes-1,1)) == 0x78)
+            assert(test.expect_ok(ram.read(paged.other_data,1)) == 0x56)
+            let actual = if native { jit.machine.cpu } else { engine.cpu }
+            assert(actual.gpr[7] == start+4 && actual.gpr[1] == 0 && actual.retired == 1 && actual.timestamp == 3)
+        }
+    }
+}
+@test func input_completion_rejects_other_ram_and_keeps_prepared_physical_destinations() {
+    for paging in [x86.PagingMode.legacy32,.pae32,.long64] {
+        var ram = paged.ram()
+        var other = paged.ram()
+        var engine = paged.engine(&ram,paging)
+        engine.cpu.gpr[7] = paged.data_linear+paged.page_bytes-1
+        engine.cpu.gpr[2] = 0xe9
+        // A split store's second physical fragment can legitimately be zero.
+        paged.map(&ram,paging,linear: paged.data_linear+paged.page_bytes,physical: 0)
+        let decoded = instruction(engine.cpu.mode,width: 4)
+        assert(engine.step_decoded(&ram,decoded).kind == .port_read)
+        let rejected = engine.complete_with_ram(&other,0x89abcdef)
+        assert(test.expect_err(rejected) == "x86 port input completion uses a different RAM owner")
+        assert(engine.cpu.retired == 0 && test.expect_ok(other.read(0,4)) == 0)
+        // Device DMA can modify page tables while the CPU is stopped at an
+        // input exit. Completion uses the already admitted physical fragments.
+        paged.map(&ram,paging,linear: paged.data_linear,physical: paged.other_data)
+        paged.map(&ram,paging,linear: paged.data_linear+paged.page_bytes,physical: paged.other_code)
+        complete_backend(&engine,&ram,value: 0x89abcdef)
+        assert(test.expect_ok(ram.read(paged.data_physical+paged.page_bytes-1,1)) == 0xef)
+        assert(test.expect_ok(ram.read(0,2)) == 0xabcd && test.expect_ok(ram.read(2,1)) == 0x89)
+        assert(test.expect_ok(ram.read(paged.other_data+paged.page_bytes-1,1)) == 0)
+        assert(test.expect_ok(ram.read(paged.other_code,4)) == 0 && engine.cpu.retired == 1)
+    }
+}
+@test func io_denial_precedes_destination_write_permission_and_es_faults() {
+    for paging in [x86.PagingMode.legacy32,.pae32,.long64] {
+        var ram = paged.ram()
+        var engine = paged.engine(&ram,paging)
+        engine.cpu.privilege = 3
+        engine.cpu.gpr[7] = paged.data_linear
+        engine.cpu.gpr[2] = 0xe9
+        engine.cpu.paging.cr2 = 71
+        let task_offset: u64 = 0x400 // TSS shares mapped code page, outside instruction bytes.
+        engine.cpu.tr = x86.TaskRegister(base: paged.code_linear+task_offset,limit: bitmap_offset+32,valid: true)
+        test.expect_ok(ram.write(paged.code_physical+task_offset+io_map_field,2,bitmap_offset))
+        let permission_word = paged.code_physical+task_offset+bitmap_offset+0xe9/8
+        test.expect_ok(ram.write(permission_word,2,0xffff))
+        paged.map(&ram,paging,linear: paged.data_linear,physical: paged.data_physical,flags: paged.present | paged.user)
+        let decoded = instruction(engine.cpu.mode,width: 4)
+        let denied = engine.step_decoded(&ram,decoded)
+        assert(denied.kind == .guest_trap && denied.value == 13 && engine.cpu.paging.cr2 == 71)
+        test.expect_ok(ram.write(permission_word,2,0))
+        let readonly = engine.step_decoded(&ram,decoded)
+        assert(readonly.kind == .guest_trap && readonly.value == 14 && readonly.argument2 == 7) // Present, write, user.
+        assert(engine.cpu.paging.cr2 == paged.data_linear && engine.cpu.gpr[7] == paged.data_linear)
+        assert(test.expect_ok(ram.read(paged.data_physical,4)) == 0 && engine.cpu.retired == 0)
+    }
+    var ram = paged.ram()
+    var legacy = x86.interpreter(entry: entry,mode: .protected32)
+    legacy.cpu.es.usable = false
+    legacy.cpu.gpr[7] = destination
+    let decoded = instruction(.protected32)
+    let fault = legacy.step_decoded(&ram,decoded)
+    assert(fault.kind == .guest_trap && fault.value == 13 && legacy.cpu.retired == 0)
+}
+@test func es_base_applies_in_legacy_mode_and_ignored_segment_override_cannot_redirect_input() {
+    for mode in [x86.Mode.protected32,.long64] {
+        var ram = paged.ram()
+        var engine = x86.interpreter(entry: entry,mode: mode)
+        engine.cpu.es.base = destination
+        engine.cpu.fs.base = noncanonical
+        engine.cpu.fs.usable = false
+        engine.cpu.gpr[7] = 0
+        let bytes: [u8;2] = [0x64,0x6c] // FS is ignored; ES base is also ignored in long mode.
+        let decoded = test.expect_ok(x86.decode(bytes[0..<2],mode: mode))
+        assert(engine.step_decoded(&ram,decoded).kind == .port_read)
+        complete_backend(&engine,&ram,value: 0x51)
+        assert(test.expect_ok(ram.read(if mode == .long64 { 0 } else { destination },1)) == 0x51)
+        assert(engine.cpu.gpr[7] == 1 && engine.cpu.retired == 1)
+    }
+}
+@test func close_cancels_input_without_writing_and_default_backend_completion_still_dispatches() {
+    var ram = paged.ram()
+    var engine = x86.interpreter(entry: entry)
+    engine.cpu.gpr[7] = destination
+    let decoded = instruction(.long64)
+    assert(engine.step_decoded(&ram,decoded).kind == .port_read)
+    test.expect_ok(engine.close())
+    assert(test.expect_err(engine.complete_with_ram(&ram,0x51)) == "x86 has no pending port operation")
+    assert(test.expect_ok(ram.read(destination,1)) == 0 && engine.cpu.retired == 0 && engine.cpu.gpr[7] == destination)
+    // A backend without RAM-specific completion must retain its ordinary
+    // error via the protocol's default body, including through dynamic dispatch.
+    var arm = aarch64.interpreter(entry: 0,stack: 0,dtb: 0)
+    let expected = test.expect_err(arm.complete(0))
+    let actual = test.expect_err(MutRef<any execution.Backend>(inout arm).pointee.complete_with_ram(&ram,0))
+    assert(actual == expected)
+}
+@test func input_to_watched_code_invalidates_the_next_cached_native_instruction() {
+    var ram = paged.ram()
+    // INSB; MOV EAX,7. Input overwrites the low immediate byte of a block
+    // compiled before the port request, exercising RAM's code-write witness.
+    let bytes: [u8;6] = [0x6c,0xb8,7,0,0,0]
+    test.expect_ok(ram.copy(bytes[0..<6],at: entry))
+    var machine = x86.interpreter(entry: entry+1,mode: .protected32)
+    machine.cpu.gpr[7] = entry+2
+    machine.cpu.gpr[2] = 0xe9
+    var jit = test.expect_ok(x86_jit.create(consume machine,fallback: .error))
+    assert(jit.run(&ram,budget: 1).kind == .timeslice && jit.machine.cpu.gpr[0] == 7)
+    let compilations = jit.statistics.compilations
+    jit.machine.cpu.rip = entry
+    assert(jit.run(&ram,budget: 128).kind == .port_read)
+    assert(jit.counter() == 2 && jit.machine.cpu.retired == 1) // Even a large budget stops at this input.
+    complete_backend(&jit,&ram,value: 0x51)
+    assert(jit.run(&ram,budget: 1).kind == .timeslice && jit.machine.cpu.gpr[0] == 0x51)
+    assert(jit.statistics.compilations > compilations && jit.machine.cpu.retired == 3 && jit.counter() == 3)
+}
+@test func input_at_address_zero_wraps_the_destination_at_its_address_size() {
+    for mode in [x86.Mode.protected32,.long64] {
+        for alternate in [false,true] {
+            var ram = paged.ram()
+            var engine = x86.interpreter(entry: entry,mode: mode)
+            let width = if mode == .long64 { if alternate { 4 } else { 8 } }
+                else { if alternate { 2 } else { 4 } }
+            let high: u64 = if width == 2 { 0x12340000 } else { 0 }
+            engine.cpu.gpr[7] = high
+            engine.cpu.gpr[1] = witness
+            engine.cpu.flags.set(initial_flags | x86.direction_flag)
+            let decoded = instruction(mode,alternate: alternate)
+            assert(engine.step_decoded(&ram,decoded).kind == .port_read)
+            complete_backend(&engine,&ram,value: 0x51)
+            let mask = if width == 8 { ~u64(0) } else { (u64(1)<<u64(width*8))-1 }
+            assert(test.expect_ok(ram.read(0,1)) == 0x51 && engine.cpu.gpr[7] == (high | mask))
+            assert(engine.cpu.gpr[1] == witness && engine.cpu.retired == 1)
+        }
+    }
+}

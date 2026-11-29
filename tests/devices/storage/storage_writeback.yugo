@@ -1,0 +1,158 @@
+import core
+import devices.storage
+import test
+import writeback_fixture as fixture
+import sync
+
+const patch_offset: u64 = 37 // Deliberately byte-aligned, not sector-aligned.
+const patch_value: u8 = 0xa7
+func patch(_ offset: u64 = patch_offset, count: Int = 3, value: u8 = patch_value) -> storage.WritePatch {
+    return storage.WritePatch(offset: offset, bytes: sync.freeze(core.buffer_repeating(value, count: count)))
+}
+func pending(_ writer: inout storage.Writeback) {
+    guard case .pending = test.expect_ok(writer.poll()) else { assert(false); return }
+}
+func committed(_ writer: inout storage.Writeback) -> storage.WritePatch {
+    let deadline = fixture.now() + fixture.deadline_ns
+    while true {
+        switch test.expect_ok(writer.poll()) {
+        case .committed(let patch): return patch
+        case .idle: assert(false)
+        case .pending: {}
+        }
+        assert(fixture.now() < deadline)
+        fixture.pause()
+    }
+}
+
+@test func bytes_are_committed_only_after_write_and_sync_and_submitted_once() {
+    let control = fixture.control()
+    var writer = test.expect_ok(storage.writeback(fixture.disk(control)))
+    guard case .idle = test.expect_ok(writer.poll()) else { assert(false); return }
+    assert(!writer.pending())
+    test.expect_ok(writer.begin(patch()))
+    assert(writer.pending())
+    test.expect_err(writer.begin(patch(0)))
+    pending(&writer)
+    fixture.wait_calls(control, 1)
+    for _ in 0..<8 { pending(&writer) }
+    assert(core.lock_mutex(control.pointee.state).pointee.bytes[Int(patch_offset)] == 0)
+    fixture.allow(control, 1)
+    fixture.wait_calls(control, 2)
+    for _ in 0..<8 { pending(&writer) }
+    assert(core.lock_mutex(control.pointee.state).pointee.bytes[Int(patch_offset)] == patch_value)
+    fixture.allow(control, 2)
+    let result = committed(&writer)
+    assert(result.offset == patch_offset && result.bytes.count() == 3)
+    for byte in result.bytes.span() { assert(byte == patch_value) }
+    assert(!writer.pending())
+    guard case .idle = test.expect_ok(writer.poll()) else { assert(false); return }
+    let state = core.lock_mutex(control.pointee.state)
+    assert(state.pointee.calls.count() == 2)
+    assert(state.pointee.calls[0] == .write && state.pointee.calls[1] == .flush)
+    assert(state.pointee.bytes[Int(patch_offset) - 1] == 0 && state.pointee.bytes[Int(patch_offset) + 3] == 0)
+}
+
+@test func transfer_waits_for_old_accepted_work_and_discards_old_reply() {
+    let control = fixture.control()
+    let disk = fixture.disk(control)
+    var old_port = test.expect_some(disk.port())
+    let old = patch(0, value: 0x19)
+    assert(old_port.submit(storage.Request(operation: .write, offset: old.offset,
+        count: old.bytes.count(), bytes: old.bytes, stable: true)))
+    fixture.wait_calls(control, 1)
+    var writer = test.expect_ok(storage.writeback(consume disk))
+    test.expect_ok(writer.begin(patch()))
+    pending(&writer)
+    fixture.allow(control, 1)
+    fixture.wait_calls(control, 2)
+    pending(&writer) // Older stable write still owns the worker slot through sync.
+    fixture.allow(control, 2)
+    let deadline = fixture.now() + fixture.deadline_ns
+    while core.lock_mutex(control.pointee.state).pointee.calls.count() < 3 {
+        pending(&writer)
+        assert(fixture.now() < deadline)
+        fixture.pause()
+    }
+    pending(&writer) // Old success cannot masquerade as this patch's durability.
+    fixture.allow(control, 3)
+    fixture.wait_calls(control, 4)
+    pending(&writer)
+    fixture.allow(control, 4)
+    assert(committed(&writer).offset == patch_offset)
+    let state = core.lock_mutex(control.pointee.state)
+    assert(state.pointee.calls.count() == 4)
+    assert(state.pointee.bytes[0] == 0x19 && state.pointee.bytes[Int(patch_offset)] == patch_value)
+}
+
+@test func invalid_owners_and_patches_fail_without_image_writes() {
+    test.expect_err(storage.writeback(storage.empty_disk()))
+    let readonly = fixture.control()
+    test.expect_err(storage.writeback(fixture.disk(readonly, writable: false)))
+    assert(core.lock_mutex(readonly.pointee.state).pointee.destroyed)
+    let control = fixture.control()
+    var writer = test.expect_ok(storage.writeback(fixture.disk(control)))
+    test.expect_err(writer.begin(patch(0, count: 0)))
+    test.expect_err(writer.begin(patch(512, count: 1)))
+    test.expect_err(writer.begin(patch(511, count: 2)))
+    test.expect_err(writer.begin(patch(0xffffffffffffffff, count: 1)))
+    test.expect_err(writer.begin(patch(0, count: storage.maximum_request_bytes + 1)))
+    assert(!writer.pending())
+    guard case .idle = test.expect_ok(writer.poll()) else { assert(false); return }
+    assert(core.lock_mutex(control.pointee.state).pointee.calls.count() == 0)
+    // Both endpoints, including offset zero, remain valid after bad requests.
+    fixture.allow(control, 4)
+    for offset in [u64(0), u64(511)] {
+        test.expect_ok(writer.begin(patch(offset, count: 1)))
+        assert(committed(&writer).offset == offset)
+    }
+}
+
+@test func write_or_sync_failure_poison_owner_without_publishing_patch() {
+    for sync_failure in [false, true] {
+        let control = fixture.control(permits: 2)
+        core.lock_mutex(control.pointee.state).pointee.fail_write = !sync_failure
+        core.lock_mutex(control.pointee.state).pointee.fail_sync = sync_failure
+        var writer = test.expect_ok(storage.writeback(fixture.disk(control)))
+        test.expect_ok(writer.begin(patch()))
+        let deadline = fixture.now() + fixture.deadline_ns
+        while true {
+            switch writer.poll() {
+            case .err(_): break
+            case .ok(let progress):
+                guard case .pending = progress else { assert(false); return }
+                assert(fixture.now() < deadline)
+                fixture.pause()
+                continue
+            }
+        }
+        assert(!writer.pending())
+        test.expect_err(writer.begin(patch(0)))
+        test.expect_err(writer.poll())
+        let state = core.lock_mutex(control.pointee.state)
+        assert(state.pointee.calls.count() == (if sync_failure { 2 } else { 1 }))
+        assert(state.pointee.bytes[Int(patch_offset)] == (if sync_failure { patch_value } else { 0 }))
+    }
+}
+
+@test func destruction_drains_submitted_stable_write_but_does_not_submit_staging() {
+    let staged = fixture.control()
+    {
+        var writer = test.expect_ok(storage.writeback(fixture.disk(staged)))
+        test.expect_ok(writer.begin(patch()))
+    }
+    assert(core.lock_mutex(staged.pointee.state).pointee.destroyed)
+    assert(core.lock_mutex(staged.pointee.state).pointee.calls.count() == 0)
+    for _ in 0..<16 {
+        let control = fixture.control(permits: 2)
+        {
+            var writer = test.expect_ok(storage.writeback(fixture.disk(control)))
+            test.expect_ok(writer.begin(patch()))
+            let _ = test.expect_ok(writer.poll()) // May already commit; either way submit happened.
+        }
+        let state = core.lock_mutex(control.pointee.state)
+        assert(state.pointee.destroyed && state.pointee.calls.count() == 2)
+        assert(state.pointee.calls[0] == .write && state.pointee.calls[1] == .flush)
+        assert(state.pointee.bytes[Int(patch_offset)] == patch_value)
+    }
+}

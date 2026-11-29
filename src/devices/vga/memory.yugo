@@ -1,0 +1,300 @@
+import core
+import frontend.display
+import sync
+
+// VGA memory is device-owned, not guest system RAM. Interleaved bytes represent
+// planes0..3 at each planar address; this layout also backs chain4 and linear
+// framebuffer access. No host pointer or architecture address enters this core.
+public const default_vram_bytes: Int = 16 * 1024 * 1024 // Default size of standard VGA's PCI BAR0 framebuffer.
+const minimum_vram_bytes: Int = 1024 * 1024
+const maximum_vram_bytes: Int = 64 * 1024 * 1024 // Maximum VRAM allocation supported by this implementation.
+public const legacy_memory_bytes: u64 = 128 * 1024 // Canonical VGA memory window, A0000..BFFFF on a PC.
+const graphics_bank_bytes: u64 = 64 * 1024 // A0000..AFFFF; VBE bank selection will use this granularity.
+const text_window_bytes: u64 = 32 * 1024 // B0000..B7FFF or B8000..BFFFF.
+const monochrome_memory_offset: u64 = graphics_bank_bytes
+const color_memory_offset: u64 = graphics_bank_bytes + text_window_bytes
+const plane_count: Int = 4
+const sr_plane_write: Int = 2
+const sr_memory_mode: Int = 4
+const sr_chain_four: u8 = 1 << 3
+const gr_set_reset: Int = 0
+const gr_enable_set_reset: Int = 1
+const gr_color_compare: Int = 2
+const gr_rotate_logic: Int = 3
+const gr_read_plane: Int = 4
+const gr_mode: Int = 5
+const gr_memory_map: Int = 6
+const gr_color_care: Int = 7
+const gr_bit_mask: Int = 8
+const gr_read_compare: u8 = 1 << 3 // GR5[3]: compare four planes instead of selecting one.
+const gr_odd_even: u8 = 1 << 4 // GR5[4] selects odd/even addressing for CPU reads and writes.
+const write_mode_mask: u8 = 3 // GR5[1:0]: rotate/set-reset, latch copy, plane expansion, masked set/reset.
+const write_latch_copy: u8 = 1
+const write_expand_planes: u8 = 2
+const write_masked_set_reset: u8 = 3
+// Saturation disables the unchanged-memory shortcut permanently, rather than
+// allowing a wrapped generation to mistake newer VRAM for an old sample.
+const maximum_memory_revision: u64 = 0xffffffffffffffff
+// Scan-out re-renders a tile only when a VRAM chunk it reads was written after
+// an earlier scan began (publication.yugo). A 64-byte chunk is one 128-pixel
+// tile row of 16-color planar graphics: sixteen four-byte plane groups.
+const vram_chunk_shift: Int = 6
+
+public struct Device {
+    public var registers: Registers
+    var bochs: Vbe
+    var vram: core.Buffer<u8>
+    var memory_revision: u64 = 0
+    // The memory_revision each VRAM chunk was last written at. Every store
+    // goes through store() or record_write() after mark_memory_changed().
+    var chunk_revisions: core.Buffer<u64>
+    // Separate reset observation lets scanout distinguish a hardware reset
+    // from temporary PAS blanking while a guest programs the next mode.
+    var reset_revision: u64 = 0
+    var latches: [u8; plane_count] = [0; plane_count]
+    var bank_offset: u64 = 0
+    let reset_framebuffer_order: ByteOrder
+    var framebuffer_order: ByteOrder
+    public func capacity_bytes() -> Int { return self.vram.count() }
+    func tracked_memory_revision() -> Optional<u64> {
+        return if self.memory_revision == maximum_memory_revision { .none } else { .some(self.memory_revision) }
+    }
+    mutating func mark_memory_changed() {
+        if self.memory_revision < maximum_memory_revision { self.memory_revision += 1 }
+    }
+    // One VRAM byte, recorded at the revision this access advanced to.
+    mutating func store(_ index: Int, _ value: u8) {
+        self.vram[index] = value
+        self.chunk_revisions[index >> vram_chunk_shift] = self.memory_revision
+    }
+    // A run of bytes written directly, after mark_memory_changed().
+    mutating func record_write(_ index: Int, bytes: Int) {
+        if bytes <= 0 { return }
+        for chunk in (index >> vram_chunk_shift)...((index + bytes - 1) >> vram_chunk_shift) {
+            self.chunk_revisions[chunk] = self.memory_revision
+        }
+    }
+    // Whether any of `bytes` VRAM bytes from `start` was written after
+    // `revision`. Addresses wrap at the power-of-two allocation, as CRTC
+    // scan-out reads do (scan_byte); VBE rows already lie within it.
+    func written_after(_ revision: u64, start: u64, bytes: u64) -> Bool {
+        let capacity = u64(self.vram.count())
+        if bytes >= capacity { return self.chunks_written_after(revision, 0, capacity) }
+        let first = start & (capacity - 1)
+        if bytes <= capacity - first { return self.chunks_written_after(revision, first, first + bytes) }
+        return self.chunks_written_after(revision, first, capacity) ||
+            self.chunks_written_after(revision, 0, bytes - (capacity - first))
+    }
+    // [start, end) is a nonempty range within VRAM.
+    func chunks_written_after(_ revision: u64, _ start: u64, _ end: u64) -> Bool {
+        let shift = u64(vram_chunk_shift)
+        for chunk in Int(start >> shift)...Int((end - 1) >> shift) {
+            if self.chunk_revisions[chunk] > revision { return true }
+        }
+        return false
+    }
+    public mutating func reset() {
+        if self.reset_revision < maximum_memory_revision { self.reset_revision += 1 }
+        self.registers.reset()
+        self.bochs = initial_vbe()
+        self.bank_offset = 0
+        self.framebuffer_order = self.reset_framebuffer_order
+        // Construction initializes VRAM and plane latches. Reset clears
+        // register programming while preserving both.
+    }
+    public mutating func io(_ port: u16, width: Int, write: Bool, value: u64 = 0) -> Result<u64, StaticString> {
+        if port == vbe_index_port || port == vbe_data_port_x86 || port == vbe_data_port_aligned {
+            if width != 2 { return .err("Bochs VBE index/data ports require a word access") }
+            if port == vbe_index_port {
+                if write { self.bochs.selected = u16(truncating: value); return .ok(0) }
+                return .ok(u64(self.bochs.selected))
+            }
+            return .ok(u64(self.vbe(self.bochs.selected, write: write, value: u16(truncating: value))))
+        }
+        // Validate before splitting, preserving the register core's guarantee
+        // that malformed wide accesses have no partial side effects.
+        if !valid_access(u64(port), width, u64(legacy_last) + 1) || port < legacy_first || width == 4 {
+            return .err("VGA register access requires one or two bytes within the legacy register window")
+        }
+        var result: u64 = 0
+        for lane in 0..<width {
+            let selector = port + u16(lane)
+            let active = !inactive_alias(self.registers, selector)
+            let byte = self.registers.io(selector, width: 1, write: write, value: value >> u64(lane * 8))?
+            if write && active && (selector == graphics_data_port || selector == mono_crtc_data || selector == color_crtc_data) {
+                self.bochs.update_vga(&self.registers)
+            }
+            result |= byte << u64(lane * 8)
+        }
+        return .ok(result)
+    }
+    public mutating func vbe(_ index: u16, write: Bool, value: u16 = 0) -> u16 {
+        // Flat MMIO and indexed port access share the selector. An unknown
+        // index is a valid guest probe and reads as zero.
+        self.bochs.selected = index
+        if write { write_vbe(&self, index, value); return 0 }
+        return self.bochs.read(index, capacity: self.vram.count())
+    }
+    public func vbe_mode() -> Optional<Mode> {
+        if !self.bochs.enabled() { return .none }
+        return .some(Mode(width: Int(self.bochs.values[vbe_width]), height: Int(self.bochs.values[vbe_height]),
+            bits_per_pixel: Int(self.bochs.values[vbe_depth]), stride_bytes: Int(self.bochs.line_bytes),
+            start_byte: self.bochs.start_byte))
+    }
+    public func framebuffer_byte_order() -> ByteOrder { return self.framebuffer_order }
+    public mutating func set_framebuffer_byte_order(_ order: ByteOrder) { self.framebuffer_order = order }
+    public func vbe_frame() -> Optional<display.Frame> {
+        guard let mode = self.vbe_mode() else { return .none }
+        return .some(render_vbe(self, mode))
+    }
+    public func legacy_graphics_mode() -> Result<Optional<GraphicsMode>, StaticString> { return graphics_mode(self) }
+    public func legacy_graphics_frame() -> Result<Optional<display.Frame>, StaticString> {
+        guard let mode = graphics_mode(self)? else { return .ok(.none) }
+        var pixels = core.buffer<u8>(capacity: mode.width * mode.height * display.bytes_per_pixel)
+        render_graphics_region(self, mode, display.Region(x: 0, y: 0, width: mode.width, height: mode.height), &pixels)
+        return .ok(.some(display.Frame(width: mode.width, height: mode.height, pixels: sync.freeze(consume pixels))))
+    }
+    public func text_mode() -> Result<Optional<TextMode>, StaticString> { return character_mode(self) }
+    public func text_frame(cursor_visible: Bool = true) -> Result<Optional<display.Frame>, StaticString> {
+        guard let mode = character_mode(self)? else { return .ok(.none) }
+        var pixels = core.buffer<u8>(capacity: mode.width * mode.height * display.bytes_per_pixel)
+        render_text_region(self, mode, display.Region(x: 0, y: 0, width: mode.width, height: mode.height),
+            cursor_visible: cursor_visible, &pixels)
+        return .ok(.some(display.Frame(width: mode.width, height: mode.height, pixels: sync.freeze(consume pixels))))
+    }
+    func effective_sequencer(_ index: Int) -> u8 {
+        return if self.bochs.enabled() { self.bochs.sequencer[index] } else { self.registers.sequencer[index] }
+    }
+    public mutating func linear(_ offset: u64, width: Int, write: Bool, value: u64 = 0) -> Result<u64, StaticString> {
+        if !valid_access(offset, width, u64(self.vram.count())) { return .err("VGA linear access outside VRAM or unsupported width") }
+        if write { self.mark_memory_changed() }
+        var result: u64 = 0
+        for lane in 0..<width {
+            let address = Int(offset) + lane
+            if write { self.vram[address] = u8(truncating: value >> u64(lane * 8)) }
+            else { result |= u64(self.vram[address]) << u64(lane * 8) }
+        }
+        if write { self.record_write(Int(offset), bytes: width) } // One chunk update per access, not per byte.
+        return .ok(result) // Direct VRAM access never changes the plane latches.
+    }
+    public mutating func legacy(_ offset: u64, width: Int, write: Bool, value: u64 = 0) -> Result<u64, StaticString> {
+        if !valid_access(offset, width, legacy_memory_bytes) { return .err("VGA legacy access crosses the aperture or uses an unsupported width") }
+        // Conservatively invalidate even a masked/unselected write. Missing a
+        // planar, chain4, banked or text/font update is worse than an extra scan.
+        if write { self.mark_memory_changed() }
+        var result: u64 = 0
+        for lane in 0..<width {
+            let address = offset + u64(lane)
+            if write { self.write_memory_byte(address, u8(truncating: value >> u64(lane * 8))) }
+            else { result |= u64(self.read_memory_byte(address)) << u64(lane * 8) }
+        }
+        return .ok(result)
+    }
+    func selected_offset(_ offset: u64) -> Optional<u64> {
+        // GR6[3:2] chooses the full window, graphics bank, monochrome text or
+        // color text. Unselected memory reads ff and discards writes without
+        // loading latches; it is a valid bus cycle, not a host/emulator error.
+        let map = (self.registers.graphics[gr_memory_map] >> 2) & 3
+        switch map {
+        case 0: return .some(offset)
+        case 1: return if offset < graphics_bank_bytes { .some(offset + self.bank_offset) } else { .none }
+        case 2:
+            return if offset >= monochrome_memory_offset && offset - monochrome_memory_offset < text_window_bytes {
+                .some(offset - monochrome_memory_offset)
+            } else { .none }
+        default: return if offset >= color_memory_offset { .some(offset - color_memory_offset) } else { .none }
+        }
+    }
+    mutating func read_memory_byte(_ offset: u64) -> u8 {
+        guard let address = self.selected_offset(offset) else { return 0xff }
+        if self.effective_sequencer(sr_memory_mode) & sr_chain_four != 0 {
+            return if address < u64(self.vram.count()) { self.vram[Int(address)] } else { 0xff }
+        }
+        if self.registers.graphics[gr_mode] & gr_odd_even != 0 {
+            let plane = u64(self.registers.graphics[gr_read_plane] & 2) | (address & 1)
+            let interleaved = (address & ~u64(1)) * 2 + plane
+            return if interleaved < u64(self.vram.count()) { self.vram[Int(interleaved)] } else { 0xff }
+        }
+        let group = address * u64(plane_count)
+        if group > u64(self.vram.count() - plane_count) { return 0xff }
+        for plane in 0..<plane_count { self.latches[plane] = self.vram[Int(group) + plane] }
+        if self.registers.graphics[gr_mode] & gr_read_compare == 0 {
+            return self.latches[Int(self.registers.graphics[gr_read_plane])]
+        }
+        let compare = self.registers.graphics[gr_color_compare]
+        let care = self.registers.graphics[gr_color_care]
+        var matching: u8 = 0xff
+        for plane in 0..<plane_count {
+            let plane_bit = u8(1) << u8(plane)
+            if care & plane_bit != 0 {
+                matching &= if compare & plane_bit != 0 { self.latches[plane] } else { ~self.latches[plane] }
+            }
+        }
+        return matching // Each returned bit says whether that pixel matched every cared-about plane.
+    }
+    mutating func write_memory_byte(_ offset: u64, _ value: u8) {
+        guard let address = self.selected_offset(offset) else { return }
+        let enabled_planes = self.effective_sequencer(sr_plane_write)
+        if self.effective_sequencer(sr_memory_mode) & sr_chain_four != 0 {
+            let plane = u8(address & 3)
+            if enabled_planes & (u8(1) << plane) != 0 && address < u64(self.vram.count()) {
+                self.store(Int(address), value)
+            }
+            return
+        }
+        if self.registers.graphics[gr_mode] & gr_odd_even != 0 {
+            let plane = u64(self.registers.graphics[gr_read_plane] & 2) | (address & 1)
+            let interleaved = (address & ~u64(1)) * 2 + plane
+            if enabled_planes & (u8(1) << u8(plane)) != 0 && interleaved < u64(self.vram.count()) {
+                self.store(Int(interleaved), value)
+            }
+            return
+        }
+        let group = address * u64(plane_count)
+        if group > u64(self.vram.count() - plane_count) { return }
+        let mode = self.registers.graphics[gr_mode] & write_mode_mask
+        let rotated = rotate_right(value, self.registers.graphics[gr_rotate_logic] & 7)
+        var bit_mask = self.registers.graphics[gr_bit_mask]
+        if mode == write_masked_set_reset { bit_mask &= rotated }
+        for plane in 0..<plane_count {
+            let plane_bit = u8(1) << u8(plane)
+            if enabled_planes & plane_bit == 0 { continue }
+            if mode == write_latch_copy {
+                self.store(Int(group) + plane, self.latches[plane])
+                continue // Mode1 bypasses rotate, set/reset, logical function and bit mask.
+            }
+            var source = rotated
+            if mode == write_expand_planes { source = if value & plane_bit != 0 { 0xff } else { 0 } }
+            else if mode == write_masked_set_reset || self.registers.graphics[gr_enable_set_reset] & plane_bit != 0 {
+                source = if self.registers.graphics[gr_set_reset] & plane_bit != 0 { 0xff } else { 0 }
+            }
+            let combined = logical_byte(source, self.latches[plane], self.registers.graphics[gr_rotate_logic] >> 3)
+            self.store(Int(group) + plane, (combined & bit_mask) | (self.latches[plane] & ~bit_mask))
+        }
+        // Writes use latches from the last planar read, not destination RAM,
+        // and do not refresh them. Masked-out planes retain destination bytes.
+    }
+}
+func valid_access(_ offset: u64, _ width: Int, _ bytes: u64) -> Bool {
+    return (width == 1 || width == 2 || width == 4) && u64(width) <= bytes && offset <= bytes - u64(width)
+}
+func rotate_right(_ value: u8, _ count: u8) -> u8 {
+    if count == 0 { return value }
+    return (value >> count) | (value << (8 - count))
+}
+func logical_byte(_ source: u8, _ latch: u8, _ operation: u8) -> u8 {
+    switch operation {
+    case 1: return source & latch
+    case 2: return source | latch
+    case 3: return source ^ latch
+    default: return source
+    }
+}
+public func device(vram_bytes: Int = default_vram_bytes, framebuffer_order: ByteOrder = .little) -> Result<Device, StaticString> {
+    if vram_bytes < minimum_vram_bytes || vram_bytes > maximum_vram_bytes || vram_bytes & (vram_bytes - 1) != 0 {
+        return .err("VGA VRAM must be a power of two between 1 and 64 MiB")
+    }
+    return .ok(Device(registers: registers(), bochs: initial_vbe(), vram: core.buffer_repeating<u8>(0, count: vram_bytes),
+        chunk_revisions: core.buffer_repeating<u64>(0, count: vram_bytes >> vram_chunk_shift),
+        reset_framebuffer_order: framebuffer_order, framebuffer_order: framebuffer_order))
+}

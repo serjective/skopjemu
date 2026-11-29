@@ -1,0 +1,163 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import x86_page_fixture as paged
+import base.memory
+import test
+
+func ram() -> memory.Ram {
+    let ranges = [memory.Range(base: 0, bytes: 16384)]
+    return test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+}
+func encoded(_ hint: Int, rm: u8 = 3) -> [u8; 3] {
+    // 0F 18 /0..3 are NTA/T0/T1/T2. Hint 4 selects 0F 0D /1 PREFETCHW.
+    let selector = if hint == 4 { 1 } else { hint }
+    return [0x0f,if hint == 4 { 0x0d } else { 0x18 },(u8(selector) << 3) | rm]
+}
+func flags_equal(_ actual: x86.Flags, _ old: x86.Flags) -> Bool {
+    return actual.stored == old.stored && actual.operation == old.operation && actual.width == old.width &&
+        actual.left == old.left && actual.right == old.right && actual.result == old.result &&
+        actual.carry == old.carry && actual.changed == old.changed
+}
+@test func prefetch_decodes_full_address_ignores_operand_width_and_rejects_register_or_lock() {
+    for hint in 0..<5 {
+        let basic = encoded(hint)
+        for mode in [x86.Mode.real16,.protected32,.long64] {
+            let code: [u8; 10] = [0x66,0xf3,0x64,0x67,basic[0],basic[1],basic[2] | 0x80,0x12,0x34,0x56]
+            let address_bytes = if mode == .protected32 { 2 } else { 4 }
+            let count = 7 + address_bytes
+            // Append the fourth disp32 byte separately; no padding may be
+            // mistaken for an opcode or an ignored prefetch target access.
+            let complete: [u8; 11] = [code[0],code[1],code[2],code[3],code[4],code[5],code[6],code[7],code[8],code[9],0x78]
+            let instruction = test.expect_ok(x86.decode(complete[0..<count], mode: mode))
+            assert(instruction.operation == .prefetch && instruction.length == count && instruction.source.width == 1)
+            assert(instruction.source.address.segment == .fs && instruction.source.address.width == address_bytes)
+            for bytes in 0..<count { assert(test.expect_err(x86.decode(complete[0..<bytes], mode: mode)) == .need_byte) }
+            let register: [u8; 3] = [basic[0],basic[1],basic[2] | 0xc0]
+            assert(test.expect_err(x86.decode(register[0..<3], mode: mode)) == .invalid)
+            let lock: [u8; 4] = [0xf0,basic[0],basic[1],basic[2]]
+            assert(test.expect_err(x86.decode(lock[0..<4], mode: mode)) == .invalid)
+        }
+        for base in 0..<16 {
+            if base & 7 == 4 || base & 7 == 5 { continue } // SIB and no-base encodings tested separately.
+            let simple = encoded(hint, rm: u8(base & 7))
+            let rex: u8 = 0x4c | (if base >= 8 { 1 } else { 0 }) // W ignored; R does not extend the hint selector.
+            let bytes: [u8; 4] = [rex,simple[0],simple[1],simple[2]]
+            let instruction = test.expect_ok(x86.decode(bytes[0..<4]))
+            assert(instruction.source.width == 1 && instruction.source.address.base == base)
+        }
+    }
+    for code in [[u8(0x0f),0x18,0x23],[u8(0x0f),0x18,0x33],[u8(0x0f),0x0d,0x03],[u8(0x0f),0x0d,0x13]] {
+        // Unimplemented /4, instruction-prefetch /6, AMD PREFETCH and PREFETCHWT1.
+        assert(test.expect_err(x86.decode(code[0..<3])) == .unsupported)
+    }
+}
+@test func prefetch_ignores_target_addresses_and_preserves_complete_flags_without_simd() {
+    let addresses: [u64; 6] = [0,0x3003,0x10000000,0x0000800000000000,0xffff7fffffffffff,~u64(0)]
+    for mode in [x86.Mode.protected32,.long64] {
+        for hint in 0..<5 {
+            var memory = ram()
+            let code = encoded(hint)
+            test.expect_ok(memory.copy(code[0..<3], at: 0))
+            var jit = test.expect_ok(x86_jit.create(x86.interpreter(mode: mode), fallback: .error))
+            for address in addresses {
+                for flags in 0..<64 {
+                    var cpu = x86.interpreter(mode: mode)
+                    cpu.cpu.gpr[3] = address
+                    cpu.cpu.gpr[0] = 0x123456789abcdef0
+                    cpu.cpu.paging.cr2 = 0x98765432 // A hint must not replace prior fault diagnostics.
+                    cpu.cpu.controls = .some(x86.ControlRegisters(cr0: x86.cr0_pe | x86.cr0_et | x86.cr0_em | x86.cr0_ts))
+                    cpu.cpu.flags.set(u64(flags) | x86.direction_flag)
+                    cpu.cpu.flags.defer_arithmetic(x86.flags_subtract, width: 1, left: 0, right: 1, result: 255)
+                    let previous = cpu.cpu
+                    jit.machine.cpu = cpu.cpu
+                    assert(cpu.run(&memory, budget: 1).kind == .timeslice && jit.run(&memory, budget: 1).kind == .timeslice)
+                    for actual in [cpu.cpu,jit.machine.cpu] {
+                        assert(actual.gpr[3] == address && actual.gpr[0] == previous.gpr[0] && actual.paging.cr2 == previous.paging.cr2)
+                        assert(actual.retired == 1 && actual.rip == 3 && flags_equal(actual.flags, previous.flags))
+                    }
+                }
+            }
+            assert(jit.statistics.compilations == 1 && jit.statistics.fallback_instructions == 0)
+            assert(jit.statistics.native_memory == 0 && jit.statistics.memory_helpers == 0 && jit.statistics.predicate_helpers == 0)
+        }
+    }
+}
+@test func prefetch_does_not_walk_target_pages_or_set_accessed_dirty_or_fault_diagnostics() {
+    for paging in [x86.PagingMode.legacy32,.pae32,.long64] {
+        for hint in 0..<5 {
+            for available in [false,true] {
+                for native in [false,true] {
+                    var memory = paged.ram()
+                    var cpu = paged.engine(&memory, paging)
+                    let code = encoded(hint)
+                    test.expect_ok(memory.copy(code[0..<3], at: paged.code_physical))
+                    let leaf = paged.leaf_address(paging, paged.data_linear)
+                    // Supervisor read-only target is inaccessible at CPL3.
+                    // PREFETCHW must not check write permission or mark dirty.
+                    paged.map(&memory, paging, linear: paged.data_linear, physical: paged.data_physical, flags: if available { paged.present } else { 0 })
+                    let original_leaf = test.expect_ok(memory.read(leaf, paged.entry_bytes(paging)))
+                    test.expect_ok(memory.write(paged.data_physical, 8, 0x123456789abcdef0))
+                    cpu.cpu.privilege = 3
+                    cpu.cpu.paging.cr2 = 0x98765432
+                    cpu.cpu.flags.defer_arithmetic(x86.flags_add, width: 1, left: 127, right: 1, result: 128)
+                    let previous = cpu.cpu.flags
+                    var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+                    jit.machine.cpu = cpu.cpu
+                    let event = if native { jit.run(&memory, budget: 1) } else { cpu.run(&memory, budget: 1) }
+                    let actual = if native { jit.machine.cpu } else { cpu.cpu }
+                    assert(event.kind == .timeslice && actual.retired == 1 && actual.paging.cr2 == 0x98765432 && flags_equal(actual.flags, previous))
+                    assert(test.expect_ok(memory.read(leaf, paged.entry_bytes(paging))) == original_leaf)
+                    assert(test.expect_ok(memory.read(paged.data_physical, 8)) == 0x123456789abcdef0)
+                    if native { assert(jit.statistics.fallback_instructions == 0 && jit.statistics.native_memory == 0 && jit.statistics.memory_helpers == 0) }
+                }
+            }
+        }
+    }
+}
+@test func prefetch_dense_cs_fs_sib_hints_remain_native_and_preserve_later_flag_consumers() {
+    for mode in [x86.Mode.protected32,.long64] {
+        var memory = ram()
+        let repeats = 300
+        for index in 0..<repeats {
+            let hint = encoded(index % 5, rm: 4)
+            // CS/FS:[EBX/RBX + EDX/RDX*4 + disp32], full 9-byte address.
+            let code: [u8; 9] = [if index % 2 == 0 { 0x2e } else { 0x64 },hint[0],hint[1],hint[2] | 0x80,0x93,0xff,0xff,0xff,0x7f]
+            test.expect_ok(memory.copy(code[0..<9], at: u64(index * 9)))
+        }
+        let tail: [u8; 8] = [0x0f,0x92,0xc0,0x0f,0x90,0xc1,0x0f,0x0b] // SETC AL; SETO CL; unexecuted UD2.
+        test.expect_ok(memory.copy(tail[0..<8], at: u64(repeats * 9)))
+        var cpu = x86.interpreter(mode: mode)
+        cpu.cpu.gpr[2] = ~u64(0)
+        cpu.cpu.gpr[3] = 0x80000000
+        cpu.cpu.fs.base = 0xffff800000000000
+        cpu.cpu.flags.defer_arithmetic(x86.flags_add, width: 1, left: 127, right: 1, result: 128)
+        let previous = cpu.cpu.flags
+        var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+        jit.machine.cpu = cpu.cpu
+        assert(cpu.run(&memory, budget: repeats + 2).kind == .timeslice && jit.run(&memory, budget: repeats + 2).kind == .timeslice)
+        assert(cpu.cpu.gpr[0] == 0 && jit.machine.cpu.gpr[0] == 0 && cpu.cpu.gpr[1] == 1 && jit.machine.cpu.gpr[1] == 1)
+        assert(flags_equal(cpu.cpu.flags, previous) && flags_equal(jit.machine.cpu.flags, previous))
+        assert(jit.statistics.native_instructions == u64(repeats + 2) && jit.statistics.compilations > 1)
+        assert(jit.statistics.fallback_instructions == 0 && jit.statistics.native_memory == 0 && jit.statistics.memory_helpers == 0)
+    }
+}
+@test func prefetch_truncated_address_still_faults_on_instruction_fetch_before_retirement() {
+    for native in [false,true] {
+        var memory = paged.ram()
+        var cpu = paged.engine(&memory, .long64)
+        cpu.cpu.rip = paged.code_linear + paged.page_bytes - 3
+        let prefix: [u8; 3] = [0x0f,0x18,0x83] // PREFETCHNTA [RBX+disp32], all four displacement bytes are absent.
+        test.expect_ok(memory.copy(prefix[0..<3], at: paged.code_physical + paged.page_bytes - 3))
+        cpu.cpu.gpr[3] = 0x0000800000000000
+        var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+        jit.machine.cpu = cpu.cpu
+        let fault = if native { jit.run(&memory, budget: 1) } else { cpu.run(&memory, budget: 1) }
+        let stopped = if native { jit.machine.cpu } else { cpu.cpu }
+        assert(fault.kind == .guest_trap && fault.value == 14 && stopped.retired == 0 && stopped.paging.cr2 == paged.code_linear + paged.page_bytes)
+        paged.map(&memory, .long64, linear: paged.code_linear + paged.page_bytes, physical: paged.other_code)
+        let retry = if native { jit.run(&memory, budget: 1) } else { cpu.run(&memory, budget: 1) }
+        let actual = if native { jit.machine.cpu } else { cpu.cpu }
+        assert(retry.kind == .timeslice && actual.retired == 1 && actual.rip == paged.code_linear + paged.page_bytes + 4)
+        if native { assert(jit.statistics.fallback_instructions == 0 && jit.statistics.native_memory == 0) }
+    }
+}

@@ -1,0 +1,172 @@
+import core
+
+// Linux v6.12 include/uapi/linux/fuse.h, protocol 7.31. All supported guest
+// machines are little-endian. Field helpers deliberately avoid host structs.
+public const input_header_bytes: Int = 40
+public const output_header_bytes: Int = 16
+public const request_limit: Int = data_limit + 4096 // Headers and bounded pathname arguments.
+public const opcode_init: u32 = 26
+public const opcode_forget: u32 = 2
+public const opcode_batch_forget: u32 = 42
+public const opcode_interrupt: u32 = 36
+public const opcode_destroy: u32 = 38
+const protocol_major: u32 = 7
+const protocol_minor: u32 = 31
+const fuse_big_writes: u32 = 1 << 5
+const fuse_max_pages: u32 = 1 << 22
+const fopen_direct_io: u32 = 1 << 0 // Bypass guest file-data cache for host edit visibility.
+
+public func little(_ bytes: ReadSpan<u8>, _ offset: Int, _ width: Int) -> u64 {
+    assert(offset >= 0 && width > 0 && width <= 8 && offset <= bytes.count - width)
+    var result: u64 = 0
+    for index in 0..<width { result |= u64(bytes[offset + index]) << u64(index * 8) }
+    return result
+}
+public func append_little(_ bytes: inout core.Buffer<u8>, _ value: u64, _ width: Int) {
+    for index in 0..<width { bytes.append(u8(truncating: value >> u64(index * 8))) }
+}
+func append_zeros(_ bytes: inout core.Buffer<u8>, _ count: Int) {
+    for _ in 0..<count { bytes.append(0) }
+}
+public func response(_ unique: u64, _ payload: ReadSpan<u8>, error: Optional<Error> = .none) -> core.Array<u8> {
+    var result = core.buffer<u8>(capacity: output_header_bytes + payload.count)
+    append_little(&result, u64(output_header_bytes + payload.count), 4)
+    var code: u32 = 0
+    if let failure = error { code = 0 &- linux_errno(failure) }
+    append_little(&result, u64(code), 4)
+    append_little(&result, unique, 8)
+    assert(core.try_append_bytes(&result, payload))
+    return core.freeze(consume result)
+}
+public func failure(_ unique: u64, _ error: Error) -> core.Array<u8> {
+    return response(unique, core.string_bytes(""), error: .some(error))
+}
+func append_attributes(_ bytes: inout core.Buffer<u8>, _ value: Attributes) {
+    append_little(&bytes, value.inode, 8)
+    append_little(&bytes, value.size, 8)
+    append_little(&bytes, value.blocks, 8)
+    append_little(&bytes, value.atime, 8)
+    append_little(&bytes, value.mtime, 8)
+    append_little(&bytes, value.ctime, 8)
+    append_little(&bytes, u64(value.atime_ns), 4)
+    append_little(&bytes, u64(value.mtime_ns), 4)
+    append_little(&bytes, u64(value.ctime_ns), 4)
+    append_little(&bytes, u64(value.mode), 4)
+    append_little(&bytes, u64(value.links), 4)
+    append_little(&bytes, u64(value.uid), 4)
+    append_little(&bytes, u64(value.gid), 4)
+    append_little(&bytes, 0, 4) // rdev: device nodes are never exported.
+    append_little(&bytes, u64(value.block_size), 4)
+    append_little(&bytes, 0, 4) // Reserved padding in fuse_attr for 7.31.
+}
+func append_entry(_ bytes: inout core.Buffer<u8>, _ value: Attributes) {
+    append_little(&bytes, value.inode, 8)
+    append_little(&bytes, 0, 8) // IDs are not reused within a FUSE session.
+    append_zeros(&bytes, 24) // entry_valid, attr_valid and their nanoseconds: no caching.
+    append_attributes(&bytes, value)
+}
+func append_open(_ bytes: inout core.Buffer<u8>, _ handle: u64, directory: Bool) {
+    append_little(&bytes, handle, 8)
+    append_little(&bytes, if directory { 0 } else { u64(fopen_direct_io) }, 4)
+    append_little(&bytes, 0, 4)
+}
+func encode_reply(_ operation: Operation, _ value: Reply) -> core.Array<u8> {
+    var result = core.buffer<u8>(capacity: 160)
+    switch operation {
+    case .lookup, .mkdir, .symlink: append_entry(&result, value.attributes)
+    case .create:
+        append_entry(&result, value.attributes)
+        append_open(&result, value.handle, directory: false)
+    case .getattr, .setattr:
+        append_zeros(&result, 16) // attr_valid seconds/nanoseconds and reserved word.
+        append_attributes(&result, value.attributes)
+    case .open: append_open(&result, value.handle, directory: false)
+    case .opendir: append_open(&result, value.handle, directory: true)
+    case .write:
+        append_little(&result, u64(value.count), 4)
+        append_little(&result, 0, 4)
+    case .read, .readlink, .readdir, .statfs: return value.data
+    default: {}
+    }
+    return core.freeze(consume result)
+}
+public struct Service {
+    private var backend: Unique<any Backend & Send>
+    private let options: Options
+    private var initialized: Bool = false
+    public mutating func reset() {
+        self.backend.pointee.reset()
+        self.initialized = false
+    }
+    public mutating func forget(_ value: Forget) { self.backend.pointee.forget(value) }
+    public mutating func process(_ wire: ReadSpan<u8>, capacity: Int) -> Result<core.Array<u8>, StaticString> {
+        if wire.count < input_header_bytes || wire.count > request_limit ||
+            little(wire, 0, 4) != u64(wire.count) || capacity < output_header_bytes {
+            return .err("invalid FUSE request framing or response capacity")
+        }
+        let opcode = u32(little(wire, 4, 4))
+        let unique = little(wire, 8, 8)
+        if unique == 0 { return .err("normal FUSE request has no unique ID") }
+        let body = wire[input_header_bytes..<wire.count]
+        if opcode == opcode_init {
+            if self.initialized || body.count < 16 { return .ok(failure(unique, .invalid)) }
+            let major = little(body, 0, 4)
+            var payload = core.buffer<u8>(capacity: 64)
+            append_little(&payload, u64(protocol_major), 4)
+            append_little(&payload, u64(protocol_minor), 4)
+            // FUSE retries INIT after an unsupported higher major version.
+            if major > u64(protocol_major) {
+                if capacity < output_header_bytes + 8 { return .err("FUSE version response is too small") }
+                return .ok(response(unique, payload.span()))
+            }
+            if major != u64(protocol_major) || little(body, 4, 4) < u64(protocol_minor) {
+                return .ok(failure(unique, .unsupported))
+            }
+            if capacity < output_header_bytes + 64 { return .err("FUSE INIT response is too small") }
+            append_little(&payload, 0, 4) // max_readahead: direct I/O has no readahead.
+            let flags = u32(little(body, 12, 4)) & (fuse_big_writes | fuse_max_pages)
+            append_little(&payload, u64(flags), 4)
+            append_little(&payload, 1, 2) // max_background: one host operation per export.
+            append_little(&payload, 1, 2) // congestion_threshold in background requests.
+            append_little(&payload, u64(data_limit), 4)
+            append_little(&payload, 1, 4) // time_gran: host stat timestamps are nanoseconds.
+            append_little(&payload, 16, 2) // <=1 MiB even with 64-KiB guest pages.
+            append_zeros(&payload, 34) // map_alignment and unused fields; no DAX.
+            self.initialized = true
+            return .ok(response(unique, payload.span()))
+        }
+        if !self.initialized { return .ok(failure(unique, .io)) }
+        if opcode == opcode_destroy {
+            if body.count != 0 { return .ok(failure(unique, .invalid)) }
+            self.reset()
+            return .ok(response(unique, core.string_bytes("")))
+        }
+        let decoded: Request
+        switch decode_request(opcode, little(wire, 16, 8), body, self.options) {
+        case .err(let error): return .ok(failure(unique, error))
+        case .ok(let value): decoded = value
+        }
+        // Reserve the complete possible reply before a create, truncate, write,
+        // or rename. A malformed writable chain cannot cause host side effects.
+        if capacity < output_header_bytes + reply_capacity(decoded) {
+            return .err("FUSE response buffer is too small for operation")
+        }
+        let started = profile_now(self.options.profile)
+        let result = self.backend.pointee.perform(decoded)
+        if let profile = self.options.profile {
+            // The backend interval includes descriptor lookup and all host
+            // calls for the operation; it is a subset of worker service time.
+            profile.time(opcode, stage: .backend, nanoseconds: profile_elapsed(started, profile_now(self.options.profile)))
+        }
+        switch result {
+        case .err(let error): return .ok(failure(unique, error))
+        case .ok(let value):
+            let payload = encode_reply(decoded.operation, value)
+            if payload.count() > capacity - output_header_bytes { return .err("filesystem backend exceeded response capacity") }
+            return .ok(response(unique, payload.span()))
+        }
+    }
+}
+public func service(_ backend: Unique<any Backend & Send>, _ options: Options) -> Service {
+    return Service(backend: consume backend, options: options)
+}

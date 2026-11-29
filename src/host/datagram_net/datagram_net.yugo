@@ -1,0 +1,232 @@
+import core
+import base.checkpoint
+import devices.network
+import services.network_control
+import host.descriptor
+import sync
+
+// Socket readiness needs millisecond cadence, not one recvfrom(2) per guest
+// MMIO exit; the same interval as host.usernet. Transmit sends immediately.
+const host_poll_interval_ns: Int = 1000000 // 1 ms
+// Frames waiting for guest receive buffers. When the queue is full, polling
+// stops draining the socket, so further frames wait in its 256 KiB kernel
+// buffer and the peer sees ENOBUFS (congestion) rather than silent loss here.
+const receive_queue_frames: Int = 64
+// One byte more than the largest frame, so an oversized datagram is detected
+// rather than silently truncated to a valid-looking frame.
+const receive_probe_bytes: Int = network.frame_limit + 1
+
+struct Factory: network.Factory {
+    let endpoint: sync.Shared<descriptor.DatagramEndpoint>
+    let peer: descriptor.DatagramPeer
+    let control: network_control.Channel
+    func create() -> Result<Unique<any network.Backend>, StaticString> {
+        let status = self.control.status()
+        var counters = network_control.DatagramCounters()
+        var last_foreign_sender = core.freeze(core.buffer<u8>(capacity: 0))
+        if let datagram = status.datagram {
+            counters = datagram.counters
+            last_foreign_sender = sync.local_array(datagram.last_foreign_sender)
+        }
+        var backend = DatagramNet(endpoint: self.endpoint, peer: self.peer, control: self.control,
+            configuration: status.configuration, queue: core.deque<core.Array<u8>>(capacity: receive_queue_frames),
+            scratch: core.buffer_repeating<u8>(0, count: receive_probe_bytes),
+            source: core.buffer<u8>(capacity: descriptor.maximum_socket_path_bytes),
+            counters: counters, last_foreign_sender: last_foreign_sender)
+        // Frames sent while no machine instance owned the link belong to no
+        // driver; a new instance starts from an empty receive path.
+        backend.discard_received()?
+        self.control.available()
+        return .ok(Unique<any network.Backend>(core.unique(consume backend)))
+    }
+}
+// Bind `local` and prepare to send to `remote`. Binding here, before the
+// guest starts, reports an existing or unusable path as a launch failure.
+public func factory(_ options: borrowing network.DatagramOptions, _ control: network_control.Channel) -> Result<Unique<any network.Factory>, StaticString> {
+    network.validate_datagram(options)?
+    let endpoint = switch descriptor.bind_datagram(options.local.span()) {
+    case .ok(let bound): consume bound
+    case .err(let error): return .err(descriptor.bind_error_reason(error))
+    }
+    let peer = switch descriptor.datagram_peer(options.remote.span()) {
+    case .ok(let value): value
+    case .err(let error): return .err(descriptor.bind_error_reason(error))
+    }
+    let factory = Factory(endpoint: sync.shared(consume endpoint), peer: peer, control: control)
+    return .ok(Unique<any network.Factory>(core.unique(consume factory)))
+}
+
+public struct DatagramNet: network.Backend {
+    private let endpoint: sync.Shared<descriptor.DatagramEndpoint>
+    private let peer: descriptor.DatagramPeer
+    private let control: network_control.Channel
+    private var configuration: network_control.Configuration
+    private var queue: core.Deque<core.Array<u8>>
+    private var scratch: core.Buffer<u8> // receive_probe_bytes
+    private var source: core.Buffer<u8>  // sender path of the last foreign datagram
+    private var counters: network_control.DatagramCounters
+    private var last_foreign_sender: core.Array<u8>
+    private var counters_changed: Bool = false
+    private var next_poll_ns: Int = 0
+    private var healthy: Bool = true
+    private var failure: StaticString = "datagram network host I/O failed"
+    deinit {
+        self.publish_counters()
+        self.control.retire("network owner stopped")
+    }
+
+    public mutating func checkpoint(_ archive: inout checkpoint.Archive) -> Result<(), StaticString> {
+        archive.tag("datagram-network")?
+        if !self.healthy { return .err("cannot save a failed network backend") }
+        if self.control.status().phase == .pending { return .err("network change is still pending") }
+        archive.field(&self.configuration)?
+        if self.configuration.forwards.count() != 0 { return .err("a datagram link has no forwarding rules") }
+        if archive.restoring() {
+            // Frames in flight are lost, as on a real link across a pause;
+            // the restored guest retransmits what it still needs.
+            self.discard_received()?
+            self.control.restore_configuration(self.configuration)
+            self.next_poll_ns = 0
+        }
+        return .ok(())
+    }
+    public func link_up() -> Bool { return self.healthy && self.configuration.link_enabled }
+    public mutating func reset() {
+        self.control.retire("network device reset cancelled the pending change")
+        self.next_poll_ns = 0
+        switch self.discard_received() {
+        case .ok(_):
+            self.healthy = true
+            self.failure = "datagram network host I/O failed"
+            self.control.available()
+        case .err(let reason): self.fail(reason)
+        }
+    }
+    public mutating func poll_controls() {
+        if !self.healthy { return }
+        guard let edit = self.control.take() else { return }
+        switch edit.change {
+        case .link(let enabled):
+            // Frames queued on either side of a cable transition belong to
+            // the old link state; neither reconnect nor disconnect delivers them.
+            if enabled != self.configuration.link_enabled {
+                if case .err(let reason) = self.discard_received() {
+                    self.control.complete(edit, .err(reason))
+                    self.fail(reason)
+                    return
+                }
+            }
+            self.configuration = edit.configuration
+            self.control.complete(edit, .ok(()))
+        case .add(_), .remove(_):
+            // The channel refuses these for a datagram link before they are
+            // pending; complete defensively rather than leave one unanswered.
+            self.control.complete(edit, .err("port forwarding requires --net user"))
+        }
+    }
+    public mutating func poll() -> Result<(), StaticString> {
+        if !self.healthy { return .err(self.failure) }
+        let now = monotonic_ns()
+        if now < self.next_poll_ns { return .ok(()) }
+        self.next_poll_ns = now + host_poll_interval_ns
+        // An unplugged cable delivers nothing; frames sent meanwhile are lost.
+        if !self.configuration.link_enabled {
+            if case .err(let reason) = self.discard_received() {
+                self.fail(reason)
+                return .err(reason)
+            }
+            return .ok(())
+        }
+        while self.queue.count() < receive_queue_frames {
+            if !self.receive_one()? { break }
+        }
+        self.publish_counters()
+        return .ok(())
+    }
+    public mutating func receive() -> Result<Optional<core.Array<u8>>, StaticString> {
+        if !self.healthy { return .err(self.failure) }
+        if !self.configuration.link_enabled { return .ok(.none) }
+        return .ok(self.queue.pop_front())
+    }
+    // The guest waits for a frame: wake the idle worker when the socket has
+    // one, and drain it at the next poll rather than after the interval.
+    public mutating func idle_descriptor() -> Optional<i32> {
+        if !self.healthy || self.queue.count() != 0 { return .none }
+        self.next_poll_ns = 0
+        return .some(self.endpoint.pointee.readiness_descriptor())
+    }
+    public mutating func transmit(_ frame: core.Array<u8>) -> Result<(), StaticString> {
+        let bytes = frame.span()
+        if bytes.count < network.ethernet_header_bytes || bytes.count > network.frame_limit {
+            return .err("invalid datagram network frame length")
+        }
+        if !self.healthy { return .err(self.failure) }
+        if !self.configuration.link_enabled { return .ok(()) } // Ethernet drop while the cable is disconnected
+        switch self.endpoint.pointee.send(bytes, to: self.peer) {
+        case .sent: self.counters.sent &+= 1
+        case .congested: self.counters.dropped_congested &+= 1
+        case .unreachable: self.counters.dropped_unreachable &+= 1
+        case .failed:
+            self.fail("datagram network host transmit failed")
+            return .err(self.failure)
+        }
+        self.counters_changed = true
+        return .ok(())
+    }
+
+    // Move one datagram from the socket to the guest queue, or count it as
+    // dropped. Returns false when the socket has nothing queued.
+    mutating func receive_one() -> Result<Bool, StaticString> {
+        let outcome = self.endpoint.pointee.receive(self.scratch.mutable_span(), from: self.peer, &self.source)
+        switch outcome {
+        case .empty: return .ok(false)
+        case .failed:
+            self.fail("datagram network host receive failed")
+            return .err(self.failure)
+        case .datagram(let count, let sender):
+            self.counters_changed = true
+            if sender != .peer {
+                self.counters.dropped_foreign &+= 1
+                if sender == .other { self.last_foreign_sender = core.freeze(copy_bytes(self.source.span())) }
+                return .ok(true)
+            }
+            if count < network.ethernet_header_bytes || count > network.frame_limit {
+                self.counters.dropped_size &+= 1
+                return .ok(true)
+            }
+            // Only this datagram's bytes enter the owned frame; earlier frames
+            // and unused scratch capacity never reach guest memory.
+            let received = self.scratch.span()
+            self.queue.push_back(core.freeze(copy_bytes(received[0..<count])))
+            self.counters.received &+= 1
+            return .ok(true)
+        }
+    }
+    mutating func discard_received() -> Result<(), StaticString> {
+        self.queue.clear()
+        let _ = self.endpoint.pointee.discard_queued(self.scratch.mutable_span())?
+        return .ok(())
+    }
+    mutating func publish_counters() {
+        if !self.counters_changed { return }
+        self.control.publish_datagram(self.counters, self.last_foreign_sender)
+        self.counters_changed = false
+    }
+    mutating func fail(_ reason: StaticString) {
+        self.healthy = false
+        self.failure = reason
+        self.queue.clear()
+        self.publish_counters()
+        self.control.retire(reason)
+    }
+}
+func copy_bytes(_ bytes: ReadSpan<u8>) -> core.Buffer<u8> {
+    var copy = core.buffer<u8>(capacity: bytes.count)
+    // One bulk copy into reserved capacity, which cannot fail.
+    let copied = core.try_append_bytes(&copy, bytes)
+    assert(copied)
+    return consume copy
+}
+func monotonic_ns() -> Int {
+    unsafe { return sync.monotonic_nanoseconds() }
+}

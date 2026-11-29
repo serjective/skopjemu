@@ -1,0 +1,157 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import x86_page_fixture as paged
+import base.memory
+import test
+
+const data_address: u64 = 0x3000 // Aligned packed source in a separate page.
+const flags: u64 = 0xad7 // Set all arithmetic flags, IF and reserved bit 1.
+// Independent instruction fixtures: 66 0F /r PMULLW, PMULHW, PMULHUW,
+// PMULUDQ, PMADDWD respectively. ModRM below chooses XMM0 and XMM1/[RBX].
+const opcodes: [u8; 5] = [0xd5, 0xe5, 0xe4, 0xf4, 0xf5]
+func fixture() -> memory.Ram {
+    let ranges = [memory.Range(base: 0, bytes: 16384)]
+    return test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+}
+func same(_ actual: x86.Xmm, _ expected: x86.Xmm) { assert(actual.low == expected.low && actual.high == expected.high) }
+func mathematical_word(_ value: u64, _ index: Int, signed: Bool) -> Int {
+    let bits = Int((value >> u64(index * 16)) & 65535)
+    return if signed && bits >= 32768 { bits - 65536 } else { bits }
+}
+func expected_half(_ left: u64, _ right: u64, operation: Int) -> u64 {
+    if operation == 3 { return (left & 0xffffffff) * (right & 0xffffffff) }
+    // Signed host mathematics stays within Int, including the +2^31 pair
+    // sum. Truncation occurs only after the mathematical operation.
+    var products: [Int; 4] = [0; 4]
+    for index in 0..<4 {
+        products[index] = mathematical_word(left, index, signed: operation == 1 || operation == 4) *
+            mathematical_word(right, index, signed: operation == 1 || operation == 4)
+    }
+    var result: u64 = 0
+    if operation == 4 {
+        for index in 0..<2 {
+            let sum = products[index * 2] + products[index * 2 + 1]
+            result |= (u64(truncating: sum) & 0xffffffff) << u64(index * 32)
+        }
+    } else {
+        for index in 0..<4 {
+            let product_bits = u64(truncating: products[index])
+            let value = if operation == 0 { product_bits } else { product_bits >> 16 }
+            result |= (value & 65535) << u64(index * 16)
+        }
+    }
+    return result
+}
+@test func packed_products_cover_sign_edges_aliases_and_memory() {
+    // Distinct adjacent lanes expose cross-lane contamination; the all-8000
+    // case forces PMADDWD's only overflow. Dword odd lanes contain noise.
+    let patterns: [u64; 7] = [0, ~u64(0), 0x8000800080008000, 0x7fff7fff7fff7fff,
+        0x80017fff0001ffff, 0xfedcba9876543210, 0x00000001ffffffff]
+    for operation in 0..<5 {
+        for source_kind in 0..<3 {
+            var ram = fixture()
+            let bytes: [u8; 4] = [0x66, 0x0f, opcodes[operation], if source_kind == 2 { 0x03 } else { if source_kind == 1 { 0xc0 } else { 0xc1 } }]
+            test.expect_ok(ram.copy(bytes[0..<4], at: 0))
+            var cpu = x86.interpreter()
+            var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+            for a in patterns {
+                for b in patterns {
+                    let left = x86.Xmm(low: a, high: ~a)
+                    let right = x86.Xmm(low: b, high: ~b)
+                    let selected = if source_kind == 1 { left } else { right }
+                    let want = x86.Xmm(low: expected_half(left.low, selected.low, operation: operation),
+                        high: expected_half(left.high, selected.high, operation: operation))
+                    test.expect_ok(ram.write(data_address, 8, right.low))
+                    test.expect_ok(ram.write(data_address + 8, 8, right.high))
+                    cpu.cpu.rip = 0
+                    cpu.cpu.gpr[3] = data_address
+                    cpu.cpu.xmm[0] = left
+                    cpu.cpu.xmm[1] = right
+                    cpu.cpu.flags.set(flags)
+                    jit.machine.cpu = cpu.cpu
+                    assert(cpu.run(&ram, budget: 1).kind == .timeslice)
+                    assert(jit.run(&ram, budget: 1).kind == .timeslice)
+                    same(cpu.cpu.xmm[0], want)
+                    same(jit.machine.cpu.xmm[0], want)
+                    same(jit.machine.cpu.xmm[1], right)
+                    assert(cpu.cpu.flags.read() == flags && jit.machine.cpu.flags.read() == flags)
+                }
+            }
+            assert(jit.statistics.native_instructions == 49 && jit.statistics.compilations == 1 && jit.statistics.fallback_instructions == 0)
+        }
+    }
+}
+@test func packed_multiply_decoder_separates_mmx_and_rejects_conflicting_prefixes() {
+    for opcode in opcodes {
+        let mmx: [u8; 3] = [0x0f, opcode, 0xc1]
+        let conflict: [u8; 5] = [0xf3, 0x66, 0x0f, opcode, 0xc1]
+        let locked: [u8; 5] = [0xf0, 0x66, 0x0f, opcode, 0x03]
+        let extended: [u8; 5] = [0x66, 0x4d, 0x0f, opcode, 0xc7] // REX.W ignored; XMM8,XMM15.
+        let integer_bank = test.expect_ok(x86.decode(mmx[0..<3]))
+        assert(integer_bank.destination.kind == .mmx_register && integer_bank.source.width == 8)
+        assert(test.expect_err(x86.decode(conflict[0..<5])) == .unsupported)
+        assert(test.expect_err(x86.decode(locked[0..<5])) == .invalid)
+        let decoded = test.expect_ok(x86.decode(extended[0..<5]))
+        assert(decoded.destination.register == 8 && decoded.source.register == 15 && decoded.source.width == 16)
+    }
+}
+@test func multiply_fault_recovery_retains_prior_product_and_deferred_flags() {
+    // SUB EAX,1; PMADDWD XMM0,XMM1; PMULUDQ XMM0,[RBX].
+    // The absent packed source must not commit a partial destination.
+    let bytes: [u8; 11] = [0x83, 0xe8, 1, 0x66, 0x0f, 0xf5, 0xc1, 0x66, 0x0f, 0xf4, 0x03]
+    for native in [false, true] {
+        var ram = paged.ram()
+        var cpu = paged.engine(&ram, .long64)
+        test.expect_ok(ram.copy(bytes[0..<11], at: paged.code_physical))
+        cpu.cpu.gpr[0] = 0
+        cpu.cpu.gpr[3] = paged.data_linear + paged.page_bytes
+        cpu.cpu.xmm[0] = x86.Xmm(low: 0x8000800080008000, high: 0x8000800080008000)
+        cpu.cpu.xmm[1] = cpu.cpu.xmm[0]
+        var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+        jit.machine.cpu = cpu.cpu
+        let event = if native { jit.run(&ram, budget: 3) } else { cpu.run(&ram, budget: 3) }
+        let actual = if native { jit.machine.cpu } else { cpu.cpu }
+        assert(event.kind == .guest_trap && event.value == 14 && actual.retired == 2 && actual.rip == paged.code_linear + 7)
+        same(actual.xmm[0], x86.Xmm(low: 0x8000000080000000, high: 0x8000000080000000))
+        assert(actual.flags.read() & 0x8d5 == 0x95) // SUB 0-1: CF/PF/AF/SF set, OF/ZF clear.
+        if native { assert(jit.statistics.native_instructions == 2 && jit.statistics.fallback_instructions == 0) }
+    }
+}
+@test func multiply_native_reservation_handles_complex_addresses_and_budget_tails() {
+    for operation in 0..<5 {
+        // FS: packed multiply XMM0,[EBX+ECX*8+disp32], with complete
+        // legacy segment checking and a nonzero base, stresses raw IR capacity.
+        let instruction: [u8; 10] = [0x64, 0x66, 0x0f, opcodes[operation], 0x84, 0xcb, 0, 0, 0, 0]
+        let repetitions = 64
+        var ram = fixture()
+        for index in 0..<repetitions { test.expect_ok(ram.copy(instruction[0..<10], at: u64(index * 10))) }
+        let source = x86.Xmm(low: 0x80017fff0001ffff, high: 0x00008000ffff7fff)
+        test.expect_ok(ram.write(data_address, 8, source.low))
+        test.expect_ok(ram.write(data_address + 8, 8, source.high))
+        var cpu = x86.interpreter(mode: .protected32)
+        var controls = x86.protected_controls
+        controls.cr4 = x86.cr4_osfxsr
+        cpu.cpu.controls = .some(controls)
+        cpu.cpu.fs.base = 0x1000
+        cpu.cpu.gpr[3] = data_address - cpu.cpu.fs.base - 8
+        cpu.cpu.gpr[1] = 1
+        cpu.cpu.xmm[0] = source
+        cpu.cpu.flags.set(flags)
+        var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+        jit.machine.cpu = cpu.cpu
+        var want = source
+        for _index in 0..<repetitions {
+            want = x86.Xmm(low: expected_half(want.low, source.low, operation: operation), high: expected_half(want.high, source.high, operation: operation))
+        }
+        // Uneven slices force single-instruction budget-tail compilations too.
+        for budget in [1, 7, 23, 33] {
+            assert(cpu.run(&ram, budget: budget).kind == .timeslice)
+            assert(jit.run(&ram, budget: budget).kind == .timeslice)
+            same(jit.machine.cpu.xmm[0], cpu.cpu.xmm[0])
+            assert(jit.machine.cpu.retired == cpu.cpu.retired && jit.machine.cpu.rip == cpu.cpu.rip)
+        }
+        same(jit.machine.cpu.xmm[0], want)
+        assert(jit.machine.cpu.flags.read() == flags && jit.machine.cpu.retired == u64(repetitions))
+        assert(jit.statistics.compilations > 1 && jit.statistics.native_instructions == u64(repetitions) && jit.statistics.fallback_instructions == 0)
+    }
+}

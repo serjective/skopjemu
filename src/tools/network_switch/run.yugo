@@ -1,0 +1,219 @@
+import core
+import sync
+import system
+import devices.network
+import host.descriptor
+import host.clock as host_clock
+import services.network_switch as switch_core
+
+// skopjemu-switch's process: one bound datagram socket shared by every port,
+// a forwarding loop on one thread, and optionally a capture and a monitor.
+
+// Every port's frames arrive at the one switch socket, so its receive queue
+// is larger than a point-to-point link's (256 KiB). macOS caps SO_RCVBUF at
+// kern.ipc.maxsockbuf, 8 MiB by default.
+const switch_receive_buffer_bytes: i32 = 4 * 1024 * 1024
+// Datagrams handled per pass before signals, the monitor and timers are
+// checked again, so a flood cannot starve them.
+const frames_per_pass: Int = 256
+// Stream descriptors cannot join the frame poll; bound waits so monitor clients still receive service.
+const monitor_wait_ms: Int = 10
+const idle_wait_ms: Int = 100
+const nanoseconds_per_millisecond: Int = 1000 * 1000
+const age_interval_ns: Int = 1000 * nanoseconds_per_millisecond
+const capture_flush_interval_ns: Int = 100 * nanoseconds_per_millisecond
+// One byte more than the largest frame, so an oversized datagram is seen as
+// oversized (it arrives truncated to this size) rather than as a valid frame.
+const receive_probe_bytes: Int = network.frame_limit + 1
+// Exit statuses, as the launchers use them.
+const exit_failure: Int = 1
+const exit_usage: Int = 2
+
+public struct State {
+    var forwarding: switch_core.Switch
+    let endpoint: descriptor.DatagramEndpoint
+    let peers: core.Array<descriptor.DatagramPeer>
+    let options: Options
+    var foreign: u64 = 0                 // datagrams from a socket that is not a listed port
+    var last_foreign: core.Buffer<u8>    // its path; empty for an anonymous socket
+    var capture: Optional<Capture>
+    let started_ns: Int
+
+    // Handle one datagram of `count` bytes in `frame` from `sender`.
+    mutating func receive(_ frame: ReadSpan<u8>, _ sender: ReadSpan<u8>, bound: Bool, now_ns: Int) {
+        var ingress = -1
+        if bound {
+            for index in 0..<self.peers.count() {
+                if self.peers[index].matches(sender) {
+                    ingress = index
+                    break
+                }
+            }
+        }
+        if ingress < 0 {
+            self.foreign &+= 1
+            self.last_foreign.clear()
+            for byte in sender { self.last_foreign.append(byte) }
+            return
+        }
+        // The capture records what the port sent, whatever happens to it next.
+        if frame.count >= network.ethernet_header_bytes && frame.count <= network.frame_limit {
+            if let capture = inout self.capture {
+                if case .ok(let unix_ns) = host_clock.timestamp() { capture.pointee.record(frame, unix_ns: unix_ns) }
+            }
+        }
+        switch self.forwarding.forward(frame, ingress: ingress, now_ns: now_ns) {
+        case .drop(_): {}
+        case .unicast(let port): self.deliver(frame, port)
+        case .flood:
+            for port in 0..<self.peers.count() {
+                if port != ingress { self.deliver(frame, port) }
+            }
+        }
+    }
+    mutating func deliver(_ frame: ReadSpan<u8>, _ port: Int) {
+        let delivery: switch_core.Delivery = switch self.endpoint.send(frame, to: self.peers[port]) {
+        case .sent: .sent
+        case .congested: .congested
+        // Any other send failure leaves the frame undelivered, as an absent
+        // port does; one bad port never stops the switch.
+        case .unreachable, .failed: .unreachable
+        }
+        self.forwarding.delivered(port, delivery, bytes: frame.count)
+    }
+}
+
+func monotonic_ns() -> Int { unsafe { return sync.monotonic_nanoseconds() } }
+func usage_failure(_ reason: StaticString) -> Int {
+    report_usage(reason)
+    return exit_usage
+}
+func failure(_ reason: StaticString) -> Int {
+    report(reason)
+    return exit_failure
+}
+func subscribe() -> Result<system.SignalSubscription, StaticString> {
+    unsafe {
+        let selected = system.no_signals().including(.interrupt).including(.terminate).including(.hangup).including(.user1)
+        guard case .ok(let signals) = system.os_process().signals(selected, allocator: core.allocator()) else {
+            return .err("could not subscribe to signals")
+        }
+        return .ok(consume signals)
+    }
+}
+func peers(_ paths: borrowing core.Array<core.Array<u8>>) -> core.Array<descriptor.DatagramPeer> {
+    var result = core.buffer<descriptor.DatagramPeer>(capacity: paths.count())
+    for path in paths.span() {
+        // cli.parse has validated every path with the same rules.
+        switch descriptor.datagram_peer(path.span()) {
+        case .ok(let peer): result.append(peer)
+        case .err(_): assert(false)
+        }
+    }
+    return core.freeze(consume result)
+}
+
+public func run(_ arguments: borrowing core.Array<core.Array<u8>>) -> Int {
+    let options = switch parse(arguments) {
+    case .ok(let parsed): parsed
+    case .err(let reason): return usage_failure(reason)
+    }
+    if options.help {
+        let lines = usage_lines()
+        var text = core.buffer<u8>(capacity: 1024)
+        for line in lines.span() {
+            for byte in core.string_bytes(line) { text.append(byte) }
+            text.append(b'\n')
+        }
+        let _ = write_standard(1, text.span())
+        return 0
+    }
+    var signals = switch subscribe() {
+    case .ok(let subscription): consume subscription
+    case .err(let reason): return failure(reason)
+    }
+    let endpoint = switch descriptor.bind_datagram(options.socket.span(), receive_buffer_bytes: switch_receive_buffer_bytes) {
+    case .ok(let bound): consume bound
+    case .err(let error): return failure(descriptor.bind_error_reason(error))
+    }
+    var capture: Optional<Capture> = .none
+    if let path = options.pcap {
+        switch create(path) {
+        case .ok(let created): capture = .some(consume created)
+        case .err(let reason):
+            report(reason)
+            return exit_failure
+        }
+    }
+    var server: Optional<Server> = .none
+    if let directory = options.monitor_dir {
+        switch monitor_server(directory) {
+        case .ok(let created): server = .some(consume created)
+        case .err(let reason):
+            report(reason)
+            return exit_failure
+        }
+    }
+    let wait_ms = if core.is_some(server) { monitor_wait_ms } else { idle_wait_ms }
+    let now = monotonic_ns()
+    var state = State(forwarding: switch_core.switch_with(ports: options.ports.count()), endpoint: consume endpoint,
+        peers: peers(options.ports), options: options, last_foreign: core.buffer<u8>(capacity: descriptor.maximum_socket_path_bytes),
+        capture: consume capture, started_ns: now)
+    var frame = core.buffer_repeating<u8>(0, count: receive_probe_bytes)
+    var sender = core.buffer<u8>(capacity: descriptor.maximum_socket_path_bytes)
+    var next_age_ns = now + age_interval_ns
+    var next_flush_ns = now + capture_flush_interval_ns
+    var status = 0
+    guard case .ok(var wait) = state.endpoint.read_wait() else {
+        return failure("could not register switch socket readiness")
+    }
+    while true {
+        var stop = false
+        switch signals.poll() {
+        case .ok(let received):
+            if received.contains(.interrupt) || received.contains(.terminate) || received.contains(.hangup) { stop = true }
+            if received.contains(.user1) { print_summary(state, monotonic_ns()) }
+        case .err(_): {}
+        }
+        if let monitor = inout server {
+            if monitor.pointee.poll(state) { stop = true }
+        }
+        if stop { break }
+        var handled = 0
+        var empty = false
+        while !empty && handled < frames_per_pass {
+            switch state.endpoint.receive_any(frame.mutable_span(), &sender) {
+            case .datagram(let count, let bound):
+                handled += 1
+                let bytes = frame.span()
+                state.receive(bytes[0..<count], sender.span(), bound: bound, now_ns: monotonic_ns())
+            case .empty: empty = true
+            case .failed:
+                report("the switch socket failed")
+                status = exit_failure
+                empty = true
+                stop = true
+            }
+        }
+        if stop { break }
+        let current = monotonic_ns()
+        if current >= next_age_ns {
+            state.forwarding.age(now_ns: current)
+            next_age_ns = current + age_interval_ns
+        }
+        if current >= next_flush_ns {
+            if let capture_file = inout state.capture { capture_file.pointee.flush() }
+            next_flush_ns = current + capture_flush_interval_ns
+        }
+        // More datagrams may already wait after a full pass.
+        if empty, case .err(_) = wait.wait(timeout_nanoseconds: wait_ms * 1_000_000) {
+            report("could not wait for switch socket readiness")
+            status = exit_failure
+            break
+        }
+    }
+    if let capture_file = inout state.capture { capture_file.pointee.flush() }
+    if let monitor = inout server { monitor.pointee.close() }
+    print_summary(state, monotonic_ns())
+    return status
+}

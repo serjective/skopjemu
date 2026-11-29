@@ -1,0 +1,534 @@
+import core
+import raw
+import jit.ir as jit_ir
+import jit.dispatch as jit_dispatch
+import jit.host.link as host_jit_link
+import jit.memory as jit_memory
+import jit.host.memory as host_jit_memory
+import jit.host.scalar as host_jit_scalar
+import jit.host.vector as host_jit_vector
+import jit.host.vector.route as host_jit_vector_route
+import jit.host.vector.table as host_jit_vector_table
+import jit.host.vector.shift as host_jit_vector_shift
+import jit.host.immediate as host_jit_immediate
+
+const result_register: u32 = 11
+const left_register: u32 = 9
+const right_register: u32 = 10
+const third_register: u32 = 12
+const host_sp: u32 = 31
+const instruction_ret: u32 = 0xd65f03c0 // RET X30, original ABI return address
+const load_unsigned: u32 = 0xf9400000 // LDR Xt,[Xn,#imm12*8]
+const store_unsigned: u32 = 0xf9000000 // STR Xt,[Xn,#imm12*8]
+const subtract_immediate: u32 = 0xd1000000 // SUB Xd,Xn,#imm12
+const add_immediate: u32 = 0x91000000 // ADD Xd,Xn,#imm12
+const mov_zero: u32 = 0xd2800000 // MOVZ Xd,#imm16,LSL #(hw*16)
+const mov_keep: u32 = 0xf2800000 // MOVK Xd,#imm16,LSL #(hw*16)
+const move_register: u32 = 0xaa0003e0 // ORR Xd,XZR,Xm (MOV Xd,Xm)
+const compare_register: u32 = 0xeb00001f // SUBS XZR,Xn,Xm (CMP)
+const compare_zero: u32 = 0xf100001f // SUBS XZR,Xn,#0
+const conditional_increment: u32 = 0x9a800400 // CSINC Xd,Xn,Xm,cond
+const conditional_select: u32 = 0x9a800000 // CSEL Xd,Xn,Xm,cond
+const branch_if_zero: u32 = 0xb4000000 // CBZ Xt: signed imm19 in bits 23:5; compares all 64 bits.
+
+func memory_word(_ base: u32, _ target: u32, _ source: u32, _ offset_bytes: Int) -> u32 {
+    assert(offset_bytes >= 0 && offset_bytes % 8 == 0 && offset_bytes / 8 < 4096)
+    return base | (u32(offset_bytes / 8) << 10) | (source << 5) | target
+}
+func binary_encoding(_ operation: jit_ir.Operation) -> u32 {
+    switch operation {
+    case .add: return 0x8b000000 // ADD Xd,Xn,Xm
+    case .subtract: return 0xcb000000 // SUB Xd,Xn,Xm
+    case .multiply: return 0x9b007c00 // MADD Xd,Xn,Xm,XZR (MUL)
+    case .bit_and: return 0x8a000000 // AND Xd,Xn,Xm
+    case .bit_or: return 0xaa000000 // ORR Xd,Xn,Xm
+    case .bit_xor: return 0xca000000 // EOR Xd,Xn,Xm
+    case .shift_left: return 0x9ac02000 // LSLV Xd,Xn,Xm
+    case .shift_right: return 0x9ac02400 // LSRV Xd,Xn,Xm
+    case .shift_signed: return 0x9ac02800 // ASRV Xd,Xn,Xm
+    case .rotate_right: return 0x9ac02c00 // RORV Xd,Xn,Xm
+    case .divide_unsigned: return 0x9ac00800 // UDIV Xd,Xn,Xm
+    case .divide_signed: return 0x9ac00c00 // SDIV Xd,Xn,Xm
+    case .high_unsigned: return 0x9bc07c00 // UMULH Xd,Xn,Xm
+    case .high_signed: return 0x9b407c00 // SMULH Xd,Xn,Xm
+    default: return 0
+    }
+}
+// Linear scan uses only Darwin caller-saved registers. X0 is the context,
+// X1 is the optional dispatch frame, X9..X12 are spill/encoding scratch, and
+// X18 remains reserved for the platform. X19..X23 belong to the linked-entry
+// trampoline and dispatch emitter; value allocation never touches them.
+const register_count: Int = 12
+const value_registers: [u32; register_count] = [2, 3, 4, 5, 6, 7, 8, 13, 14, 15, 16, 17]
+// V0..V2 are operand/result scratch; V8..V15 belong to the caller. Scalars and
+// vectors share physical ownership. Scalar spills use eight bytes, vector
+// spills use sixteen aligned bytes and preserve both halves of the register.
+const floating_register_count: Int = 21
+const floating_registers: [u32; floating_register_count] = [3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]
+const floating_load: u32 = 0xfd400000 // LDR D, unsigned imm12*8
+const floating_store: u32 = 0xfd000000 // STR D, unsigned imm12*8
+const vector_load: u32 = 0x3dc00000 // LDR Q, unsigned imm12*16
+const vector_store: u32 = 0x3d800000 // STR Q, unsigned imm12*16
+struct Allocation {
+    // Nonnegative locations are host registers; -2-slot names a spill slot.
+    // -1 is a dead result or a STORE, neither of which needs a value location.
+    var locations: [Int; jit_ir.maximum_nodes] = [-1; jit_ir.maximum_nodes]
+    var spill_slots: Int = 0
+}
+struct MemoryExit {
+    var failure: host_jit_memory.SlowExit
+    let recovery_start: Int
+    let recovery_end: Int
+    // The access's exact cold path, emitted after the block's main exit.
+    let descriptor: u64
+    let store: Bool
+    let fast: host_jit_memory.FastGuard
+    let completed: host_jit_memory.CompletedTransfers // Before this access.
+}
+struct FloatingExit {
+    let denial: host_jit_scalar.GuardExit
+    let completed: host_jit_memory.CompletedTransfers // Before this guard.
+}
+struct PredicateExit {
+    let completed: host_jit_memory.CompletedTransfers // Before this guard.
+    let branch: Int
+    let retired: Int
+    let recovery_start: Int
+    let recovery_end: Int
+}
+func allocate_values(_ program: borrowing jit_ir.Program) -> Allocation {
+    var last_use: [Int; jit_ir.maximum_nodes] = [-1; jit_ir.maximum_nodes]
+    for index in 0..<program.nodes.count() {
+        let node = program.nodes[index]
+        if let selection = host_jit_immediate.select(program, node) {
+            // The other operand is embedded in the instruction. Its separate
+            // register uses and recovery entries still receive normal liveness.
+            last_use[selection.source] = index
+            continue
+        }
+        let count = jit_ir.operands(node.operation)
+        if count > 0 { last_use[node.left] = index }
+        if count > 1 { last_use[node.right] = index }
+        if count > 2 { last_use[node.third] = index }
+    }
+    for entry in program.recovery.span() {
+        // Constants (especially pre-instruction PCs) need no live register or
+        // spill solely for recovery. The cold stub can materialize their bits.
+        if program.nodes[entry.source].operation == .constant { continue }
+        if last_use[entry.source] < entry.guard_node { last_use[entry.source] = entry.guard_node }
+    }
+    var owners: [Int; register_count] = [-1; register_count]
+    var floating_owners: [Int; floating_register_count] = [-1; floating_register_count]
+    var result = Allocation()
+    for index in 0..<program.nodes.count() {
+        if last_use[index] < 0 { continue }
+        let vector = jit_ir.vector_result(program.nodes[index].operation)
+        let floating = jit_ir.floating_result(program.nodes[index].operation) || vector
+        let count = if floating { floating_register_count } else { register_count }
+        var selected = -1
+        for slot in 0..<count {
+            // A destination may reuse an input whose final read is this node:
+            // every encoding reads its operands before writing the destination.
+            // RAM guards also fail before writing their result, so snapshot
+            // values last used at that guard remain intact on every failure edge.
+            let owner = if floating { floating_owners[slot] } else { owners[slot] }
+            if owner < 0 || last_use[owner] <= index {
+                selected = slot
+                break
+            }
+        }
+        if selected >= 0 {
+            if floating {
+                floating_owners[selected] = index
+                result.locations[index] = Int(floating_registers[selected])
+            } else {
+                owners[selected] = index
+                result.locations[index] = Int(value_registers[selected])
+            }
+        } else {
+            if vector { result.spill_slots = (result.spill_slots + 1) & ~1 }
+            result.locations[index] = -2 - result.spill_slots
+            result.spill_slots += if vector { 2 } else { 1 }
+        }
+    }
+    return result
+}
+func operand_register(_ words: inout core.Buffer<u32>, _ location: Int, _ scratch: u32) -> u32 {
+    assert(location != -1)
+    if location >= 0 { return u32(location) }
+    words.append(memory_word(load_unsigned, scratch, host_sp, (-2 - location) * 8))
+    return scratch
+}
+func floating_operand(_ words: inout core.Buffer<u32>, _ location: Int, _ scratch: u32) -> u32 {
+    assert(location != -1)
+    if location >= 0 { return u32(location) }
+    words.append(memory_word(floating_load, scratch, host_sp, (-2 - location) * 8))
+    return scratch
+}
+func vector_memory_word(_ base: u32, _ target: u32, _ offset_bytes: Int) -> u32 {
+    assert(offset_bytes >= 0 && offset_bytes % 16 == 0 && offset_bytes / 16 < 4096)
+    return base | (u32(offset_bytes / 16) << 10) | (host_sp << 5) | target
+}
+func vector_operand(_ words: inout core.Buffer<u32>, _ location: Int, _ scratch: u32) -> u32 {
+    assert(location != -1)
+    if location >= 0 { return u32(location) }
+    words.append(vector_memory_word(vector_load, scratch, (-2 - location) * 8))
+    return scratch
+}
+func adjust_stack(_ words: inout core.Buffer<u32>, _ bytes: Int, _ subtract: Bool) {
+    let encoding = if subtract { subtract_immediate } else { add_immediate }
+    // ADD/SUB imm12 optionally shifts its immediate by 12. This keeps large
+    // spill frames encodable without truncation; SP always stays 16-byte aligned.
+    if bytes / 4096 != 0 {
+        words.append(encoding | (1 << 22) | (u32(bytes / 4096) << 10) | (host_sp << 5) | host_sp)
+    }
+    if bytes % 4096 != 0 {
+        words.append(encoding | (u32(bytes % 4096) << 10) | (host_sp << 5) | host_sp)
+    }
+}
+func constant(_ words: inout core.Buffer<u32>, _ destination: u32, _ value: u64) {
+    words.append(mov_zero | (u32(value & 65535) << 5) | destination)
+    for lane in 1..<4 {
+        let part = u32((value >> u64(lane * 16)) & 65535)
+        if part != 0 { words.append(mov_keep | (u32(lane) << 21) | (part << 5) | destination) }
+    }
+}
+func recover_context(_ words: inout core.Buffer<u32>, _ program: borrowing jit_ir.Program,
+                     _ allocation: borrowing Allocation, start: Int, end: Int) {
+    // Guard failures retain the guest VA in X9. Use X10 for spill reloads and
+    // restore fields before releasing the spill frame. Neither host loads nor
+    // context stores can repeat a guest-memory side effect.
+    for index in start..<end {
+        let entry = program.recovery[index]
+        let value = program.nodes[entry.source]
+        var source = right_register
+        if value.operation == .constant { constant(&words, source, value.value) }
+        else { source = operand_register(&words, allocation.locations[entry.source], right_register) }
+        if entry.bytes == 4 {
+            words.append(0xb9000000 | (u32(entry.offset / 4) << 10) | source) // STR W,[X0,#imm12*4]
+        } else { words.append(memory_word(store_unsigned, source, 0, entry.offset)) }
+    }
+}
+public func emit(_ program: borrowing jit_ir.Program, state_bytes: Int, link: Optional<jit_dispatch.Block> = .none,
+                 guard_layout: jit_memory.GuardLayout = jit_memory.GuardLayout()) -> Result<core.Buffer<u32>, StaticString> {
+    if !guard_layout.valid() { return .err("JIT physical store-guard layout is outside its bounded range") }
+    jit_ir.validate(program, state_bytes: state_bytes)?
+    return emit_program(program, state_bytes: state_bytes, link: link, guard_layout: guard_layout)
+}
+// Only a certificate tied to the immutable program and its context size can
+// reuse validation. Target encoding and dispatch checks still run below.
+public func emit_validated(_ validated: borrowing jit_ir.ValidatedProgram, link: Optional<jit_dispatch.Block> = .none,
+                           guard_layout: jit_memory.GuardLayout = jit_memory.GuardLayout()) -> Result<core.Buffer<u32>, StaticString> {
+    if !guard_layout.valid() { return .err("JIT physical store-guard layout is outside its bounded range") }
+    let program = validated.program()
+    return emit_program(program.pointee, state_bytes: validated.state_bytes(), link: link, guard_layout: guard_layout)
+}
+func emit_program(_ program: borrowing jit_ir.Program, state_bytes: Int, link: Optional<jit_dispatch.Block>,
+                  guard_layout: jit_memory.GuardLayout) -> Result<core.Buffer<u32>, StaticString> {
+    for entry in program.recovery.span() {
+        if entry.offset / entry.bytes >= 4096 { return .err("JIT recovery access exceeds A64 load/store immediate") }
+    }
+    for node in program.nodes.span() {
+        if jit_ir.ram_access(node.operation) {
+            guard let block = link else { return .err("JIT RAM access requires a dispatch frame") }
+            if jit_memory.prefix(node.value) >= block.instructions { return .err("JIT RAM recovery count exceeds block") }
+        }
+        if node.operation == .fp_guard {
+            guard let block = link else { return .err("JIT FP access requires a dispatch frame") }
+            if node.value >= u64(block.instructions) { return .err("JIT FP recovery count exceeds block") }
+        }
+        if node.operation == .completed_work {
+            guard let _ = link else { return .err("JIT completed work requires linked dispatch") }
+        }
+        if node.operation == .predicate_guard {
+            guard let block = link else { return .err("JIT predicate guard requires a dispatch frame") }
+            if node.value >= u64(block.instructions) { return .err("JIT predicate recovery count exceeds block") }
+        }
+        let context_bytes = jit_ir.context_width(node.operation)
+        if context_bytes != 0 && node.value / u64(context_bytes) >= 4096 {
+            return .err("JIT context access exceeds A64 load/store immediate")
+        }
+    }
+    let allocation = allocate_values(program)
+    let spill_bytes = (allocation.spill_slots * 8 + 15) & ~15
+    var words = core.buffer<u32>(capacity: program.nodes.count() * 2 + 40)
+    var slow_exits = core.buffer<MemoryExit>(capacity: 8)
+    // Unconditional RAM transfers emitted so far, in program order.
+    var completed = host_jit_memory.CompletedTransfers()
+    var recovery_index = 0
+    var fp_exits = core.buffer<FloatingExit>(capacity: 1)
+    var predicate_exits = core.buffer<PredicateExit>(capacity: 4)
+    var budget_branch = -1
+    if let block = link { budget_branch = host_jit_link.begin(&words, block, state_bytes: state_bytes)? }
+    adjust_stack(&words, spill_bytes, true)
+    for index in 0..<program.nodes.count() {
+        let node = program.nodes[index]
+        let location = allocation.locations[index]
+        if location == -1 && !jit_ir.observable(node.operation) { continue }
+        let vector = jit_ir.vector_result(node.operation)
+        let floating = jit_ir.floating_result(node.operation) || vector
+        let destination = if location >= 0 { u32(location) } else { if floating { u32(2) } else { result_register } }
+        if node.operation == .fp_guard {
+            fp_exits.append(FloatingExit(denial: host_jit_scalar.guard_access(&words, Int(node.value)), completed: completed))
+            continue
+        } else if node.operation == .predicate_guard {
+            let predicate = operand_register(&words, allocation.locations[node.left], left_register)
+            words.append(compare_zero | (predicate << 5))
+            let branch = words.count()
+            words.append(0) // Patched B.EQ to this guard's cold recovery stub.
+            let recovery_start = recovery_index
+            while recovery_index < program.recovery.count() && program.recovery[recovery_index].guard_node == index { recovery_index += 1 }
+            predicate_exits.append(PredicateExit(completed: completed, branch: branch, retired: Int(node.value),
+                recovery_start: recovery_start, recovery_end: recovery_index))
+            continue
+        } else if node.operation == .completed_work {
+            host_jit_link.completed_work(&words,destination: destination)
+        } else if node.operation == .vector_pack {
+            let low = operand_register(&words, allocation.locations[node.left], left_register)
+            let high = operand_register(&words, allocation.locations[node.right], right_register)
+            // FMOV Dd,Xn clears the upper half, then INS Vd.D[1],Xm fills it.
+            words.append(0x9e670000 | (low << 5) | destination)
+            words.append(0x4e181c00 | (high << 5) | destination)
+        } else if node.operation == .vector_low || node.operation == .vector_high {
+            let source = vector_operand(&words, allocation.locations[node.left], 0)
+            let encoding: u32 = if node.operation == .vector_low { 0x9e660000 } else { 0x4e183c00 }
+            // FMOV Xd,Dn or UMOV Xd,Vn.D[1], preserving all payload bits.
+            words.append(encoding | (source << 5) | destination)
+        } else if node.operation == .vector_route {
+            let left = vector_operand(&words, allocation.locations[node.left], 0)
+            let right = vector_operand(&words, allocation.locations[node.right], 1)
+            host_jit_vector_route.emit(&words, descriptor: node.value, destination: destination, left: left, right: right)
+            if let _ = link { host_jit_vector.count_completed(&words) }
+        } else if node.operation == .vector_lookup || node.operation == .vector_lookup_extend {
+            let source = vector_operand(&words, allocation.locations[node.right], 1)
+            let indices = host_jit_vector_table.prepare_indices(&words, descriptor: node.value, source: source)
+            // Index adjustment uses V2 temporarily, before loading a spilled
+            // fallback there. Table/index inputs only use V0/V1 or allocated Vn.
+            let table = vector_operand(&words, allocation.locations[node.left], 0)
+            var fallback: Optional<u32> = .none
+            if node.operation == .vector_lookup_extend {
+                fallback = .some(vector_operand(&words, allocation.locations[node.third], 2))
+            }
+            host_jit_vector_table.emit(&words, descriptor: node.value, destination: destination,
+                table: table, indices: indices, fallback: fallback)
+            if let _ = link { host_jit_vector.count_completed(&words) }
+        } else if node.operation == .vector_shift {
+            let source = vector_operand(&words, allocation.locations[node.left], 0)
+            let right = vector_operand(&words, allocation.locations[node.right], 1)
+            host_jit_vector_shift.emit(&words, descriptor: node.value, destination: destination, source: source, right: right)
+            host_jit_vector.count_completed(&words)
+        } else if node.operation == .vector_binary || node.operation == .vector_accumulate {
+            let left = vector_operand(&words, allocation.locations[node.left], 0)
+            let right = vector_operand(&words, allocation.locations[node.right], 1)
+            let accumulator = if node.operation == .vector_accumulate {
+                vector_operand(&words, allocation.locations[node.third], 2)
+            } else { u32(2) }
+            host_jit_vector.linked(&words, descriptor: node.value, destination: destination,
+                left: left, right: right, accumulator: accumulator)
+        } else if node.operation == .fp_from_bits {
+            let left = operand_register(&words, allocation.locations[node.left], left_register)
+            words.append(0x9e670000 | (left << 5) | destination) // FMOV Dd,Xn: exact bits
+        } else if node.operation == .fp_to_bits {
+            let left = floating_operand(&words, allocation.locations[node.left], 0)
+            words.append(0x9e660000 | (left << 5) | destination) // FMOV Xd,Dn
+        } else if node.operation == .fp_binary {
+            let left = floating_operand(&words, allocation.locations[node.left], 0)
+            let right = floating_operand(&words, allocation.locations[node.right], 1)
+            host_jit_scalar.arithmetic(&words, descriptor: node.value, destination: destination, left: left, right: right)
+        } else if node.operation == .fp_square_root {
+            let source = floating_operand(&words, allocation.locations[node.left], 0)
+            host_jit_scalar.square_root(&words, descriptor: node.value, destination: destination, source: source)
+        } else if node.operation == .fp_compare {
+            let left = floating_operand(&words, allocation.locations[node.left], 0)
+            let right = floating_operand(&words, allocation.locations[node.right], 1)
+            host_jit_scalar.compare(&words, descriptor: node.value, destination: destination, left: left, right: right)
+        } else if node.operation == .fp_fused {
+            let left = floating_operand(&words, allocation.locations[node.left], 0)
+            let right = floating_operand(&words, allocation.locations[node.right], 1)
+            let addend = floating_operand(&words, allocation.locations[node.third], 2)
+            host_jit_scalar.fused(&words, descriptor: node.value, destination: destination, left: left, right: right, addend: addend)
+        } else if node.operation == .fp_round {
+            let source = floating_operand(&words, allocation.locations[node.left], 0)
+            host_jit_scalar.round_integral(&words, descriptor: node.value, destination: destination, source: source)
+        } else if node.operation == .fp_from_integer {
+            let source = operand_register(&words, allocation.locations[node.left], left_register)
+            host_jit_scalar.from_integer(&words, descriptor: node.value, destination: destination, source: source)
+        } else if node.operation == .fp_to_integer {
+            let source = floating_operand(&words, allocation.locations[node.left], 0)
+            host_jit_scalar.to_integer(&words, descriptor: node.value, destination: destination, source: source)
+        } else if node.operation == .fp_convert {
+            let source = floating_operand(&words, allocation.locations[node.left], 0)
+            host_jit_scalar.convert_precision(&words, descriptor: node.value, destination: destination, source: source)
+        } else if node.operation == .fp_begin_operation {
+            let rounding = operand_register(&words, allocation.locations[node.left], left_register)
+            host_jit_scalar.begin_operation(&words, rounding: rounding)
+            continue
+        } else if node.operation == .fp_reset_status {
+            host_jit_scalar.reset_status(&words)
+            continue
+        } else if node.operation == .fp_status {
+            host_jit_scalar.operation_status(&words, destination: destination)
+        } else if jit_ir.checked_transfer(node.operation) {
+            let range = program.nodes[node.left]
+            var skip_store = -1
+            var predicate: u32 = 0
+            if node.operation == .checked_store_if {
+                predicate = operand_register(&words, allocation.locations[node.third], third_register)
+                skip_store = words.count()
+                words.append(0) // Skip operand reloads, the store and its counters when disabled.
+            }
+            let address = operand_register(&words, allocation.locations[node.left], left_register)
+            let store = jit_ir.checked_write(node.operation)
+            let scalar = jit_ir.floating_memory(node.operation)
+            var value = destination
+            if store {
+                // A checked address and an integer store value can both spill.
+                // Separate scratch registers preserve the address during reload.
+                value = if scalar { floating_operand(&words, allocation.locations[node.right], 0) }
+                    else { operand_register(&words, allocation.locations[node.right], right_register) }
+            }
+            let conditional = skip_store >= 0
+            host_jit_memory.transfer(&words, value, width: jit_memory.width(range.value), store: store,
+                floating: scalar, base: address, offset_bytes: Int(node.value), count_inline: conditional)
+            if !conditional { completed.record(store: store) }
+            if skip_store >= 0 {
+                let distance_words = words.count()-skip_store
+                assert(distance_words > 0 && distance_words < (1<<18)) // Positive signed imm19, measured in words.
+                words[skip_store] = branch_if_zero | (u32(distance_words)<<5) | predicate
+            }
+            if store { continue }
+        } else if jit_ir.ram_access(node.operation) {
+            let address = operand_register(&words, allocation.locations[node.left], left_register)
+            let range = jit_ir.checked_range(node.operation)
+            let store = jit_ir.ram_write(node.operation) || node.operation == .ram_check_write
+            let scalar = jit_ir.floating_memory(node.operation)
+            var stack: u32 = 31
+            if node.value & jit_memory.stack_check != 0 {
+                stack = operand_register(&words, allocation.locations[if store && !range { node.third } else { node.right }], right_register)
+            }
+            let recovery_start = recovery_index
+            while recovery_index < program.recovery.count() && program.recovery[recovery_index].guard_node == index { recovery_index += 1 }
+            var failure = host_jit_memory.SlowExit(retired: jit_memory.prefix(node.value),
+                bytes: jit_memory.span_bytes(node.value), store: store)
+            let fast = host_jit_memory.fast_guard(&words, address: address, stack: stack, descriptor: node.value,
+                store: store, exits: &failure)
+            slow_exits.append(MemoryExit(failure: failure, recovery_start: recovery_start, recovery_end: recovery_index,
+                descriptor: node.value, store: store, fast: fast, completed: completed))
+            if range {
+                // X11 is the checked host address. Preserve it as an opaque
+                // GPR-class value; ordinary allocation/spills retain it across
+                // both transfers without rechecking or exposing it to context.
+                if destination != result_register { words.append(move_register | (result_register << 16) | destination) }
+            } else {
+                var value = destination
+                if store {
+                    // Reload a spilled value after guard scratch has been used.
+                    value = if scalar { floating_operand(&words, allocation.locations[node.right], 0) }
+                        else { operand_register(&words, allocation.locations[node.right], right_register) }
+                }
+                host_jit_memory.transfer(&words, value, width: jit_memory.width(node.value), store: store, floating: scalar)
+                completed.record(store: store)
+                if store { continue }
+            }
+        } else if node.operation == .constant {
+            constant(&words, destination, node.value)
+        } else if jit_ir.context_load(node.operation) {
+            if node.operation == .load8 {
+                // Arm A64 LDRB (immediate), unsigned offset: imm12 is an
+                // unscaled byte offset. Wt zero-extends exactly one byte.
+                words.append(0x39400000 | (u32(node.value) << 10) | destination)
+            } else if node.operation == .load16 {
+                // A64 LDRH Wt,[X0,#imm12*2]; zero-extend exactly two host bytes.
+                words.append(0x79400000 | (u32(node.value / 2) << 10) | destination)
+            } else if node.operation == .load32 {
+                // A64 LDR Wt,[X0,#imm12*4]; W writes zero the upper X bits.
+                words.append(0xb9400000 | (u32(node.value / 4) << 10) | destination)
+            } else { words.append(memory_word(load_unsigned, destination, 0, Int(node.value))) }
+        } else if let selection = host_jit_immediate.select(program, node) {
+            let source = operand_register(&words, allocation.locations[selection.source], left_register)
+            words.append(host_jit_immediate.instruction(selection, destination: destination, source: source))
+        } else {
+            let left = operand_register(&words, allocation.locations[node.left], left_register)
+            if jit_ir.context_store(node.operation) {
+                if node.operation == .store32 {
+                    // A64 STR Wt,[X0,#imm12*4]; write exactly four host bytes.
+                    words.append(0xb9000000 | (u32(node.value / 4) << 10) | left)
+                } else { words.append(memory_word(store_unsigned, left, 0, Int(node.value))) }
+                continue
+            }
+            var unary: u32 = 0
+            switch node.operation {
+            case .leading_zero: unary = 0xdac01000 // CLZ Xd,Xn
+            case .reverse_bits: unary = 0xdac00000 // RBIT Xd,Xn
+            case .reverse_bytes: unary = 0xdac00c00 // REV Xd,Xn
+            default: {}
+            }
+            if unary != 0 {
+                words.append(unary | (left << 5) | destination)
+            } else {
+                let right = operand_register(&words, allocation.locations[node.right], right_register)
+                let encoding = binary_encoding(node.operation)
+                if encoding != 0 {
+                    words.append(encoding | (right << 16) | (left << 5) | destination)
+                } else if node.operation == .select {
+                    let third = operand_register(&words, allocation.locations[node.third], third_register)
+                    words.append(compare_zero | (left << 5))
+                    words.append(conditional_select | (third << 16) | (1 << 12) | (right << 5) | destination) // NE
+                } else {
+                    words.append(compare_register | (right << 16) | (left << 5))
+                    // CSET uses the inverse predicate: EQ->NE, LO->HS, LT->GE.
+                    let inverted: u32 = if node.operation == .equal { 1 } else { if node.operation == .less_unsigned { 2 } else { 10 } }
+                    words.append(conditional_increment | (31 << 16) | (inverted << 12) | (31 << 5) | destination)
+                }
+            }
+        }
+        if location < -1 {
+            if vector { words.append(vector_memory_word(vector_store, destination, (-2 - location) * 8)) }
+            else { words.append(memory_word(if floating { floating_store } else { store_unsigned }, destination, host_sp, (-2 - location) * 8)) }
+        }
+    }
+    // Before the self-link branch, the dispatch lookup and RET: every path
+    // leaving the body here has completed all unconditional transfers.
+    host_jit_memory.publish_completed(&words, completed)
+    adjust_stack(&words, spill_bytes, false)
+    if let block = link { host_jit_link.finish(&words, block, budget_branch: budget_branch) }
+    else { words.append(instruction_ret) }
+    // Cold exact RAM checks precede every recovery stub, so their failure
+    // edges branch forward; success branches back to the access.
+    for index in 0..<slow_exits.count() {
+        var exit = slow_exits[index]
+        host_jit_memory.cold_guard(&words, descriptor: exit.descriptor, store: exit.store, layout: guard_layout,
+            exits: &exit.failure, fast: exit.fast)
+        slow_exits[index] = exit
+    }
+    for exit in slow_exits.span() {
+        let target = words.count()
+        for index in 0..<exit.failure.count {
+            host_jit_link.forward(&words, exit.failure.branches[index], target, exit.failure.conditions[index])
+        }
+        recover_context(&words, program, allocation, start: exit.recovery_start, end: exit.recovery_end)
+        adjust_stack(&words, spill_bytes, false)
+        host_jit_memory.side_exit(&words, exit.failure, completed: exit.completed)
+    }
+    for exit in predicate_exits.span() {
+        let target = words.count()
+        host_jit_link.forward(&words, exit.branch, target, 0) // EQ: predicate failed.
+        recover_context(&words, program, allocation, start: exit.recovery_start, end: exit.recovery_end)
+        adjust_stack(&words, spill_bytes, false)
+        host_jit_memory.publish_completed(&words, exit.completed)
+        constant(&words, left_register, 1)
+        host_jit_link.access(&words, false, left_register, 1, raw.offset_of<jit_dispatch.Frame>("predicate_exit"))
+        host_jit_link.account(&words, exit.retired)
+        host_jit_scalar.return_to_runtime(&words)
+    }
+    for exit in fp_exits.span() {
+        let target = words.count()
+        host_jit_link.forward(&words, exit.denial.branch, target, 0) // EQ: access denied
+        adjust_stack(&words, spill_bytes, false)
+        host_jit_memory.publish_completed(&words, exit.completed)
+        host_jit_scalar.record_denial(&words)
+        host_jit_link.account(&words, exit.denial.retired)
+        host_jit_scalar.return_to_runtime(&words)
+    }
+    return .ok(consume words)
+}

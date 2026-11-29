@@ -1,0 +1,300 @@
+import core
+import system
+import test
+import devices.storage
+import memory_file
+import disk_fault_file
+import sync
+
+// Fault sweeps assume atomic sector writes. Interrupted resize may leak
+// clusters, but must preserve shared data and one of the two valid sizes.
+
+const kibibyte: u64 = 1024
+const mebibyte: u64 = 1024 * 1024
+const default_cluster: u64 = 65536
+const small_cluster: u64 = 512 // a refcount block covers 256 clusters, an L2 table 64
+
+typealias Bytes = sync.Shared<Mutex<core.Buffer<u8>>>
+
+// A QCOW2 image whose stored clusters hold 0x40 plus their index in
+// `guest_clusters`, so misplaced data is detected.
+func qcow2_image(_ options: storage.QcowCreateOptions, _ capacity: u64, _ guest_clusters: ReadSpan<u64>) -> Bytes {
+    let bytes = memory_file.contents()
+    var file = memory_file.file(bytes)
+    var builder = test.expect_ok(storage.image_builder(.qcow2(options), virtual_bytes: capacity))
+    let cluster = options.cluster_bytes
+    for index in 0..<guest_clusters.count {
+        let start = guest_clusters[index] * cluster
+        let count = core.min(cluster, capacity - start)
+        let data = core.buffer_repeating<u8>(u8(truncating: 0x40 + index), count: Int(count))
+        test.expect_ok(builder.pointee.store(&file, data.span(), guest_offset: start))
+    }
+    test.expect_ok(builder.pointee.finish(&file))
+    return bytes
+}
+
+func copy_of(_ original: Bytes) -> Bytes {
+    let copy = memory_file.contents()
+    let source = core.lock_mutex(original.pointee)
+    let target = core.lock_mutex(copy.pointee)
+    for index in 0..<source.pointee.count() { target.pointee.append(source.pointee[index]) }
+    return copy
+}
+
+func resize(_ file: system.File, _ new_bytes: u64) -> Result<storage.ResizeReport, storage.EditFailure> {
+    let image = test.expect_ok(storage.open_editable(consume file))
+    return storage.resize_image(consume image, virtual_bytes: new_bytes)
+}
+func resized(_ original: Bytes, _ new_bytes: u64) -> Bytes {
+    let bytes = copy_of(original)
+    switch resize(memory_file.file(bytes), new_bytes) {
+    case .ok(_): return bytes
+    case .err(_): test.fail("resize failed")
+    }
+}
+
+// Guest bytes [start, start + count) through a read-only inspection open,
+// which accepts leaked clusters.
+struct GuestView {
+    let capacity: u64
+    let data: core.Buffer<u8>
+}
+func guest_range(_ bytes: Bytes, _ start: u64, _ count: u64) -> GuestView {
+    var opened = test.expect_ok(storage.inspect_image(memory_file.file(bytes)))
+    var data = core.buffer_repeating<u8>(0, count: Int(count))
+    var done = 0
+    while done < Int(count) {
+        let window = data.mutable_span()
+        let read = test.expect_ok(opened.image.pointee.read_at(inout window[done..<Int(count)], offset: Int(start) + done))
+        assert(read > 0)
+        done += read
+    }
+    return GuestView(capacity: u64(opened.capacity), data: consume data)
+}
+func guest_view(_ bytes: Bytes, _ count: u64) -> GuestView { return guest_range(bytes, 0, count) }
+
+struct Totals: storage.CheckReporter {
+    var findings: Int = 0
+    mutating func finding(_ finding: storage.CheckFinding) { self.findings += 1 }
+}
+func check_summary(_ bytes: Bytes) -> storage.CheckSummary {
+    var file = memory_file.file(bytes)
+    var reporter = Totals()
+    switch test.expect_ok(storage.check_image(&file, format: .auto, &reporter)) {
+    case .completed(let summary): return summary
+    case .unsupported_format: test.fail("not a checkable image")
+    }
+}
+
+func same_bytes(_ left: ReadSpan<u8>, _ right: ReadSpan<u8>) -> Bool {
+    if left.count != right.count { return false }
+    for index in 0..<left.count {
+        if left[index] != right[index] { return false }
+    }
+    return true
+}
+func all_zero(_ bytes: ReadSpan<u8>) -> Bool {
+    for byte in bytes {
+        if byte != 0 { return false }
+    }
+    return true
+}
+
+func fault_triggered(_ state: borrowing sync.Shared<Mutex<disk_fault_file.State>>) -> Bool {
+    let locked = core.lock_mutex(state.pointee)
+    return locked.pointee.failed
+}
+
+// Fails every `stride`-th mutation in turn until the resize completes;
+// returns the completed image and counts the interrupted resizes.
+func sweep(_ original: Bytes, _ old_bytes: u64, _ new_bytes: u64, _ stride: Int, _ attempts: inout Int) -> Bytes {
+    let shared_bytes = core.min(old_bytes, new_bytes)
+    let expected = guest_view(original, shared_bytes)
+    var fail_at = 1
+    while true {
+        let bytes = copy_of(original)
+        let state = sync.shared(core.mutex(disk_fault_file.State(fail_at: fail_at, short_io: false, atomic_sectors: true)))
+        let result = resize(disk_fault_file.wrap(memory_file.file(bytes), state), new_bytes)
+        if !fault_triggered(state) {
+            test.expect_ok(result)
+            return bytes
+        }
+        if case .ok(_) = result { test.fail("a resize reported success after a failed write") }
+        let summary = check_summary(bytes)
+        assert(summary.corruptions == 0 && summary.check_errors == 0)
+        let view = guest_view(bytes, shared_bytes)
+        assert(view.capacity == old_bytes || view.capacity == new_bytes)
+        assert(same_bytes(view.data.span(), expected.data.span()))
+        attempts += 1
+        fail_at += stride
+    }
+}
+
+const zero_check_bytes: u64 = 2 * 1024 * 1024 // how much of a grown range is read back
+const tail_check_bytes: u64 = 64 * 1024 // and of its end
+
+// The completed image: clean, strictly reopenable at the new size, with the
+// shared data intact and a grown range reading as zeros (its start, where
+// old bytes could reappear, and its end).
+func verify_complete(_ original: Bytes, _ bytes: Bytes, _ old_bytes: u64, _ new_bytes: u64) {
+    let summary = check_summary(bytes)
+    assert(summary.corruptions == 0 && summary.leaks == 0 && summary.check_errors == 0)
+    let strict = test.expect_ok(storage.decode_image(memory_file.file(bytes)))
+    assert(u64(strict.capacity) == new_bytes)
+    let shared_bytes = core.min(old_bytes, new_bytes)
+    let expected = guest_view(original, shared_bytes)
+    let view = guest_view(bytes, shared_bytes)
+    assert(same_bytes(view.data.span(), expected.data.span()))
+    if new_bytes <= old_bytes { return }
+    let head = guest_range(bytes, old_bytes, core.min(new_bytes - old_bytes, zero_check_bytes))
+    assert(all_zero(head.data.span()))
+    let tail_bytes = core.min(new_bytes - old_bytes, tail_check_bytes)
+    let tail = guest_range(bytes, new_bytes - tail_bytes, tail_bytes)
+    assert(all_zero(tail.data.span()))
+}
+
+func sweep_and_verify(_ original: Bytes, _ old_bytes: u64, _ new_bytes: u64, stride: Int = 1) -> Bytes {
+    var attempts = 0
+    let bytes = sweep(original, old_bytes, new_bytes, stride, &attempts)
+    assert(attempts > 0) // the resize wrote something that could fail
+    verify_complete(original, bytes, old_bytes, new_bytes)
+    return bytes
+}
+
+@test func growing_within_the_l1_table_rewrites_only_the_size() {
+    let capacity = 3 * mebibyte + 512
+    let stored: [u64; 3] = [0, 2, 48]
+    let original = qcow2_image(storage.QcowCreateOptions(), capacity, stored[0..<3])
+    let _ = sweep_and_verify(original, capacity, 8 * mebibyte)
+}
+
+@test func growing_past_the_l1_table_moves_it() {
+    // One L1 entry maps 512 MiB with 64 KiB clusters; 1 GiB needs two.
+    let capacity = 2 * mebibyte
+    let stored: [u64; 3] = [0, 2, 31]
+    let original = qcow2_image(storage.QcowCreateOptions(), capacity, stored[0..<3])
+    let bytes = sweep_and_verify(original, capacity, 1024 * mebibyte)
+    // The old one-cluster L1 table became free space.
+    let summary = check_summary(bytes)
+    assert(summary.allocated_clusters == 3)
+}
+
+@test func an_l1_table_beyond_the_refcount_blocks_gets_new_ones_first() {
+    // 512-byte clusters: 512 MiB needs a 128 KiB L1 table (256 clusters),
+    // more than the existing refcount blocks describe past the end of the
+    // file, which holds only a few dozen clusters.
+    let options = storage.QcowCreateOptions(cluster_bytes: small_cluster)
+    let capacity = 256 * kibibyte
+    var stored = core.buffer<u64>(capacity: 8)
+    for guest_cluster in [0, 1, 64, 300, 511] { stored.append(u64(guest_cluster)) }
+    let original = qcow2_image(options, capacity, stored.span())
+    let _ = sweep_and_verify(original, capacity, 512 * mebibyte)
+}
+
+@test func shrinking_discards_clusters_past_the_new_end() {
+    let capacity = 8 * mebibyte
+    let stored: [u64; 5] = [0, 2, 48, 49, 100]
+    let original = qcow2_image(storage.QcowCreateOptions(), capacity, stored[0..<5])
+    let new_bytes = 3 * mebibyte + 512 // inside guest cluster 48, which stays
+    let bytes = sweep_and_verify(original, capacity, new_bytes)
+    let summary = check_summary(bytes)
+    assert(summary.allocated_clusters == 3)
+}
+
+@test func shrinking_drops_l2_tables_and_refcount_blocks() {
+    // With 512-byte clusters an L2 table maps 32 KiB and a refcount block
+    // counts 128 KiB of the file, so data stored far apart leaves whole
+    // tables and refcount blocks unused after the shrink.
+    let options = storage.QcowCreateOptions(cluster_bytes: small_cluster)
+    let capacity = 2 * mebibyte
+    var stored = core.buffer<u64>(capacity: 1024)
+    for guest_cluster in 0..<u64(1024) { stored.append(guest_cluster * 4) }
+    let original = qcow2_image(options, capacity, stored.span())
+    // Over a thousand refcounts change: fail every seventh mutation.
+    let bytes = sweep_and_verify(original, capacity, 64 * kibibyte, stride: 7)
+    let after = check_summary(bytes)
+    assert(after.allocated_clusters == 32)
+    // The builder stores data first and refcount metadata last, so the blocks
+    // that counted only released data leave the refcount table; the block at
+    // the end of the file still counts the metadata and keeps the file size.
+    assert(refcount_blocks(bytes) < refcount_blocks(original) - 1)
+}
+
+// Nonzero refcount-table entries (QCOW2 header: table offset at byte 48,
+// length in clusters at byte 56).
+func refcount_blocks(_ bytes: Bytes) -> Int {
+    let locked = core.lock_mutex(bytes.pointee)
+    let header = locked.pointee.span()
+    let table = Int(big_endian(header, 48, 8))
+    let entries = Int(big_endian(header, 56, 4) * small_cluster / 8)
+    var count = 0
+    for index in 0..<entries {
+        if big_endian(header, table + index * 8, 8) != 0 { count += 1 }
+    }
+    return count
+}
+func big_endian(_ bytes: ReadSpan<u8>, _ offset: Int, _ width: Int) -> u64 {
+    var value: u64 = 0
+    for index in 0..<width { value = (value << 8) | u64(bytes[offset + index]) }
+    return value
+}
+
+@test func version_2_images_resize_without_a_dirty_flag() {
+    let options = storage.QcowCreateOptions(compat: .v0_10, cluster_bytes: 4096)
+    let capacity = mebibyte
+    let stored: [u64; 4] = [0, 3, 100, 255]
+    let original = qcow2_image(options, capacity, stored[0..<4])
+    let shrunk = sweep_and_verify(original, capacity, 256 * kibibyte)
+    // 4 KiB clusters: one L1 entry maps 2 MiB, so 2 GiB moves the L1 table.
+    let _ = sweep_and_verify(shrunk, 256 * kibibyte, 2048 * mebibyte)
+}
+
+@test func data_cut_off_by_a_shrink_does_not_return() {
+    let capacity = 4 * mebibyte
+    let stored: [u64; 2] = [0, 48]
+    let original = qcow2_image(storage.QcowCreateOptions(), capacity, stored[0..<2])
+    // Guest cluster 48 stays allocated with its bytes past the new end.
+    let shrunk = resized(original, 3 * mebibyte + 512)
+    // Growth must zero the old bytes before they become visible again.
+    let _ = sweep_and_verify(shrunk, 3 * mebibyte + 512, capacity)
+}
+
+@test func qemu_refusals_are_reported_in_its_words() {
+    let stored: [u64; 1] = [0]
+    let original = qcow2_image(storage.QcowCreateOptions(), 8 * mebibyte, stored[0..<1])
+    let unaligned = copy_of(original)
+    switch resize(memory_file.file(unaligned), 8 * mebibyte + 1000) {
+    case .err(let failure):
+        guard case .error(let message) = failure else { test.fail("expected QEMU's alignment error") }
+        assert(core.string_bytes(message).count > 0)
+    case .ok(_): test.fail("unaligned QCOW2 size accepted")
+    }
+    // At 64 KiB per cluster, 2^60 guest bytes exceed the 32 MiB measurement
+    // limit for L1 tables. A 2^56-byte disk exceeds the local 8 MiB limit.
+    for new_bytes in [u64(1) << 60, u64(1) << 56] {
+        let bytes = copy_of(original)
+        if case .ok(_) = resize(memory_file.file(bytes), new_bytes) { test.fail("oversized L1 table accepted") }
+        assert(same_bytes(core.lock_mutex(bytes.pointee).pointee.span(), core.lock_mutex(original.pointee).pointee.span()))
+    }
+}
+
+@test func raw_images_resize_to_whole_sectors() {
+    let bytes = memory_file.contents()
+    var file = memory_file.file(bytes)
+    test.expect_ok(storage.create_image(&file, .raw(.off), virtual_bytes: mebibyte))
+    let grown = resized(bytes, 3 * mebibyte)
+    assert(core.lock_mutex(grown.pointee).pointee.count() == Int(3 * mebibyte))
+    let shrunk = resized(grown, 512)
+    assert(core.lock_mutex(shrunk.pointee).pointee.count() == 512)
+    // 1000 bytes would leave a partial sector in the raw image.
+    if case .ok(_) = resize(memory_file.file(copy_of(shrunk)), 1000) { test.fail("partial sector accepted") }
+}
+
+@test func vhdx_images_cannot_be_resized() {
+    let bytes = memory_file.contents()
+    var file = memory_file.file(bytes)
+    test.expect_ok(storage.create_image(&file, .vhdx(storage.VhdxCreateOptions(block_bytes: mebibyte, zero_blocks: false)), virtual_bytes: 8 * mebibyte))
+    let image = test.expect_ok(storage.open_editable(memory_file.file(bytes)))
+    assert(image.capacity == 8 * mebibyte && image.format == .vhdx)
+    if case .ok(_) = storage.resize_image(consume image, virtual_bytes: 16 * mebibyte) { test.fail("VHDX resized") }
+}

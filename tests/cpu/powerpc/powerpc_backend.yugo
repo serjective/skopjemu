@@ -1,0 +1,349 @@
+import core
+import base.memory
+import cpu.powerpc
+import base.mapped_memory
+import system
+import test
+
+func ram_fixture() -> memory.Ram {
+    let ranges: [memory.Range; 1] = [memory.Range(base: 0, bytes: 1024 * 1024)]
+    return test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+}
+func put(_ ram: inout memory.Ram, _ address: u32, _ word: u32) {
+    test.expect_ok(powerpc.write_big(&ram, physical: address, width: 4, value: u64(word)))
+}
+
+@test func hid1_discovery_does_not_change_the_functional_timebase() {
+    var ram = ram_fixture()
+    var machine = powerpc.interpreter(entry: 0)
+    machine.cpu.msr = 0
+    machine.cpu.gpr[3] = 0xffffffff
+    put(&ram, 0, 0x7c71fba6) // mtspr HID1,r3: read-only identity write is discarded.
+    put(&ram, 4, 0x7c71faa6) // mfspr r3,HID1: PLL_CFG=1010, all reserved bits zero.
+    assert(machine.run(&ram, budget: 2).kind == .timeslice)
+    assert(machine.cpu.gpr[3] == 0xa0000000 && machine.pc() == 8)
+    assert(machine.frequency() == 25000000)
+    // Identity does not replace the existing one-functional-tick-per-attempt
+    // policy with physical cycles. Idle uses the same 25-MHz monotonic domain.
+    assert(machine.counter() == 2 && machine.cpu.timebase == 2)
+    assert(machine.instruction_attempts() == 2)
+    machine.advance_idle(25000000)
+    assert(machine.counter() == 25000000 && machine.cpu.timebase == 25000000)
+    assert(machine.cpu.decrementer == 0xffffffff - 25000000)
+    assert(machine.instruction_attempts() == 2)
+}
+
+@test func budgeted_execution_fetches_big_endian_and_stops_at_pause() {
+    var ram = ram_fixture()
+    var machine = powerpc.interpreter(entry: 0)
+    put(&ram, 0, 0x38600011) // li r3,17.
+    put(&ram, 4, 0x38630001) // addi r3,r3,1.
+    put(&ram, 8, 0x4bfffffc) // b -4.
+    assert(machine.run(&ram, budget: 0).kind == .timeslice && machine.counter() == 0)
+    assert(machine.run(&ram, budget: 4).kind == .timeslice)
+    assert(machine.cpu.gpr[3] == 19 && machine.pc() == 8 && machine.counter() == 4)
+    assert(machine.instruction_attempts() == 4)
+    test.expect_ok(machine.pause(true))
+    assert(machine.run(&ram, budget: 100).kind == .timeslice)
+    assert(machine.pc() == 8 && machine.counter() == 4)
+    assert(machine.instruction_attempts() == 4)
+    test.expect_ok(machine.pause(false))
+    assert(machine.run(&ram, budget: 1).kind == .timeslice && machine.pc() == 4)
+    test.expect_ok(machine.close())
+    assert(machine.run(&ram, budget: 1).kind == .fault)
+}
+
+@test func immutable_rom_fetch_and_unmapping_use_physical_addresses() {
+    var ram = ram_fixture()
+    var machine = powerpc.interpreter()
+    var rom = test.expect_ok(mapped_memory.allocate_region(0xfff00000, system.page_size()))
+    // Reset-vector code: li r3,29; b . . ROM is copied as physical bytes.
+    let bytes: [u8; 8] = [0x38, 0x60, 0, 29, 0x48, 0, 0, 0]
+    rom.write(0x100, bytes[0..<8])
+    test.expect_ok(machine.map_readonly(rom, executable: true))
+    assert(machine.run(&ram, budget: 2).kind == .timeslice)
+    assert(machine.cpu.gpr[3] == 29 && machine.pc() == 0xfff00104)
+    test.expect_err(machine.unmap_readonly(0, u64(system.page_size())))
+    test.expect_ok(machine.unmap_readonly(0xfff00000, u64(system.page_size())))
+    assert(machine.run(&ram, budget: 1).kind == .fault)
+}
+
+@test func device_exit_defers_register_update_and_converts_physical_byte_order() {
+    var ram = ram_fixture()
+    var machine = powerpc.interpreter(entry: 0)
+    machine.cpu.gpr[4] = 0x80000000 // Fixture device physical address outside RAM.
+    put(&ram, 0, 0x84640004) // lwzu r3,4(r4).
+    let load = machine.run(&ram, budget: 100)
+    assert(load.kind == .read && load.address == 0x80000004 && load.width == 4)
+    assert(load.virtual_address == .some(0x80000004) && machine.pc() == 0)
+    assert(machine.instruction_attempts() == 1 && machine.counter() == 1)
+    assert(machine.cpu.gpr[4] == 0x80000000 && machine.cpu.gpr[3] == 0)
+    assert(machine.run(&ram, budget: 1).kind == .fault) // Cannot execute past pending access.
+    assert(machine.instruction_attempts() == 1)
+    test.expect_ok(machine.complete(0x78563412)) // Wire bytes 12 34 56 78.
+    assert(machine.cpu.gpr[3] == 0x12345678 && machine.cpu.gpr[4] == 0x80000004 && machine.pc() == 4)
+    assert(machine.instruction_attempts() == 1) // Completion must not charge the access twice.
+    test.expect_err(machine.complete(0)) // Completion is consumed exactly once.
+    put(&ram, 4, 0x94640004) // stwu r3,4(r4).
+    let store = machine.run(&ram, budget: 100)
+    assert(store.kind == .write && store.address == 0x80000008 && store.value == 0x78563412)
+    assert(machine.instruction_attempts() == 2 && machine.counter() == 2)
+    assert(machine.cpu.gpr[4] == 0x80000004 && machine.pc() == 4)
+    test.expect_ok(machine.complete(0))
+    assert(machine.cpu.gpr[4] == 0x80000008 && machine.cpu.gpr[3] == 0x12345678 && machine.pc() == 8)
+}
+
+@test func guest_timebase_writes_do_not_rebase_board_time_or_instruction_count() {
+    var ram = ram_fixture()
+    var machine = powerpc.interpreter(entry: 0)
+    machine.cpu.msr = 0
+    machine.cpu.gpr[3] = 7
+    put(&ram, 0, 0x7c7d43a6) // mttbu r3: TB write-high selector285.
+    put(&ram, 4, 0x7c9c43a6) // mttbl r4: TB write-low selector284, r4=0.
+    assert(machine.run(&ram, budget: 2).kind == .timeslice)
+    assert(machine.cpu.timebase == 0x700000000)
+    assert(machine.counter() == 2 && machine.instruction_attempts() == 2)
+    machine.cpu.pc = 0
+    machine.cpu.gpr[3] = 0
+    assert(machine.run(&ram, budget: 2).kind == .timeslice)
+    assert(machine.cpu.timebase == 0)
+    assert(machine.counter() == 4 && machine.instruction_attempts() == 4)
+    machine.cpu.decrementer = 10
+    machine.cpu.decrementer_pending = false
+    machine.advance_idle(20) // Absolute board deadline: sixteen ticks, no executed instructions.
+    assert(machine.counter() == 20 && machine.cpu.timebase == 16)
+    assert(machine.instruction_attempts() == 4 && machine.cpu.decrementer_pending)
+    assert(machine.cpu.decrementer == 0xfffffffa) // 10 - 16 modulo 2^32.
+    machine.advance_idle(12) // An old deadline cannot move either clock backwards.
+    assert(machine.counter() == 20 && machine.cpu.timebase == 16)
+    assert(machine.instruction_attempts() == 4)
+}
+
+@test func translated_device_exit_separates_virtual_and_physical_address() {
+    var ram = ram_fixture()
+    var machine = powerpc.interpreter(entry: 0)
+    machine.cpu.msr = powerpc.msr_dr
+    machine.cpu.dbat[0] = powerpc.Bat(upper: 0x20000002, lower: 0x80000002)
+    machine.cpu.gpr[4] = 0x20000000
+    put(&ram, 0, 0x80640000) // lwz r3,0(r4).
+    let event = machine.run(&ram, budget: 1)
+    assert(event.kind == .read && event.address == 0x80000000 && event.virtual_address == .some(0x20000000))
+    test.expect_ok(machine.complete(0x44332211))
+    assert(machine.cpu.gpr[3] == 0x11223344)
+}
+
+@test func unsupported_scalar_access_retains_translation_without_committing_cpu_state() {
+    var ram = ram_fixture()
+    var machine = powerpc.interpreter(entry: 0)
+    machine.cpu.msr = powerpc.msr_dr
+    // One supervisor-valid 128-KiB DBAT maps effective 0x20000000 to physical
+    // 0x80000000 with PP=2 (read/write); instruction translation stays off.
+    machine.cpu.dbat[0] = powerpc.Bat(upper: 0x20000002, lower: 0x80000002)
+    machine.cpu.gpr[4] = 0x20000001
+    machine.cpu.gpr[3] = 91
+    put(&ram, 0, 0x84640004) // lwzu r3,4(r4): scalar unaligned device limit, not RAM alignment.
+    let stopped = machine.run(&ram, budget: 8)
+    assert(stopped.kind == .fault && stopped.address == 0x80000005)
+    assert(stopped.virtual_address == .some(0x20000005) && stopped.width == 4)
+    assert(stopped.pc == 0 && stopped.instruction == 0x84640004)
+    assert(machine.cpu.gpr[3] == 91 && machine.cpu.gpr[4] == 0x20000001 && machine.pc() == 0)
+    assert(machine.instruction_attempts() == 1)
+    test.expect_err(machine.complete(0)) // A diagnostic fault is not a pending MMIO request.
+}
+
+@test func immutable_rom_write_fault_preserves_physical_zero_as_a_known_address() {
+    let code_base = u32(system.page_size()) // Keep host-page-aligned RAM separate from ROM at zero.
+    let ranges = [memory.Range(base: u64(code_base), bytes: u64(system.page_size()))]
+    var ram = test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+    var rom = test.expect_ok(mapped_memory.allocate_region(0, system.page_size()))
+    let original: [u8; 4] = [0x11, 0x22, 0x33, 0x44]
+    rom.write(0, original[0..<4])
+    var machine = powerpc.interpreter(entry: code_base)
+    test.expect_ok(machine.map_readonly(rom, executable: false))
+    machine.cpu.msr = powerpc.msr_dr
+    // Same supervisor-valid, read/write 128-KiB mapping, now targeting zero.
+    machine.cpu.dbat[0] = powerpc.Bat(upper: 0x20000002, lower: 2)
+    machine.cpu.gpr[4] = 0x20000000
+    machine.cpu.gpr[3] = 0x55667788
+    put(&ram, code_base, 0x94640000) // stwu r3,0(r4); successful completion would update RA.
+    let stopped = machine.run(&ram, budget: 1)
+    assert(stopped.kind == .fault && stopped.address == 0 && stopped.width == 4)
+    assert(stopped.virtual_address == .some(0x20000000) && stopped.value == 0x88776655)
+    assert(machine.pc() == u64(code_base) && machine.cpu.gpr[4] == 0x20000000)
+    test.expect_err(machine.complete(0))
+    put(&ram, code_base, 0x80640000) // lwz r3,0(r4): still reads the unchanged immutable snapshot.
+    assert(machine.run(&ram, budget: 1).kind == .timeslice)
+    assert(machine.cpu.gpr[3] == 0x11223344)
+}
+
+@test func masked_interrupts_latch_and_external_precedes_decrementer() {
+    var ram = ram_fixture()
+    var machine = powerpc.interpreter(entry: 0)
+    machine.cpu.msr = 0
+    machine.cpu.decrementer = 0
+    put(&ram, 0, 0x60000000) // ori r0,r0,0 (nop).
+    machine.set_irq(true)
+    assert(machine.run(&ram, budget: 1).kind == .timeslice)
+    assert(machine.pc() == 4 && machine.cpu.decrementer_pending)
+    machine.cpu.msr = powerpc.msr_ee
+    assert(machine.run(&ram, budget: 1).kind == .progress)
+    assert(machine.pc() == 0x500 && machine.cpu.srr0 == 4 && machine.cpu.decrementer_pending)
+    machine.set_irq(false)
+    machine.cpu.msr = powerpc.msr_ee
+    assert(machine.run(&ram, budget: 1).kind == .progress)
+    assert(machine.pc() == 0x900 && machine.cpu.srr0 == 0x500 && !machine.cpu.decrementer_pending)
+}
+
+@test func translation_faults_are_guest_exceptions_and_unsupported_opcodes_stop() {
+    var ram = ram_fixture()
+    var machine = powerpc.interpreter(entry: 0x2000)
+    machine.cpu.msr = powerpc.msr_ir
+    machine.cpu.sdr1 = 0x10000
+    assert(machine.run(&ram, budget: 1).kind == .progress)
+    assert(machine.pc() == 0x400 && machine.cpu.srr0 == 0x2000 && machine.cpu.srr1 == 0x40000020)
+    put(&ram, 0x400, 0x7c1c42a6) // mfspr r0,284: read of TBL write alias; unsupported direction.
+    let stopped = machine.run(&ram, budget: 1)
+    assert(stopped.kind == .fault && stopped.pc == 0x400 && stopped.instruction == 0x7c1c42a6)
+    assert(stopped.width == 0 && stopped.virtual_address == .none) // No operand has been translated.
+    assert(machine.pc() == 0x400)
+}
+
+@test func reservation_alignment_enters_guest_handler_before_device_transaction() {
+    var ram = ram_fixture()
+    var machine = powerpc.interpreter(entry: 0)
+    machine.cpu.msr = 0
+    machine.cpu.gpr[4] = 0x80000001 // Misaligned device address, no MMIO may escape.
+    machine.cpu.gpr[3] = 91
+    put(&ram, 0, 0x7c602028) // lwarx r3,0,r4: DSISR operation 0, RT3, RA0.
+    assert(machine.run(&ram, budget: 1).kind == .progress)
+    assert(machine.cpu.pc == 0x600 && machine.cpu.srr0 == 0)
+    assert(machine.cpu.dar == 0x80000001 && machine.cpu.dsisr == 0x60)
+    assert(machine.cpu.gpr[3] == 91 && machine.cpu.reservation == .none)
+    machine.cpu.pc = 4
+    put(&ram, 4, 0xbfc40000) // stmw r30,0(r4): DSISR operation 0x17, RT30, RA4.
+    assert(machine.run(&ram, budget: 1).kind == .progress)
+    assert(machine.cpu.pc == 0x600 && machine.cpu.srr0 == 4 && machine.cpu.dsisr == 0x5fc4)
+}
+
+@test func undefined_spr_enters_program_vector_and_guest_handler_can_resume() {
+    var ram = ram_fixture()
+    var machine = powerpc.interpreter(entry: 0x1000)
+    machine.cpu.msr = 0x3000 // FP + ME, the Mac OS bootstrap's observed state.
+    machine.cpu.gpr[8] = 0x40000
+    machine.cpu.reservation = .some(0)
+    machine.cpu.dar = 0x12340000
+    machine.cpu.dsisr = 0x43210000
+    put(&ram, 0x1000, 0x7d0003a6) // Exact CD stop: mtspr 0,r8 (601 MQ, absent on 750).
+    put(&ram, 0x1004, 0x3920002a) // li r9,42, following the processor probe.
+    put(&ram, 0x700, 0x7d5a02a6) // mfsrr0 r10.
+    put(&ram, 0x704, 0x394a0004) // addi r10,r10,4: skip the trapped probe.
+    put(&ram, 0x708, 0x7d5a03a6) // mtsrr0 r10.
+    put(&ram, 0x70c, 0x4c000064) // rfi.
+    let event = machine.run(&ram, budget: 1)
+    assert(event.kind == .progress && machine.pc() == 0x700)
+    assert(machine.cpu.srr0 == 0x1000 && machine.cpu.srr1 == 0x83000)
+    assert(machine.cpu.msr == 0x1000 && machine.cpu.gpr[8] == 0x40000)
+    assert(machine.cpu.reservation == .none && machine.cpu.dar == 0x12340000 && machine.cpu.dsisr == 0x43210000)
+    assert(machine.run(&ram, budget: 5).kind == .timeslice)
+    assert(machine.cpu.pc == 0x1008 && machine.cpu.gpr[9] == 42 && machine.cpu.msr == 0x3000)
+    assert(machine.instruction_attempts() == 6)
+    // A real 750 register awaiting implementation still stops the emulator.
+    put(&ram, 0x1008, 0x7c7c42a6) // mfspr r3,284: TBL write-alias read remains unsupported.
+    let unsupported = machine.run(&ram, budget: 1)
+    assert(unsupported.kind == .fault && unsupported.pc == 0x1008)
+    assert(machine.cpu.pc == 0x1008 && machine.cpu.srr0 == 0x1004 && machine.cpu.srr1 == 0x83000)
+}
+
+@test func absent_vector_load_traps_before_operand_translation_or_mmio() {
+    var ram = ram_fixture()
+    var machine = powerpc.interpreter(entry: 0x1000)
+    machine.cpu.msr = 0x3010 // FP, ME, DR: operand translation would otherwise be required.
+    machine.cpu.gpr[9] = 0x80000000 // Unmapped device address, no vector load may escape.
+    machine.cpu.dar = 0x12340000
+    machine.cpu.dsisr = 0x43210000
+    machine.cpu.fpr[0] = 0xabcdef0123456789
+    put(&ram, 0x1000, 0x7c00488e) // lvewx v0,0,r9, an AltiVec capability probe on 750.
+    let event = machine.run(&ram, budget: 1)
+    assert(event.kind == .progress && machine.cpu.pc == 0x700)
+    assert(machine.cpu.srr0 == 0x1000 && machine.cpu.srr1 == 0x83010)
+    assert(machine.cpu.msr == 0x1000 && machine.cpu.gpr[9] == 0x80000000)
+    assert(machine.cpu.dar == 0x12340000 && machine.cpu.dsisr == 0x43210000)
+    assert(machine.cpu.fpr[0] == 0xabcdef0123456789 && machine.instruction_attempts() == 1)
+}
+
+@test func monitor_boot_initialization_completes_and_active_events_stop_without_commit() {
+    var ram = ram_fixture()
+    var machine = powerpc.interpreter(entry: 0x1000)
+    machine.cpu.msr = 0x3000
+    machine.cpu.gpr[18] = 0
+    put(&ram, 0x1000, 0x7e58eba6) // Exact CD stop: mtspr 952,r18 (MMCR0=0).
+    put(&ram, 0x1004, 0x3920002a) // li r9,42.
+    assert(machine.run(&ram, budget: 2).kind == .timeslice)
+    assert(machine.cpu.pc == 0x1008 && machine.cpu.gpr[9] == 42)
+    put(&ram, 0x1008, 0x7e58eba6)
+    machine.cpu.gpr[18] = 1 // PMC2 counts processor cycles, not implemented yet.
+    let unsupported = machine.run(&ram, budget: 1)
+    assert(unsupported.kind == .fault && unsupported.pc == 0x1008)
+    assert(machine.cpu.pc == 0x1008 && machine.cpu.msr == 0x3000)
+    assert(machine.cpu.performance.mmcr0() == 0 && machine.cpu.performance.pmc(1) == 0)
+    assert(machine.cpu.srr0 == 0 && machine.cpu.srr1 == 0 && machine.instruction_attempts() == 3)
+}
+
+@test func linux_750_cache_control_initialization_preserves_functional_clock_and_order() {
+    var ram = ram_fixture()
+    var machine = powerpc.interpreter(entry: 0x1000)
+    assert(machine.cpu.ictc == 0)
+    machine.cpu.msr = 0
+    machine.cpu.ictc = 0x1ff // Previously enabled throttling, maximum forwarding interval.
+    machine.cpu.hid0 = 0x0001c000 // NHR and both caches enabled by firmware.
+    machine.cpu.gpr[11] = 0x0001c08c // Linux's SGE/ABE/BHT policy, BTIC disabled.
+    let words: [u32; 7] = [
+        0x38600000, // li r3,0.
+        0x7c7bfba6, // mtspr ICTC,r3: exact first Linux stop.
+        0x4c00012c, // isync.
+        0x7d70fba6, // mtspr HID0,r11: next Linux setup instruction.
+        0x7c0004ac, // sync.
+        0x4c00012c, // isync.
+        0x3920002a, // li r9,42: subsequent execution proves the controls completed.
+    ]
+    for index in 0..<7 { put(&ram, 0x1000 + u32(index * 4), words[index]) }
+    assert(machine.run(&ram, budget: 7).kind == .timeslice)
+    assert(machine.cpu.ictc == 0 && machine.cpu.hid0 == 0x0001c08c && machine.cpu.gpr[9] == 42)
+    assert(machine.cpu.pc == 0x101c && machine.instruction_attempts() == 7)
+    assert(machine.counter() == 7 && machine.cpu.timebase == 7)
+}
+
+@test func optional_750_instructions_trap_before_fp_unavailable_or_translation() {
+    var ram = ram_fixture()
+    // Rc is clear here; assembled fixtures separately cover dotted FP forms.
+    let words: [u32; 3] = [0x7c004dec, 0xfc00082c, 0xec00082c] // dcba 0,r9; fsqrt f0,f1; fsqrts f0,f1.
+    for instruction in words {
+        var machine = powerpc.interpreter(entry: 0x1000)
+        machine.cpu.msr = powerpc.msr_dr // FP disabled; operand would require translation.
+        machine.cpu.gpr[9] = 0x80000000 // Unmapped device: no operand access may escape.
+        machine.cpu.fpr[0] = 0xabcdef0123456789
+        machine.cpu.fpr[1] = 0x4010000000000000 // Binary64 4.0, no exceptional numerical operand.
+        machine.cpu.fpscr = 0x12345678
+        machine.cpu.cr = 0x87654321
+        machine.cpu.dar = 0x12340000
+        machine.cpu.dsisr = 0x43210000
+        put(&ram, 0x1000, instruction)
+        assert(machine.run(&ram, budget: 1).kind == .progress)
+        assert(machine.cpu.pc == 0x700 && machine.cpu.srr0 == 0x1000)
+        assert(machine.cpu.srr1 == (powerpc.program_illegal | powerpc.msr_dr))
+        assert(machine.cpu.fpr[0] == 0xabcdef0123456789 && machine.cpu.fpr[1] == 0x4010000000000000)
+        assert(machine.cpu.fpscr == 0x12345678 && machine.cpu.cr == 0x87654321)
+        assert(machine.cpu.dar == 0x12340000 && machine.cpu.dsisr == 0x43210000)
+    }
+}
+
+@test func absent_sampled_data_read_enters_the_guest_handler_with_destination_intact() {
+    var ram = ram_fixture()
+    var machine = powerpc.interpreter(entry: 0x1000)
+    machine.cpu.msr = 0x3000
+    machine.cpu.gpr[19] = 0x0fbfacb4 // Source context at the observed Mac OS stop.
+    put(&ram, 0x1000, 0x7e7feaa6) // Exact CD stop: mfspr r19,959 (SDA).
+    assert(machine.run(&ram, budget: 1).kind == .progress)
+    assert(machine.cpu.pc == 0x700 && machine.cpu.srr0 == 0x1000 && machine.cpu.srr1 == 0x83000)
+    assert(machine.cpu.gpr[19] == 0x0fbfacb4 && machine.cpu.performance.sia() == 0)
+}

@@ -1,0 +1,298 @@
+// VZ has no reset operation: host reset recreates the VM, while guest reboot stays inside VZ.
+// Ignore completions from replaced epochs.
+import core
+
+public enum Phase: core.Equatable {
+    case created    // no instance has been started yet
+    case starting   // start requested; awaiting VZ's completion
+    case restoring  // restoring saved state; awaiting completion
+    case running
+    case pausing
+    case paused
+    case resuming
+    case restarting // host reset: stopping the old instance before a new one starts
+    case suspending
+    case stopping   // host stop: awaiting VZ's completion
+    case stopped
+    case failed     // terminal: VZ refused or reported an error
+}
+// Why the machine finished. The launcher maps these to exit statuses.
+public enum Finish: core.Equatable {
+    case none
+    case guest_stopped // the guest powered off
+    case host_stopped  // Ctrl-A x, monitor quit, window close, signal or timeout
+    case suspended     // saved state committed, then stopped
+    case failed
+}
+public enum Request: core.Equatable {
+    case start
+    case restore // resume a saved state through VZ's restore
+    case pause
+    case resume
+    case reset
+    case quit
+    case suspend
+}
+// A VZ outcome for the current instance, already decoded from host events.
+public enum Observation: core.Equatable {
+    case started
+    case start_failed
+    case paused
+    case pause_failed
+    case resumed
+    case resume_failed
+    case stopped
+    case stop_failed
+    case guest_stopped
+    case stopped_with_error
+    case saved
+    case save_failed
+    case restored
+    case restore_failed
+}
+// Work for the session, executed on the current instance unless noted.
+public enum Action: core.Equatable {
+    case none
+    case start
+    case restore
+    case pause
+    case resume
+    case stop
+    case recreate        // release the stopped instance, create a new one and start it
+    case save            // write VZ state for a suspend
+    case commit_suspend  // after the stop: write Skopjemu metadata, then report suspend_committed
+}
+// Suspend steps: pause, save VZ state, stop, then commit Skopjemu's metadata.
+// The commit follows the stop so the recorded disk identities describe the
+// final files. A failure before the stop returns the guest to the state it
+// was in; after the stop the guest is gone, and a failed commit leaves an
+// unresumable save (the metadata file was created before pausing, so only
+// the final rewrite and sync can still fail).
+enum Suspend: core.Equatable { case none; case pausing; case saving; case stopping; case committing }
+public struct Snapshot {
+    public let phase: Phase
+    public let finish: Finish
+    public let epoch: u64      // increments for every new machine instance
+    public let generation: u64 // increments on pause, resume and restart
+    public let message: StaticString
+}
+public struct Machine {
+    var phase: Phase = .created
+    var finish: Finish = .none
+    var epoch: u64 = 0
+    var generation: u64 = 0
+    var message: StaticString = "not started"
+    var suspend: Suspend = .none
+    // Whether the guest was running when a suspend began; a failed save resumes it.
+    var resume_after_failed_suspend: Bool = false
+    public func snapshot() -> Snapshot {
+        return Snapshot(phase: self.phase, finish: self.finish, epoch: self.epoch,
+            generation: self.generation, message: self.message)
+    }
+    public func finished() -> Bool { return self.phase == .stopped || self.phase == .failed }
+    mutating func fail(_ message: StaticString) -> Action {
+        self.phase = .failed
+        self.finish = .failed
+        self.message = message
+        self.suspend = .none
+        return .none
+    }
+    // A host request. An error means the request is not valid now; nothing
+    // changes. The returned action has not been performed yet.
+    public mutating func request(_ request: Request) -> Result<Action, StaticString> {
+        if self.finished() { return .err("the virtual machine is no longer running") }
+        switch request {
+        case .start, .restore:
+            if self.phase != .created { return .err("the virtual machine has already started") }
+            self.epoch += 1
+            self.phase = if request == .start { .starting } else { .restoring }
+            self.message = if request == .start { "starting" } else { "restoring saved state" }
+            return .ok(if request == .start { .start } else { .restore })
+        case .pause:
+            if self.phase != .running { return .err("pause requires a running virtual machine") }
+            self.phase = .pausing
+            self.generation += 1
+            self.message = "pausing"
+            return .ok(.pause)
+        case .resume:
+            if self.phase != .paused { return .err("resume requires a paused virtual machine") }
+            self.phase = .resuming
+            self.generation += 1
+            self.message = "resuming"
+            return .ok(.resume)
+        case .reset:
+            if self.phase != .running && self.phase != .paused { return .err("reset requires a running or paused virtual machine") }
+            self.phase = .restarting
+            self.generation += 1
+            self.message = "restarting"
+            return .ok(.stop)
+        case .suspend:
+            if self.phase != .running && self.phase != .paused { return .err("suspend requires a running or paused virtual machine") }
+            self.resume_after_failed_suspend = self.phase == .running
+            self.phase = .suspending
+            self.message = "suspending"
+            if self.resume_after_failed_suspend {
+                self.suspend = .pausing
+                return .ok(.pause)
+            }
+            self.suspend = .saving
+            return .ok(.save)
+        case .quit:
+            if self.phase == .stopping { return .ok(.none) }
+            if self.phase == .created {
+                self.phase = .stopped
+                self.finish = .host_stopped
+                self.message = "stopped before starting"
+                return .ok(.none)
+            }
+            // A suspend that has committed its save must finish stopping; any
+            // earlier suspend step is abandoned along with the guest.
+            if self.suspend == .committing || self.suspend == .stopping { return .ok(.none) }
+            self.suspend = .none
+            self.phase = .stopping
+            self.message = "stopping"
+            return .ok(.stop)
+        }
+    }
+    // VZ refused the action synchronously (for example canPause was false).
+    // Returns a follow-up action, such as resuming a guest whose suspend failed.
+    public mutating func refused(_ action: Action) -> Action {
+        switch action {
+        case .pause:
+            if self.suspend == .pausing {
+                self.suspend = .none
+                self.phase = .running
+                self.message = "suspend refused: the virtual machine cannot pause now"
+                return .none
+            }
+            self.phase = .running
+            self.message = "the virtual machine cannot pause now"
+            return .none
+        case .resume:
+            self.phase = .paused
+            self.message = "the virtual machine cannot resume now"
+            return .none
+        case .save:
+            return self.fail_suspend("Virtualization.framework refused to save machine state")
+        case .stop:
+            return self.fail("Virtualization.framework refused to stop the virtual machine")
+        case .start, .recreate:
+            return self.fail("Virtualization.framework refused to start the virtual machine")
+        case .restore:
+            return self.fail("Virtualization.framework refused to restore machine state")
+        case .none, .commit_suspend: return .none
+        }
+    }
+    // A save failed before Skopjemu committed anything: return the guest to
+    // where it was. The VM is paused at this point, so resume it if needed.
+    mutating func fail_suspend(_ message: StaticString) -> Action {
+        self.suspend = .none
+        self.message = message
+        if self.resume_after_failed_suspend {
+            self.phase = .resuming
+            self.generation += 1
+            return .resume
+        }
+        self.phase = .paused
+        return .none
+    }
+    // The session reports whether the suspend metadata became durable. The
+    // instance has already stopped either way.
+    public mutating func suspend_committed(_ success: Bool, _ message: StaticString) -> Action {
+        if self.suspend != .committing { return .none }
+        if !success { return self.fail(message) }
+        return self.stopped(.suspended)
+    }
+    // An outcome reported for the current instance.
+    public mutating func observe(_ observation: Observation) -> Action {
+        if self.finished() { return .none }
+        switch observation {
+        case .guest_stopped:
+            // The guest powered off. During a host stop or restart this simply
+            // completes the stop; any other phase ends the session cleanly.
+            if self.phase == .restarting { return self.restarted() }
+            if self.suspend == .stopping { return self.commit() }
+            if self.suspend != .none { return self.fail("the guest powered off during suspend") }
+            return self.stopped(.guest_stopped)
+        case .stopped_with_error:
+            return self.fail("Virtualization.framework stopped the virtual machine after an error")
+        case .started:
+            if self.phase != .starting { return .none }
+            self.phase = .running
+            self.message = "running"
+            return .none
+        case .start_failed:
+            return self.fail("Virtualization.framework could not start the virtual machine")
+        case .restored:
+            if self.phase != .restoring { return .none }
+            // VZ leaves a restored machine paused; continue it at once.
+            self.phase = .resuming
+            self.generation += 1
+            self.message = "resuming restored state"
+            return .resume
+        case .restore_failed:
+            return self.fail("Virtualization.framework could not restore the saved machine state")
+        case .paused:
+            if self.suspend == .pausing {
+                self.suspend = .saving
+                return .save
+            }
+            if self.phase != .pausing { return .none }
+            self.phase = .paused
+            self.message = "paused"
+            return .none
+        case .pause_failed:
+            if self.suspend == .pausing { return self.fail_suspend("could not pause the virtual machine for suspend") }
+            if self.phase == .pausing {
+                self.phase = .running
+                self.message = "Virtualization.framework could not pause the virtual machine"
+            }
+            return .none
+        case .resumed:
+            if self.phase != .resuming { return .none }
+            self.phase = .running
+            self.message = "running"
+            return .none
+        case .resume_failed:
+            return self.fail("Virtualization.framework could not resume the virtual machine")
+        case .saved:
+            if self.suspend != .saving { return .none }
+            self.suspend = .stopping
+            self.message = "machine state saved; stopping"
+            return .stop
+        case .save_failed:
+            if self.suspend != .saving { return .none }
+            return self.fail_suspend("Virtualization.framework could not save the machine state")
+        case .stopped:
+            if self.phase == .restarting { return self.restarted() }
+            if self.suspend == .stopping { return self.commit() }
+            if self.phase == .stopping { return self.stopped(.host_stopped) }
+            return .none
+        case .stop_failed:
+            if self.phase == .restarting || self.phase == .stopping || self.suspend == .stopping {
+                return self.fail("Virtualization.framework could not stop the virtual machine")
+            }
+            return .none
+        }
+    }
+    mutating func commit() -> Action {
+        self.suspend = .committing
+        self.message = "committing suspend metadata"
+        return .commit_suspend
+    }
+    mutating func restarted() -> Action {
+        // A new instance starts; its events carry the next epoch.
+        self.epoch += 1
+        self.phase = .starting
+        self.message = "starting after reset"
+        return .recreate
+    }
+    mutating func stopped(_ finish: Finish) -> Action {
+        self.phase = .stopped
+        self.finish = finish
+        self.suspend = .none
+        self.message = if finish == .guest_stopped { "guest powered off" } else if finish == .suspended { "suspended" } else { "stopped" }
+        return .none
+    }
+}
+public func machine() -> Machine { return Machine() }

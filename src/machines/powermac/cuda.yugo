@@ -1,0 +1,486 @@
+import core
+import base.diagnostics
+import devices.adb
+import frontend.input
+import base.lifecycle
+
+public const cuda_window_bytes: u64 = 0x2000
+const via_register_stride: u64 = 0x200 // MacIO wires VIA RS[3:0] to address bits12:9.
+const via_b: Int = 0
+const via_a: Int = 1
+const via_ddrb: Int = 2
+const via_ddra: Int = 3
+const via_t1cl: Int = 4 // Low-counter read / low-latch write, acknowledges on read.
+const via_t1ch: Int = 5 // High-counter write loads both latches and rearms T1.
+const via_t1ll: Int = 6 // Latch-only low byte, without acknowledgment.
+const via_t1lh: Int = 7 // Latch-only high byte, acknowledges without rearming.
+const via_t2cl: Int = 8 // Low-counter read / low-latch write.
+const via_t2ch: Int = 9 // High-counter write loads T2 and rearms its one-shot IRQ.
+const via_sr: Int = 10
+const via_acr: Int = 11
+const via_pcr: Int = 12
+const via_ifr: Int = 13
+const via_ier: Int = 14
+const via_anh: Int = 15 // Port A without handshake; none of its pins are connected here.
+const cuda_request: u8 = 1 << 3 // PB3 /TREQ, CUDA indicates available reply data.
+const cuda_ack: u8 = 1 << 4 // PB4 /TACK, host acknowledges a byte by toggling it.
+const cuda_transfer: u8 = 1 << 5 // PB5 /TIP, host holds low throughout a packet.
+const handshake_outputs: u8 = cuda_ack | cuda_transfer
+const shift_out: u8 = 1 << 4 // ACR bit4 selects host-to-CUDA transfer.
+const shift_external_clock: u8 = 3 << 2 // ACR SR mode 011/111 uses external CB1.
+const shift_interrupt: u8 = 1 << 2 // IFR/IER bit2: completed shift-register byte.
+const timer1_interrupt: u8 = 1 << 6 // IFR/IER bit6: T1 expiry.
+const timer2_interrupt: u8 = 1 << 5 // IFR/IER bit5: T2 expiry.
+const timer1_continuous: u8 = 1 << 6 // ACR6 repeats T1 IRQs; ACR7 PB7 output stays unsupported.
+const supported_interrupts: u8 = shift_interrupt | timer1_interrupt | timer2_interrupt
+const interrupt_summary: u8 = 1 << 7 // IFR derived IRQ; IER set/clear selector.
+// PowerMac VIA frequency = 4,700,000/6 Hz (Linux powermac/time.c,
+// VIA_TIMER_FREQ_6). Keep the rational rate: 47 half cycles per 30 us.
+const via_clock_numerator: u64 = 47
+const via_clock_denominator: u64 = 30
+const maximum_board_microseconds: u64 = 0xffffffffffffffff // Last representable u64 timestamp.
+const shift_delay_us: u64 = 20 // Mac OS 9 requires deferred shift-register completion.
+const microseconds_per_second: u64 = 1000000
+const mac_epoch_offset: u32 = 2082844800 // Seconds from 1904-01-01 to Unix 1970-01-01.
+const packet_adb: u8 = 0
+const packet_cuda: u8 = 1
+const packet_error: u8 = 2
+const cuda_autopoll: u8 = 1
+const cuda_get_time: u8 = 3
+const cuda_set_time: u8 = 9
+const cuda_powerdown: u8 = 0x0a
+const cuda_reset_system: u8 = 0x11
+const cuda_file_server_flag: u8 = 0x13
+const cuda_set_auto_rate: u8 = 0x14
+const cuda_set_device_list: u8 = 0x19
+const cuda_set_power_messages: u8 = 0x21
+const unknown_command: u8 = 2 // CUDA ERROR status for an unsupported command ID.
+const bad_parameters: u8 = 5 // ERROR status for an implemented command with invalid length/value.
+const adb_not_present: u8 = 2 // ADB packet status when no device owns the requested address.
+const adb_polled_data: u8 = 1 << 6 // CUDA status byte identifies an unsolicited ADB TALK reply.
+const packet_bytes: Int = 16 // Maximum host request length. Current replies need at most seven bytes.
+
+func cuda_unknown_command(_ command: u8) -> Bool {
+    // This command table distinguishes absent commands, which yield guest ERROR,
+    // from recognized commands with their own argument validation and effects.
+    switch command {
+    case cuda_autopoll, cuda_get_time, cuda_set_time, cuda_powerdown,
+         cuda_reset_system, cuda_file_server_flag, cuda_set_auto_rate,
+         cuda_set_device_list, cuda_set_power_messages: return false
+    default: return true
+    }
+}
+
+struct CudaLink {
+    var port_b: u8 = 0
+    var port_a: u8 = 0
+    // Reset DDRB to all outputs for OpenBIOS, which leaves DDRB unprogrammed.
+    // A standalone W65C22 resets both direction registers to zero instead.
+    var direction_b: u8 = 0xff
+    var direction_a: u8 = 0
+    var shift: u8 = 0
+    var auxiliary: u8 = 0
+    var flags: u8 = 0
+    var enables: u8 = 0
+    var timer1: ViaTimer = ViaTimer()
+    var timer2: ViaTimer = ViaTimer()
+    var delay_us: u64 = 0 // Remaining delay, avoiding overflowing absolute deadlines.
+    var request: [u8; packet_bytes] = [0; packet_bytes]
+    var request_count: Int = 0
+    var reply: [u8; packet_bytes] = [0; packet_bytes]
+    var reply_count: Int = 0
+    var reply_cursor: Int = 0
+}
+
+public struct Cuda {
+    private var link: CudaLink = CudaLink()
+    private var machine_request: Optional<lifecycle.MachineRequest> = .none
+    private var adb_bus: adb.Bus
+    private var input_source: Optional<adb.Input>
+    private var polling: AdbPolling = AdbPolling()
+    private var seconds: u32
+    private var last_microseconds: u64 = 0
+    private var timer_phase: u64 = 0 // Fractional half cycle, in units of 1/30.
+    // Worker-owned ADB ingress; no native key codes or shared host queue leak
+    // into CUDA. A false result leaves device input unchanged for retry.
+    public mutating func key(_ code: u8, down: Bool) -> Bool { return self.adb_bus.key(code, down: down) }
+    public mutating func motion(_ dx: i32, _ dy: i32, buttons: adb.Buttons) -> Bool {
+        return self.adb_bus.motion(dx, dy, buttons: buttons)
+    }
+    public func input_ready() -> Bool {
+        if let source = borrow self.input_source { return source.pointee.work_ready(self.adb_bus) }
+        return false
+    }
+    public func irq() -> Bool { return self.link.flags & self.link.enables != 0 }
+    public mutating func take_machine_request() -> Optional<lifecycle.MachineRequest> {
+        let request = self.machine_request
+        self.machine_request = .none
+        return request
+    }
+    public func capture_state(_ report: inout diagnostics.Report, requester: u64 = 0) {
+        // Snapshot owned state, never read VIA registers: SR/CL reads would
+        // acknowledge interrupts and corrupt the stopped transfer's evidence.
+        report.group("powermac.cuda", requester)
+        report.flag("power_off_requested", self.machine_request == .some(.power_off))
+        report.flag("reset_requested", self.machine_request == .some(.reset))
+        report.value("port_b", u64(self.link.port_b))
+        report.value("direction_b", u64(self.link.direction_b))
+        report.value("shift", u64(self.link.shift))
+        report.value("auxiliary", u64(self.link.auxiliary))
+        report.value("flags", u64(self.link.flags))
+        report.value("enables", u64(self.link.enables))
+        report.value("autopoll_enabled", if self.polling.enabled { u64(1) } else { u64(0) })
+        report.value("autopoll_rate_ms", u64(self.polling.rate_ms))
+        report.value("autopoll_address_mask", u64(self.polling.address_mask))
+        report.value("adb_keyboard_address", u64(self.adb_bus.keyboard_address()))
+        report.value("adb_keyboard_handler", u64(self.adb_bus.keyboard_handler()))
+        report.value("adb_mouse_address", u64(self.adb_bus.mouse_address()))
+        report.value("adb_mouse_handler", u64(self.adb_bus.mouse_handler()))
+        if let source = borrow self.input_source { report.value("input_rejected_events", source.pointee.rejected_events()) }
+        report.value("shift_delay_us", self.link.delay_us)
+        report.value("request_count", u64(self.link.request_count))
+        for index in 0..<self.link.request_count {
+            report.value("request_byte", u64(self.link.request[index]), index: u64(index))
+        }
+        report.value("reply_count", u64(self.link.reply_count))
+        report.value("reply_cursor", u64(self.link.reply_cursor))
+        for index in 0..<self.link.reply_count {
+            report.value("reply_byte", u64(self.link.reply[index]), index: u64(index))
+        }
+    }
+    public mutating func reset() {
+        // The battery-backed clock and its phase survive a machine reset;
+        // pending transfers, timer counters and interrupts do not. The VIA
+        // oscillator phase also survives; reset must not rewind board time.
+        self.link = CudaLink()
+        self.machine_request = .none
+        self.adb_bus.reset()
+        if let source = inout self.input_source { source.pointee.reset(self.adb_bus) }
+        self.polling = AdbPolling()
+    }
+    public mutating func tick(_ microseconds: u64) {
+        if let source = inout self.input_source { source.pointee.poll(&self.adb_bus) }
+        if microseconds < self.last_microseconds { return }
+        let elapsed = microseconds - self.last_microseconds
+        // SET_TIME changes the integer seconds, retaining the free-running
+        // oscillator phase. The RTC offset is relative to virtual board time.
+        let elapsed_seconds = microseconds / microseconds_per_second - self.last_microseconds / microseconds_per_second
+        self.seconds &+= u32(truncating: elapsed_seconds)
+        self.last_microseconds = microseconds
+        // Each half is <= 2^63 us, so multiplying its quotient by 47 is
+        // safe despite the half-cycle rate exceeding one per microsecond.
+        self.advance_timers(elapsed / 2)
+        self.advance_timers(elapsed - elapsed / 2)
+        if self.link.delay_us != 0 {
+            if elapsed >= self.link.delay_us {
+                self.link.delay_us = 0
+                self.link.flags |= shift_interrupt
+            } else { self.link.delay_us -= elapsed }
+        }
+        self.poll_input()
+    }
+    func poll_link_available() -> Bool {
+        return self.link.port_b & cuda_transfer != 0 && self.link.request_count == 0 &&
+            self.link.reply_cursor == self.link.reply_count && self.link.delay_us == 0
+    }
+    mutating func poll_input() {
+        if !self.polling.take_due(self.last_microseconds) || !self.poll_link_available() { return }
+        guard let reply = self.adb_bus.poll(self.polling.address_mask) else { return }
+        self.link.reply[0] = packet_adb
+        self.link.reply[1] = adb_polled_data
+        self.link.reply[2] = reply.command
+        self.link.reply[3] = reply.first
+        self.link.reply[4] = reply.second
+        self.link.reply_count = 5
+        self.link.reply_cursor = 0
+        self.link.port_b &= ~cuda_request
+        self.link.delay_us = shift_delay_us
+        // One immutable pending packet owns the link until its final byte is
+        // shifted. Retain unread unsolicited packets across later polls and
+        // apply backpressure to owned input.
+        self.polling.block()
+    }
+    mutating func advance_timers(_ microseconds: u64) {
+        let fraction = (microseconds % via_clock_denominator) * via_clock_numerator + self.timer_phase
+        let half_cycles = (microseconds / via_clock_denominator) * via_clock_numerator + fraction / via_clock_denominator
+        self.timer_phase = fraction % via_clock_denominator
+        let continuous = self.link.auxiliary & timer1_continuous != 0
+        if self.link.timer1.advance(half_cycles, reload_latch: true, continuous: continuous) {
+            self.link.flags |= timer1_interrupt
+        }
+        if self.link.timer2.advance(half_cycles, reload_latch: false, continuous: false) {
+            self.link.flags |= timer2_interrupt
+        }
+    }
+    public func next_deadline_microseconds() -> Optional<u64> {
+        if self.input_ready() { return .some(self.last_microseconds) }
+        // Includes flag events even when IER is clear: a future session may
+        // stop polling while firmware still relies on a latched timer flag.
+        var delay: Optional<u64> = if self.link.delay_us != 0 { .some(self.link.delay_us) } else { .none }
+        let continuous = self.link.auxiliary & timer1_continuous != 0
+        let timers = [self.link.timer1.next_interrupt_half_cycles(continuous: continuous),
+                      self.link.timer2.next_interrupt_half_cycles(continuous: false)]
+        for timer in timers {
+            if let half_cycles = timer {
+                // Timer deadlines are bounded by two 16-bit periods, so this
+                // conversion cannot overflow. Round up to board microseconds.
+                let numerator = half_cycles * via_clock_denominator - self.timer_phase
+                let timer_delay = (numerator + via_clock_numerator - 1) / via_clock_numerator
+                if let current = delay {
+                    delay = .some(core.min(current, timer_delay))
+                } else { delay = .some(timer_delay) }
+            }
+        }
+        // Empty/masked queues need no wakeup. tick() still advances the polling
+        // phase in bounded work whenever other CPU/device activity advances time.
+        if self.poll_link_available() && self.adb_bus.pending(self.polling.address_mask) {
+            if let deadline = self.polling.next_us {
+                let poll_delay = if deadline > self.last_microseconds { deadline - self.last_microseconds } else { 0 }
+                delay = .some(if let current = delay { core.min(current, poll_delay) } else { poll_delay })
+            }
+        }
+        if let remaining = delay {
+            if remaining <= maximum_board_microseconds - self.last_microseconds { return .some(self.last_microseconds + remaining) }
+        }
+        return .none
+    }
+    mutating func cuda_error_reply(_ command: u8, status: u8) {
+        self.link.reply[0] = packet_error
+        self.link.reply[1] = status
+        self.link.reply[2] = packet_cuda
+        self.link.reply[3] = command
+        self.link.reply_count = 4
+    }
+    mutating func polling_command_reply(_ command: u8) {
+        let set_mask = command == cuda_set_device_list
+        let required_bytes = if set_mask { 4 } else { 3 }
+        if self.link.request_count != required_bytes {
+            self.cuda_error_reply(command, status: bad_parameters)
+            return
+        }
+        let argument = self.link.request[2]
+        if command == cuda_autopoll {
+            // The command uses a boolean byte; every nonzero value enables.
+            self.polling.enabled = argument != 0
+        } else if command == cuda_set_auto_rate {
+            // Reject a zero period and retain the prior valid interval, which
+            // is measured in milliseconds.
+            if argument == 0 {
+                self.cuda_error_reply(command, status: bad_parameters)
+                return
+            }
+            self.polling.rate_ms = argument
+        } else {
+            self.polling.address_mask = (u16(argument) << 8) | u16(self.link.request[3])
+        }
+        self.polling.restart(self.last_microseconds)
+    }
+    mutating func cuda_command_reply(_ command: u8) -> Result<(), StaticString> {
+        if cuda_unknown_command(command) {
+            // Reject before parsing arguments, like cuda_receive_packet.
+            // In particular, raw MCU memory (02/08), PRAM (07/0c) and IIC
+            // (22/25) expose no fabricated SRAM, peripheral data or success.
+            self.cuda_error_reply(command, status: unknown_command)
+            return .ok(())
+        }
+        if command == cuda_autopoll || command == cuda_set_auto_rate || command == cuda_set_device_list {
+            self.polling_command_reply(command)
+            return .ok(())
+        }
+        if command == cuda_powerdown || command == cuda_reset_system {
+            // POWERDOWN and RESET_SYSTEM accept no payload.
+            // Commit with the completed packet, not its first command byte or
+            // the later reply acknowledgment. access() keeps this value in its
+            // speculative copy until every validation step has succeeded.
+            if self.link.request_count != 2 {
+                self.cuda_error_reply(command, status: bad_parameters)
+                return .ok(())
+            }
+            if self.machine_request != .none {
+                return .err("CUDA machine request has not been consumed by its owner")
+            }
+            self.machine_request = .some(if command == cuda_powerdown { .power_off } else { .reset })
+            return .ok(())
+        }
+        if command == cuda_file_server_flag || command == cuda_set_power_messages {
+            // Accept one policy byte. This board has no automatic power-return startup
+            // or external power-message source, so the policy has no effect.
+            if self.link.request_count != 3 { self.cuda_error_reply(command, status: bad_parameters) }
+            return .ok(())
+        }
+        let get_time = command == cuda_get_time
+        let set_time = command == cuda_set_time
+        if !get_time && !set_time { return .err("unimplemented CUDA command") }
+        let required_bytes = if get_time { 2 } else { 6 }
+        if self.link.request_count != required_bytes {
+            self.cuda_error_reply(command, status: bad_parameters)
+        } else if get_time {
+            for lane in 0..<4 { self.link.reply[3 + lane] = u8(truncating: self.seconds >> u32((3 - lane) * 8)) }
+            self.link.reply_count = 7
+        } else {
+            var seconds: u32 = 0
+            for lane in 0..<4 { seconds = (seconds << 8) | u32(self.link.request[2 + lane]) }
+            self.seconds = seconds
+        }
+        return .ok(())
+    }
+    mutating func command_reply() -> Result<(), StaticString> {
+        if self.link.request_count < 2 { return .err("incomplete CUDA packet header") }
+        if self.link.reply_cursor < self.link.reply_count { return .err("CUDA reply was not consumed") }
+        let kind = self.link.request[0]
+        let command = self.link.request[1]
+        let previous_input_epoch = self.adb_bus.input_epoch()
+        self.link.reply_cursor = 0
+        self.link.reply_count = 3
+        self.link.reply[0] = kind
+        self.link.reply[1] = 0
+        self.link.reply[2] = command
+        if kind == packet_adb {
+            switch self.adb_bus.request(command, arguments: self.link.request[2..<self.link.request_count]) {
+            case .absent: self.link.reply[1] = adb_not_present
+            case .empty: {} // Keep the three-byte command acknowledgment.
+            case .register_value(let first, let second):
+                // A solicited data reply omits the echoed command: CUDA's
+                // two-byte packet/status header is followed by ADB payload.
+                self.link.reply[2] = first
+                self.link.reply[3] = second
+                self.link.reply_count = 4
+            }
+        } else if kind == packet_cuda {
+            self.cuda_command_reply(command)?
+        } else { return .err("unimplemented CUDA packet type") }
+        if self.adb_bus.input_epoch() != previous_input_epoch {
+            // No failing validation follows this point. Publish the host-input
+            // reset barrier with the accepted bus-reset command, so events
+            // submitted after completion belong to the fresh epoch.
+            if let source = inout self.input_source { source.pointee.reset(self.adb_bus) }
+        }
+        self.link.request_count = 0
+        self.link.port_b &= ~cuda_request
+        self.link.delay_us = shift_delay_us
+        return .ok(())
+    }
+    mutating func port_b_write(_ value: u8) -> Result<(), StaticString> {
+        let previous = self.link.port_b
+        self.link.port_b = (previous & ~self.link.direction_b) | (value & self.link.direction_b)
+        let changed = (previous ^ self.link.port_b) & handshake_outputs
+        let active = self.link.port_b & cuda_transfer == 0
+        let was_active = previous & cuda_transfer == 0
+        if active {
+            if changed == 0 { return .ok(()) }
+            if self.link.auxiliary & shift_out != 0 {
+                if self.link.reply_cursor < self.link.reply_count { return .err("CUDA request overlaps an unread reply") }
+                if self.link.request_count == packet_bytes { return .err("CUDA request exceeds packet bound") }
+                if self.link.request_count == 0 { self.polling.block() }
+                self.link.request[self.link.request_count] = self.link.shift
+                self.link.request_count += 1
+                self.link.delay_us = shift_delay_us
+            } else if self.link.reply_cursor < self.link.reply_count {
+                self.link.shift = self.link.reply[self.link.reply_cursor]
+                self.link.reply_cursor += 1
+                if self.link.reply_cursor == self.link.reply_count {
+                    self.link.port_b |= cuda_request
+                    self.polling.unblock(self.last_microseconds)
+                }
+                self.link.delay_us = shift_delay_us
+            }
+        } else if !was_active && changed & cuda_ack != 0 {
+            // Driver synchronization with /TIP high: CUDA echoes /TACK on
+            // /TREQ. This is distinct from consuming a queued packet byte.
+            if self.link.port_b & cuda_ack != 0 { self.link.port_b |= cuda_request }
+            else { self.link.port_b &= ~cuda_request }
+            self.link.delay_us = shift_delay_us
+        } else {
+            if was_active {
+                self.link.delay_us = shift_delay_us
+                if self.link.request_count != 0 { self.command_reply()? }
+            }
+            if self.link.reply_cursor < self.link.reply_count { self.link.port_b &= ~cuda_request }
+        }
+        return .ok(())
+    }
+    mutating func write_register(_ register: Int, _ value: u8) -> Result<(), StaticString> {
+        switch register {
+        case via_b: return self.port_b_write(value)
+        case via_a, via_anh: self.link.port_a = value
+        case via_ddrb: self.link.direction_b = value
+        case via_ddra: self.link.direction_a = value
+        case via_t1cl, via_t1ll: self.link.timer1.write_low(value)
+        case via_t1ch:
+            self.link.timer1.write_high(value)
+            self.link.timer1.start()
+            self.link.flags &= ~timer1_interrupt
+        case via_t1lh:
+            self.link.timer1.write_high(value)
+            self.link.flags &= ~timer1_interrupt
+        case via_t2cl: self.link.timer2.write_low(value)
+        case via_t2ch:
+            self.link.timer2.write_high(value)
+            self.link.timer2.start()
+            self.link.flags &= ~timer2_interrupt
+        case via_sr:
+            self.link.shift = value
+            // The W65C22 acknowledges the shift-register interrupt by clearing IFR2
+            // on either an SR read or an SR write.
+            self.link.flags &= ~shift_interrupt
+        case via_acr:
+            // Only externally clocked shift transfers are modeled. OpenBIOS
+            // also leaves the clock-mode bits zero, so accept both 0 and 0x10.
+            let clock_mode = value & ~(shift_out | timer1_continuous)
+            if clock_mode != 0 && clock_mode != shift_external_clock { return .err("unsupported VIA shift clock, timer pin or port latch mode") }
+            self.link.auxiliary = value
+        case via_pcr:
+            if value != 0 { return .err("VIA parallel-port handshake control is unsupported") }
+        case via_ifr: self.link.flags &= ~(value & ~interrupt_summary)
+        case via_ier:
+            let selected = value & ~interrupt_summary
+            if value & interrupt_summary != 0 {
+                if selected & ~supported_interrupts != 0 { return .err("VIA parallel-port interrupts are unsupported") }
+                self.link.enables |= selected
+            }
+            else { self.link.enables &= ~selected }
+        default: return .err("invalid VIA register")
+        }
+        return .ok(())
+    }
+    public mutating func access(_ offset: u64, width: Int, write: Bool, value: u64 = 0) -> Result<u64, StaticString> {
+        if width != 1 || offset >= cuda_window_bytes { return .err("unsupported CUDA VIA address or width") }
+        let register = Int(offset / via_register_stride)
+        if write {
+            // A rejected mode, packet or overflow must not partially change
+            // handshake pins, RTC, pending bytes or interrupt acknowledgment.
+            var next = self
+            next.write_register(register, u8(truncating: value))?
+            self = next
+            return .ok(0)
+        }
+        switch register {
+        case via_b: return .ok(u64(self.link.port_b))
+        case via_a, via_anh: return .ok(u64(self.link.port_a & self.link.direction_a))
+        case via_ddrb: return .ok(u64(self.link.direction_b))
+        case via_ddra: return .ok(u64(self.link.direction_a))
+        case via_t1cl:
+            self.link.flags &= ~timer1_interrupt
+            return .ok(u64(self.link.timer1.counter() & 0xff))
+        case via_t1ch: return .ok(u64(self.link.timer1.counter() >> 8))
+        case via_t1ll: return .ok(u64(self.link.timer1.latch & 0xff))
+        case via_t1lh: return .ok(u64(self.link.timer1.latch >> 8))
+        case via_t2cl:
+            self.link.flags &= ~timer2_interrupt
+            return .ok(u64(self.link.timer2.counter() & 0xff))
+        case via_t2ch: return .ok(u64(self.link.timer2.counter() >> 8))
+        case via_sr:
+            self.link.flags &= ~shift_interrupt
+            return .ok(u64(self.link.shift))
+        case via_acr: return .ok(u64(self.link.auxiliary))
+        case via_pcr: return .ok(0)
+        case via_ifr: return .ok(u64(self.link.flags | (if self.irq() { interrupt_summary } else { 0 })))
+        case via_ier: return .ok(u64(self.link.enables | interrupt_summary))
+        default: return .err("invalid VIA register")
+        }
+    }
+}
+public func cuda(unix_seconds: u32 = 0, input_source: Optional<input.Port> = .none) -> Cuda {
+    let source: Optional<adb.Input> = if let port = input_source { .some(adb.input_source(port)) } else { .none }
+    return Cuda(adb_bus: adb.bus(), input_source: source, seconds: unix_seconds &+ mac_epoch_offset)
+}

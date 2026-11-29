@@ -1,0 +1,101 @@
+import core
+import base.base64
+import services.monitor.wire as monitor_wire
+import services.monitor.reply as monitor_reply
+import services.serial_tap
+
+// Serial console access through the frontend's output tap. Reads never
+// consume output: stdout still receives every byte, and several clients can
+// read the same offsets. Writes enter the same bounded guest input queue as
+// terminal bytes but bypass TTY Ctrl-A escape processing entirely.
+const default_read_bytes: u64 = 16 * 1024
+// Base64 expands by 4/3: 48 KiB becomes 64 KiB, inside the 128-KiB reply bound.
+const maximum_read_bytes: u64 = 48 * 1024
+public const maximum_write_bytes: Int = 4096 // one atomic session serial submission
+const maximum_pattern_bytes: Int = 1024
+struct SerialWait {
+    let client: u64
+    let id: u64
+    let pattern: core.Array<u8>
+    var from: u64 // next offset where a match may begin
+    let truncated: Bool // the requested offset had already been overwritten
+    let deadline: Int
+}
+func read_reply<T: Target>(_ controls: borrowing Controls, _ request: borrowing monitor_wire.Request, _ machine: borrowing T) -> core.Array<u8> {
+    let maximum = request.unsigned(.max_bytes) ?? default_read_bytes
+    if maximum == 0 || maximum > maximum_read_bytes { return invalid(request.id, "max_bytes must be 1 through 49152") }
+    let from = request.unsigned(.offset) ?? controls.tap.oldest_offset()
+    let chunk = controls.tap.read(from: from, maximum: Int(maximum))
+    var reply = return_object(request.id)
+    reply.number("offset", chunk.offset)
+    reply.number("next_offset", chunk.offset + u64(chunk.bytes.count()))
+    reply.number("oldest_offset", controls.tap.oldest_offset())
+    reply.number("end_offset", controls.tap.end_offset())
+    reply.boolean("truncated", chunk.truncated)
+    reply.number("dropped", machine.agent_serial_dropped())
+    reply.bytes_text("data_base64", base64.encode(chunk.bytes.span()).span())
+    return reply.finish()
+}
+func write_reply<T: Target>(_ request: borrowing monitor_wire.Request, _ machine: borrowing T) -> core.Array<u8> {
+    guard let encoded = request.string(.data_base64) else { return invalid(request.id, "serial.write requires data_base64") }
+    let bytes = switch base64.decode(encoded.span(), maximum: maximum_write_bytes) {
+    case .ok(let value): value
+    case .err(_): return invalid(request.id, "data_base64 must be canonical base64 of at most 4096 bytes")
+    }
+    if bytes.count() == 0 { return invalid(request.id, "serial.write needs at least one byte") }
+    if !machine.agent_serial_input(bytes.span()) {
+        return unavailable(request.id, "serial input is full or the VM is not accepting input; retry shortly")
+    }
+    var reply = return_object(request.id)
+    reply.number("accepted_bytes", u64(bytes.count()))
+    return reply.finish()
+}
+func start_serial_wait(_ controls: inout Controls, _ request: borrowing monitor_wire.Request, client: u64) -> core.Array<u8> {
+    if let _ = controls.serial_wait { return unavailable(request.id, "a serial wait is already pending") }
+    guard let encoded = request.string(.pattern_base64) else { return invalid(request.id, "serial.wait requires pattern_base64") }
+    let pattern = switch base64.decode(encoded.span(), maximum: maximum_pattern_bytes) {
+    case .ok(let value): value
+    case .err(_): return invalid(request.id, "pattern_base64 must be canonical base64 of at most 1024 bytes")
+    }
+    if pattern.count() == 0 { return invalid(request.id, "pattern must not be empty") }
+    let timeout = switch timeout_ns(request) {
+    case .ok(let value): value
+    case .err(let reason): return invalid(request.id, reason)
+    }
+    // Without an offset, wait for output produced after this request.
+    let from = request.unsigned(.offset) ?? controls.tap.end_offset()
+    controls.serial_wait = .some(SerialWait(client: client, id: request.id, pattern: pattern, from: from,
+        truncated: from < controls.tap.oldest_offset(), deadline: now() + timeout))
+    return monitor_reply.accepted(request.id)
+}
+func serial_progress(_ controls: inout Controls, _ finished: Bool) {
+    guard let current = inout controls.serial_wait else { return }
+    let client = current.pointee.client
+    let id = current.pointee.id
+    if let offset = controls.tap.find(current.pointee.pattern.span(), from: current.pointee.from) {
+        var reply = return_object(id)
+        reply.number("match_offset", offset)
+        reply.number("next_offset", offset + u64(current.pointee.pattern.count()))
+        reply.boolean("truncated", current.pointee.truncated)
+        controls.serial_wait = .none
+        controls.send(client, reply.finish())
+        return
+    }
+    // Resume the next search where a match could still begin.
+    let length = u64(current.pointee.pattern.count())
+    let end = controls.tap.end_offset()
+    if end + 1 > length && end + 1 - length > current.pointee.from { current.pointee.from = end + 1 - length }
+    if finished || now() >= current.pointee.deadline {
+        controls.serial_wait = .none
+        controls.send(client, monitor_reply.completed(id, false,
+            if finished { "VM stopped before the serial pattern appeared" } else { "serial pattern did not appear before timeout" }))
+    }
+}
+func serial_dispatch<T: Target>(_ controls: inout Controls, _ request: borrowing monitor_wire.Request,
+                                _ machine: borrowing T, client: u64) -> core.Array<u8> {
+    let name = request.command.span()
+    if monitor_wire.equal(name, "serial.read") { return read_reply(controls, request, machine) }
+    if monitor_wire.equal(name, "serial.write") { return write_reply(request, machine) }
+    if monitor_wire.equal(name, "serial.wait") { return start_serial_wait(&controls, request, client: client) }
+    return invalid(request.id, "unknown serial command")
+}

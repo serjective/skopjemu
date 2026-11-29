@@ -1,0 +1,818 @@
+// VZ holds duplicate guest socket ends; releasing an instance must not close
+// the session-owned sockets needed by the next instance.
+import core
+import sync
+import system
+import host.descriptor
+import host.filelock
+import host.platform
+import host.vz
+import host.window_controls
+import machines.apple_virt
+import devices.serial_port
+import devices.optical_media
+import devices.storage
+import frontend.display
+import frontend.input
+import services.agent_monitor
+import services.monitor.wire as monitor_wire
+import services.monitor.reply as monitor_reply
+import services.network_control
+import devices.network
+import host.network_select as network_select
+import services.clipboard
+import services.guest_agent
+import services.guest_transfer
+import host.guest_agent as host_guest_agent
+import host.pasteboard
+
+// Bytes read from the console per main-loop iteration; also the stdout chunk.
+public const console_chunk_bytes: Int = 64 * 1024
+// Terminal and monitor bytes held while the guest is not reading its console
+// (serial_port.input_capacity_bytes). Reading a pipe pauses at this bound,
+// giving it ordinary backpressure instead of loss.
+public const pending_input_limit_bytes: Int = serial_port.input_capacity_bytes
+// Host stop bound during teardown: VZ normally stops within milliseconds.
+public const stop_timeout_ns: Int = 15 * 1000 * 1000 * 1000
+const nanoseconds_per_millisecond: Int = 1000 * 1000
+func now() -> Int { unsafe { return sync.monotonic_nanoseconds() } }
+
+struct OpticalChange {
+    let path: Optional<core.Array<u8>>
+    let lock: Optional<system.File>
+}
+
+public struct Session: guest_agent.FileClient {
+    var lifecycle: apple_virt.Machine
+    let options: apple_virt.Options
+    let identifier: core.Array<u8> // VZGenericMachineIdentifier data for Linux/EFI guests
+    let console: descriptor.Pair
+    // Disk transports and their owners (locks, NBD exports, run directory).
+    var disks: Disks
+    var optical_change: Optional<OpticalChange> = .none
+    var optical_changed: Bool = false
+    var optical_revision: u64 = 1
+    var optical_error: Bool = false
+    // One entry per --net, in options.adapters order: the pump of a user or
+    // dgram adapter, .none for Apple's NAT, which VZ carries itself.
+    var networks: core.Buffer<Optional<HostNetwork>>
+    let macs: core.Array<network.MacAddress> // each adapter's address, in order
+    // Explicit ports for the shared clipboard (spice-vdagent) and guest agent.
+    let clipboard_channel: clipboard.Channel
+    var clipboard_port: Optional<NamedPort>
+    var clipboard_pending: Optional<u64> = .none // generation of a window Copy from Guest
+    var clipboard_host_revision: i64 = 0
+    let agent_channel: guest_agent.Channel
+    var agent_port: Optional<NamedPort>
+    var port_scratch: core.Buffer<u8>
+    var agent_retired: Bool = false
+    // Suspend in progress, or the verified save this launch resumes.
+    var pending_suspend: Optional<PendingSuspend> = .none
+    var resume: Optional<Resume>
+    // --macos-bundle: platform data and the locked system disk.
+    let macos: Optional<MacBundle>
+    // File-transfer worker for guest.put/get; joined at session end.
+    let transfers: guest_transfer.Owner
+    var configuration: Optional<vz.Configuration> = .none
+    var machine: Optional<vz.Machine> = .none
+    var window: Optional<vz.Window> = .none
+    var instance: u32 = 0
+    // Serial input from the terminal and monitor, in arrival order. Bytes move
+    // to `outgoing` and then into the console socket as the guest reads.
+    let input: serial_port.InputPipe
+    var outgoing: core.Buffer<u8>
+    var console_closed: Bool = false
+    // Native detail for the most recent failure, printed once at exit.
+    var failure_detail: core.Array<u8>
+
+    public func snapshot() -> apple_virt.Snapshot { return self.lifecycle.snapshot() }
+    public func controls() -> Optional<window_controls.Port> {
+        if let window = borrow self.window { return .some(window.pointee.controls()) }
+        return .none
+    }
+    public func finished() -> Bool { return self.lifecycle.finished() }
+    public func failure_text() -> ReadSpan<u8> from self { return self.failure_detail.span() }
+
+    public mutating func request(_ request: apple_virt.Request) -> Result<(), StaticString> {
+        if request == .reset && core.is_some(self.optical_change) {
+            return .err("wait for the installer ISO change before resetting")
+        }
+        let action = self.lifecycle.request(request)?
+        self.perform(action)
+        return .ok(())
+    }
+    mutating func perform(_ first: apple_virt.Action) {
+        var action = first
+        // Each step either completes asynchronously (an event follows) or is
+        // refused synchronously, which may produce one follow-up action.
+        while action != .none {
+            let accepted = self.execute(action)
+            if accepted { return }
+            action = self.lifecycle.refused(action)
+        }
+    }
+    mutating func execute(_ action: apple_virt.Action) -> Bool {
+        switch action {
+        case .none: return true
+        case .start: return self.start_instance()
+        case .recreate:
+            // A host restart reboots the guest: pending agent work belongs to
+            // the old boot (a QGA guest.reboot also completes here).
+            self.agent_channel.retire(.reboot, now: now())
+            self.release_instance()
+            return self.start_instance()
+        case .pause:
+            guard let machine = borrow self.machine else { return false }
+            return machine.pointee.pause()
+        case .resume:
+            guard let machine = borrow self.machine else { return false }
+            return machine.pointee.resume()
+        case .stop:
+            guard let machine = borrow self.machine else { return false }
+            return machine.pointee.stop()
+        case .save:
+            guard let pending = borrow self.pending_suspend else { return false }
+            let path = state_path(pending.pointee.prefix.span())
+            guard let machine = borrow self.machine else { return false }
+            return machine.pointee.save(path.span())
+        case .commit_suspend:
+            var outcome: Result<(), StaticString> = .err("no suspend is in progress")
+            if let pending = inout self.pending_suspend {
+                outcome = commit_suspend(&pending.pointee, self.options, identifier: self.identifier, macs: self.macs)
+            }
+            let next = switch_commit(&self.lifecycle, outcome)
+            self.pending_suspend = .none
+            if next != .none { let _ = self.execute(next) }
+            return true
+        case .restore:
+            switch self.create_instance() {
+            case .err(let failure):
+                self.record(failure)
+                return false
+            case .ok(_): {}
+            }
+            guard let resume = borrow self.resume else { return false }
+            let path = state_path(resume.pointee.prefix.span())
+            guard let machine = borrow self.machine else { return false }
+            return machine.pointee.restore(path.span())
+        }
+    }
+    mutating func start_instance() -> Bool {
+        switch self.create_instance() {
+        case .err(let failure):
+            self.record(failure)
+            return false
+        case .ok(_): {}
+        }
+        guard let machine = borrow self.machine else { return false }
+        return machine.pointee.start()
+    }
+    // A fresh configuration and machine for the next instance.
+    mutating func create_instance() -> Result<(), vz.Failure> {
+        // Bytes the host wrote for a previous instance must not reach the next
+        // one: discard anything still queued toward the guest end.
+        self.console.guest.drain()
+        self.input.receiver.reset()
+        self.outgoing.clear()
+        for index in 0..<self.networks.count() {
+            if let host = borrow self.networks[index] { host.pointee.restart() }
+        }
+        // A new instance is a new boot for both guest protocols.
+        self.close_ports()
+        let configuration = self.build_configuration()?
+        configuration.validate(save_restore: false)?
+        let machine = vz.machine(configuration)?
+        self.instance = machine.instance()
+        if let window = borrow self.window { window.pointee.attach(machine) }
+        self.configuration = .some(consume configuration)
+        self.machine = .some(consume machine)
+        return .ok(())
+    }
+    mutating func release_instance() {
+        if let window = borrow self.window { window.pointee.detach() }
+        self.machine = .none
+        self.configuration = .none
+        self.instance = 0
+        self.optical_change = .none
+    }
+    func build_configuration() -> Result<vz.Configuration, vz.Failure> {
+        let configuration = vz.configuration()?
+        let memory_bytes = u64(self.options.effective_memory_mib()) * 1024 * 1024
+        configuration.set_resources(cpus: self.options.effective_cpus(), memory_bytes: memory_bytes)?
+        switch self.options.boot {
+        case .linux:
+            guard let kernel = self.options.kernel else { return .err(vz.failure("Linux boot requires a kernel")) }
+            let line = self.options.command_line ?? text_static(apple_virt.default_command_line)
+            if let initrd = self.options.initrd {
+                configuration.set_linux_boot(kernel: kernel.span(), initrd: .some(initrd.span()), command_line: line.span())?
+            } else {
+                configuration.set_linux_boot(kernel: kernel.span(), initrd: .none, command_line: line.span())?
+            }
+            configuration.set_generic_platform(identifier: self.identifier.span())?
+        case .efi:
+            guard let store = self.options.efi_variables else { return .err(vz.failure("EFI boot requires a variable store")) }
+            configuration.set_efi_boot(variable_store: store.span())?
+            configuration.set_generic_platform(identifier: self.identifier.span())?
+        case .macos:
+            guard let bundle = borrow self.macos else { return .err(vz.failure("macOS boot requires a bundle")) }
+            configuration.set_macos_boot()?
+            configuration.set_macos_platform(hardware_model: bundle.pointee.hardware_model.span(),
+                machine_identifier: bundle.pointee.machine_identifier.span(), auxiliary_storage: bundle.pointee.auxiliary_path.span())?
+            configuration.add_disk_image(path: bundle.pointee.disk_path.span(), read_only: false, bus: .virtio)?
+        case .none:
+            return .err(vz.failure("no boot source"))
+        }
+        configuration.add_serial(descriptor: self.console.guest.lend())?
+        attach_disks(self.disks, configuration)?
+        // VZ lists the devices in this order (VZVirtualMachine networkDevices),
+        // which the disconnect event's index refers to.
+        for index in 0..<self.networks.count() {
+            let address = vz.MacAddress(octets: self.macs[index].octets)
+            if let host = borrow self.networks[index] {
+                configuration.add_network_descriptor(descriptor: host.pointee.guest.lend(), mac: address)?
+            } else {
+                configuration.add_network_nat(mac: address)?
+            }
+        }
+        if self.options.entropy { configuration.add_entropy()? }
+        if let port = borrow self.clipboard_port {
+            configuration.add_console_port(name: clipboard_port_name, descriptor: port.pointee.guest_descriptor())?
+        }
+        if let port = borrow self.agent_port {
+            configuration.add_console_port(name: guest_agent_port_name, descriptor: port.pointee.guest_descriptor())?
+        }
+        for index in 0..<self.options.shares.count {
+            let share = self.options.shares.options(index)
+            if self.options.boot == .macos {
+                configuration.add_automount_share(name: share.tag.span(), path: share.path.span(), read_only: !share.writable)?
+            } else {
+                configuration.add_share(tag: share.tag.span(), path: share.path.span(), read_only: !share.writable)?
+            }
+        }
+        if self.options.boot == .macos {
+            // macOS needs its Mac display even without a window; VZ renders it off screen.
+            configuration.add_graphics(.mac, width: self.options.effective_width(), height: self.options.effective_height(),
+                pixels_per_inch: self.options.effective_ppi())?
+            if self.options.display == .cocoa { configuration.add_input(.mac)? }
+        } else if self.options.display == .cocoa {
+            // A virtio-gpu scanout has no density; the adapter ignores pixels_per_inch.
+            let unused_density = 0
+            configuration.add_graphics(.virtio, width: self.options.effective_width(), height: self.options.effective_height(),
+                pixels_per_inch: unused_density)?
+            configuration.add_input(.usb)?
+        }
+        return .ok(consume configuration)
+    }
+    mutating func record(_ failure: vz.Failure) {
+        self.failure_detail = describe(failure)
+    }
+
+    // Ask the guest to power off. Linux sees a power-button press through
+    // VZ's gpio-keys device; the guest decides whether to act on it.
+    public mutating func powerdown() -> Result<(), StaticString> {
+        if self.snapshot().phase != .running { return .err("powerdown requires a running virtual machine") }
+        var outcome: Result<(), vz.Failure> = .err(vz.failure("no virtual machine instance"))
+        if let machine = borrow self.machine { outcome = machine.pointee.request_stop() }
+        switch outcome {
+        case .ok(_): return .ok(())
+        case .err(let failure): return .err(failure.summary)
+        }
+    }
+    // Monitor suspend: validate, create PREFIX.save, then pause, save and stop.
+    public mutating func suspend(_ prefix: ReadSpan<u8>) -> Result<(), StaticString> {
+        let phase = self.snapshot().phase
+        if phase != .running && phase != .paused { return .err("suspend requires a running or paused virtual machine") }
+        if core.is_some(self.pending_suspend) { return .err("a suspend is already in progress") }
+        if core.is_some(self.optical_change) { return .err("wait for the installer ISO change before suspending") }
+        if self.optical_changed {
+            return .err("after a live installer ISO change, relaunch with the desired media before suspending")
+        }
+        suspend_preconditions(self.options, self.disks.plan)?
+        var validation: Result<(), vz.Failure> = .err(vz.failure("no virtual machine instance"))
+        if let configuration = borrow self.configuration { validation = configuration.pointee.validate(save_restore: true) }
+        if case .err(let failure) = validation {
+            self.failure_detail = describe(failure)
+            platform.write(2, self.failure_detail.span())?
+            platform.message("")
+            return .err(failure.summary)
+        }
+        self.pending_suspend = .some(create_suspend(prefix)?)
+        switch self.lifecycle.request(.suspend) {
+        case .err(let reason):
+            self.pending_suspend = .none
+            return .err(reason)
+        case .ok(let action): self.perform(action)
+        }
+        return .ok(())
+    }
+    // Device families with their own monitor dispatchers (network, clipboard,
+    // guest agent). None when the command belongs elsewhere.
+    public mutating func monitor_dispatch(_ request: monitor_wire.Request) -> Optional<core.Array<u8>> {
+        return .none
+    }
+    // Device status fields appended to the monitor's status object.
+    public func monitor_status(_ bytes: inout core.Buffer<u8>, adapter: Int = 0) {
+        disk_status(self.disks, &bytes)
+        monitor_reply.clipboard_status(&bytes, self.clipboard_channel.status())
+        monitor_reply.guest_status(&bytes, self.agent_channel.status())
+        monitor_reply.transfer_status(&bytes, self.agent_channel.transfer.status())
+        self.network_fields(&bytes, adapter: adapter)
+    }
+    // The `network` object and `network_mode` describe `adapter` (the first
+    // by default); `networks` summarises every adapter in order. VZ chooses
+    // where the guest finds each device, so entries carry no PCI address.
+    public func network_fields(_ bytes: inout core.Buffer<u8>, adapter: Int) {
+        if let status = self.network_status(adapter) { monitor_reply.network_status(&bytes, status) }
+        else { monitor_reply.network_status(&bytes, network_control.channel(.none).status()) }
+        let mode = if adapter < self.options.adapters.count() { self.options.adapters[adapter].mode } else { apple_virt.Network.none }
+        monitor_wire.text(&bytes, ",\"network_mode\":")
+        monitor_reply.string(&bytes, network_mode_name(mode))
+        monitor_wire.text(&bytes, ",\"networks\":[")
+        for index in 0..<self.options.adapters.count() {
+            if index != 0 { bytes.append(b',') }
+            monitor_wire.text(&bytes, "{\"id\":")
+            monitor_wire.quote(&bytes, self.options.adapters[index].id.span())
+            monitor_wire.text(&bytes, ",\"mode\":")
+            monitor_reply.string(&bytes, network_mode_name(self.options.adapters[index].mode))
+            monitor_wire.text(&bytes, ",\"mac\":")
+            monitor_reply.mac_address(&bytes, self.macs[index])
+            if let status = self.network_status(index) { monitor_reply.network_link_fields(&bytes, status) }
+            bytes.append(b'}')
+        }
+        bytes.append(b']')
+    }
+    // The control channel of a user or dgram adapter; .none for NAT.
+    public func network_status(_ adapter: Int) -> Optional<network_control.Status> {
+        if adapter >= self.networks.count() { return .none }
+        if let host = borrow self.networks[adapter] { return .some(host.pointee.channel.status()) }
+        return .none
+    }
+    public func network_adapter_index(_ id: ReadSpan<u8>) -> Optional<Int> {
+        for index in 0..<self.options.adapters.count() {
+            if core.bytes_equal(self.options.adapters[index].id.span(), id) { return .some(index) }
+        }
+        return .none
+    }
+    public func network_request(_ adapter: Int, _ command: network_control.Command) -> Result<(), StaticString> {
+        if adapter >= self.networks.count() { return .err("network controls require --net user or dgram") }
+        // One network edit at a time across adapters, and no rule that
+        // overlaps a listener another adapter holds (host sockets are shared).
+        var reserved = core.buffer<network.Listener>(capacity: network.forward_limit)
+        for index in 0..<self.networks.count() {
+            guard let status = self.network_status(index) else { continue }
+            if status.phase == .pending { return .err("a network change is already pending") }
+            if index != adapter {
+                for rule in status.configuration.forwards.span() { reserved.append(network.listener(rule)) }
+            }
+        }
+        guard let host = borrow self.networks[adapter] else { return .err("network controls require --net user or dgram") }
+        if let reason = host.pointee.failure() { return .err(reason) }
+        return host.pointee.channel.request_avoiding(command, reserved: reserved.span())
+    }
+
+    public mutating func pump() -> Bool {
+        vz.pump()
+        var close_requested = false
+        while true {
+            guard let event = vz.next_event() else { break }
+            if event.kind == .window_close {
+                close_requested = true
+                continue
+            }
+            if event.kind == .clipboard_copy {
+                self.window_copy()
+                continue
+            }
+            if event.kind == .clipboard_paste {
+                self.window_paste()
+                continue
+            }
+            if event.kind == .overflow {
+                platform.message("Virtualization.framework event queue overflowed; stopping")
+                let _ = self.lifecycle.request(.quit)
+                continue
+            }
+            // Events from a replaced instance (for example the stop that a
+            // restart requested) belong to it, never to the current machine.
+            if event.instance != 0 && event.instance != self.instance { continue }
+            if event.kind == .optical_changed || event.kind == .optical_failed {
+                self.finish_optical(event)
+                continue
+            }
+            guard let observation = observation(event.kind) else {
+                self.note(event)
+                continue
+            }
+            if observation == .restored {
+                // Consume the save before the restored guest runs.
+                var consumed: Result<(), StaticString> = .err("no save is being resumed")
+                if let resume = inout self.resume { consumed = consume_resume(&resume.pointee) }
+                if case .err(let reason) = consumed {
+                    self.failure_detail = text_static(reason)
+                    let action = self.lifecycle.observe(.restore_failed)
+                    self.perform(action)
+                    continue
+                }
+            }
+            if observation == .restore_failed {
+                self.failure_detail = with_line(event.message.span(), restore_failure_hint)
+            } else if observation == .start_failed || observation == .stopped_with_error || observation == .resume_failed ||
+                observation == .stop_failed || observation == .save_failed {
+                self.failure_detail = event.message
+            }
+            let action = self.lifecycle.observe(observation)
+            self.perform(action)
+        }
+        self.service_ports()
+        return close_requested
+    }
+    func note(_ event: vz.Event) {
+        if event.kind == .network_disconnected {
+            // event.device is the adapter's position in configuration order.
+            if event.device >= 0 && event.device < self.options.adapters.count() {
+                // Diagnostics only: a failed stderr write has no recovery.
+                let _ = platform.write(2, core.string_bytes("Virtualization.framework disconnected network adapter "))
+                let _ = platform.write(2, self.options.adapters[event.device].id.span())
+                let _ = platform.write(2, core.string_bytes("\n"))
+            } else {
+                platform.message("Virtualization.framework disconnected a network attachment")
+            }
+        }
+    }
+
+    func ports_open() -> Bool {
+        let phase = self.lifecycle.snapshot().phase
+        return phase == .running || phase == .pausing || phase == .paused || phase == .resuming || phase == .suspending
+    }
+    mutating func close_ports() {
+        if let port = inout self.clipboard_port { port.pointee.connect(false) }
+        if let port = inout self.agent_port { port.pointee.connect(false) }
+    }
+    mutating func service_ports() {
+        let open = self.ports_open()
+        if self.finished() && !self.agent_retired {
+            self.close_ports()
+            let snapshot = self.lifecycle.snapshot()
+            self.agent_channel.retire(if snapshot.finish == .guest_stopped { .shutdown } else { .stopped }, now: now())
+            self.agent_retired = true
+        }
+        if let port = inout self.clipboard_port {
+            port.pointee.connect(open)
+            port.pointee.pump(&self.port_scratch)
+        }
+        if let port = inout self.agent_port {
+            port.pointee.connect(open)
+            port.pointee.pump(&self.port_scratch)
+        }
+        self.agent_channel.expire(now())
+        self.window_clipboard_progress()
+    }
+    // Window "Copy from Guest": the guest's text replaces the host pasteboard
+    // only if the user did not change the pasteboard while waiting.
+    mutating func window_copy() {
+        if self.clipboard_channel.copy() {
+            self.clipboard_pending = .some(self.clipboard_channel.status().generation)
+            self.clipboard_host_revision = pasteboard.revision()
+        } else {
+            platform.message("Copy from Guest requires an available guest text selection.")
+        }
+    }
+    mutating func window_paste() {
+        switch pasteboard.read() {
+        case .err(let message): platform.message(message)
+        case .ok(let text):
+            if !self.clipboard_channel.paste(consume text) { platform.message("Paste to Guest requires a running clipboard agent.") }
+        }
+    }
+    mutating func window_clipboard_progress() {
+        let status = self.clipboard_channel.status()
+        let available = status.enabled && status.ready && status.phase != .pending
+        if let window = borrow self.window { window.pointee.clipboard_state(copy: available && status.guest_text, paste: available) }
+        guard let generation = self.clipboard_pending else { return }
+        if generation != status.generation || status.phase == .failed {
+            self.clipboard_pending = .none
+            platform.message(status.message)
+        } else if status.phase == .complete {
+            self.clipboard_pending = .none
+            if let text = self.clipboard_channel.take_text() {
+                if !pasteboard.write(text.span(), revision: self.clipboard_host_revision) {
+                    platform.message("Host clipboard changed while copying; guest text was not applied.")
+                }
+            }
+        }
+    }
+    // Monitor and frontend access to the guest agent; requests need a booted guest.
+    public func guest_status() -> guest_agent.Status { return self.agent_channel.status() }
+    public func guest_request(_ operation: guest_agent.Operation) -> Bool {
+        if !self.ports_open() || self.lifecycle.snapshot().phase != .running { return false }
+        return self.agent_channel.request(operation, now: now())
+    }
+    public func guest_exec(_ request: guest_agent.ExecRequest) -> Bool {
+        if !self.ports_open() || self.lifecycle.snapshot().phase != .running { return false }
+        return self.agent_channel.request_exec(request, now: now())
+    }
+    public func guest_exec_result() -> Optional<guest_agent.ExecResult> { return self.agent_channel.exec_result() }
+    public func guest_transfer_status() -> guest_transfer.Status { return self.agent_channel.transfer.status() }
+    public func guest_transfer_start(_ options: guest_transfer.Options, generation: Optional<u64> = .none) -> Bool {
+        let state = self.lifecycle.snapshot()
+        if let expected = generation { if expected != state.generation { return false } }
+        if !self.ports_open() || state.phase != .running { return false }
+        return self.agent_channel.request_transfer(options, now: now())
+    }
+    public func guest_transfer_cancel() -> Bool { return self.agent_channel.transfer.cancel(now()) }
+
+    public func optical_status() -> optical_media.Status {
+        let configured = self.disks.optical_configured && vz.live_optical_supported()
+        let loaded = core.is_some(self.disks.optical)
+        var phase: optical_media.Phase = if self.optical_error { .failed } else { .idle }
+        var message: StaticString = if loaded { "Installer ISO attached" } else { "Installer slot empty" }
+        if self.optical_error { message = "Installer ISO change failed" }
+        if let pending = borrow self.optical_change {
+            phase = if core.is_some(pending.pointee.path) { .inserting } else { .ejecting }
+            message = if phase == .inserting { "Attaching installer ISO" } else { "Ejecting installer ISO" }
+        }
+        let options: Optional<storage.Options> = if let path = self.disks.optical {
+            .some(storage.Options(path: sync.share_array(path), mode: .read_only, format: .raw))
+        } else { .none }
+        return optical_media.Status(enabled: configured, phase: phase, revision: self.optical_revision,
+            loaded: loaded, present: loaded, tray_open: !loaded, message: message, options: options)
+    }
+    public mutating func change_optical(_ path: Optional<core.Array<u8>>) -> Result<(), StaticString> {
+        if self.snapshot().phase != .running || !self.disks.optical_configured || !vz.live_optical_supported() ||
+            core.is_some(self.optical_change) { return .err("installer media is unavailable") }
+        if core.is_some(path) == core.is_some(self.disks.optical) {
+            return .err("eject the current installer ISO before inserting another")
+        }
+        let lock: Optional<system.File> = if let image = path {
+            .some(filelock.open(image.span(), writable: false)?)
+        } else { .none }
+        guard let machine = borrow self.machine else { return .err("no virtual machine instance") }
+        if case .err(let failure) = machine.pointee.change_optical(path) {
+            let _ = platform.write(2, describe(failure).span())
+            platform.message("")
+            return .err(failure.summary)
+        }
+        self.optical_error = false
+        self.optical_change = .some(OpticalChange(path: path, lock: consume lock))
+        self.optical_revision &+= 1
+        return .ok(())
+    }
+    mutating func finish_optical(_ event: vz.Event) {
+        let request = core.replace(&self.optical_change, .none)
+        guard let pending = consume request else { return }
+        self.optical_error = event.kind == .optical_failed
+        if self.optical_error {
+            let _ = platform.write(2, event.message.span())
+            platform.message("")
+        } else {
+            let OpticalChange(path: path, lock: lock) = consume pending
+            self.disks.optical = path
+            self.disks.optical_lock = consume lock
+            self.optical_changed = true
+        }
+        self.optical_revision &+= 1
+    }
+
+    public mutating func console_output(_ scratch: inout core.Buffer<u8>) -> Int {
+        if self.console_closed { return 0 }
+        switch self.console.host.read(scratch.mutable_span()) {
+        case .bytes(let count): return count
+        case .closed:
+            self.console_closed = true
+            return 0
+        default: return 0
+        }
+    }
+    public func console_descriptor() -> i32 { return self.console.host.lend() }
+    // Room for terminal bytes: a pipe is read only when a whole chunk fits.
+    public func input_room() -> Int { return pending_input_limit_bytes - self.input.receiver.pending() }
+    public func queue_input(_ byte: u8) -> Bool {
+        let bytes: [u8; 1] = [byte]
+        return self.input.sender.submit(bytes[0..<1], generation: self.input.sender.generation()) == .accepted
+    }
+    // Move queued input into the console socket without blocking. A paused or
+    // busy guest leaves it queued; nothing is dropped.
+    public mutating func flush_input() {
+        if self.console_closed { return }
+        while self.outgoing.count() < pending_input_limit_bytes {
+            guard let byte = self.input.receiver.take() else { break }
+            self.outgoing.append(byte)
+        }
+        if self.outgoing.count() == 0 { return }
+        switch self.console.host.write(self.outgoing.span()) {
+        case .bytes(let count):
+            if count == self.outgoing.count() {
+                self.outgoing.clear()
+                return
+            }
+            var rest = core.buffer<u8>(capacity: pending_input_limit_bytes)
+            let held = self.outgoing.span()
+            for index in count..<held.count { rest.append(held[index]) }
+            self.outgoing = consume rest
+        case .closed: self.console_closed = true
+        default: {}
+        }
+    }
+
+    public mutating func shut_down() {
+        if !self.finished() {
+            let _ = self.lifecycle.request(.quit)
+            if let machine = borrow self.machine {
+                let state = machine.pointee.state()
+                if state != .stopped && state != .error { let _ = machine.pointee.stop() }
+            }
+            let deadline = now() + stop_timeout_ns
+            while now() < deadline {
+                guard let machine = borrow self.machine else { break }
+                let state = machine.pointee.state()
+                if state == .stopped || state == .error { break }
+                let _ = self.pump()
+                unsafe { let _ = system.os_clock().sleep(seconds: 0, nanoseconds: nanoseconds_per_millisecond) }
+            }
+        }
+        if let window = borrow self.window { window.pointee.detach() }
+        self.release_instance()
+        self.window = .none
+    }
+}
+func observation(_ kind: vz.EventKind) -> Optional<apple_virt.Observation> {
+    switch kind {
+    case .started: return .some(.started)
+    case .start_failed: return .some(.start_failed)
+    case .paused: return .some(.paused)
+    case .pause_failed: return .some(.pause_failed)
+    case .resumed: return .some(.resumed)
+    case .resume_failed: return .some(.resume_failed)
+    case .stopped: return .some(.stopped)
+    case .stop_failed: return .some(.stop_failed)
+    case .guest_stopped: return .some(.guest_stopped)
+    case .stopped_with_error: return .some(.stopped_with_error)
+    case .saved: return .some(.saved)
+    case .save_failed: return .some(.save_failed)
+    case .restored: return .some(.restored)
+    case .restore_failed: return .some(.restore_failed)
+    default: return .none
+    }
+}
+// VZ decryption fails while the screen is locked, but exposes no lock-state query.
+// Report the likely cause without consuming the failed restore.
+const restore_failure_hint: StaticString = "The save was not consumed and can be resumed again. VZ can decrypt saved state only while you are logged in with the screen unlocked; a locked screen is the usual cause of \"permission denied\". Unlock the Mac and run --resume again."
+// `first`, a newline, then `second`: a diagnostic and its explanation.
+func with_line(_ first: ReadSpan<u8>, _ second: StaticString) -> core.Array<u8> {
+    var bytes = core.buffer<u8>(capacity: first.count + 1 + core.string_bytes(second).count)
+    for byte in first { bytes.append(byte) }
+    bytes.append(b'\n')
+    for byte in core.string_bytes(second) { bytes.append(byte) }
+    return core.freeze(consume bytes)
+}
+func text(_ value: StaticString) -> core.Array<u8> { return text_static(value) }
+func text_static(_ value: StaticString) -> core.Array<u8> {
+    var bytes = core.buffer<u8>(capacity: core.string_bytes(value).count)
+    for byte in core.string_bytes(value) { bytes.append(byte) }
+    return core.freeze(consume bytes)
+}
+// "summary: detail" for diagnostics.
+public func describe(_ failure: vz.Failure) -> core.Array<u8> {
+    var bytes = core.buffer<u8>(capacity: 128 + failure.detail.count())
+    for byte in core.string_bytes(failure.summary) { bytes.append(byte) }
+    if failure.detail.count() != 0 {
+        bytes.append(b':')
+        bytes.append(b' ')
+        for byte in failure.detail.span() { bytes.append(byte) }
+    }
+    return core.freeze(consume bytes)
+}
+func switch_commit(_ lifecycle: inout apple_virt.Machine, _ outcome: Result<(), StaticString>) -> apple_virt.Action {
+    switch outcome {
+    case .ok(_): return lifecycle.suspend_committed(true, "suspended")
+    case .err(let reason): return lifecycle.suspend_committed(false, reason)
+    }
+}
+public func open(_ options: apple_virt.Options, identifier: core.Array<u8>, resume: Optional<Resume>,
+                 macos: Optional<MacBundle>) -> Result<Session, vz.Failure> {
+    guard case .ok(let console) = descriptor.socket_pair(.stream) else { return .err(vz.failure("could not create the console socket pair")) }
+    let disks = switch_disks(options)?
+    let clipboard_channel = clipboard.channel(enabled: options.clipboard)
+    var clipboard_port: Optional<NamedPort> = .none
+    if options.clipboard {
+        switch named_port(clipboard_port_name, Unique<any serial_port.Backend>(core.unique(clipboard.agent(clipboard_channel)))) {
+        case .ok(let port): clipboard_port = .some(consume port)
+        case .err(let summary): return .err(vz.failure(summary))
+        }
+    }
+    let agent_channel = switch_agent(options)?
+    var agent_port: Optional<NamedPort> = .none
+    if options.guest_agent {
+        switch named_port(guest_agent_port_name, Unique<any serial_port.Backend>(core.unique(guest_agent.agent(agent_channel)))) {
+        case .ok(let port): agent_port = .some(consume port)
+        case .err(let summary): return .err(vz.failure(summary))
+        }
+    }
+    guard case .ok(let transfers) = guest_transfer.start(agent_channel.transfer, enabled: options.guest_agent) else {
+        return .err(vz.failure("could not start the guest file-transfer worker"))
+    }
+    // A resumed guest keeps its saved addresses. Otherwise an explicit mac=
+    // (or --mac for the first adapter) wins; a datagram link derives a
+    // stable address from its local path, as the other launchers do; the
+    // user network and Apple's NAT get a random one. All must differ.
+    var macs = core.buffer<network.MacAddress>(capacity: options.adapters.count())
+    for index in 0..<options.adapters.count() {
+        switch adapter_mac(options.adapters[index], index, resume) {
+        case .ok(let address):
+            for earlier in macs.span() {
+                if earlier == address { return .err(vz.failure("two network adapters would share a MAC address; give one mac=")) }
+            }
+            macs.append(address)
+        case .err(let summary): return .err(vz.failure(summary))
+        }
+    }
+    var networks = core.buffer<Optional<HostNetwork>>(capacity: options.adapters.count())
+    for index in 0..<options.adapters.count() {
+        guard let chosen = apple_virt.selection(options.adapters[index], mac: .some(macs[index])) else {
+            networks.append(.none)
+            continue
+        }
+        switch start_network(chosen) {
+        case .ok(let started): networks.append(.some(consume started))
+        case .err(let summary): return .err(vz.failure(summary))
+        }
+    }
+    var session = Session(lifecycle: apple_virt.machine(), options: options, identifier: identifier, console: consume console,
+        disks: consume disks, networks: consume networks, macs: core.freeze(consume macs),
+        clipboard_channel: clipboard_channel, clipboard_port: consume clipboard_port,
+        agent_channel: agent_channel, agent_port: consume agent_port,
+        port_scratch: core.buffer_repeating<u8>(0, count: port_chunk_bytes), resume: consume resume, macos: consume macos, transfers: consume transfers, input: serial_port.input_pipe(serial_port.activity()), outgoing: core.buffer<u8>(capacity: pending_input_limit_bytes),
+        failure_detail: text(""))
+    if options.display == .cocoa {
+        let scaling: vz.Scaling = if options.scaling == .fit { .fit } else { .none }
+        session.window = .some(vz.window(scaling: scaling, width: options.effective_width(),
+            height: options.effective_height(), title: "Skopjemu — Apple Virtualization")?)
+    }
+    return .ok(consume session)
+}
+
+// Programmatic serial control (monitor serial.read/write/wait). Apple's view
+// draws the display and receives host input itself, so there is no scanout
+// or input injection to offer; the schema does not advertise them.
+extension Session: agent_monitor.Target {
+    public func agent_display() -> display.Update { return display.Update(surface: .none, cursor: .none) }
+    public func agent_input_profile() -> agent_monitor.InputProfile {
+        return agent_monitor.InputProfile(keyboard: false, pointer: .none, enabled: false, generation: self.snapshot().generation)
+    }
+    public func agent_input(_ event: input.Event, generation: u64) -> input.Acceptance { return .inactive }
+    public func agent_input_room(_ kind: input.Kind) -> Int { return 0 }
+    public func agent_serial_input(_ bytes: ReadSpan<u8>) -> Bool {
+        if self.finished() { return false }
+        return self.input.sender.submit(bytes, generation: self.input.sender.generation()) == .accepted
+    }
+    public func window_serial(_ bytes: ReadSpan<u8>, generation: u64) -> Bool {
+        let state = self.snapshot()
+        if state.phase != .running || state.generation != generation { return false }
+        return self.agent_serial_input(bytes)
+    }
+    public func agent_serial_dropped() -> u64 { return 0 }
+    public func agent_finished() -> Bool { return self.finished() }
+}
+
+func switch_disks(_ options: apple_virt.Options) -> Result<Disks, vz.Failure> {
+    switch open_disks(options) {
+    case .ok(let disks): return .ok(consume disks)
+    case .err(let summary): return .err(vz.failure(summary))
+    }
+}
+func network_mode_name(_ mode: apple_virt.Network) -> StaticString {
+    switch mode {
+    case .none: return "none"
+    case .user: return "user"
+    case .nat: return "nat"
+    case .dgram: return "dgram"
+    }
+}
+// An adapter's address: the saved one when resuming, an explicit one, the
+// datagram link's derived one, or a random locally administered one.
+func adapter_mac(_ adapter: borrowing apple_virt.Adapter, _ index: Int, _ resume: borrowing Optional<Resume>) -> Result<network.MacAddress, StaticString> {
+    if let saved = borrow resume { return .ok(saved.pointee.macs[index]) }
+    if let chosen = adapter.mac { return .ok(network.MacAddress(octets: chosen)) }
+    if let link = adapter.datagram { return network_select.derived_mac(link.local.span()) }
+    return .ok(network.MacAddress(octets: random_mac()?))
+}
+func switch_agent(_ options: apple_virt.Options) -> Result<guest_agent.Channel, vz.Failure> {
+    switch host_guest_agent.channel(options.guest_agent, exec: options.guest_exec) {
+    case .ok(let channel): return .ok(channel)
+    case .err(let summary): return .err(vz.failure(summary))
+    }
+}
+// Monitor clipboard commands (clipboard_monitor.dispatch) and the window's
+// Edit menu share this explicit, snapshot-based protocol.
+extension Session: clipboard.Client {
+    public func clipboard_status() -> clipboard.Status { return self.clipboard_channel.status() }
+    public func clipboard_copy() -> Bool {
+        if self.lifecycle.snapshot().phase != .running { return false }
+        return self.clipboard_channel.copy()
+    }
+    public func clipboard_paste(_ bytes: core.Array<u8>) -> Bool {
+        if self.lifecycle.snapshot().phase != .running { return false }
+        return self.clipboard_channel.paste(consume bytes)
+    }
+    public func clipboard_take() -> Optional<core.Array<u8>> { return self.clipboard_channel.take_text() }
+}

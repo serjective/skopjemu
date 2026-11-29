@@ -1,0 +1,271 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import base.execution
+import base.memory
+import machines.pc
+import devices.xapic
+import test
+import x86_exception_fixture as fixture
+
+const interrupt_enable: u64 = 1 << 9 // Independent EFLAGS.IF expectation.
+const resume_flag: u64 = 1 << 16 // Hardware interrupts preserve RF in the frame.
+const timer_vector: u8 = 0x20
+const apic_spurious_register: u64 = 0xf0 // Local APIC Spurious Interrupt Vector Register byte offset.
+const apic_software_enable: u64 = 1 << 8 // SVR[8] enables local APIC interrupt delivery.
+const spurious_vector: u64 = 0xff // SVR[7:0]; distinct from the fixture's timer vector.
+func engine(_ ram: inout memory.Ram, mode: x86.Mode) -> x86.Interpreter {
+    var cpu = x86.interpreter(exceptions: .deliver)
+    cpu.device_memory = true // The fixture supplies system interrupt/HLT completion boundaries.
+    cpu.cpu = fixture.cpu(&ram, mode: mode)
+    fixture.gate(&ram, mode: mode, vector: u64(timer_vector))
+    return consume cpu
+}
+@test func pending_masked_interrupt_allows_native_work_but_stops_at_popf() {
+    const additions: Int = 80 // Cross a full native block and warm its outgoing link.
+    const completed: Int = additions + 2 // ADDs followed by PUSH flags and POPF.
+    for mode in [x86.Mode.protected32, .long64] {
+        for native in [false, true] {
+            for local in [false, true] {
+                for budget in [completed, completed + 20] {
+                    var ram = fixture.ram()
+                    // ADD EAX,1 repeated; PUSH 202h; POPFD/POPFQ; INC EBX.
+                    // The last instruction is a sentinel that must never run
+                    // after IF becomes set with an already pending interrupt.
+                    for index in 0..<additions {
+                        let add: [u8; 3] = [0x83, 0xc0, 1]
+                        test.expect_ok(ram.copy(add[0..<3], at: fixture.entry + u64(index * 3)))
+                    }
+                    // An unexecuted UD2 bounds lookahead after the sentinel.
+                    let enable: [u8; 10] = [0x68, 2, 2, 0, 0, 0x9d, 0xff, 0xc3, 0x0f, 0x0b]
+                    let enable_pc = fixture.entry + u64(additions * 3)
+                    test.expect_ok(ram.copy(enable[0..<10], at: enable_pc))
+                    var cpu = engine(&ram, mode: mode)
+                    if local {
+                        var apic = xapic.local()
+                        test.expect_ok(apic.access(apic_spurious_register, width: 4, write: true,
+                            value: apic_software_enable | spurious_vector))
+                        cpu.cpu.local_apic = .some(apic)
+                    }
+                    var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error,
+                        engine: if native { .jit } else { .interp }))
+                    assert(jit.run(&ram, budget: completed).kind == .timeslice)
+                    let native_before = jit.statistics.native_instructions
+                    let entries_before = jit.statistics.native_entries
+                    let helpers_before = jit.statistics.predicate_helpers
+                    let retired_before = jit.machine.cpu.retired
+                    jit.machine.cpu.rip = fixture.entry
+                    jit.machine.cpu.gpr[0] = 0
+                    jit.machine.cpu.gpr[3] = 0
+                    jit.machine.cpu.flags.set(2)
+                    if local {
+                        if let apic = inout jit.machine.cpu.local_apic {
+                            test.expect_ok(apic.pointee.receive(xapic.Message(vector: timer_vector)))
+                        }
+                    } else { jit.set_irq(true) }
+                    let event = jit.run(&ram, budget: budget)
+                    assert(event.kind == .interrupt_acknowledge && event.pc == enable_pc + 6)
+                    assert(event.interrupt_source == (if local { .local } else { .external }))
+                    assert(jit.machine.cpu.gpr[0] == u64(additions) && jit.machine.cpu.gpr[3] == 0)
+                    assert(jit.machine.cpu.gpr[4] == fixture.stack_top)
+                    assert(jit.machine.cpu.retired == retired_before + u64(completed))
+                    if native {
+                        // ADDs/PUSH stay native; only the IF-enabling POPF
+                        // recovers. Warm blocks must not become single steps.
+                        assert(jit.statistics.native_instructions - native_before == u64(completed - 1))
+                        assert(jit.statistics.native_entries - entries_before < u64(additions / 2))
+                        assert(jit.statistics.predicate_helpers == helpers_before + 1)
+                        assert(jit.statistics.fallback_instructions == 0)
+                    }
+                    test.expect_ok(jit.complete_interrupt(&ram, vector: timer_vector))
+                    assert(jit.machine.cpu.rip == fixture.handler && jit.machine.exception_entries == 1)
+                    test.expect_err(jit.complete_interrupt(&ram, vector: timer_vector))
+                }
+            }
+        }
+    }
+}
+@test func external_interrupt_is_acknowledged_once_and_saves_boundary_state() {
+    for mode in [x86.Mode.protected32, .long64] {
+        for native in [false, true] {
+            for resume in [false, true] {
+                var ram = fixture.ram()
+                var jit = test.expect_ok(x86_jit.create(engine(&ram, mode: mode), fallback: .error))
+                let flags = interrupt_enable | 2 | (if resume { resume_flag } else { 0 })
+                jit.machine.cpu.flags.set(flags)
+                jit.set_irq(true)
+                let event = if native { jit.run(&ram, budget: 100) } else { jit.machine.run(&ram, budget: 100) }
+                assert(event.kind == .interrupt_acknowledge && event.pc == fixture.entry)
+                assert(jit.machine.counter() == 0 && jit.machine.cpu.retired == 0)
+                assert(jit.run(&ram, budget: 1).kind == .fault)
+                // A line may disappear after admission. Completion must still
+                // accept the controller-selected (possibly spurious) vector.
+                jit.set_irq(false)
+                test.expect_ok(jit.complete_interrupt(&ram, vector: timer_vector))
+                test.expect_err(jit.complete_interrupt(&ram, vector: timer_vector))
+                let width = if mode == .long64 { 8 } else { 4 }
+                let stack = jit.machine.cpu.gpr[4]
+                assert(test.expect_ok(ram.read(stack, width)) == fixture.entry)
+                assert(test.expect_ok(ram.read(stack + u64(2 * width), width)) == flags)
+                assert(jit.machine.cpu.rip == fixture.handler && jit.machine.exception_entries == 1)
+                assert(jit.machine.cpu.flags.read() & interrupt_enable == 0)
+            }
+        }
+    }
+}
+@test func periodic_interrupts_reuse_valid_fetches_and_observe_handler_edits() {
+    for mode in [x86.Mode.protected32, .long64] {
+        var ram = fixture.ram()
+        var cpu = engine(&ram, mode: mode)
+        fixture.enable_paging(&cpu.cpu, &ram)
+        cpu.cpu.flags.set(interrupt_enable | 2)
+        // ADD EAX,1; STI; NOP; IRETD/IRETQ. The NOP consumes STI's
+        // shadow. Repeated entry/return must retain valid handler fetches.
+        let handler: [u8; 7] = [0x83, 0xc0, 1, 0xfb, 0x90, 0x48, 0xcf]
+        test.expect_ok(ram.copy(handler[0..<7], at: fixture.handler))
+        if mode == .protected32 { test.expect_ok(ram.write(fixture.handler + 5, 1, 0xcf)) }
+        var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+        var warmed_misses: u64 = 0
+        for iteration in 0..<4 {
+            jit.set_irq(true)
+            assert(jit.run(&ram, budget: 0).kind == .interrupt_acknowledge)
+            test.expect_ok(jit.complete_interrupt(&ram, vector: timer_vector))
+            jit.set_irq(false) // The controller has consumed this edge.
+            assert(jit.run(&ram, budget: 3).kind == .timeslice)
+            assert(jit.pc() == fixture.handler + 5 && !jit.machine.cpu.sti_inhibit)
+            assert(jit.run(&ram, budget: 1).kind == .timeslice)
+            assert(jit.pc() == fixture.entry && jit.machine.cpu.gpr[4] == fixture.stack_top)
+            assert(jit.machine.cpu.gpr[0] == u64(iteration + 1))
+            // Allow initial page-table A/D and dependency registration, then
+            // require a stable loop across both entry and shadow completion.
+            if iteration == 1 { warmed_misses = jit.statistics.fetch_misses }
+            if iteration > 1 { assert(jit.statistics.fetch_misses == warmed_misses) }
+        }
+        test.expect_ok(ram.write(fixture.handler + 2, 1, 7)) // Change ADD's immediate while outside the handler.
+        jit.set_irq(true)
+        assert(jit.run(&ram, budget: 0).kind == .interrupt_acknowledge)
+        test.expect_ok(jit.complete_interrupt(&ram, vector: timer_vector))
+        jit.set_irq(false)
+        assert(jit.run(&ram, budget: 3).kind == .timeslice)
+        assert(jit.machine.cpu.gpr[0] == 11 && jit.statistics.fetch_misses > warmed_misses)
+        assert(jit.statistics.fallback_instructions == 0)
+    }
+}
+@test func pending_irq_waits_for_sti_shadow_and_hlt_wakes_without_retiring() {
+    // STI; NOP; HLT. Admission must follow NOP, before HLT is executed.
+    let code: [u8; 3] = [0xfb, 0x90, 0xf4]
+    for mode in [x86.Mode.protected32, .long64] {
+        for native in [false, true] {
+            var ram = fixture.ram()
+            var jit = test.expect_ok(x86_jit.create(engine(&ram, mode: mode), fallback: .error))
+            test.expect_ok(ram.copy(code[0..<3], at: fixture.entry))
+            jit.set_irq(true)
+            let event = if native { jit.run(&ram, budget: 100) } else { jit.machine.run(&ram, budget: 100) }
+            assert(event.kind == .interrupt_acknowledge && event.pc == fixture.entry + 2)
+            assert(jit.machine.cpu.retired == 2 && jit.machine.counter() == 2)
+            test.expect_ok(jit.complete_interrupt(&ram, vector: timer_vector))
+            jit.set_irq(false)
+            jit.machine.cpu = fixture.cpu(&ram, mode: mode)
+            jit.machine.cpu.flags.set(interrupt_enable)
+            jit.machine.cpu.rip = fixture.entry + 2
+            let halted = if native { jit.run(&ram, budget: 1) } else { jit.machine.run(&ram, budget: 1) }
+            assert(halted.kind == .idle && jit.machine.cpu.halted)
+            let retired = jit.machine.cpu.retired
+            jit.set_irq(true)
+            assert(jit.run(&ram, budget: 0).kind == .interrupt_acknowledge)
+            test.expect_ok(jit.complete_interrupt(&ram, vector: timer_vector))
+            assert(!jit.machine.cpu.halted && jit.machine.cpu.retired == retired)
+        }
+    }
+}
+@test func pending_irq_does_not_cross_port_completion_or_pause_barrier() {
+    // STI; IN AL,DX. The interrupt shadow spans deferred input completion.
+    let code: [u8; 3] = [0xfb, 0xec, 0x90]
+    var ram = fixture.ram()
+    var jit = test.expect_ok(x86_jit.create(engine(&ram, mode: .long64), fallback: .error))
+    test.expect_ok(ram.copy(code[0..<3], at: fixture.entry))
+    jit.set_irq(true)
+    assert(jit.run(&ram, budget: 10).kind == .port_read)
+    test.expect_err(jit.complete_interrupt(&ram, vector: timer_vector))
+    test.expect_ok(jit.complete(0x5a))
+    test.expect_ok(jit.pause(true))
+    assert(jit.run(&ram, budget: 1).kind == .timeslice)
+    test.expect_ok(jit.pause(false))
+    assert(jit.run(&ram, budget: 1).kind == .interrupt_acknowledge)
+    test.expect_ok(jit.complete_interrupt(&ram, vector: timer_vector))
+    assert(jit.machine.cpu.gpr[0] == 0x5a && jit.machine.cpu.retired == 2)
+}
+@test func external_vector_number_does_not_imply_double_fault() {
+    var ram = fixture.ram()
+    var cpu = engine(&ram, mode: .protected32)
+    cpu.cpu.flags.set(interrupt_enable)
+    // External vector 8 has a missing gate. #NP must be delivered normally,
+    // not treated as a failed double fault / architectural CPU shutdown.
+    fixture.gate(&ram, mode: .protected32, vector: 8, available: false)
+    fixture.gate(&ram, mode: .protected32, vector: 11)
+    cpu.set_irq(true)
+    assert(cpu.run(&ram, budget: 1).kind == .interrupt_acknowledge)
+    test.expect_ok(cpu.complete_interrupt(&ram, vector: 8))
+    assert(!cpu.cpu.shutdown && cpu.cpu.rip == fixture.handler)
+    assert(test.expect_ok(ram.read(cpu.cpu.gpr[4], 4)) == 8 * 8 + 3) // #NP, IDT and EXT.
+}
+@test func local_apic_admission_does_not_acknowledge_an_external_pic_vector() {
+    var ram = fixture.ram()
+    var cpu = engine(&ram, mode: .long64)
+    cpu.cpu.flags.set(interrupt_enable)
+    var local = xapic.local()
+    test.expect_ok(local.access(0xf0, width: 4, write: true, value: 0x1ff))
+    test.expect_ok(local.receive(xapic.Message(vector: timer_vector)))
+    cpu.cpu.local_apic = .some(local)
+    assert(cpu.run(&ram, budget: 0).interrupt_source == .local)
+    test.expect_ok(cpu.complete_interrupt(&ram, vector: 0)) // Board placeholder cannot replace LAPIC's selected vector.
+    assert(cpu.cpu.rip == fixture.handler && cpu.exception_entries == 1)
+}
+@test func apic_msr_cr8_and_live_cpuid_agree_across_engines() {
+    // MOV CR8,RAX; MOV RAX,CR8; CPUID.
+    let code: [u8; 10] = [0x44, 0x0f, 0x22, 0xc0, 0x44, 0x0f, 0x20, 0xc0, 0x0f, 0xa2]
+    for native in [false, true] {
+        var ram = fixture.ram()
+        var cpu = engine(&ram, mode: .long64)
+        cpu.cpu.controls = .some(x86.protected_controls)
+        cpu.cpu.local_apic = .some(xapic.local())
+        cpu.cpu.platform_cpuid_edx = x86.cpuid_apic
+        cpu.cpu.gpr[0] = 1
+        test.expect_ok(ram.copy(code[0..<10], at: fixture.entry))
+        var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error, engine: if native { .jit } else { .interp }))
+        let stopped = jit.run(&ram, budget: 2)
+        assert(stopped.kind == .timeslice)
+        assert(jit.machine.cpu.gpr[0] == 1)
+        assert(test.expect_ok(x86.read_control(jit.machine.cpu, selector: 8)) == 1)
+        assert(jit.run(&ram, budget: 1).kind == .timeslice)
+        assert(jit.machine.cpu.gpr[2] & (1 << 9) != 0)
+        test.expect_ok(x86.write_msr(&jit.machine.cpu, ram, selector: x86.ia32_apic_base, value: 0xfee00100))
+        assert(test.expect_ok(x86.read_msr(jit.machine.cpu, selector: x86.ia32_apic_base)) == 0xfee00100)
+        assert(jit.machine.cpu.platform_cpuid_edx & x86.cpuid_apic == 0)
+        test.expect_err(x86.write_control(&jit.machine.cpu, ram, selector: 8, value: 16))
+        assert(test.expect_ok(x86.read_control(jit.machine.cpu, selector: 8)) == 1)
+    }
+}
+@test func local_nmi_bypasses_if_coalesces_and_unblocks_on_iret() {
+    for native in [false, true] {
+        var ram = fixture.ram()
+        var cpu = engine(&ram, mode: .long64)
+        fixture.gate(&ram, mode: .long64, vector: 2)
+        cpu.cpu.local_apic = .some(xapic.local()) // Software-disabled APIC still accepts NMI messages.
+        if let local = inout cpu.cpu.local_apic { test.expect_ok(local.pointee.receive(xapic.Message(vector: 0, delivery: 4))) }
+        var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error, engine: if native { .jit } else { .interp }))
+        let admitted = jit.run(&ram, budget: 0)
+        assert(admitted.kind == .interrupt_acknowledge && admitted.interrupt_source == .local_nmi)
+        test.expect_ok(jit.complete_interrupt(&ram, vector: 0))
+        assert(jit.machine.cpu.nmi_blocked && jit.machine.cpu.rip == fixture.handler)
+        if let local = inout jit.machine.cpu.local_apic { test.expect_ok(local.pointee.receive(xapic.Message(vector: 0, delivery: 4))) }
+        jit.machine.cpu.flags.set(interrupt_enable) // A blocked NMI must not become a spurious maskable IRQ.
+        assert(jit.run(&ram, budget: 0).kind == .timeslice)
+        let iret: [u8; 2] = [0x48, 0xcf] // IRETQ to the interrupted code.
+        test.expect_ok(ram.copy(iret[0..<2], at: fixture.handler))
+        let second = jit.run(&ram, budget: 1)
+        assert(second.kind == .interrupt_acknowledge && second.interrupt_source == .local_nmi)
+        assert(!jit.machine.cpu.nmi_blocked && jit.machine.cpu.rip == fixture.entry)
+        test.expect_ok(jit.complete_interrupt(&ram, vector: 0))
+        assert(jit.machine.cpu.nmi_blocked && jit.machine.exception_entries == 2)
+    }
+}

@@ -1,0 +1,108 @@
+import core
+import host.filelock as host_filelock
+import devices.ide_media
+import machines.powermac.boot as powerpc_boot
+import machines.powermac.session as driver
+import machines.powermac
+import ppc_boot_fixture as elf
+import devices.storage
+import system
+import test
+import writeback_fixture as observer
+import sync
+
+const reset_vector: u32 = 0xfff00100
+const sector_bytes: Int = 512
+struct Fixture {
+    var owner: system.TemporaryDirectory
+    let root: core.Array<u8>
+    func path(_ name: StaticString) -> core.Array<u8> {
+        var bytes = core.buffer<u8>(capacity: self.root.count() + 16)
+        for byte in self.root.span() { bytes.append(byte) }
+        bytes.append(b'/')
+        for byte in core.string_bytes(name) { bytes.append(byte) }
+        return core.freeze(consume bytes)
+    }
+    deinit {
+        let directory = self.owner.directory()
+        for name in ["nvram", "disk"] { let _ = directory.pointee.remove(core.string_bytes(name), allocator: core.allocator()) }
+        let _ = self.owner.cleanup()
+    }
+}
+func fixture() -> Fixture {
+    unsafe {
+        let parent = test.expect_ok(system.os_files().directory(core.string_bytes("/tmp"), allocator: core.allocator()))
+        provide system.Entropy = system.os_entropy() {
+            let owner = test.expect_ok(system.temporary_directory(parent: parent, allocator: core.allocator()))
+            var root = core.buffer<u8>(capacity: 96)
+            for byte in core.string_bytes("/tmp/") { root.append(byte) }
+            for byte in owner.name() { root.append(byte) }
+            return Fixture(owner: consume owner, root: core.freeze(consume root))
+        }
+    }
+}
+func disk(_ path: ReadSpan<u8>) {
+    var file = test.expect_ok(host_filelock.create_new(path))
+    let bytes = core.buffer_repeating<u8>(0x39, count: sector_bytes)
+    assert(test.expect_ok(file.write_at(bytes.span(), offset: 0)) == sector_bytes)
+    test.expect_ok(file.sync())
+}
+func media(_ path: core.Array<u8>) -> ide_media.Media {
+    let disk = test.expect_ok(storage.open(.some(storage.Options(path: sync.share_array(path), mode: .persistent))))
+    return ide_media.media(primary_master: test.expect_ok(ide_media.disk(consume disk)), primary_slave: ide_media.absent(),
+        secondary_master: ide_media.absent(), secondary_slave: ide_media.absent())
+}
+func stopped(_ session: borrowing driver.Session, _ epoch: u64, finished: Bool = false) -> driver.Snapshot {
+    let deadline = observer.now() + 10 * 1000 * 1000 * 1000 // Ten-second host observer limit.
+    while true {
+        let state = session.snapshot()
+        if state.state == .failed && state.epoch >= epoch && (!finished || state.finished) { return state }
+        assert(observer.now() < deadline)
+        observer.pause()
+    }
+}
+@test func fixed_image_locks_survive_failed_guest_and_reset_then_release_after_final_join() {
+    let files = fixture()
+    let nvram_path = files.path("nvram")
+    let disk_path = files.path("disk")
+    disk(disk_path.span())
+    let words: [u32; 4] = [0x3c80ffe0, 0x3860005a, 0x9c640004, elf.stop_instruction] // lis; li; stbu r3,4(r4); stop.
+    let image = elf.executable(words[0..<4], virtual: reset_vector, physical: reset_vector, entry: reset_vector)
+    let configuration = driver.Configuration(firmware: sync.freeze(consume image),
+        options: powerpc_boot.Options(ram_bytes: 128 * 1024 * 1024), kernel: .none, clock: .fixed(0))
+    var session = test.expect_ok(driver.start(configuration, media: media(disk_path),
+        nvram: test.expect_ok(powermac.create_nvram(nvram_path.span()))))
+    for epoch in 1..<3 {
+        let state = stopped(session, u64(epoch))
+        assert(!state.finished && state.instructions == 4)
+        assert(test.expect_some(state.failure).event.instruction == elf.stop_instruction)
+        test.expect_err(host_filelock.open(disk_path.span(), writable: false))
+        test.expect_err(host_filelock.open(nvram_path.span(), writable: false))
+        if epoch == 1 { assert(session.reset()) }
+    }
+    session.stop()
+    assert(session.snapshot().finished)
+    var reopened = test.expect_ok(powermac.open_nvram(nvram_path.span()))
+    assert(test.expect_ok(reopened.access(0xffe00004, width: 1, write: false)) == 0x5a)
+    var disk = test.expect_ok(host_filelock.open(disk_path.span(), writable: true))
+    var byte: [u8; 1] = [0]
+    assert(test.expect_ok(disk.read_at(inout byte[0..<1], offset: 0)) == 1 && byte[0] == 0x39)
+}
+
+@test func startup_failure_releases_resources_before_publishing_finished() {
+    let files = fixture()
+    let nvram_path = files.path("nvram")
+    let disk_path = files.path("disk")
+    disk(disk_path.span())
+    let malformed = core.freeze(core.buffer_repeating<u8>(0, count: 64)) // Invalid ELF header, no CPU execution.
+    let configuration = driver.Configuration(firmware: sync.share_array(malformed),
+        options: powerpc_boot.Options(ram_bytes: 128 * 1024 * 1024), kernel: .none, clock: .fixed(0))
+    var session = test.expect_ok(driver.start(configuration, media: media(disk_path),
+        nvram: test.expect_ok(powermac.create_nvram(nvram_path.span()))))
+    assert(stopped(session, 0, finished: true).instructions == 0)
+    // The Session value still exists; finished guarantees its worker no longer
+    // owns either file, so no destructor timing assumption is hidden here.
+    let _ = test.expect_ok(host_filelock.open(disk_path.span(), writable: true))
+    let _ = test.expect_ok(powermac.open_nvram(nvram_path.span()))
+    session.stop()
+}

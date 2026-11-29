@@ -1,0 +1,159 @@
+// Synchronous format cost, excluding the worker mailbox and guest/controller.
+// Only use disposable images created by private/oracle/benchmark_disk_formats.py.
+import core
+import devices.storage
+import host.filelock as host_filelock
+import system
+import sync
+
+const small_bytes: Int = 4096
+const large_bytes: Int = 128 * 1024
+const allocation_stride: Int = 1024 * 1024 // separate 1 MiB VHDX payload blocks
+const fixture_bytes: Int = 16 * allocation_stride
+const warmup_samples: Int = 16
+const random_page_stride: Int = 137 // odd permutation of the 4096 fixture pages
+const read_batch: Int = 16 // resolve sub-microsecond hits with the host clock's 1 us granularity
+enum Workload: Int, core.Equatable { case hot_read; case scan_read; case random_read; case large_read; case hot_write; case scattered_write; case stable_write; case first_write; case scan_write }
+
+func now_ns() -> Int { unsafe { return sync.monotonic_nanoseconds() } }
+func open_image(_ path: core.Array<u8>, _ writable: Bool) -> Result<storage.OpenedImage, StaticString> {
+    let opened = host_filelock.open_identified(path.span(), writable: writable)?
+    let host_filelock.Opened(file: file, identity: identity) = consume opened
+    return storage.decode_image(consume file, mode: if writable { .persistent } else { .read_only },
+        path: .some(path), identity: .some(identity))
+}
+func read_exact(_ image: inout Unique<any storage.Image & Send>, _ bytes: WriteSpan<u8>, _ offset: Int) -> Result<(), StaticString> {
+    var done = 0
+    while done < bytes.count {
+        switch image.pointee.read_at(inout bytes[done..<bytes.count], offset: offset + done) {
+        case .err(let error): if error.kind == .interrupted { continue }; return .err("benchmark read failed")
+        case .ok(let count): if count <= 0 { return .err("short benchmark read") }; done += count
+        }
+    }
+    return .ok(())
+}
+func write_exact(_ image: inout Unique<any storage.Image & Send>, _ bytes: ReadSpan<u8>, _ offset: Int) -> Result<(), StaticString> {
+    var done = 0
+    while done < bytes.count {
+        switch image.pointee.write_at(bytes[done..<bytes.count], offset: offset + done) {
+        case .err(let error): if error.kind == .interrupted { continue }; return .err("benchmark write failed")
+        case .ok(let count): if count <= 0 { return .err("short benchmark write") }; done += count
+        }
+    }
+    return .ok(())
+}
+func verify(_ image: inout Unique<any storage.Image & Send>, _ expected: ReadSpan<u8>) -> Result<(), StaticString> {
+    var bytes = core.buffer_repeating<u8>(0, count: large_bytes)
+    for chunk in 0..<expected.count / large_bytes {
+        let offset = chunk * large_bytes
+        read_exact(&image, bytes.mutable_span(), offset)?
+        for index in 0..<large_bytes {
+            if bytes[index] != expected[offset + index] { return .err("benchmark image bytes differ") }
+        }
+    }
+    return .ok(())
+}
+func request_offset(_ workload: Workload, _ iteration: Int, _ count: Int) -> Int {
+    switch workload {
+    case .hot_read, .hot_write, .stable_write, .first_write: return 0
+    case .scan_read, .large_read, .scan_write: return iteration * count % fixture_bytes
+    case .random_read: return (iteration * random_page_stride % (fixture_bytes / count)) * count
+    case .scattered_write: return iteration * allocation_stride
+    }
+}
+func measure(_ path: core.Array<u8>, _ expected: inout core.Buffer<u8>, _ workload: Workload, _ samples: Int) -> Result<(), StaticString> {
+    let writing = workload.raw_value() >= Workload.hot_write.raw_value()
+    let started = now_ns()
+    var opened = open_image(path, writing)?
+    let open_ns = now_ns() - started
+    if opened.capacity != fixture_bytes { return .err("unexpected benchmark capacity") }
+    let count = if workload == .large_read { large_bytes }
+        else if workload == .scan_write { 64 * 1024 } else { small_bytes }
+    let batch = if writing { 1 } else { read_batch }
+    var bytes = core.buffer_repeating<u8>(0, count: count * batch)
+    var timings = core.buffer<Int>(capacity: samples)
+    // Scattered writes measure the first write in each block; warming them
+    // would preallocate the very mappings this workload is intended to measure.
+    let warmup = if workload == .scattered_write || workload == .first_write || workload == .scan_write { 0 } else { warmup_samples }
+    for iteration in 0..<warmup + samples {
+        let offset = request_offset(workload, iteration, count)
+        if writing {
+            for index in 0..<count { bytes[index] = expected[offset + index] ^ 0xa5 } // change every written byte
+        }
+        let start = now_ns()
+        if writing {
+            write_exact(&opened.image, bytes.span(), offset)?
+            if workload == .stable_write {
+                guard case .ok(_) = opened.image.pointee.sync() else { return .err("benchmark sync failed") }
+            }
+        } else {
+            for request in 0..<batch {
+                let read_offset = request_offset(workload, iteration * batch + request, count)
+                let destination = bytes.mutable_span()
+                read_exact(&opened.image, inout destination[request * count..<(request + 1) * count], read_offset)?
+            }
+        }
+        let elapsed = now_ns() - start
+        // Validation and output stay outside the timed operation.
+        for request in 0..<batch {
+            let checked_offset = if writing { offset } else { request_offset(workload, iteration * batch + request, count) }
+            for index in 0..<count {
+                if writing { expected[checked_offset + index] = bytes[index] }
+                else if bytes[request * count + index] != expected[checked_offset + index] { return .err("incorrect benchmark read") }
+            }
+        }
+        if iteration >= warmup { timings.append(elapsed) }
+    }
+    if writing {
+        guard case .ok(_) = opened.image.pointee.sync() else { return .err("benchmark final sync failed") }
+    }
+    verify(&opened.image, expected.span())?
+    print(open_ns)
+    for elapsed in timings.span() { print(elapsed) }
+    return .ok(())
+}
+func run(_ args: borrowing core.Array<core.Array<u8>>) -> Result<(), StaticString> {
+    if args.count() != 5 { return .err("disk-bench PRIVATE-IMAGE EXPECTED-RAW WORKLOAD SAMPLES") }
+    if args[3].count() != 1 { return .err("invalid benchmark workload") }
+    let workload: Workload
+    switch args[3][0] {
+    case b'0': workload = .hot_read
+    case b'1': workload = .scan_read
+    case b'2': workload = .random_read
+    case b'3': workload = .large_read
+    case b'4': workload = .hot_write
+    case b'5': workload = .scattered_write
+    case b'6': workload = .stable_write
+    case b'7': workload = .first_write
+    case b'8': workload = .scan_write
+    default: return .err("invalid benchmark workload")
+    }
+    var samples = 0
+    for byte in args[4].span() {
+        if byte < b'0' || byte > b'9' || samples > 10000 { return .err("invalid sample count") }
+        samples = samples * 10 + Int(byte - b'0')
+    }
+    if samples < 1 || samples > 10000 || (workload == .scattered_write && samples > fixture_bytes / allocation_stride) {
+        return .err("sample count exceeds benchmark bounds")
+    }
+    var expected = core.buffer_repeating<u8>(0, count: fixture_bytes)
+    {
+        var source = open_image(args[2], false)?
+        if source.capacity != fixture_bytes { return .err("unexpected expected-data size") }
+        read_exact(&source.image, expected.mutable_span(), 0)?
+    }
+    measure(args[1], &expected, workload, samples)?
+    // A second owner must see the same bytes after all locks/caches are gone.
+    var reopened = open_image(args[1], false)?
+    return verify(&reopened.image, expected.span())
+}
+func main() -> Int {
+    switch system.Environment.arguments(allocator: core.allocator()) {
+    case .err(_): return 1
+    case .ok(let args):
+        switch run(args) {
+        case .ok(_): return 0
+        case .err(let reason): unsafe { let _ = system.write(2, core.string_bytes(reason)) }; return 1
+        }
+    }
+}

@@ -1,0 +1,95 @@
+import cpu.x86
+import raw
+import jit.ir as jit_ir
+import jit.float as jit_float
+
+func dot_product_stage_status(_ program: inout jit_ir.Program, ordinary_results: Int, mxcsr: Int, prefix: Int) -> Int {
+    let status = program.emit(.fp_status)
+    let ordinary_status = ordinary_arithmetic_status(&program, status)
+    let ordinary = program.emit(.bit_and, ordinary_status, ordinary_results)
+    let _ = program.emit(.predicate_guard, ordinary, value: u64(prefix))
+    // Guarded finite MUL/ADD lanes can raise only precision on this path.
+    // Every stage checks its own newly raised status before the next stage.
+    let precision = immediate(&program, .bit_and, status, jit_float.inexact)
+    let guest_status = immediate(&program, .shift_left, precision, 1)
+    guard_float_status(&program, mxcsr: mxcsr, status: guest_status, prefix: prefix)
+    return guest_status
+}
+struct DotProductStage { let bits: Int; let status: Int }
+func dot_product_add(_ program: inout jit_ir.Program, _ left: Int, _ right: Int, width: Int, rounding: Int, mxcsr: Int, prefix: Int) -> DotProductStage {
+    // Every preceding result was guarded normal-or-zero and finite, so its
+    // representation is already safe as an input to the next host addition.
+    let _ = program.emit(.fp_begin_operation, rounding)
+    let bits = arithmetic_lane_value(&program, left, right, operation: .float_add, width: width)
+    let ordinary = ordinary_arithmetic_result(&program, bits, width: width)
+    let status = dot_product_stage_status(&program, ordinary_results: ordinary, mxcsr: mxcsr, prefix: prefix)
+    return DotProductStage(bits: bits, status: status)
+}
+func lower_float_dot_product(_ program: inout jit_ir.Program, _ instruction: x86.Instruction, next: u64, prefix: Int) {
+    let right = read_vector_values(&program, instruction.source, next: next, prefix: prefix, alignment: instruction.memory_alignment)
+    let left = read_vector_values(&program, instruction.destination, next: next, prefix: prefix, alignment: instruction.memory_alignment)
+    let width = instruction.vector_element_bytes
+    let lanes = 16 / width
+    let selection = instruction.second_source.immediate
+    let input_mask = ((u64(1) << u64(lanes)) - 1) << 4
+    let offset = vector_offset(instruction.destination.register)
+    let zero = program.constant(0)
+    if selection & input_mask == 0 {
+        // Input selection zero suppresses every numeric operand/exception;
+        // +0 additions stay +0 under every RC. The complete memory read above
+        // remains mandatory. No host FP operation or guest status write needed.
+        program.store(offset, zero)
+        program.store(offset + 8, zero)
+        return
+    }
+    let mxcsr = program.load(raw.offset_of<x86.Cpu>("mxcsr"))
+    var left_operands: [Int; 4] = [-1; 4]
+    var right_operands: [Int; 4] = [-1; 4]
+    var products: [Int; 4] = [zero; 4]
+    for lane in 0..<lanes {
+        if selection & (u64(1) << u64(4 + lane)) != 0 {
+            let a = shuffle_lane(&program, left, index: lane, bytes: width)
+            let b = shuffle_lane(&program, right, index: lane, bytes: width)
+            left_operands[lane] = finite_arithmetic_operand(&program, a, width: width, mxcsr: mxcsr, prefix: prefix)
+            right_operands[lane] = finite_arithmetic_operand(&program, b, width: width, mxcsr: mxcsr, prefix: prefix)
+        }
+    }
+    let rounding = immediate(&program, .shift_right, mxcsr, x86.mxcsr_rounding_shift)
+    let _ = program.emit(.fp_guard, value: u64(prefix))
+    let _ = program.emit(.fp_begin_operation, rounding)
+    var ordinary_products = program.constant(1)
+    for lane in 0..<lanes {
+        if selection & (u64(1) << u64(4 + lane)) != 0 {
+            products[lane] = arithmetic_lane_value(&program, left_operands[lane], right_operands[lane], operation: .float_multiply, width: width)
+            let ordinary = ordinary_arithmetic_result(&program, products[lane], width: width)
+            ordinary_products = program.emit(.bit_and, ordinary_products, ordinary)
+        }
+    }
+    var status = dot_product_stage_status(&program, ordinary_results: ordinary_products, mxcsr: mxcsr, prefix: prefix)
+    let low = dot_product_add(&program, products[0], products[1], width: width, rounding: rounding, mxcsr: mxcsr, prefix: prefix)
+    status = program.emit(.bit_or, status, low.status)
+    var sum = low.bits
+    if lanes == 4 {
+        let high = dot_product_add(&program, products[2], products[3], width: width, rounding: rounding, mxcsr: mxcsr, prefix: prefix)
+        status = program.emit(.bit_or, status, high.status)
+        let final = dot_product_add(&program, low.bits, high.bits, width: width, rounding: rounding, mxcsr: mxcsr, prefix: prefix)
+        status = program.emit(.bit_or, status, final.status)
+        sum = final.bits
+    }
+    var result = VectorValues(low: zero, high: zero)
+    for lane in 0..<lanes {
+        if selection & (u64(1) << u64(lane)) != 0 {
+            let bit = lane * width * 8
+            let positioned = immediate(&program, .shift_left, sum, u64(bit % 64))
+            if bit < 64 { result.low = program.emit(.bit_or, result.low, positioned) }
+            else { result.high = program.emit(.bit_or, result.high, positioned) }
+        }
+    }
+    // Keep all guest state at instruction entry until every stage succeeds.
+    // Any recovery reruns the canonical stages to publish precisely the
+    // status accumulated before a fault, without replaying an earlier guest.
+    let updated_mxcsr = program.emit(.bit_or, mxcsr, status)
+    program.store(raw.offset_of<x86.Cpu>("mxcsr"), updated_mxcsr)
+    program.store(offset, result.low)
+    program.store(offset + 8, result.high)
+}

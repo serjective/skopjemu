@@ -1,0 +1,278 @@
+import core
+
+// Fixed guest-facing console dimensions. A serial byte stream has no window
+// resize negotiation. Scrollback keeps complete rows in the same ring.
+const columns: Int = 80
+const rows: Int = 24
+const history_rows: Int = 256
+const ring_rows: Int = rows + history_rows
+const escape_byte: u8 = 0x1b
+const replacement: u32 = 0xfffd // Unicode replacement character.
+
+enum Parse: core.Equatable { case text; case escape; case escape_intermediate; case csi; case string; case string_escape }
+struct Cell {
+    let scalar: u32 = 32
+    let color: u8 = 0 // Default foreground, followed by the ANSI palette.
+}
+public struct Frame {
+    public let text: core.Array<u8>
+    public let colors: core.Array<u8>
+}
+public struct Terminal {
+    var cells: core.Buffer<Cell>
+    var top: Int = 0
+    var history: Int = 0
+    var last_row: Int = 0
+    var row: Int = 0
+    var column: Int = 0
+    var saved_row: Int = 0
+    var saved_column: Int = 0
+    var color: u8 = 0
+    var state: Parse = .text
+    // Keep CSI bounded even when an application sends an extension we skip.
+    var arguments: [Int; 8] = [0; 8]
+    var argument: Int = 0
+    var ignore_csi: Bool = false
+    var scalar: u32 = 0
+    var minimum: u32 = 0
+    var continuation: Int = 0
+    var dirty: Bool = true
+
+    func index(_ line: Int, _ offset: Int) -> Int {
+        return ((self.top + ring_rows + line) % ring_rows) * columns + offset
+    }
+    mutating func erase(_ row: Int, from: Int, to: Int) {
+        let start = self.index(row, 0)
+        for col in from..<to { self.cells[start + col] = Cell() }
+    }
+    mutating func line_feed() {
+        if self.row + 1 == rows {
+            self.top = (self.top + 1) % ring_rows
+            self.history = core.min(history_rows, self.history + 1)
+            self.erase(self.row, from: 0, to: columns)
+        } else { self.row += 1 }
+        self.last_row = core.max(self.last_row, self.row)
+    }
+    mutating func put(_ scalar: u32) {
+        if self.column == columns {
+            self.column = 0
+            self.line_feed()
+        }
+        let index = self.index(self.row, self.column)
+        self.cells[index] = Cell(scalar: scalar, color: self.color)
+        self.column += 1
+        self.last_row = core.max(self.last_row, self.row)
+    }
+    mutating func input_text(_ byte: u8) {
+        if self.continuation != 0 {
+            if byte & 0xc0 == 0x80 {
+                self.scalar = (self.scalar << 6) | u32(byte & 0x3f)
+                self.continuation -= 1
+                if self.continuation == 0 {
+                    let scalar = self.scalar
+                    let valid = scalar >= self.minimum && scalar <= 0x10ffff &&
+                        (scalar < 0xd800 || scalar > 0xdfff)
+                    self.put(if valid { scalar } else { replacement })
+                }
+                return
+            }
+            self.put(replacement)
+            self.continuation = 0
+        }
+        if byte < 0x80 {
+            switch byte {
+            case escape_byte: self.state = .escape
+            case b'\r': self.column = 0
+            case b'\n', 0x0b, 0x0c: self.line_feed()
+            case 8: self.column = core.max(0, self.column - 1) // BS
+            case 9: self.column = core.min(columns - 1, (self.column / 8 + 1) * 8) // HT
+            default: if byte >= 32 && byte != 127 { self.put(u32(byte)) }
+            }
+        } else if byte >= 0xc2 && byte <= 0xdf {
+            self.scalar = u32(byte & 0x1f)
+            self.minimum = 0x80
+            self.continuation = 1
+        } else if byte >= 0xe0 && byte <= 0xef {
+            self.scalar = u32(byte & 0x0f)
+            self.minimum = 0x800
+            self.continuation = 2
+        } else if byte >= 0xf0 && byte <= 0xf4 {
+            self.scalar = u32(byte & 7)
+            self.minimum = 0x10000
+            self.continuation = 3
+        } else { self.put(replacement) }
+    }
+    mutating func input_escape(_ byte: u8) {
+        self.state = .text
+        // Character set designation and other ESC intermediates consume the
+        // following final byte even when the designation has no visual effect.
+        if byte >= 0x20 && byte <= 0x2f { self.state = .escape_intermediate; return }
+        switch byte {
+        case b'[':
+            self.state = .csi
+            self.arguments = [0; 8]
+            self.argument = 0
+            self.ignore_csi = false
+        // OSC, DCS, SOS, PM and APC may carry arbitrary bytes. Consume their
+        // strings without giving a guest access to host window or pasteboard APIs.
+        case b']', b'P', b'X', b'^', b'_': self.state = .string
+        case b'7': self.save_cursor()
+        case b'8': self.restore_cursor()
+        case b'D': self.line_feed()
+        case b'E':
+            self.column = 0
+            self.line_feed()
+        default: {}
+        }
+    }
+    mutating func input_csi(_ byte: u8) {
+        if byte == escape_byte { self.state = .escape; return }
+        if byte >= b'0' && byte <= b'9' {
+            self.arguments[self.argument] = core.min(9999, self.arguments[self.argument] * 10 + Int(byte - b'0'))
+        } else if byte == b';' {
+            if self.argument == 7 { self.ignore_csi = true }
+            else { self.argument += 1 }
+        } else if byte >= 0x40 && byte <= 0x7e {
+            self.state = .text
+            if !self.ignore_csi { self.command(byte) }
+        } else { self.ignore_csi = true }
+    }
+    mutating func save_cursor() {
+        self.saved_row = self.row
+        self.saved_column = self.column
+    }
+    mutating func restore_cursor() {
+        self.row = self.saved_row
+        self.column = self.saved_column
+    }
+    mutating func command(_ byte: u8) {
+        // ECMA-48 CU*, CUP, ED, EL and SGR, plus conventional cursor save/restore.
+        let first = self.arguments[0]
+        let count = core.max(1, first)
+        let column = core.min(columns - 1, self.column)
+        switch byte {
+        case b'A': self.row = core.max(0, self.row - count)
+        case b'B': self.row = core.min(rows - 1, self.row + count)
+        case b'C': self.column = core.min(columns - 1, column + count)
+        case b'D': self.column = core.max(0, column - count)
+        case b'G': self.column = core.min(columns - 1, count - 1)
+        case b'd': self.row = core.min(rows - 1, count - 1)
+        case b'H', b'f':
+            self.row = core.min(rows - 1, count - 1)
+            self.column = core.min(columns - 1, core.max(0, self.arguments[1] - 1))
+        case b'J':
+            if first == 2 || first == 3 {
+                for row in 0..<rows { self.erase(row, from: 0, to: columns) }
+                if first == 3 { self.history = 0 }
+                self.last_row = self.row
+            } else if first == 0 {
+                self.erase(self.row, from: column, to: columns)
+                for row in (self.row + 1)..<rows { self.erase(row, from: 0, to: columns) }
+                self.last_row = self.row
+            } else if first == 1 {
+                for row in 0..<self.row { self.erase(row, from: 0, to: columns) }
+                self.erase(self.row, from: 0, to: column + 1)
+            }
+        case b'K':
+            if first == 0 { self.erase(self.row, from: column, to: columns) }
+            else if first == 1 { self.erase(self.row, from: 0, to: column + 1) }
+            else if first == 2 { self.erase(self.row, from: 0, to: columns) }
+        case b'P': self.delete_characters(column, count: core.min(count, columns - column))
+        case b'@': self.insert_characters(column, count: core.min(count, columns - column))
+        case b'X': self.erase(self.row, from: column, to: core.min(columns, column + count))
+        case b'm':
+            for index in 0..<(self.argument + 1) {
+                let setting = self.arguments[index]
+                // Extended SGR colors and their operands are outside the
+                // simple palette. An operand is never a new SGR command.
+                if setting == 38 || setting == 48 || setting == 58 { break }
+                if setting == 0 || setting == 39 { self.color = 0 }
+                else if setting == 30 || setting == 90 { self.color = 8 }
+                else if setting >= 31 && setting <= 37 { self.color = u8(setting - 30) }
+                else if setting >= 91 && setting <= 97 { self.color = u8(setting - 90) }
+            }
+        case b's': self.save_cursor()
+        case b'u': self.restore_cursor()
+        default: {}
+        }
+    }
+    mutating func delete_characters(_ column: Int, count: Int) {
+        let start = self.index(self.row, 0)
+        for offset in column..<(columns - count) { self.cells[start + offset] = self.cells[start + offset + count] }
+        self.erase(self.row, from: columns - count, to: columns)
+    }
+    mutating func insert_characters(_ column: Int, count: Int) {
+        let start = self.index(self.row, 0)
+        var offset = columns
+        while offset > column + count {
+            offset -= 1
+            self.cells[start + offset] = self.cells[start + offset - count]
+        }
+        self.erase(self.row, from: column, to: column + count)
+    }
+    public mutating func receive(_ bytes: ReadSpan<u8>) {
+        if bytes.count == 0 { return }
+        self.dirty = true
+        for byte in bytes {
+            switch self.state {
+            case .text: self.input_text(byte)
+            case .escape: self.input_escape(byte)
+            case .escape_intermediate:
+                if byte == escape_byte { self.state = .escape }
+                else if byte < 0x20 || byte > 0x2f { self.state = .text }
+            case .csi: self.input_csi(byte)
+            case .string:
+                if byte == 7 { self.state = .text } // OSC also accepts BEL.
+                else if byte == escape_byte { self.state = .string_escape }
+            case .string_escape:
+                if byte == b'\\' || byte == 7 { self.state = .text }
+                else if byte != escape_byte { self.state = .string }
+            }
+        }
+    }
+    // Retain earlier output when an epoch ends, but prevent half a control
+    // sequence or incomplete UTF-8 scalar from entering the next boot.
+    public mutating func barrier() {
+        self.state = .text
+        self.continuation = 0
+        self.color = 0
+    }
+    public mutating func snapshot(force: Bool) -> Optional<Frame> {
+        if !self.dirty && !force { return .none }
+        self.dirty = false
+        var text = core.buffer<u8>(capacity: (self.history + self.last_row + 1) * columns)
+        var colors = core.buffer<u8>(capacity: (self.history + self.last_row + 1) * columns)
+        for row in (0 - self.history)..<(self.last_row + 1) {
+            let start = self.index(row, 0)
+            var length = columns
+            while length > 0 && self.cells[start + length - 1].scalar == 32 { length -= 1 }
+            for offset in 0..<length {
+                let cell = self.cells[start + offset]
+                append_utf8(&text, cell.scalar)
+                colors.append(cell.color)
+            }
+            if row != self.last_row {
+                text.append(b'\n')
+                colors.append(0)
+            }
+        }
+        return .some(Frame(text: core.freeze(consume text), colors: core.freeze(consume colors)))
+    }
+}
+func append_utf8(_ text: inout core.Buffer<u8>, _ scalar: u32) {
+    if scalar < 0x80 { text.append(u8(scalar)); return }
+    if scalar < 0x800 {
+        text.append(u8(0xc0 | (scalar >> 6)))
+    } else if scalar < 0x10000 {
+        text.append(u8(0xe0 | (scalar >> 12)))
+        text.append(u8(0x80 | ((scalar >> 6) & 0x3f)))
+    } else {
+        text.append(u8(0xf0 | (scalar >> 18)))
+        text.append(u8(0x80 | ((scalar >> 12) & 0x3f)))
+        text.append(u8(0x80 | ((scalar >> 6) & 0x3f)))
+    }
+    text.append(u8(0x80 | (scalar & 0x3f)))
+}
+public func terminal() -> Terminal {
+    return Terminal(cells: core.buffer_repeating<Cell>(Cell(), count: ring_rows * columns))
+}

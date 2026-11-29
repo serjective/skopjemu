@@ -1,0 +1,162 @@
+import core
+import raw
+import nativefilelock
+import services.shared_fs
+import sync
+
+// The portable Directory API allows traversal and lacks no-follow descriptor-relative operations.
+struct Descriptor {
+    let value: i32
+    deinit { unsafe { let _ = nativefilelock.close(self.value) } }
+    func duplicate() -> Result<Descriptor, shared_fs.Error> {
+        unsafe {
+            let value = nativefilelock.fcntl(self.value, nativefilelock.F_DUPFD_CLOEXEC, i32(0))
+            if value < 0 { return .err(last_error()) }
+            return .ok(Descriptor(value: value))
+        }
+    }
+}
+struct DirectoryStream {
+    let pointer: *mut nativefilelock.DIR
+    deinit { unsafe { let _ = nativefilelock.closedir(self.pointer) } }
+}
+// The DIR allocation is transferred to one filesystem worker and is never
+// accessed concurrently. The wrapper alone closes it; it is not Sync/Copyable.
+unsafe extension DirectoryStream: Send {}
+
+struct Identity: core.Equatable {
+    let device: u64
+    let inode: u64
+}
+struct Node {
+    let id: u64
+    let identity: Identity
+    let pin: Descriptor
+    var parent: Descriptor
+    var name: sync.Array<u8>
+    var lookups: u64 = 1
+    var opens: Int = 0
+}
+struct Handle {
+    let id: u64
+    let node: u64
+    let file: Descriptor
+    let directory: Optional<DirectoryStream>
+    let flags: shared_fs.OpenFlags
+}
+unsafe func last_error() -> shared_fs.Error {
+    // Capture TLS errno immediately; another host call could replace it.
+    let value = nativefilelock.__error().pointee
+    if value == nativefilelock.EPERM { return .permission }
+    if value == nativefilelock.ENOENT { return .absent }
+    if value == nativefilelock.EINTR { return .interrupted }
+    if value == nativefilelock.EBADF { return .bad_handle }
+    if value == nativefilelock.ENOMEM { return .no_memory }
+    if value == nativefilelock.EACCES { return .access }
+    if value == nativefilelock.EEXIST { return .exists }
+    if value == nativefilelock.EXDEV { return .cross_device }
+    if value == nativefilelock.ENOTDIR { return .not_directory }
+    if value == nativefilelock.EISDIR { return .is_directory }
+    if value == nativefilelock.EINVAL { return .invalid }
+    if value == nativefilelock.ENFILE { return .file_table_full }
+    if value == nativefilelock.EMFILE { return .handles_full }
+    if value == nativefilelock.EFBIG { return .too_large }
+    if value == nativefilelock.ENOSPC { return .no_space }
+    if value == nativefilelock.EROFS { return .read_only }
+    if value == nativefilelock.EMLINK { return .too_many_links }
+    if value == nativefilelock.ENAMETOOLONG { return .name_too_long }
+    if value == nativefilelock.ENOTEMPTY { return .not_empty }
+    if value == nativefilelock.ELOOP { return .loop }
+    if value == nativefilelock.ENOTSUP { return .unsupported }
+    if value == nativefilelock.ESTALE { return .stale }
+    return .io
+}
+func terminated(_ bytes: ReadSpan<u8>, component: Bool = false) -> Result<core.Array<u8>, shared_fs.Error> {
+    if bytes.count == 0 || bytes.count > shared_fs.link_limit { return .err(.invalid) }
+    if component {
+        if bytes.count > shared_fs.name_limit { return .err(.name_too_long) }
+        if (bytes.count == 1 && bytes[0] == b'.') ||
+            (bytes.count == 2 && bytes[0] == b'.' && bytes[1] == b'.') { return .err(.invalid) }
+    }
+    var result = core.buffer<u8>(capacity: bytes.count + 1)
+    for byte in bytes {
+        if byte == 0 || (component && byte == b'/') { return .err(.invalid) }
+        result.append(byte)
+    }
+    result.append(0)
+    return .ok(core.freeze(consume result))
+}
+func descriptor_info(_ descriptor: i32) -> Result<nativefilelock.stat, shared_fs.Error> {
+    unsafe {
+        var info = raw.assume_init<nativefilelock.stat>(raw.zeroed<nativefilelock.stat>())
+        if nativefilelock.fstat(descriptor, &info) != 0 { return .err(last_error()) }
+        return .ok(info)
+    }
+}
+func identity(_ info: nativefilelock.stat) -> Identity {
+    return Identity(device: u64(truncating: info.st_dev), inode: info.st_ino)
+}
+func kind(_ info: nativefilelock.stat) -> u32 {
+    unsafe { return u32(info.st_mode) & u32(nativefilelock.S_IFMT) }
+}
+func supported_kind(_ info: nativefilelock.stat) -> Bool {
+    unsafe { return kind(info) == u32(nativefilelock.S_IFREG) || kind(info) == u32(nativefilelock.S_IFDIR) || kind(info) == u32(nativefilelock.S_IFLNK) }
+}
+func directory_descriptor(_ node: borrowing Node) -> Result<i32, shared_fs.Error> {
+    let info = descriptor_info(node.pin.value)?
+    unsafe { if kind(info) != u32(nativefilelock.S_IFDIR) { return .err(.not_directory) } }
+    return .ok(node.pin.value)
+}
+func child_info(_ parent: i32, _ name: ReadSpan<u8>) -> Result<nativefilelock.stat, shared_fs.Error> {
+    let path = terminated(name, component: true)?
+    let bytes = path.span()
+    unsafe {
+        var info = raw.assume_init<nativefilelock.stat>(raw.zeroed<nativefilelock.stat>())
+        if nativefilelock.fstatat(parent, raw.cast_const<u8, i8>(&bytes[0]), &info, nativefilelock.AT_SYMLINK_NOFOLLOW) != 0 {
+            return .err(last_error())
+        }
+        return .ok(info)
+    }
+}
+func open_child(_ parent: i32, _ name: ReadSpan<u8>, _ flags: i32, mode: u32 = 0) -> Result<Descriptor, shared_fs.Error> {
+    let path = terminated(name, component: true)?
+    let bytes = path.span()
+    unsafe {
+        // NONBLOCK prevents a raced FIFO from waiting before fstat rejects it.
+        // NOFOLLOW prevents a raced symlink from redirecting host authority.
+        // Darwin O_SYMLINK opens the link itself. Combining O_NOFOLLOW with
+        // it instead rejects the link with ELOOP; regular opens use NOFOLLOW.
+        let nofollow: i32 = if flags & nativefilelock.O_SYMLINK != 0 { 0 } else { nativefilelock.O_NOFOLLOW }
+        let value = nativefilelock.openat(parent, raw.cast_const<u8, i8>(&bytes[0]),
+            flags | nofollow | nativefilelock.O_NONBLOCK | nativefilelock.O_CLOEXEC, i32(mode))
+        if value < 0 { return .err(last_error()) }
+        return .ok(Descriptor(value: value))
+    }
+}
+func attributes(_ node: borrowing Node, _ options: shared_fs.Options) -> Result<shared_fs.Attributes, shared_fs.Error> {
+    let info = descriptor_info(node.pin.value)?
+    // POSIX file-type bits match Linux, but guest ownership is an explicit
+    // projection. Never expose host setuid/setgid/sticky privilege semantics.
+    return .ok(shared_fs.Attributes(inode: node.id, size: u64(core.max(info.st_size, 0)),
+        blocks: u64(core.max(info.st_blocks, 0)), atime: u64(truncating: info.st_atimespec.tv_sec),
+        mtime: u64(truncating: info.st_mtimespec.tv_sec), ctime: u64(truncating: info.st_ctimespec.tv_sec),
+        atime_ns: u32(info.st_atimespec.tv_nsec), mtime_ns: u32(info.st_mtimespec.tv_nsec),
+        ctime_ns: u32(info.st_ctimespec.tv_nsec), mode: kind(info) | (u32(info.st_mode) & 0o777),
+        links: u32(info.st_nlink), uid: options.uid, gid: options.gid, block_size: u32(core.max(info.st_blksize, 1))))
+}
+func open_stream(_ descriptor: i32) -> Result<DirectoryStream, shared_fs.Error> {
+    unsafe {
+        // Open '.' to obtain an independent directory position. dup() alone
+        // would make two guest directory handles share an enumeration cursor.
+        let dot: [i8; 2] = [46, 0]
+        let fd = nativefilelock.openat(descriptor, &dot[0], nativefilelock.O_RDONLY | nativefilelock.O_DIRECTORY | nativefilelock.O_CLOEXEC)
+        if fd < 0 { return .err(last_error()) }
+        let pointer = nativefilelock.fdopendir(fd)
+        if pointer == nil {
+            let error = last_error()
+            let _ = nativefilelock.close(fd)
+            return .err(error)
+        }
+        return .ok(DirectoryStream(pointer: pointer))
+    }
+}

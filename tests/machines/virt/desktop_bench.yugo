@@ -1,0 +1,414 @@
+// Opt-in native desktop measurement driver. The same owned snapshots and Cocoa
+// presenter as the application run on the main thread. Its binary stdin protocol
+// is test-only; guest serial remains byte-transparent on stdout. Host window
+// input/resize are deliberately ignored so the scripted workload controls them.
+import core
+import system
+import sync
+import machines.virt.cli
+import machines.virt.session
+import host.platform
+import host.display as host_display
+import frontend.display
+import frontend.display_cadence
+import frontend.screenshot
+import frontend.input
+import services.clipboard
+import services.clipboard_frontend
+
+@extern("C") unsafe func sk_clipboard_test_menu(_ action: i32) -> i32
+@extern("C") unsafe func sk_clipboard_test_close()
+@extern("C") unsafe func sk_clipboard_test_front()
+
+const record_bytes: Int = 16 // operation/a/b/reserved, four little-endian u32s
+const ns_per_ms: Int = 1000 * 1000
+// Leave time for diagnostics before the Python driver's ten-second read limit.
+const report_wait_ns: Int = 5_000 * ns_per_ms
+// Timing samples are test-only and bounded even if a workload never finishes.
+// A normal few-second run has far fewer than 4096 frontend iterations.
+const sample_capacity: Int = 4096
+// Test-protocol IDs following profile-read (14). A checkpoint shares its fixed
+// publication barrier but does not allocate timing samples during a long soak.
+const checkpoint_operation: u32 = 15
+const status_operation: u32 = 16
+// Clipboard fixture controls use a private host pasteboard. IDs 17..21 never
+// appear in application stdin: set text, real menu, verify, status, activate.
+const clipboard_set_operation: u32 = 17
+const clipboard_menu_operation: u32 = 18
+const clipboard_verify_operation: u32 = 19
+const clipboard_status_operation: u32 = 20
+const clipboard_front_operation: u32 = 21 // Activate the window after guest scanout creation.
+enum ReportKind { case profile; case checkpoint }
+func now() -> Int { unsafe { return sync.monotonic_nanoseconds() } }
+func word(_ bytes: ReadSpan<u8>, _ offset: Int) -> u32 {
+    var value: u32 = 0
+    for i in 0..<4 { value |= u32(bytes[offset + i]) << u32(i * 8) }
+    return value
+}
+struct Frontend {
+    var presenter: host_display.Cocoa
+    var clipboard_controls: clipboard_frontend.Controls
+    var cadence: display_cadence.Cadence
+    var revision: u64 = 0
+    var updates: u64 = 0
+    var submitted_ns: Int = 0
+    var started_ns: Int = 0
+    var uploaded: u64 = 0
+    var measuring: Bool = false
+    var report_pending: Bool = false
+    var report_kind: ReportKind = .profile
+    var report_revision: u64 = 0
+    var report_started_ns: Int = 0
+    var previous_update_ns: Optional<Int> = .none
+    var intervals: core.Buffer<u64>
+    var polls: core.Buffer<u64>
+    var omitted_samples: u64 = 0
+    var refresh_slots: u64 = 0
+    var timer_slots: u64 = 0
+    var suspended_polls: u64 = 0
+    var buffer_start: host_display.BufferStatistics = host_display.BufferStatistics()
+    var peak_buffer_bytes: u64 = 0
+    mutating func poll() -> Result<(), StaticString> {
+        let started = now()
+        if case .close = self.presenter.poll() { return .err("benchmark window closed") }
+        let duration = now() - started
+        if self.measuring {
+            self.peak_buffer_bytes = core.max(self.peak_buffer_bytes, self.presenter.buffer_statistics().live_bytes)
+            if self.polls.count() < sample_capacity { self.polls.append(u64(duration)) }
+            else { self.omitted_samples += 1 }
+        }
+        return .ok(())
+    }
+    mutating func pump(_ update: display.Update) -> Result<(), StaticString> {
+        let started = now()
+        self.poll()?
+        let timing = self.presenter.timing()
+        let slot = self.cadence.take_slot(at: now(), timing: timing)
+        if self.measuring {
+            switch timing {
+            case .refresh(_, _): if slot { self.refresh_slots += 1 }
+            case .timer: if slot { self.timer_slots += 1 }
+            case .suspended:
+                self.suspended_polls += 1
+                // Hidden-window suppression is correct application behavior,
+                // but cannot yield a valid visible-presentation measurement.
+                return .err("benchmark window became hidden or occluded during measurement")
+            }
+        }
+        // Same opportunity policy and bounded terminal wait as the application.
+        let changed = slot && update.revision != self.revision
+        if changed {
+            self.presenter.present(update)?
+            self.revision = update.revision
+            self.updates += 1
+            self.poll()?
+        }
+        let completed = now()
+        if self.measuring {
+            if changed {
+                if let previous = self.previous_update_ns {
+                    if self.intervals.count() < sample_capacity { self.intervals.append(u64(completed - previous)) }
+                    else { self.omitted_samples += 1 }
+                }
+                self.previous_update_ns = .some(completed)
+            }
+        }
+        self.presenter.discard_input()
+        self.submitted_ns += now() - started
+        return .ok(())
+    }
+    mutating func begin() {
+        self.presenter.profile(true)
+        self.updates = 0
+        self.submitted_ns = 0
+        self.started_ns = now()
+        self.uploaded = self.presenter.upload_bytes()
+        self.buffer_start = self.presenter.buffer_statistics()
+        self.peak_buffer_bytes = self.buffer_start.live_bytes
+        self.measuring = true
+        self.previous_update_ns = .none
+        self.intervals.clear()
+        self.polls.clear()
+        self.omitted_samples = 0
+        self.refresh_slots = 0
+        self.timer_slots = 0
+        self.suspended_polls = 0
+        platform.message("PROFILE_STARTED")
+    }
+    mutating func request_report(_ revision: u64, _ kind: ReportKind) -> Result<(), StaticString> {
+        if self.report_pending { return .err("overlapping desktop report requests") }
+        self.report_revision = revision
+        self.report_started_ns = now()
+        self.report_kind = kind
+        self.report_pending = true
+        return .ok(())
+    }
+    mutating func report() {
+        let elapsed = now() - self.started_ns
+        self.measuring = false
+        self.presenter.profile(false)
+        let counts = self.presenter.statistics()
+        platform.message("PROFILE_BEGIN")
+        platform.hex("elapsed_ns=", u64(elapsed))
+        platform.hex("submit_ns=", u64(self.submitted_ns))
+        platform.hex("updates=", self.updates)
+        platform.hex("upload_bytes=", self.presenter.upload_bytes() - self.uploaded)
+        platform.hex("image_ns=", counts.image_ns)
+        platform.hex("draw_ns=", counts.draw_ns)
+        platform.hex("images=", counts.images)
+        platform.hex("draws=", counts.draws)
+        platform.hex("tile_draws=", counts.tile_draws)
+        platform.hex("cursor_draws=", counts.cursor_draws)
+        platform.hex("poll_ns=", counts.poll_ns)
+        platform.hex("dispatch_ns=", counts.dispatch_ns)
+        platform.hex("update_ns=", counts.update_ns)
+        platform.hex("polls=", counts.polls)
+        platform.hex("events=", counts.events)
+        platform.hex("max_poll_ns=", counts.max_poll_ns)
+        platform.hex("layer_ns=", counts.layer_ns)
+        platform.hex("layer_updates=", counts.layer_updates)
+        platform.hex("tile_updates=", counts.tile_updates)
+        platform.hex("cursor_updates=", counts.cursor_updates)
+        let buffers = self.presenter.buffer_statistics()
+        platform.hex("buffers_enabled=", if buffers.enabled { 1 } else { 0 })
+        platform.hex("buffers_pending=", if buffers.pending { 1 } else { 0 })
+        platform.hex("buffer_submissions=", buffers.submissions - self.buffer_start.submissions)
+        platform.hex("buffer_busy=", buffers.busy - self.buffer_start.busy)
+        platform.hex("buffer_failures=", buffers.failures - self.buffer_start.failures)
+        platform.hex("buffer_allocations=", buffers.allocations - self.buffer_start.allocations)
+        platform.hex("buffer_reuses=", buffers.reuses - self.buffer_start.reuses)
+        platform.hex("buffer_upload_bytes=", buffers.upload_bytes - self.buffer_start.upload_bytes)
+        platform.hex("buffer_live_bytes=", buffers.live_bytes)
+        platform.hex("buffer_peak_bytes=", self.peak_buffer_bytes)
+        // Emit only after measuring, so pipe/logging speed cannot lengthen the
+        // sampled update intervals. These are host submission completions, not
+        // display-vsync timestamps or proof a physical frame was shown.
+        platform.hex("omitted_samples=", self.omitted_samples)
+        platform.hex("refresh_slots=", self.refresh_slots)
+        platform.hex("timer_slots=", self.timer_slots)
+        platform.hex("suspended_polls=", self.suspended_polls)
+        for interval in self.intervals.span() { platform.hex("update_interval_ns=", interval) }
+        for duration in self.polls.span() { platform.hex("poll_duration_ns=", duration) }
+        platform.message("PROFILE_END")
+    }
+}
+func key(_ value: u32) -> Result<input.Key, StaticString> {
+    // InputGuest fixture IDs, not host keycodes or Linux evdev values.
+    switch value {
+    case 0: return .ok(.a)
+    case 1: return .ok(.b)
+    case 2: return .ok(.left_shift)
+    case 5: return .ok(.enter)
+    default: return .err("unknown benchmark key")
+    }
+}
+func send(_ machine: borrowing session.Session, _ event: input.Event) -> Result<(), StaticString> {
+    switch machine.input_event(event, generation: machine.input_generation()) {
+    case .accepted: return .ok(())
+    case .inactive: return .err("benchmark input inactive")
+    case .overflow: return .err("benchmark input overflow")
+    }
+}
+func status(_ machine: borrowing session.Session, _ frontend: borrowing Frontend) {
+    // Poll the worker's published state separately from command acceptance.
+    // Pause changes control immediately; the worker may still be leaving HVF.
+    let state = machine.snapshot()
+    let buffers = frontend.presenter.buffer_statistics()
+    platform.message("DESKTOP_STATUS_BEGIN")
+    platform.hex("paused=", if state.state == .paused { 1 } else { 0 })
+    platform.hex("running=", if state.state == .running { 1 } else { 0 })
+    platform.hex("epoch=", u64(state.epoch))
+    platform.hex("ticks=", state.ticks)
+    platform.hex("dropped=", state.dropped)
+    platform.hex("source_revision=", machine.display_snapshot().revision)
+    platform.hex("presented_revision=", frontend.revision)
+    platform.hex("buffers_enabled=", if buffers.enabled { 1 } else { 0 })
+    platform.hex("buffers_pending=", if buffers.pending { 1 } else { 0 })
+    platform.message("DESKTOP_STATUS_END")
+}
+func command(_ machine: borrowing session.Session, _ frontend: inout Frontend,
+             _ bytes: ReadSpan<u8>, _ capture_path: ReadSpan<u8>) -> Result<(), StaticString> {
+    let operation = word(bytes, 0)
+    let a = word(bytes, 4)
+    let b = word(bytes, 8)
+    if word(bytes, 12) != 0 { return .err("nonzero benchmark reserved field") }
+    // IDs match the input test driver for Python InputGuest reuse. The injected
+    // portable events traverse Session and virtio-input, not AppKit's key map.
+    switch operation {
+    case 0:
+        if a > 255 { return .err("invalid serial byte") }
+        let byte: [u8; 1] = [u8(a)]
+        if !machine.input(byte[0..<1]) { return .err("serial queue full") }
+    case 1:
+        if b > 1 { return .err("invalid benchmark key state") }
+        send(machine, .key(key(a)?, b != 0))?
+    case 2:
+        if a > u32(input.absolute_max) || b > u32(input.absolute_max) {
+            return .err("invalid benchmark pointer position")
+        }
+        send(machine, .absolute(i32(a), i32(b)))?
+    case 3:
+        if a != 0 || b > 1 { return .err("invalid benchmark left button") }
+        send(machine, .button(.left, b != 0))?
+    case 5: send(machine, .release_all)?
+    case 6:
+        if a > 1 || b != 0 { return .err("invalid desktop pause request") }
+        machine.pause(a != 0)
+        platform.message(if a != 0 { "INPUT_PAUSE_REQUESTED" } else { "INPUT_RESUME_REQUESTED" })
+    case 11:
+        guard let frame = display.capture(machine.display_snapshot()) else { return .err("no scanout") }
+        screenshot.save(capture_path, frame)?
+        platform.message("INPUT_CAPTURED")
+    case 12:
+        if !machine.request_display_size(display.Size(width: Int(a), height: Int(b))) {
+            return .err("invalid benchmark display size")
+        }
+        platform.message("DISPLAY_SIZE_ACCEPTED")
+    case 13: frontend.begin() // reset the opt-in profiling interval
+    // A fixed publication barrier, not a moving latest-revision target: cursor
+    // or desktop activity may keep publishing after the workload has finished.
+    // A newer self-contained snapshot also satisfies the barrier. This bounded
+    // benchmark cannot approach the publication sequence's u64 wraparound.
+    case 14:
+        frontend.request_report(machine.display_snapshot().revision, .profile)?
+    case checkpoint_operation:
+        frontend.request_report(machine.display_snapshot().revision, .checkpoint)?
+    case status_operation: status(machine, frontend)
+    case clipboard_set_operation, clipboard_verify_operation:
+        if !machine.clipboard_status().enabled || a > u32(clipboard.maximum_text_bytes) || b < 1 || b > 127 {
+            return .err("invalid private clipboard fixture text")
+        }
+        if operation == clipboard_set_operation {
+            let text = core.buffer_repeating<u8>(u8(b), count: Int(a))
+            if !frontend.presenter.write_clipboard(text.span(), revision: frontend.presenter.clipboard_revision()) {
+                return .err("could not set private clipboard")
+            }
+        } else {
+            let text = frontend.presenter.read_clipboard()?
+            if text.count() != Int(a) { return .err("private clipboard length mismatch") }
+            for byte in text.span() { if byte != u8(b) { return .err("private clipboard content mismatch") } }
+        }
+        platform.message("CLIPBOARD_TEXT_OK")
+    case clipboard_menu_operation:
+        if !machine.clipboard_status().enabled { return .err("clipboard fixture disabled") }
+        unsafe { if sk_clipboard_test_menu(i32(a)) == 0 { return .err("clipboard menu unavailable") } }
+        // Consume the actual menu action before accepting a subsequent host
+        // clipboard edit, making the stale-revision race deterministic.
+        frontend.clipboard_controls.poll(machine, &MutRef<any display.Presenter>(inout frontend.presenter).pointee)
+        platform.message("CLIPBOARD_MENU_OK")
+    case clipboard_status_operation:
+        let state = machine.clipboard_status()
+        platform.message("CLIPBOARD_STATUS_BEGIN")
+        platform.hex("ready=", if state.ready { 1 } else { 0 })
+        platform.hex("connected=", if state.connected { 1 } else { 0 })
+        platform.hex("guest_text=", if state.guest_text { 1 } else { 0 })
+        platform.hex("complete=", if state.phase == .complete { 1 } else { 0 })
+        platform.hex("failed=", if state.phase == .failed { 1 } else { 0 })
+        var visible = true
+        if case .suspended = frontend.presenter.timing() { visible = false }
+        platform.hex("visible=", if visible { 1 } else { 0 })
+        platform.message("CLIPBOARD_STATUS_END")
+    case clipboard_front_operation:
+        unsafe { sk_clipboard_test_front() }
+        platform.message("CLIPBOARD_TEXT_OK")
+    default: return .err("unknown benchmark operation")
+    }
+    return .ok(())
+}
+func run(_ args: borrowing core.Array<core.Array<u8>>) -> Result<Int, StaticString> {
+    let options = switch cli.parse(args) {
+    case .ok(let parsed): parsed
+    case .err(let error): return .err(error.reason())
+    }
+    if options.display != .cocoa { return .err("desktop benchmark requires --display cocoa") }
+    if options.pointer != .absolute { return .err("desktop benchmark requires the absolute pointer fixture") }
+    let images = cli.images(args, options)?
+    var private_clipboard: Optional<core.Array<u8>> = .none
+    if options.clipboard {
+        var name = core.buffer<u8>(capacity: 64)
+        for byte in core.string_bytes("SkopjemuPrivateClipboardAcceptance") { name.append(byte) }
+        private_clipboard = .some(core.freeze(consume name))
+    }
+    var frontend = Frontend(presenter: host_display.open(options.display_scaling, clipboard_name: private_clipboard)?,
+        clipboard_controls: clipboard_frontend.controls(),
+        cadence: display_cadence.sixty_hz(),
+        intervals: core.buffer<u64>(capacity: sample_capacity),
+        polls: core.buffer<u64>(capacity: sample_capacity))
+    if options.clipboard { unsafe { sk_clipboard_test_front() } }
+    var terminal = platform.open()?
+    var attached = session.no_devices()
+    attached.disks = options.disks
+    attached.networks = options.networks
+    attached.rng = options.rng
+    attached.clipboard = options.clipboard
+    attached.graphics = true
+    var machine = session.start_images(images, ram_size: options.ram, backend: options.backend, jit: options.jit,
+        devices: attached, machine: options.machine)?
+    var pending = core.buffer<u8>(capacity: record_bytes)
+    let started = now()
+    while true {
+        let output = machine.output()
+        platform.write(1, output.span())?
+        let state = machine.snapshot()
+        if state.state == .failed { return .err(state.message) }
+        if state.state == .stopped { break }
+        frontend.pump(machine.display_snapshot())?
+        frontend.clipboard_controls.poll(machine, &MutRef<any display.Presenter>(inout frontend.presenter).pointee)
+        if frontend.report_pending {
+            // Candidate ingestion may only stage pixels while all surfaces are
+            // leased. Acknowledge after a safe submission, never just that copy.
+            if frontend.revision >= frontend.report_revision && !frontend.presenter.buffer_statistics().pending {
+                frontend.report_pending = false
+                switch frontend.report_kind {
+                case .profile: frontend.report()
+                case .checkpoint: platform.message("DISPLAY_CHECKPOINT")
+                }
+            } else if now() - frontend.report_started_ns >= report_wait_ns {
+                // Failed measurements never emit PROFILE_END. Preserve enough
+                // state to distinguish a scheduling failure from a live guest.
+                platform.hex("last_presented_revision=", frontend.revision)
+                platform.hex("required_revision=", frontend.report_revision)
+                platform.hex("refresh_slots=", frontend.refresh_slots)
+                platform.hex("timer_slots=", frontend.timer_slots)
+                switch frontend.presenter.timing() {
+                case .timer: platform.message("REPORT_WAIT_TIMER")
+                case .suspended: platform.message("REPORT_WAIT_SUSPENDED")
+                case .refresh(_, _): platform.message("REPORT_WAIT_REFRESH")
+                }
+                return .err("final benchmark publication was not submitted")
+            }
+        }
+        if options.timeout > 0 && now() - started >= options.timeout * ns_per_ms {
+            return .err("desktop benchmark timed out")
+        }
+        let wait_ms = core.min(platform.maximum_poll_wait_ms,
+            frontend.cadence.wait_milliseconds(at: now(), timing: frontend.presenter.timing()))
+        let ready = terminal.poll(wait_ms: wait_ms)?
+        if ready == 2 { return .err("desktop benchmark interrupted") }
+        if ready == 1 {
+            let bytes = terminal.input()?
+            for byte in bytes.span() {
+                pending.append(byte)
+                if pending.count() == record_bytes {
+                    command(machine, &frontend, pending.span(), options.screenshot.span())?
+                    pending.clear()
+                }
+            }
+        }
+    }
+    machine.stop()
+    if options.clipboard { unsafe { sk_clipboard_test_close() } }
+    let output = machine.output()
+    platform.write(1, output.span())?
+    return .ok(0)
+}
+func main() -> Int {
+    switch system.Environment.arguments(allocator: core.allocator()) {
+    case .err(_): platform.message("could not read arguments"); return 1
+    case .ok(let args):
+        switch run(args) {
+        case .ok(let status): return status
+        case .err(let reason): platform.message(reason); return 1
+        }
+    }
+}

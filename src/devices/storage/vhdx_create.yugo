@@ -1,0 +1,258 @@
+import core
+import system
+
+const vhdx_creator_offset: Int = 8 // UTF-16LE creator string after the "vhdxfile" signature
+const vhdx_creator_bytes: Int = 512
+const vhdx_region_table_bytes: Int = 64 * 1024
+const vhdx_region_table_entries_offset: Int = 16
+const vhdx_region_entry_bytes: Int = 32
+const vhdx_region_required: u64 = 1 // RegionTableEntry.Required: BAT and metadata must be understood
+const vhdx_metadata_region_bytes: u64 = 1024 * 1024
+const vhdx_metadata_entries_offset: Int = 32
+const vhdx_metadata_entry_bytes: Int = 32
+const vhdx_metadata_items_offset: Int = 64 * 1024
+const vhdx_metadata_is_virtual_disk: u64 = 1 << 1
+const vhdx_metadata_is_required: u64 = 1 << 2
+const vhdx_leave_blocks_allocated: u64 = 1 // FileParameters bit 0: fixed images keep their payload
+const vhdx_zero_block: u64 = 2 // PAYLOAD_BLOCK_ZERO: reads as zeros, hides any parent
+const vhdx_not_present: u64 = 0 // PAYLOAD_BLOCK_NOT_PRESENT
+const vhdx_maximum_capacity: u64 = 64 * 1024 * 1024 * 1024 * 1024
+const vhdx_maximum_block_bytes: u64 = 256 * 1024 * 1024
+const vhdx_physical_sector_bytes: u64 = 512 // Physical sector size recorded in newly created images.
+const vhdx_sectors_per_bitmap: u64 = (u64(1) << 23) // A sector bitmap block covers 2^23 logical sectors.
+const vhdx_header_bytes: Int = 4096
+const vhdx_header_log_version_offset: Int = 64 // u16 LogVersion: 0
+const vhdx_header_version_offset: Int = 66 // u16 Version: 1
+const vhdx_header_log_offset_offset: Int = 72 // u64 LogOffset
+const vhdx_format_version: u64 = 1
+
+// A zero block size selects a default based on virtual capacity.
+const gibibyte: u64 = 1024 * 1024 * 1024
+func vhdx_default_block_bytes(_ capacity: u64) -> u64 {
+    if capacity > 32 * 1024 * gibibyte { return 64 * vhdx_alignment }
+    if capacity > 100 * gibibyte { return 32 * vhdx_alignment }
+    if capacity > gibibyte { return 16 * vhdx_alignment }
+    return 8 * vhdx_alignment
+}
+
+struct VhdxPlan {
+    let capacity: u64
+    let block_bytes: u64
+    let log_bytes: u64
+    let blocks: u64
+    let chunk_ratio: u64 // payload blocks per sector bitmap block
+    let bat_entries: u64
+    let bat_offset: u64
+    let bat_bytes: u64
+    let metadata_offset: u64
+    let payload_offset: u64
+    let fixed: Bool
+    let zero_blocks: Bool
+    func file_bytes() -> u64 {
+        return if self.fixed { self.payload_offset + self.blocks * self.block_bytes } else { self.payload_offset }
+    }
+}
+
+func vhdx_plan(_ options: borrowing VhdxCreateOptions, _ requested: u64) -> Result<VhdxPlan, StaticString> {
+    // Round virtual capacity up to a whole logical sector.
+    let capacity = (requested + vhdx_logical_sector - 1) / vhdx_logical_sector * vhdx_logical_sector
+    check_capacity(capacity)?
+    if capacity > vhdx_maximum_capacity { return .err("Image size too large; max of 64TB") }
+    // Round block and log sizes up to whole MiB before validating them.
+    var block = if options.block_bytes == 0 { vhdx_default_block_bytes(capacity) } else { options.block_bytes }
+    block = (block + vhdx_alignment - 1) / vhdx_alignment * vhdx_alignment
+    if block & (block - 1) != 0 { return .err("Block size must be a power of two") }
+    if block > vhdx_maximum_block_bytes { return .err("Block size must be at most 256 MiB") }
+    let log = (options.log_bytes + vhdx_alignment - 1) / vhdx_alignment * vhdx_alignment
+    if log == 0 { return .err("Log size must be a multiple of 1 MB") }
+    if log > vhdx_max_log_bytes { return .err("Skopjemu supports VHDX logs of at most 16 MiB") }
+    let blocks = (capacity - 1) / block + 1
+    let chunk_ratio = vhdx_sectors_per_bitmap * vhdx_logical_sector / block
+    // Standalone images interleave one (unused) sector-bitmap slot after each
+    // chunk_ratio payload entries, except after the final partial chunk.
+    let entries = blocks + (blocks - 1) / chunk_ratio
+    if entries > u64(image_metadata_budget) / 8 {
+        return .err("The VHDX block table would exceed Skopjemu's 64 MiB limit (try using a larger block size)")
+    }
+    let bat_offset = vhdx_alignment + log
+    let bat_bytes = (entries * 8 + vhdx_alignment - 1) / vhdx_alignment * vhdx_alignment
+    let metadata_offset = bat_offset + bat_bytes
+    return .ok(VhdxPlan(capacity: capacity, block_bytes: block, log_bytes: log, blocks: blocks, chunk_ratio: chunk_ratio,
+        bat_entries: entries, bat_offset: bat_offset, bat_bytes: bat_bytes, metadata_offset: metadata_offset,
+        payload_offset: metadata_offset + vhdx_metadata_region_bytes, fixed: options.fixed, zero_blocks: options.zero_blocks))
+}
+
+func vhdx_put_guid(_ bytes: inout core.Buffer<u8>, _ offset: Int, _ guid: VhdxGuid) {
+    image_put_le(&bytes, offset, 8, guid.low)
+    image_put_le(&bytes, offset + 8, 8, guid.high)
+}
+
+func vhdx_identifier() -> Result<core.Buffer<u8>, system.Error> {
+    var bytes = image_buffer(vhdx_creator_offset + vhdx_creator_bytes)?
+    let signature = core.string_bytes("vhdxfile")
+    for index in 0..<signature.count { bytes[index] = signature[index] }
+    // The creator is informational UTF-16LE text; ASCII maps to one unit each.
+    let creator = core.string_bytes("skopjemu-img")
+    for index in 0..<creator.count { bytes[vhdx_creator_offset + index * 2] = creator[index] }
+    return .ok(consume bytes)
+}
+
+func vhdx_region_table(_ plan: borrowing VhdxPlan) -> Result<core.Buffer<u8>, system.Error> {
+    var table = image_buffer(vhdx_region_table_bytes)?
+    let signature = core.string_bytes("regi")
+    for index in 0..<signature.count { table[index] = signature[index] }
+    image_put_le(&table, 8, 4, 2) // EntryCount: BAT and metadata
+    let bat = vhdx_region_table_entries_offset
+    vhdx_put_guid(&table, bat, vhdx_bat_id)
+    image_put_le(&table, bat + 16, 8, plan.bat_offset)
+    image_put_le(&table, bat + 24, 4, plan.bat_bytes)
+    image_put_le(&table, bat + 28, 4, vhdx_region_required)
+    let metadata = bat + vhdx_region_entry_bytes
+    vhdx_put_guid(&table, metadata, vhdx_metadata_id)
+    image_put_le(&table, metadata + 16, 8, plan.metadata_offset)
+    image_put_le(&table, metadata + 24, 4, vhdx_metadata_region_bytes)
+    image_put_le(&table, metadata + 28, 4, vhdx_region_required)
+    vhdx_set_checksum(&table)
+    return .ok(consume table)
+}
+
+// The metadata table and its five required items, as one buffer covering the
+// table and item area (the rest of the 1 MiB region stays zero).
+func vhdx_metadata_area(_ plan: borrowing VhdxPlan) -> Result<core.Buffer<u8>, system.Error> {
+    let item_bytes = 8 + 8 + 16 + 4 + 4 // parameters, size, disk id, logical and physical sector sizes
+    var area = image_buffer(vhdx_metadata_items_offset + item_bytes)?
+    let signature = core.string_bytes("metadata")
+    for index in 0..<signature.count { area[index] = signature[index] }
+    image_put_le(&area, 10, 2, 5) // EntryCount
+    var item = vhdx_metadata_items_offset
+    let virtual_and_required = vhdx_metadata_is_virtual_disk | vhdx_metadata_is_required
+    // File parameters describe the file, not the virtual disk: IsRequired only.
+    let items: [(VhdxGuid, Int, u64); 5] = [
+        (vhdx_parameters_id, 8, vhdx_metadata_is_required),
+        (vhdx_size_id, 8, virtual_and_required),
+        (vhdx_disk_id, 16, virtual_and_required),
+        (vhdx_logical_id, 4, virtual_and_required),
+        (vhdx_physical_id, 4, virtual_and_required),
+    ]
+    for index in 0..<5 {
+        let (guid, length, flags) = items[index]
+        let entry = vhdx_metadata_entries_offset + index * vhdx_metadata_entry_bytes
+        vhdx_put_guid(&area, entry, guid)
+        image_put_le(&area, entry + 16, 4, u64(item))
+        image_put_le(&area, entry + 20, 4, u64(length))
+        image_put_le(&area, entry + 24, 4, flags)
+        item += length
+    }
+    let values = vhdx_metadata_items_offset
+    image_put_le(&area, values, 4, plan.block_bytes)
+    image_put_le(&area, values + 4, 4, if plan.fixed { vhdx_leave_blocks_allocated } else { 0 })
+    image_put_le(&area, values + 8, 8, plan.capacity)
+    vhdx_new_guid(&area, values + 16)? // VirtualDiskId
+    image_put_le(&area, values + 32, 4, vhdx_logical_sector)
+    image_put_le(&area, values + 36, 4, vhdx_physical_sector_bytes)
+    return .ok(consume area)
+}
+
+// BAT entry for a payload block that received no data.
+func vhdx_unwritten_entry(_ plan: borrowing VhdxPlan, _ block: u64) -> u64 {
+    if plan.zero_blocks { return vhdx_zero_block }
+    if plan.fixed { return (plan.payload_offset + block * plan.block_bytes) | vhdx_present }
+    return vhdx_not_present
+}
+// BAT slot of payload block `block` in a standalone image: chunk_ratio
+// payload entries, then one (unused) sector-bitmap entry.
+func vhdx_payload_slot(_ plan: borrowing VhdxPlan, _ block: u64) -> u64 { return block + block / plan.chunk_ratio }
+
+func vhdx_header_copy(_ plan: borrowing VhdxPlan, _ sequence: u64, _ guids: ReadSpan<u8>) -> Result<core.Buffer<u8>, system.Error> {
+    var header = image_buffer(vhdx_header_bytes)?
+    let signature = core.string_bytes("head")
+    for index in 0..<signature.count { header[index] = signature[index] }
+    image_put_le(&header, 8, 8, sequence)
+    for index in 0..<32 { header[16 + index] = guids[index] } // FileWriteGuid, DataWriteGuid
+    // LogGuid (48..64) stays zero: the new log holds no entries.
+    image_put_le(&header, vhdx_header_log_version_offset, 2, 0)
+    image_put_le(&header, vhdx_header_version_offset, 2, vhdx_format_version)
+    image_put_le(&header, vhdx_header_log_bytes_offset, 4, plan.log_bytes)
+    image_put_le(&header, vhdx_header_log_offset_offset, 8, vhdx_alignment)
+    vhdx_set_checksum(&header)
+    return .ok(consume header)
+}
+
+struct VhdxBuilder: ImageBuilder {
+    let plan: VhdxPlan
+    var bat: core.Buffer<u8> // every BAT entry, written in finish()
+    var next_payload: u64 // dynamic images append payload blocks here
+    var current_block: Optional<u64> = .none // payload block receiving data
+    var current_host: u64 = 0 // its file offset
+    var stored_end: u64 = 0 // guest bytes are stored in increasing order
+
+    // Allocates block `block` on its first byte: a fixed image's reserved
+    // slot, or the next appended block, published as FULLY_PRESENT.
+    mutating func allocate(_ block: u64) -> u64 {
+        var host = self.next_payload
+        if self.plan.fixed { host = self.plan.payload_offset + block * self.plan.block_bytes }
+        else { self.next_payload += self.plan.block_bytes }
+        image_put_le(&self.bat, Int(vhdx_payload_slot(self.plan, block) * 8), 8, host | vhdx_present)
+        return host
+    }
+    mutating func store(_ file: inout system.File, _ data: ReadSpan<u8>, guest_offset: u64) -> Result<(), StaticString> {
+        if guest_offset < self.stored_end || !image_range(guest_offset, u64(data.count), self.plan.capacity) {
+            return .err("image data was stored out of order or beyond the image size")
+        }
+        var done = 0
+        while done < data.count {
+            let offset = guest_offset + u64(done)
+            let block = offset / self.plan.block_bytes
+            let within = offset % self.plan.block_bytes
+            let count = Int(core.min(u64(data.count - done), self.plan.block_bytes - within))
+            if self.current_block != .some(block) {
+                self.current_host = self.allocate(block)
+                self.current_block = .some(block)
+            }
+            guard case .ok(_) = image_write(&file, data[done..<done + count], self.current_host + within) else {
+                return .err("Could not write VHDX payload")
+            }
+            done += count
+        }
+        self.stored_end = guest_offset + u64(data.count)
+        return .ok(())
+    }
+    mutating func finish(_ file: inout system.File) -> Result<(), StaticString> {
+        for block in 0..<self.plan.blocks {
+            let slot = Int(vhdx_payload_slot(self.plan, block) * 8)
+            if image_le(self.bat.span(), slot, 8) == 0 { image_put_le(&self.bat, slot, 8, vhdx_unwritten_entry(self.plan, block)) }
+        }
+        guard case .ok(_) = self.write_structures(&file) else { return .err("Could not write VHDX image") }
+        return .ok(())
+    }
+    // Everything but the payload, with both headers last.
+    func write_structures(_ file: inout system.File) -> Result<(), system.Error> {
+        let end = if self.plan.fixed { self.plan.file_bytes() } else { self.next_payload }
+        image_resize(&file, end)?
+        let identifier = vhdx_identifier()?
+        image_write(&file, identifier.span(), 0)?
+        let regions = vhdx_region_table(self.plan)?
+        image_write(&file, regions.span(), 3 * vhdx_header_stride)?
+        image_write(&file, regions.span(), 4 * vhdx_header_stride)?
+        let metadata = vhdx_metadata_area(self.plan)?
+        image_write(&file, metadata.span(), self.plan.metadata_offset)?
+        image_write(&file, self.bat.span(), self.plan.bat_offset)?
+        // Both header copies share FileWriteGuid and DataWriteGuid; copy 2
+        // has the higher sequence number and is active.
+        var guids = image_buffer(32)?
+        vhdx_new_guid(&guids, 0)?
+        vhdx_new_guid(&guids, 16)?
+        let first = vhdx_header_copy(self.plan, 1, guids.span())?
+        let second = vhdx_header_copy(self.plan, 2, guids.span())?
+        image_write(&file, first.span(), vhdx_header_stride)?
+        image_write(&file, second.span(), 2 * vhdx_header_stride)?
+        return image_sync(file)
+    }
+}
+
+func vhdx_builder(_ options: VhdxCreateOptions, _ capacity: u64) -> Result<VhdxBuilder, StaticString> {
+    let plan = vhdx_plan(options, capacity)?
+    guard case .ok(let bat) = image_buffer(Int(plan.bat_entries * 8)) else { return .err("Could not allocate the VHDX block table") }
+    let payload = plan.payload_offset
+    return .ok(VhdxBuilder(plan: plan, bat: consume bat, next_payload: payload))
+}

@@ -1,0 +1,311 @@
+import cpu.x86
+import raw
+import jit.ir as jit_ir
+import jit.memory as jit_memory
+
+struct VectorValues { var low: Int; var high: Int }
+func vector_offset(_ register: Int) -> Int {
+    assert(raw.size_of<x86.Xmm>() == 16)
+    return raw.offset_of<x86.Cpu>("xmm") + register * 16
+}
+func checked_vector_address(_ program: inout jit_ir.Program, _ operand: x86.Operand, next: u64, prefix: Int, alignment: Int, store: Bool) -> Int {
+    let linear = address(&program, operand.address, next: next, bytes: 16)
+    let unused_stack = program.constant(0)
+    if alignment == 16 {
+        // Alignment is architectural even when the cached RAM window permits
+        // unaligned ordinary accesses. Recover #GP before attempting a load.
+        let misalignment = immediate(&program, .bit_and, linear, 15)
+        let aligned = immediate(&program, .equal, misalignment, 0)
+        let _ = program.emit(.predicate_guard, aligned, value: u64(prefix))
+    }
+    // One guard covers both halves; this MOVDQU/MOVUPS profile requires 8-byte alignment only when #AC is active.
+    let descriptor = jit_memory.range_descriptor(8, bytes: 16, stack: false, prefix: prefix)
+    return program.emit(if store { .ram_check_write } else { .ram_check_read }, linear, unused_stack, value: descriptor)
+}
+func read_vector_values(_ program: inout jit_ir.Program, _ operand: x86.Operand, next: u64, prefix: Int, alignment: Int) -> VectorValues {
+    if operand.kind == .vector_register {
+        let offset = vector_offset(operand.register)
+        return VectorValues(low: program.load(offset), high: program.load(offset + 8))
+    }
+    let checked = checked_vector_address(&program, operand, next: next, prefix: prefix, alignment: alignment, store: false)
+    let low = program.emit(.checked_load, checked, value: 0)
+    let high = program.emit(.checked_load, checked, value: 8)
+    return VectorValues(low: low, high: high)
+}
+func write_vector_values(_ program: inout jit_ir.Program, _ operand: x86.Operand, _ value: VectorValues, next: u64, prefix: Int, alignment: Int) {
+    if operand.kind == .vector_register {
+        let offset = vector_offset(operand.register)
+        program.store(offset, value.low)
+        program.store(offset + 8, value.high)
+        return
+    }
+    let checked = checked_vector_address(&program, operand, next: next, prefix: prefix, alignment: alignment, store: true)
+    let _ = program.emit(.checked_store, checked, value.low, value: 0)
+    let _ = program.emit(.checked_store, checked, value.high, value: 8)
+}
+func lower_scalar_vector(_ program: inout jit_ir.Program, _ instruction: x86.Instruction, next: u64, prefix: Int) {
+    let source = instruction.source
+    let destination = instruction.destination
+    var value: Int
+    if source.kind == .vector_register {
+        let low = program.load(vector_offset(source.register))
+        value = mask(&program, low, width: source.width)
+    } else { value = read(&program, source, next: next, prefix: prefix) }
+    if destination.kind != .vector_register {
+        write(&program, destination, value, next: next, prefix: prefix)
+        return
+    }
+    let offset = vector_offset(destination.register)
+    var high = program.constant(0)
+    if instruction.operation == .vector_merge_scalar && source.kind == .vector_register {
+        if source.width == 4 {
+            let old_low = program.load(offset)
+            let upper = immediate(&program, .bit_and, old_low, ~x86.width_mask(4))
+            value = program.emit(.bit_or, upper, value)
+        }
+        high = program.load(offset + 8)
+    }
+    // All memory/predicate guards precede either register write. Partial
+    // transfers have ordinary 4/8-byte memory extent, never a 16-byte read.
+    program.store(offset, value)
+    program.store(offset + 8, high)
+}
+func byte_sign_mask(_ program: inout jit_ir.Program, _ value: Int) -> Int {
+    // Keep byte bits 7,15,...63. Multiplication places bit (7+8*i) at
+    // bit (56+i) using coefficient bit (49-7*i), for i=0..7. Products
+    // occupy distinct bit positions, so no carry can corrupt the top byte;
+    // the IR's wrapping u64 multiply discards products above bit 63.
+    let byte_sign_bits: u64 = 0x8080808080808080
+    let gather_coefficient: u64 = 0x0002040810204081
+    let signs = immediate(&program, .bit_and, value, byte_sign_bits)
+    let packed = immediate(&program, .multiply, signs, gather_coefficient)
+    return immediate(&program, .shift_right, packed, 56)
+}
+func lower_vector_mask(_ program: inout jit_ir.Program, _ instruction: x86.Instruction, _ source: VectorValues) {
+    let bytes = instruction.vector_element_bytes
+    var result: Int
+    if bytes == 1 {
+        // PMOVMSKB gathers eight bits from each independent 64-bit half.
+        let low = byte_sign_mask(&program, source.low)
+        let high = byte_sign_mask(&program, source.high)
+        let shifted_high = immediate(&program, .shift_left, high, 8)
+        result = program.emit(.bit_or, low, shifted_high)
+    } else {
+        result = program.constant(0)
+        for index in 0..<(16 / bytes) {
+            let bit = (index + 1) * bytes * 8 - 1
+            let half = if bit < 64 { source.low } else { source.high }
+            let shifted = immediate(&program, .shift_right, half, u64(bit % 64))
+            let sign = immediate(&program, .bit_and, shifted, 1)
+            let positioned = immediate(&program, .shift_left, sign, u64(index))
+            result = program.emit(.bit_or, result, positioned)
+        }
+    }
+    program.store(register_offset(instruction.destination.register), result)
+}
+func lower_vector_test(_ program: inout jit_ir.Program, _ flags: inout LoweringFlags, destination: VectorValues, source: VectorValues) {
+    let intersection_low = program.emit(.bit_and, source.low, destination.low)
+    let intersection_high = program.emit(.bit_and, source.high, destination.high)
+    let intersection = program.emit(.bit_or, intersection_low, intersection_high)
+    let complement_low = immediate(&program, .bit_xor, destination.low, ~u64(0))
+    let complement_high = immediate(&program, .bit_xor, destination.high, ~u64(0))
+    let outside_low = program.emit(.bit_and, source.low, complement_low)
+    let outside_high = program.emit(.bit_and, source.high, complement_high)
+    let outside = program.emit(.bit_or, outside_low, outside_high)
+    let zero = program.constant(0)
+    flags.zero = program.emit(.equal, intersection, zero)
+    flags.carry = program.emit(.equal, outside, zero)
+    flags.parity = zero
+    flags.auxiliary = zero
+    flags.sign = zero
+    flags.overflow = zero
+    // Preserve SSA flag consumers and canonical recovery state together.
+    // Source guards precede this commit, and neither XMM operand is written.
+    store_flags(&program, flags)
+}
+func lower_vector(_ program: inout jit_ir.Program, _ flags: inout LoweringFlags, _ instruction: x86.Instruction, next: u64, prefix: Int, enabled: Bool) {
+    // CR0/CR4 belong to the complete translation-context key. A disabled
+    // context takes a typed guard before operand access, giving canonical
+    // execution the architectural #UD-before-#NM priority in strict mode.
+    if !enabled {
+        let denied = program.constant(0)
+        let _ = program.emit(.predicate_guard, denied, value: u64(prefix))
+    }
+    if x86.float_estimate_operation(instruction.operation) {
+        lower_float_estimate(&program, instruction, next: next, prefix: prefix)
+        return
+    }
+    if x86.float_arithmetic_operation(instruction.operation) {
+        if instruction.operation == .float_dot_product {
+            lower_float_dot_product(&program, instruction, next: next, prefix: prefix)
+            return
+        }
+        if x86.packed_float_arithmetic_operation(instruction.operation) {
+            lower_packed_float_arithmetic(&program, instruction, next: next, prefix: prefix)
+            return
+        }
+        if instruction.operation == .packed_float_square_root {
+            lower_packed_float_square_root(&program, instruction, next: next, prefix: prefix)
+            return
+        }
+        if instruction.operation == .float_square_root {
+            lower_float_square_root(&program, instruction, next: next, prefix: prefix)
+            return
+        }
+        lower_float_arithmetic(&program, instruction, next: next, prefix: prefix)
+        return
+    }
+    if x86.float_round_operation(instruction.operation) {
+        lower_float_round(&program, instruction, next: next, prefix: prefix)
+        return
+    }
+    if x86.packed_widen_operation(instruction.operation) {
+        lower_integer_widen(&program, instruction, next: next, prefix: prefix)
+        return
+    }
+    if x86.float_precision_operation(instruction.operation) {
+        lower_float_precision(&program, instruction, next: next, prefix: prefix)
+        return
+    }
+    if x86.float_integer_operation(instruction.operation) {
+        lower_float_integer(&program, instruction, next: next, prefix: prefix)
+        return
+    }
+    if x86.float_compare_operation(instruction.operation) {
+        lower_float_compare(&program, &flags, instruction, next: next, prefix: prefix)
+        return
+    }
+    if x86.mxcsr_operation(instruction.operation) {
+        lower_mxcsr(&program, instruction, next: next, prefix: prefix)
+        return
+    }
+    if x86.scalar_vector_operation(instruction.operation) {
+        lower_scalar_vector(&program, instruction, next: next, prefix: prefix)
+        return
+    }
+    if x86.vector_field_operation(instruction.operation) {
+        lower_vector_field(&program,instruction)
+        return
+    }
+    if instruction.operation == .vector_mask_store {
+        let data = read_vector_values(&program,instruction.source,next: next,prefix: prefix,alignment: 1)
+        let mask = read_vector_values(&program,instruction.second_source,next: next,prefix: prefix,alignment: 1)
+        lower_masked_store(&program,instruction.destination,next: next,prefix: prefix,value: data,mask: mask)
+        return
+    }
+    if instruction.operation == .vector_move_part {
+        lower_vector_part(&program, instruction, next: next, prefix: prefix)
+        return
+    }
+    if instruction.operation == .vector_duplicate_qword {
+        lower_duplicate_qword(&program, instruction, next: next, prefix: prefix)
+        return
+    }
+    if x86.vector_lane_operation(instruction.operation) {
+        lower_vector_lane(&program, instruction, next: next, prefix: prefix)
+        return
+    }
+    if x86.vector_shift_operation(instruction.operation) {
+        lower_vector_shift(&program, instruction, next: next, prefix: prefix)
+        return
+    }
+    let source = read_vector_values(&program, instruction.source, next: next, prefix: prefix, alignment: instruction.memory_alignment)
+    if x86.packed_string_operation(instruction.operation) {
+        let first = read_vector_values(&program,instruction.destination,next: next,prefix: prefix,alignment: instruction.memory_alignment)
+        lower_packed_string(&program,&flags,first,source,instruction)
+        return
+    }
+    if instruction.operation == .vector_sha1_rounds {
+        let old = read_vector_values(&program,instruction.destination,next: next,prefix: prefix,alignment: instruction.memory_alignment)
+        let result = lower_sha1_rounds(&program,old,source,instruction.second_source.immediate)
+        write_vector_values(&program,instruction.destination,result,next: next,prefix: prefix,alignment: instruction.memory_alignment)
+        return
+    }
+    if x86.sha1_prepare_operation(instruction.operation) {
+        let old = read_vector_values(&program,instruction.destination,next: next,prefix: prefix,alignment: instruction.memory_alignment)
+        let result = lower_sha1_prepare(&program,old,source,instruction.operation)
+        write_vector_values(&program,instruction.destination,result,next: next,prefix: prefix,alignment: instruction.memory_alignment)
+        return
+    }
+    if instruction.operation == .vector_sha256_rounds {
+        let old = read_vector_values(&program,instruction.destination,next: next,prefix: prefix,alignment: instruction.memory_alignment)
+        let round_words = program.load(vector_offset(0)) // Only the implicit XMM0 low qword is used.
+        let result = lower_sha256_rounds(&program,old,source,round_words)
+        write_vector_values(&program,instruction.destination,result,next: next,prefix: prefix,alignment: instruction.memory_alignment)
+        return
+    }
+    if x86.sha256_schedule_operation(instruction.operation) {
+        let old = read_vector_values(&program,instruction.destination,next: next,prefix: prefix,alignment: instruction.memory_alignment)
+        let result = lower_sha256_message_schedule(&program,old,source,second: instruction.operation == .vector_sha256_message_second)
+        write_vector_values(&program,instruction.destination,result,next: next,prefix: prefix,alignment: instruction.memory_alignment)
+        return
+    }
+    if instruction.operation == .vector_aes_key_assist {
+        let substituted = lower_aes_substitute_bytes(&program,source,inverse: false)
+        let round_constant = instruction.second_source.immediate
+        let low = lower_aes_key_pair(&program,substituted.low,round_constant: round_constant)
+        let high = lower_aes_key_pair(&program,substituted.high,round_constant: round_constant)
+        write_vector_values(&program,instruction.destination,VectorValues(low: low,high: high),next: next,prefix: prefix,alignment: instruction.memory_alignment)
+        return
+    }
+    if x86.aes_round_operation(instruction.operation) {
+        let inverse = instruction.operation == .vector_aes_decrypt || instruction.operation == .vector_aes_decrypt_last
+        let last = instruction.operation == .vector_aes_encrypt_last || instruction.operation == .vector_aes_decrypt_last
+        let old = read_vector_values(&program,instruction.destination,next: next,prefix: prefix,alignment: instruction.memory_alignment)
+        let result = lower_aes_round(&program,old,source,inverse: inverse,last: last)
+        write_vector_values(&program,instruction.destination,result,next: next,prefix: prefix,alignment: instruction.memory_alignment)
+        return
+    }
+    if instruction.operation == .vector_aes_inverse_mix {
+        let low = lower_aes_inverse_mix_columns(&program, source.low)
+        let high = lower_aes_inverse_mix_columns(&program, source.high)
+        write_vector_values(&program, instruction.destination, VectorValues(low: low, high: high), next: next, prefix: prefix, alignment: instruction.memory_alignment)
+        return
+    }
+    if instruction.operation == .vector_carryless_multiply {
+        let old = read_vector_values(&program, instruction.destination, next: next, prefix: prefix, alignment: instruction.memory_alignment)
+        let result = lower_carryless_product(&program, old, source, selector: instruction.second_source.immediate)
+        write_vector_values(&program, instruction.destination, result, next: next, prefix: prefix, alignment: instruction.memory_alignment)
+        return
+    }
+    if x86.vector_blend_operation(instruction.operation) {
+        let old = read_vector_values(&program, instruction.destination, next: next, prefix: prefix, alignment: instruction.memory_alignment)
+        let result = lower_vector_blend(&program, instruction, old: old, source: source)
+        write_vector_values(&program, instruction.destination, result, next: next, prefix: prefix, alignment: instruction.memory_alignment)
+        return
+    }
+    if instruction.operation == .vector_test {
+        let destination = read_vector_values(&program, instruction.destination, next: next, prefix: prefix, alignment: instruction.memory_alignment)
+        lower_vector_test(&program, &flags, destination: destination, source: source)
+        return
+    }
+    if instruction.operation == .vector_mask {
+        lower_vector_mask(&program, instruction, source)
+        return
+    }
+    if x86.vector_shuffle_operation(instruction.operation) {
+        let old = read_vector_values(&program, instruction.destination, next: next, prefix: prefix, alignment: instruction.memory_alignment)
+        let result = lower_vector_shuffle(&program, instruction, old: old, source: source)
+        write_vector_values(&program, instruction.destination, result, next: next, prefix: prefix, alignment: instruction.memory_alignment)
+        return
+    }
+    if x86.packed_integer_operation(instruction.operation) {
+        let old = read_vector_values(&program, instruction.destination, next: next, prefix: prefix, alignment: instruction.memory_alignment)
+        let result = lower_packed_integer(&program, instruction, old: old, source: source)
+        write_vector_values(&program, instruction.destination, result, next: next, prefix: prefix, alignment: instruction.memory_alignment)
+        return
+    }
+    var result = source
+    if instruction.operation != .vector_move {
+        var old = read_vector_values(&program, instruction.destination, next: next, prefix: prefix, alignment: instruction.memory_alignment)
+        if instruction.operation == .vector_and_not {
+            old.low = immediate(&program, .bit_xor, old.low, ~u64(0))
+            old.high = immediate(&program, .bit_xor, old.high, ~u64(0))
+        }
+        let operation: jit_ir.Operation = if instruction.operation == .vector_or { .bit_or }
+            else { if instruction.operation == .vector_xor { .bit_xor } else { .bit_and } }
+        result.low = program.emit(operation, old.low, source.low)
+        result.high = program.emit(operation, old.high, source.high)
+    }
+    write_vector_values(&program, instruction.destination, result, next: next, prefix: prefix, alignment: instruction.memory_alignment)
+}

@@ -1,0 +1,457 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import base.memory
+import x86_page_fixture as paged
+import test
+
+const code: u64 = paged.code_physical
+const area: u64 = paged.data_physical // 64-byte-aligned standard image.
+const image_bytes: Int = 576
+const header_offset: u64 = 512
+const osxsave: u64 = 1 << 18
+const canary: u64 = 0xa5a5a5a5a5a5a5a5
+const saved_mxcsr: u64 = 0x3f80 // Round down, all exceptions masked; reserved bits clear.
+const saved_top: Int = 3
+
+func fpu_fixture() -> x86.FpuState {
+    // Every even physical register is valid and every odd one empty. The
+    // image's abridged tag byte is therefore 55h, independent of TOP.
+    var state = x86.FpuState(control: 0x027f,status: u64(saved_top)<<11,tags: 0xcccc,opcode: 0x321,
+        instruction_pointer: 0x123456789abcdef0,data_pointer: 0xfedcba9876543210,
+        instruction_selector: 0x23,data_selector: 0x2b)
+    for index in 0..<8 {
+        state.registers[index] = x86.FpuRegister(significand: 0x8000000000000000+u64(index),sign_exponent: 0x3fff+u64(index))
+    }
+    return state
+}
+func vector_fixture(_ index: Int) -> x86.Xmm {
+    return x86.Xmm(low: 0x0123456789abcdef ^ u64(index),high: 0xfedcba9876543210 ^ u64(index))
+}
+func initialized_cpu(_ mode: x86.Mode) -> x86.Cpu {
+    var cpu = x86.Cpu(rip: code,mode: mode,controls: .some(x86.ControlRegisters(cr4: osxsave)))
+    cpu.xcr0 = 3
+    cpu.fpu = fpu_fixture()
+    cpu.mxcsr = saved_mxcsr
+    cpu.gpr[3] = area
+    for index in 0..<16 { cpu.xmm[index] = vector_fixture(index) }
+    return cpu
+}
+func image_word(_ offset: Int, requested: u64, mode: x86.Mode, wide: Bool) -> u64 {
+    if offset == 512 { return canary | requested }
+    if requested & 1 != 0 {
+        if offset == 0 { return 0x032100550000027f | (u64(saved_top)<<27) }
+        if offset == 8 { return if wide { 0x123456789abcdef0 } else { 0x000000239abcdef0 } }
+        if offset == 16 { return if wide { 0xfedcba9876543210 } else { 0x0000002b76543210 } }
+        if offset >= 32 && offset < 160 {
+            let physical = (saved_top+(offset-32)/16)%8
+            return if offset % 16 == 0 { 0x8000000000000000+u64(physical) } else { 0x3fff+u64(physical) }
+        }
+    }
+    if requested & 2 != 0 {
+        if offset == 24 { return 0x0000ffff00000000 | saved_mxcsr } // MXCSR_MASK[31:0] allows defined low 16 bits.
+        if offset >= 160 && offset < (if mode == .long64 { 416 } else { 288 }) {
+            let value = vector_fixture((offset-160)/16)
+            return if offset % 16 == 0 { value.low } else { value.high }
+        }
+    }
+    return canary
+}
+func install_instruction(_ ram: inout memory.Ram, restoring: Bool, wide: Bool = false, optimized: Bool = false) {
+    assert(!optimized || !restoring)
+    // Mod=00, /4 XSAVE, /5 XRSTOR or /6 XSAVEOPT, base BX register number.
+    let modrm: u8 = if restoring { 0x2b } else { if optimized { 0x33 } else { 0x23 } }
+    if wide {
+        let bytes: [u8;4] = [0x48,0x0f,0xae,modrm]
+        test.expect_ok(ram.copy(bytes[0..<4],at: code))
+    } else {
+        let bytes: [u8;3] = [0x0f,0xae,modrm]
+        test.expect_ok(ram.copy(bytes[0..<3],at: code))
+    }
+}
+func fill_image(_ ram: inout memory.Ram, present: u64, mode: x86.Mode, wide: Bool) {
+    for word in 0..<image_bytes/8 {
+        let offset = word*8
+        test.expect_ok(ram.write(area+u64(offset),8,image_word(offset,requested: 3,mode: mode,wide: wide)))
+    }
+    test.expect_ok(ram.write(area+header_offset,8,present))
+    test.expect_ok(ram.write(area+header_offset+8,8,0)) // XCOMP_BV: standard format.
+    test.expect_ok(ram.write(area+header_offset+16,8,0)) // Required-zero first reserved qword.
+}
+
+@test func extended_state_decode_preserves_address_and_pointer_width_without_fetching_an_image() {
+    for mode in [x86.Mode.real16,.protected32,.long64] {
+        for restoring in [false,true] {
+            let bytes: [u8;3] = [0x0f,0xae,if restoring { 0x2b } else { 0x23 }]
+            for length in 0..<3 { assert(test.expect_err(x86.decode(bytes[0..<length],mode: mode)) == .need_byte) }
+            let instruction = test.expect_ok(x86.decode(bytes[0..<3],mode: mode))
+            assert(instruction.operation == (if restoring { x86.Operation.restore_extended_state } else { .save_extended_state }))
+            let operand = if restoring { instruction.source } else { instruction.destination }
+            assert(operand.kind == .memory && operand.width == 1 && instruction.memory_alignment == 64)
+            assert(!instruction.wide_state_pointers)
+            let locked: [u8;4] = [0xf0,bytes[0],bytes[1],bytes[2]]
+            assert(test.expect_err(x86.decode(locked[0..<4],mode: mode)) == .invalid)
+        }
+    }
+    let promoted: [u8;5] = [0x67,0x4f,0x0f,0xae,0x2b] // XRSTOR64 [R11D], REX.R ignored for /5.
+    let instruction = test.expect_ok(x86.decode(promoted[0..<5]))
+    assert(instruction.wide_state_pointers && instruction.source.address.width == 4)
+    let register_save: [u8;3] = [0x0f,0xae,0xe3] // /4 with Mod=11 is not an XSAVE memory operand.
+    assert(test.expect_err(x86.decode(register_save[0..<3])) == .invalid)
+    let fence: [u8;3] = [0x0f,0xae,0xe8] // Register /5 remains LFENCE.
+    assert(test.expect_ok(x86.decode(fence[0..<3])).operation == .load_fence)
+    let ptwrite: [u8;4] = [0xf3,0x0f,0xae,0x23] // Valid separate family, explicitly unimplemented.
+    assert(test.expect_err(x86.decode(ptwrite[0..<4])) == .unsupported)
+}
+
+@test func xsave_writes_only_requested_components_and_preserves_unselected_header_bits() {
+    for mode in [x86.Mode.protected32,.long64] {
+        for wide in [false,true] {
+            if wide && mode != .long64 { continue }
+            for requested in [u64(0),1,2,3] {
+                for native in [false,true] {
+                    var ram = paged.ram()
+                    install_instruction(&ram,restoring: false,wide: wide)
+                    for word in 0..<image_bytes/8 { test.expect_ok(ram.write(area+u64(word*8),8,canary)) }
+                    var reference = x86.interpreter()
+                    reference.cpu = initialized_cpu(mode)
+                    // High mask bits are ignored through XCR0, not rejected.
+                    reference.cpu.gpr[0] = 0x1234567800000000 | requested
+                    reference.cpu.gpr[2] = ~u64(0)
+                    let old = reference.cpu
+                    var jit = test.expect_ok(x86_jit.create(x86.interpreter(),fallback: .error))
+                    jit.machine.cpu = old
+                    let event = if native { jit.run(&ram,budget: 1) } else { reference.run(&ram,budget: 1) }
+                    let cpu = if native { jit.machine.cpu } else { reference.cpu }
+                    assert(event.kind == .timeslice && cpu.retired == 1 && cpu.rip == code+(if wide { 4 } else { 3 }))
+                    for word in 0..<image_bytes/8 {
+                        let offset = word*8
+                        assert(test.expect_ok(ram.read(area+u64(offset),8)) == image_word(offset,requested: requested,mode: mode,wide: wide))
+                    }
+                    for register in 0..<16 { assert(cpu.gpr[register] == old.gpr[register]) }
+                    assert(cpu.fpu.status == old.fpu.status && cpu.fpu.tags == old.fpu.tags && cpu.mxcsr == saved_mxcsr)
+                    if native {
+                        assert(jit.statistics.native_instructions == (if requested == 3 { 1 } else { 0 }))
+                        assert(jit.statistics.predicate_helpers == (if requested == 3 { 0 } else { 1 }))
+                        assert(jit.statistics.fallback_instructions == 0)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@test func xrstor_initializes_or_restores_selected_components_and_always_loads_requested_mxcsr() {
+    for mode in [x86.Mode.protected32,.long64] {
+        for present in [u64(0),1,2,3] {
+            for requested in [u64(0),1,2,3] {
+                var ram = paged.ram()
+                install_instruction(&ram,restoring: true)
+                fill_image(&ram,present: present,mode: mode,wide: false)
+                var engine = x86.interpreter()
+                engine.cpu = initialized_cpu(mode)
+                engine.cpu.gpr[0] = requested
+                engine.cpu.mxcsr = 0x1f80
+                engine.cpu.fpu.control = 0x037f
+                for register in 0..<16 { engine.cpu.xmm[register] = x86.Xmm(low: canary,high: canary) }
+                var jit = test.expect_ok(x86_jit.create(consume engine,fallback: .error))
+                assert(jit.run(&ram,budget: 1).kind == .timeslice)
+                let cpu = jit.machine.cpu
+                let restored_fpu = requested & present & 1 != 0
+                let initialized_fpu = requested & 1 != 0 && present & 1 == 0
+                assert(cpu.fpu.control == (if restored_fpu { 0x027f } else { 0x037f }))
+                assert(cpu.fpu.tags == (if initialized_fpu { 0xffff } else { 0xcccc }))
+                assert(cpu.fpu.status == (if initialized_fpu { 0 } else { u64(saved_top)<<11 }))
+                if restored_fpu { assert(cpu.fpu.instruction_pointer == 0x9abcdef0 && cpu.fpu.instruction_selector == 0x23) }
+                for index in 0..<16 {
+                    let selected = requested & 2 != 0 && (mode == .long64 || index < 8)
+                    let expected = if !selected { x86.Xmm(low: canary,high: canary) }
+                        else { if present & 2 != 0 { vector_fixture(index) } else { x86.Xmm() } }
+                    assert(cpu.xmm[index].low == expected.low && cpu.xmm[index].high == expected.high)
+                }
+                assert(cpu.mxcsr == (if requested & 2 != 0 { saved_mxcsr } else { 0x1f80 }))
+                assert(cpu.retired == 1 && jit.statistics.fallback_instructions == 0)
+                let full_transfer = requested == 3 && present == 3
+                assert(jit.statistics.native_instructions == (if full_transfer { 1 } else { 0 }))
+                assert(jit.statistics.predicate_helpers == (if full_transfer { 0 } else { 1 }))
+            }
+        }
+    }
+}
+
+@test func xrstor_rejects_headers_even_with_zero_mask_and_stages_state_before_mxcsr_failure() {
+    for failure in 0..<4 {
+        var ram = paged.ram()
+        install_instruction(&ram,restoring: true)
+        fill_image(&ram,present: 3,mode: .long64,wide: false)
+        if failure == 0 { test.expect_ok(ram.write(area+header_offset,8,4)) } // Unsupported XSTATE_BV[2].
+        if failure == 1 { test.expect_ok(ram.write(area+header_offset+8,8,1<<63)) } // Compacted format absent.
+        if failure == 2 { test.expect_ok(ram.write(area+header_offset+16,8,1)) } // Required-zero reserved byte.
+        if failure == 3 { test.expect_ok(ram.write(area+24,4,1<<16)) } // MXCSR reserved bit, after a valid x87 image.
+        var engine = x86.interpreter()
+        engine.cpu = initialized_cpu(.long64)
+        engine.cpu.gpr[0] = if failure == 3 { 3 } else { 0 }
+        engine.cpu.fpu.control = 0x037f
+        engine.cpu.flags.set(x86.resume_flag | 2)
+        let old = engine.cpu
+        var jit = test.expect_ok(x86_jit.create(consume engine,fallback: .error))
+        let event = jit.run(&ram,budget: 1)
+        assert(event.kind == .guest_trap && event.value == 13 && event.argument2 == 0)
+        assert(jit.machine.cpu.retired == 0 && jit.machine.cpu.rip == code && jit.machine.cpu.flags.read() == old.flags.read())
+        assert(jit.machine.cpu.fpu.control == old.fpu.control && jit.machine.cpu.mxcsr == old.mxcsr)
+        for index in 0..<16 {
+            assert(jit.machine.cpu.xmm[index].low == old.xmm[index].low && jit.machine.cpu.xmm[index].high == old.xmm[index].high)
+        }
+    }
+}
+
+@test func zero_mask_accesses_only_the_header_while_selected_unmapped_state_faults_without_commit() {
+    for restoring in [false,true] {
+        for requested in [u64(0),1,2,3] {
+            var ram = paged.ram()
+            install_instruction(&ram,restoring: restoring)
+            var engine = paged.engine(&ram,.long64)
+            engine.cpu.controls = .some(x86.ControlRegisters(cr4: osxsave))
+            engine.cpu.xcr0 = 3
+            engine.cpu.gpr[0] = requested
+            engine.cpu.gpr[3] = paged.data_linear+paged.page_bytes-header_offset
+            // The legacy region is absent; the header starts on a different,
+            // mapped page. No selected component may be accessed for mask=0.
+            paged.map(&ram,.long64,linear: paged.data_linear,physical: paged.data_physical,flags: 0)
+            paged.map(&ram,.long64,linear: paged.data_linear+paged.page_bytes,physical: paged.other_data)
+            test.expect_ok(ram.write(paged.other_data,8,3))
+            var jit = test.expect_ok(x86_jit.create(consume engine,fallback: .error))
+            let event = jit.run(&ram,budget: 1)
+            if requested == 0 { assert(event.kind == .timeslice && jit.machine.cpu.retired == 1) }
+            else {
+                assert(event.kind == .guest_trap && event.value == 14)
+                let offset: u64 = if requested & 1 != 0 { 0 } else { 24 } // First selected x87 or MXCSR byte.
+                assert(jit.machine.cpu.paging.cr2 == jit.machine.cpu.gpr[3]+offset && jit.machine.cpu.retired == 0)
+            }
+            assert(test.expect_ok(ram.read(paged.other_data,8)) == 3)
+        }
+    }
+}
+
+@test func extended_state_enable_and_ts_precede_alignment_and_memory_faults() {
+    for enabled in [false,true] {
+        for switched in [false,true] {
+            for restoring in [false,true] {
+                var ram = paged.ram()
+                install_instruction(&ram,restoring: restoring)
+                var engine = x86.interpreter(entry: code)
+                engine.cpu.controls = .some(x86.ControlRegisters(cr0: x86.cr0_pe | x86.cr0_et | x86.cr0_em | (if switched { x86.cr0_ts } else { 0 }),
+                    cr4: if enabled { osxsave } else { 0 }))
+                engine.cpu.gpr[3] = area+1 // Misaligned even though the mask is zero.
+                var jit = test.expect_ok(x86_jit.create(consume engine,fallback: .error))
+                let event = jit.run(&ram,budget: 1)
+                let vector: u64 = if !enabled { 6 } else { if switched { 7 } else { 13 } }
+                assert(event.kind == .guest_trap && event.value == vector && jit.machine.cpu.retired == 0)
+                assert(jit.machine.cpu.rip == code && jit.statistics.fallback_instructions == 0)
+            }
+        }
+    }
+}
+
+@test func xsave_sse_to_warm_code_invalidates_the_next_native_entry() {
+    const target_base: u64 = paged.other_code
+    const target_pc: u64 = target_base+160 // XMM0 image slot becomes the following native entry.
+    let original: [u8;5] = [0xb8,11,0,0,0] // MOV EAX,11.
+    var ram = paged.ram()
+    install_instruction(&ram,restoring: false)
+    test.expect_ok(ram.copy(original[0..<5],at: target_pc))
+    var engine = x86.interpreter()
+    engine.cpu = initialized_cpu(.long64)
+    engine.cpu.rip = target_pc
+    engine.cpu.xmm[0] = x86.Xmm(low: 0x2ab8) // Little-endian MOV EAX,42 followed by zeros.
+    var jit = test.expect_ok(x86_jit.create(consume engine,fallback: .error))
+    assert(jit.run(&ram,budget: 1).kind == .timeslice && jit.machine.cpu.gpr[0] == 11)
+    jit.machine.cpu.rip = code
+    jit.machine.cpu.gpr[0] = 2 // Only SSE requested.
+    jit.machine.cpu.gpr[3] = target_base
+    assert(jit.run(&ram,budget: 1).kind == .timeslice)
+    jit.machine.cpu.rip = target_pc
+    assert(jit.run(&ram,budget: 1).kind == .timeslice && jit.machine.cpu.gpr[0] == 42)
+    assert(jit.machine.cpu.retired == 3 && jit.statistics.invalidations > 0 && jit.statistics.fallback_instructions == 0)
+}
+
+@test func extended_state_preflights_every_aligned_page_split_and_retries_without_partial_commit() {
+    for paging in [x86.PagingMode.legacy32,.pae32,.long64] {
+        for restoring in [false,true] {
+            for first_lines in 1...8 { // All 64-byte boundaries through the 512-byte legacy area.
+                var ram = paged.ram()
+                install_instruction(&ram,restoring: restoring)
+                var engine = paged.engine(&ram,paging)
+                let first_bytes = first_lines*64
+                let first_physical = paged.data_physical+paged.page_bytes-u64(first_bytes)
+                let second_linear = paged.data_linear+paged.page_bytes
+                engine.cpu.controls = .some(x86.ControlRegisters(cr4: osxsave))
+                engine.cpu.xcr0 = 3
+                engine.cpu.fpu = fpu_fixture()
+                engine.cpu.mxcsr = saved_mxcsr
+                engine.cpu.gpr[0] = 3
+                engine.cpu.gpr[3] = second_linear-u64(first_bytes)
+                for index in 0..<16 { engine.cpu.xmm[index] = vector_fixture(index) }
+                for word in 0..<image_bytes/8 {
+                    let offset = word*8
+                    let physical = if offset < first_bytes { first_physical+u64(offset) } else { paged.other_data+u64(offset-first_bytes) }
+                    var value = if restoring { image_word(offset,requested: 3,mode: engine.cpu.mode,wide: false) } else { canary }
+                    if offset == 512 { value = 3 }
+                    if offset == 520 || offset == 528 { value = 0 }
+                    test.expect_ok(ram.write(physical,8,value))
+                }
+                paged.map(&ram,paging,linear: second_linear,physical: paged.other_data,
+                    flags: if restoring { 0 } else { paged.present | paged.user })
+                let old = engine.cpu
+                var jit = test.expect_ok(x86_jit.create(consume engine,fallback: .error))
+                let event = jit.run(&ram,budget: 1)
+                assert(event.kind == .guest_trap && event.value == 14 && jit.machine.cpu.retired == 0)
+                assert(jit.machine.cpu.rip == paged.code_linear && jit.machine.cpu.fpu.control == old.fpu.control)
+                assert(jit.machine.cpu.mxcsr == old.mxcsr && jit.machine.cpu.xmm[0].low == old.xmm[0].low)
+                if !restoring { assert(test.expect_ok(ram.read(first_physical,8)) == canary) }
+                paged.map(&ram,paging,linear: second_linear,physical: paged.other_data)
+                assert(jit.run(&ram,budget: 1).kind == .timeslice && jit.machine.cpu.retired == 1)
+                assert(jit.machine.cpu.mxcsr == saved_mxcsr && jit.statistics.fallback_instructions == 0)
+                if !restoring {
+                    assert(test.expect_ok(ram.read(first_physical,8)) == image_word(0,requested: 3,mode: old.mode,wide: false))
+                }
+            }
+        }
+    }
+}
+
+@test func dense_full_extended_images_stay_native_with_live_masks_and_recovery() {
+    let pair: [u8;6] = [0x0f,0xae,0x23,0x0f,0xae,0x2b] // XSAVE [RBX]; XRSTOR [RBX].
+    let count = 48 // Cross many IR blocks with the larger restore reservation.
+    for mode in [x86.Mode.protected32,.long64] {
+        for cut in [1,2,23,24,47,48] {
+            var ram = paged.ram()
+            for index in 0..<count/2 { test.expect_ok(ram.copy(pair[0..<6],at: code+u64(index*6))) }
+            var reference = x86.interpreter()
+            reference.cpu = initialized_cpu(mode)
+            reference.cpu.gpr[0] = 3
+            reference.cpu.flags.defer_arithmetic(x86.flags_subtract,width: 1,left: 0,right: 1,result: 255)
+            var jit = test.expect_ok(x86_jit.create(x86.interpreter(),fallback: .error))
+            jit.machine.cpu = reference.cpu
+            for budget in [cut,count-cut] { assert(jit.run(&ram,budget: budget).kind == .timeslice) }
+            assert(jit.machine.cpu.retired == u64(count) && jit.machine.cpu.rip == code+u64(count*3))
+            assert(jit.machine.cpu.fpu.control == 0x027f && jit.machine.cpu.fpu.tags == 0xcccc)
+            assert(jit.machine.cpu.flags.read() == 0x97 && jit.machine.cpu.flags.operation == x86.flags_subtract)
+            assert(jit.statistics.native_instructions == u64(count) && jit.statistics.predicate_helpers == 0)
+            assert(jit.statistics.fallback_instructions == 0 && jit.statistics.compilations > 1)
+            // The already compiled first save must recover when a live mask
+            // becomes partial, preserving every SSE byte in the old image.
+            jit.machine.cpu.rip = code
+            jit.machine.cpu.gpr[0] = 1
+            jit.machine.cpu.xmm[0] = x86.Xmm()
+            assert(jit.run(&ram,budget: 1).kind == .timeslice)
+            assert(test.expect_ok(ram.read(area+160,8)) == vector_fixture(0).low)
+            assert(jit.statistics.predicate_helpers == 1 && jit.statistics.native_instructions == u64(count))
+        }
+    }
+}
+
+@test func full_native_save_retains_completed_image_when_a_following_load_faults() {
+    for paging in [x86.PagingMode.legacy32,.pae32,.long64] {
+        var ram = paged.ram()
+        var machine = paged.engine(&ram,paging)
+        // Keep the save itself native: A/D updates have independent canonical
+        // coverage, while this test targets recovery after a completed save.
+        paged.map(&ram,paging,linear: paged.data_linear,physical: area,
+            flags: paged.user_rw | paged.accessed | paged.dirty)
+        let mode = machine.cpu.mode
+        let old_rip = machine.cpu.rip
+        let old_paging = machine.cpu.paging
+        machine.cpu = initialized_cpu(mode)
+        machine.cpu.rip = old_rip
+        machine.cpu.paging = old_paging
+        machine.cpu.gpr[0] = 3
+        machine.cpu.gpr[3] = paged.data_linear
+        machine.cpu.gpr[6] = paged.data_linear+paged.page_bytes // Absent page for the later load.
+        // XSAVE [RBX]; MOV ECX,[RSI]. The completed save must not repeat.
+        let bytes: [u8;5] = [0x0f,0xae,0x23,0x8b,0x0e]
+        test.expect_ok(ram.copy(bytes[0..<5],at: code))
+        var jit = test.expect_ok(x86_jit.create(consume machine,fallback: .error))
+        let fault = jit.run(&ram,budget: 2)
+        assert(fault.kind == .guest_trap && fault.value == 14 && fault.pc == paged.code_linear+3)
+        assert(jit.machine.cpu.retired == 1 && jit.statistics.native_instructions == 1)
+        let saved = test.expect_ok(ram.read(area+160,8))
+        jit.machine.cpu.xmm[0] = x86.Xmm() // Handler change must not overwrite the completed image on retry.
+        jit.machine.cpu.gpr[6] = paged.data_linear+160
+        assert(jit.run(&ram,budget: 1).kind == .timeslice && jit.machine.cpu.retired == 2)
+        assert(test.expect_ok(ram.read(area+160,8)) == saved && saved == vector_fixture(0).low)
+        assert(jit.machine.cpu.gpr[1] == (saved & 0xffffffff) && jit.counter() == 3)
+        assert(jit.statistics.fallback_instructions == 0)
+    }
+}
+
+@test func xsaveopt_preserves_standard_layout_with_conservative_init_tracking() {
+    for mode in [x86.Mode.protected32,.long64] {
+        for initial_state in [false,true] {
+            for enabled in [u64(1),3] {
+                for requested in [u64(0),1,2,3] {
+                    for native in [false,true] {
+                        var ram = paged.ram()
+                        install_instruction(&ram,restoring: false,optimized: true)
+                        for word in 0..<image_bytes/8 { test.expect_ok(ram.write(area+u64(word*8),8,canary)) }
+                        var reference = x86.interpreter()
+                        reference.cpu = initialized_cpu(mode)
+                        reference.cpu.xcr0 = enabled
+                        reference.cpu.gpr[0] = requested
+                        reference.cpu.gpr[2] = ~u64(0) // Unsupported request bits are ignored through XCR0.
+                        if initial_state {
+                            reference.cpu.fpu = x86.FpuState()
+                            reference.cpu.mxcsr = 0x1f80
+                            for index in 0..<16 { reference.cpu.xmm[index] = x86.Xmm() }
+                        }
+                        var jit = test.expect_ok(x86_jit.create(x86.interpreter(),fallback: .error))
+                        jit.machine.cpu = reference.cpu
+                        let event = if native { jit.run(&ram,budget: 1) } else { reference.run(&ram,budget: 1) }
+                        assert(event.kind == .timeslice)
+                        let selected = requested & enabled
+                        for word in 0..<image_bytes/8 {
+                            let offset = word*8
+                            var expected = image_word(offset,requested: selected,mode: mode,wide: false)
+                            if initial_state {
+                                if selected & 1 != 0 {
+                                    if offset < 24 || (offset >= 32 && offset < 160) { expected = if offset == 0 { 0x037f } else { 0 } }
+                                }
+                                if selected & 2 != 0 {
+                                    if offset == 24 { expected = 0x0000ffff00001f80 } // Defined MXCSR_MASK and reset MXCSR.
+                                    if offset >= 160 && offset < (if mode == .long64 { 416 } else { 288 }) { expected = 0 }
+                                }
+                            }
+                            assert(test.expect_ok(ram.read(area+u64(offset),8)) == expected)
+                        }
+                        if native {
+                            assert(jit.statistics.native_instructions == (if selected == 3 { 1 } else { 0 }))
+                            assert(jit.statistics.fallback_instructions == 0)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@test func xsaveopt_promoted_pointers_ignore_rex_r_and_keep_address_width_independent() {
+    // Address override selects EBX, REX.W selects full FIP/FDP, and REX.R does
+    // not extend the /6 opcode group. Both pointers differ above bit 31.
+    let bytes: [u8;5] = [0x67,0x4c,0x0f,0xae,0x33]
+    let instruction = test.expect_ok(x86.decode(bytes[0..<5]))
+    assert(instruction.operation == .save_extended_state_optimized && instruction.wide_state_pointers)
+    assert(instruction.destination.address.width == 4)
+    var ram = paged.ram()
+    test.expect_ok(ram.copy(bytes[0..<5],at: code))
+    for word in 0..<image_bytes/8 { test.expect_ok(ram.write(area+u64(word*8),8,canary)) }
+    var machine = x86.interpreter()
+    machine.cpu = initialized_cpu(.long64)
+    machine.cpu.gpr[0] = 3
+    machine.cpu.gpr[3] |= 0x1234567800000000 // Address-size truncation precedes memory access.
+    var jit = test.expect_ok(x86_jit.create(consume machine,fallback: .error))
+    assert(jit.run(&ram,budget: 1).kind == .timeslice)
+    for word in 0..<image_bytes/8 {
+        let offset = word*8
+        assert(test.expect_ok(ram.read(area+u64(offset),8)) == image_word(offset,requested: 3,mode: .long64,wide: true))
+    }
+    assert(jit.statistics.native_instructions == 1 && jit.statistics.fallback_instructions == 0)
+}

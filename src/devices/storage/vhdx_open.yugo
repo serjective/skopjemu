@@ -1,0 +1,251 @@
+import core
+import system
+
+// GUIDs use their mixed-endian on-disk representation, split into two little-endian u64 words.
+struct VhdxGuid { let low: u64; let high: u64 }
+const vhdx_bat_id = VhdxGuid(low: 0x4200f6232dc27766, high: 0x084afd9b5e11649d) // 2dc27766-f623-4200-9d64-115e9bfd4a08
+const vhdx_metadata_id = VhdxGuid(low: 0x4b9a47908b7ca206, high: 0x6e880f055f57feb8) // 8b7ca206-4790-4b9a-b8fe-575f050f886e
+const vhdx_parameters_id = VhdxGuid(low: 0x4d43fa36caa16737, high: 0x6be744aaf033b6b3) // caa16737-fa36-4d43-b3b6-33f0aa44e76b
+const vhdx_size_id = VhdxGuid(low: 0x4876cd1b2fa54224, high: 0xb8f43bd8be5d11b2) // 2fa54224-cd1b-4876-b211-5dbed83bf4b8
+const vhdx_disk_id = VhdxGuid(low: 0x4523b2e6beca12ab, high: 0x46c700e009c3ef93) // beca12ab-b2e6-4523-93ef-c309e000c746
+const vhdx_physical_id = VhdxGuid(low: 0x4471445dcda348c7, high: 0x56c5515288e9c99c) // cda348c7-445d-4471-9cc9-e9885251c556
+const vhdx_logical_id = VhdxGuid(low: 0x4709a96f8141bf1d, high: 0x5fabfaa833f247ba) // 8141bf1d-a96f-4709-ba47-f233a8faab5f
+const vhdx_parent_id = VhdxGuid(low: 0x454db30ba8d35f2d, high: 0x0cab3448d8d3f7ab) // a8d35f2d-b30b-454d-abf7-d3d84834ab0c
+func vhdx_guid_matches(_ bytes: ReadSpan<u8>, _ offset: Int, _ guid: VhdxGuid) -> Bool {
+    return image_le(bytes, offset, 8) == guid.low && image_le(bytes, offset + 8, 8) == guid.high
+}
+const vhdx_header_log_guid_offset: Int = 48
+const vhdx_header_log_bytes_offset: Int = 68 // u32 LogLength
+const vhdx_replay_required: StaticString = "VHDX requires log replay; reopen persistently before read-only or ephemeral use"
+// A nonzero LogGuid means the log may hold unapplied metadata updates. Only a
+// persistent open may replay them; describing or reading the stale on-disk
+// metadata would expose state that the format says is not yet current.
+func vhdx_log_pending(_ header: borrowing VhdxHeader) -> Bool {
+    return !vhdx_zero_guid(header.bytes.span(), vhdx_header_log_guid_offset)
+}
+func vhdx_valid_header(_ bytes: ReadSpan<u8>) -> Bool {
+    return vhdx_signature(bytes, "head") && image_le(bytes, 4, 4) == u64(vhdx_checksum(bytes))
+}
+func vhdx_open_header(_ file: inout system.File, _ size: u64) -> Result<VhdxHeader, StaticString> {
+    guard case .ok(let first) = image_read(&file, vhdx_header_stride, vhdx_sector) else { return .err("VHDX header is truncated") }
+    guard case .ok(let second) = image_read(&file, 2 * vhdx_header_stride, vhdx_sector) else { return .err("VHDX header is truncated") }
+    let first_valid = vhdx_valid_header(first.span())
+    let second_valid = vhdx_valid_header(second.span())
+    if !first_valid && !second_valid { return .err("VHDX has no valid header checksum") }
+    let first_sequence = image_le(first.span(), 8, 8)
+    let second_sequence = image_le(second.span(), 8, 8)
+    if first_valid && second_valid && first_sequence == second_sequence { return .err("VHDX header sequences are ambiguous") }
+    let choose_first = first_valid && (!second_valid || first_sequence > second_sequence)
+    let bytes = if choose_first { consume first } else { consume second }
+    if image_le(bytes.span(), 66, 2) != 1 { return .err("unsupported VHDX version") }
+    if image_le(bytes.span(), 64, 2) != 0 { return .err("unsupported VHDX log version") }
+    let log_bytes = image_le(bytes.span(), vhdx_header_log_bytes_offset, 4)
+    let log_offset = image_le(bytes.span(), 72, 8)
+    if log_bytes < vhdx_alignment || log_bytes > vhdx_max_log_bytes || log_bytes % vhdx_alignment != 0 ||
+       log_offset < vhdx_alignment || log_offset % vhdx_alignment != 0 || !image_range(log_offset, log_bytes, size) {
+        return .err("VHDX log is invalid or exceeds the 16 MiB replay limit")
+    }
+    return .ok(VhdxHeader(bytes: consume bytes, active: if choose_first { vhdx_header_stride } else { 2 * vhdx_header_stride }))
+}
+struct VhdxRegions {
+    var extents: core.Buffer<ImageExtent>
+    var bat_offset: u64 = 0
+    var bat_bytes: u64 = 0
+    var metadata_offset: u64 = 0
+    var metadata_bytes: u64 = 0
+}
+func vhdx_regions(_ file: inout system.File, _ header: borrowing VhdxHeader, _ size: u64) -> Result<VhdxRegions, StaticString> {
+    let bytes_per_table: Int = 64 * 1024 // both region-table copies include a full 64 KiB checksum
+    guard case .ok(let first) = image_read(&file, 3 * vhdx_header_stride, bytes_per_table) else { return .err("VHDX region table is truncated") }
+    guard case .ok(let second) = image_read(&file, 4 * vhdx_header_stride, bytes_per_table) else { return .err("VHDX region table is truncated") }
+    let first_valid = vhdx_signature(first.span(), "regi") && image_le(first.span(), 4, 4) == u64(vhdx_checksum(first.span()))
+    let second_valid = vhdx_signature(second.span(), "regi") && image_le(second.span(), 4, 4) == u64(vhdx_checksum(second.span()))
+    if !first_valid && !second_valid { return .err("VHDX has no valid region table") }
+    if first_valid && second_valid && !image_equal(first.span(), second.span()) { return .err("VHDX region tables disagree") }
+    let table = if first_valid { consume first } else { consume second }
+    let entries = image_le(table.span(), 8, 4)
+    if entries > 2047 || image_le(table.span(), 12, 4) != 0 { return .err("invalid VHDX region count or reserved field") }
+    var regions = VhdxRegions(extents: core.buffer<ImageExtent>(capacity: Int(entries) + 2))
+    regions.extents.append(ImageExtent(offset: 0, bytes: vhdx_alignment))
+    regions.extents.append(ImageExtent(offset: image_le(header.bytes.span(), 72, 8), bytes: image_le(header.bytes.span(), 68, 4)))
+    for index in 0..<Int(entries) {
+        let entry = 16 + index * 32
+        let offset = image_le(table.span(), entry + 16, 8)
+        let count = image_le(table.span(), entry + 24, 4)
+        let flags = image_le(table.span(), entry + 28, 4)
+        if flags & ~u64(1) != 0 || offset < vhdx_alignment || offset % vhdx_alignment != 0 ||
+           count == 0 || count % vhdx_alignment != 0 || !image_range(offset, count, size) { return .err("VHDX region extent is invalid") }
+        if vhdx_guid_matches(table.span(), entry, vhdx_bat_id) {
+            if regions.bat_bytes != 0 { return .err("duplicate VHDX BAT region") }
+            regions.bat_offset = offset
+            regions.bat_bytes = count
+        } else if vhdx_guid_matches(table.span(), entry, vhdx_metadata_id) {
+            if regions.metadata_bytes != 0 { return .err("duplicate VHDX metadata region") }
+            regions.metadata_offset = offset
+            regions.metadata_bytes = count
+        } else if flags & 1 != 0 { return .err("unknown required VHDX region") }
+        regions.extents.append(ImageExtent(offset: offset, bytes: count))
+    }
+    image_sort_extents(&regions.extents)
+    for index in 1..<regions.extents.count() {
+        if regions.extents[index - 1].offset + regions.extents[index - 1].bytes > regions.extents[index].offset { return .err("VHDX regions overlap") }
+    }
+    if regions.bat_bytes == 0 || regions.metadata_bytes == 0 { return .err("VHDX BAT or metadata region is missing") }
+    return .ok(consume regions)
+}
+struct VhdxMetadata {
+    var capacity: u64 = 0
+    var block: u64 = 0
+    var physical: u32 = 0
+    var has_parent: Bool = false
+    var parent: Optional<VhdxParent> = .none
+}
+func vhdx_metadata(_ file: inout system.File, _ regions: borrowing VhdxRegions) -> Result<VhdxMetadata, StaticString> {
+    let table_bytes: Int = 64 * 1024
+    guard case .ok(let table) = image_read(&file, regions.metadata_offset, table_bytes) else { return .err("VHDX metadata table is truncated") }
+    if !vhdx_signature(table.span(), "metadata") || image_le(table.span(), 8, 2) != 0 { return .err("invalid VHDX metadata signature") }
+    let entries = image_le(table.span(), 10, 2)
+    if entries > 2047 { return .err("invalid VHDX metadata entry count") }
+    var extents = core.buffer<ImageExtent>(capacity: Int(entries))
+    var result = VhdxMetadata()
+    var seen: u32 = 0 // one bit for each of the five required metadata items
+    for index in 0..<Int(entries) {
+        let position = 32 + index * 32
+        let offset = image_le(table.span(), position + 16, 4)
+        let count = image_le(table.span(), position + 20, 4)
+        let flags = image_le(table.span(), position + 24, 4)
+        if offset < u64(table_bytes) || count == 0 || !image_range(offset, count, regions.metadata_bytes) || flags & ~u64(7) != 0 || image_le(table.span(), position + 28, 4) != 0 { return .err("invalid VHDX metadata extent or flags") }
+        extents.append(ImageExtent(offset: offset, bytes: count))
+        if vhdx_guid_matches(table.span(), position, vhdx_parent_id) {
+            if let _ = result.parent { return .err("duplicate VHDX parent locator") }
+            if count > u64(vhdx_locator_limit) { return .err("VHDX parent locator exceeds 64 KiB") }
+            guard case .ok(let locator) = image_read(&file, regions.metadata_offset + offset, Int(count)) else {
+                return .err("could not read VHDX parent locator")
+            }
+            result.parent = .some(vhdx_parent_locator(locator.span())?)
+            continue
+        }
+        let item: u32 = if vhdx_guid_matches(table.span(), position, vhdx_parameters_id) { 1 }
+            else if vhdx_guid_matches(table.span(), position, vhdx_size_id) { 2 }
+            else if vhdx_guid_matches(table.span(), position, vhdx_disk_id) { 4 }
+            else if vhdx_guid_matches(table.span(), position, vhdx_logical_id) { 8 }
+            else if vhdx_guid_matches(table.span(), position, vhdx_physical_id) { 16 } else { 0 }
+        if item == 0 {
+            if flags & 4 != 0 { return .err("unknown required VHDX metadata") }
+            continue // optional data is left in place, never rewritten or dropped
+        }
+        if seen & item != 0 { return .err("duplicate VHDX metadata item") }
+        seen |= item
+        let required_bytes: u64 = if item == 4 { 16 } else if item == 1 || item == 2 { 8 } else { 4 }
+        if count != required_bytes { return .err("incorrect VHDX metadata item length") }
+        guard case .ok(let value) = image_read(&file, regions.metadata_offset + offset, Int(count)) else { return .err("could not read VHDX metadata value") }
+        if item == 1 {
+            result.block = image_le(value.span(), 0, 4)
+            let flags = image_le(value.span(), 4, 4)
+            result.has_parent = flags & 2 != 0 // FileParameters.HasParent, bit1
+            if flags & ~u64(3) != 0 { return .err("unknown VHDX file parameters") }
+        } else if item == 2 { result.capacity = image_le(value.span(), 0, 8) }
+        else if item == 8 && image_le(value.span(), 0, 4) != 512 { return .err("VHDX native 4 KiB logical sectors are not supported") }
+        else if item == 16 { result.physical = u32(image_le(value.span(), 0, 4)) }
+    }
+    image_sort_extents(&extents)
+    for index in 1..<extents.count() {
+        if extents[index - 1].offset + extents[index - 1].bytes > extents[index].offset { return .err("VHDX metadata values overlap") }
+    }
+    if seen != 31 { return .err("VHDX required metadata is missing") }
+    let locator_present = if let _ = result.parent { true } else { false }
+    if result.has_parent != locator_present { return .err("VHDX HasParent and parent locator disagree") }
+    if result.capacity == 0 || result.capacity > 64 * 1024 * 1024 * 1024 * 1024 || result.capacity % 512 != 0 { return .err("invalid VHDX virtual capacity") }
+    if result.block < vhdx_alignment || result.block > 256 * vhdx_alignment || result.block & (result.block - 1) != 0 { return .err("VHDX block size must be a power of two from 1 to 256 MiB") }
+    if result.physical != 512 && result.physical != 4096 { return .err("unsupported VHDX physical sector size") }
+    return .ok(result)
+}
+func vhdx_validate_bat(_ image: borrowing VhdxImage, _ regions: borrowing VhdxRegions) -> Result<(), StaticString> {
+    let blocks = (image.capacity - 1) / image.block_bytes + 1
+    var allocated = core.buffer<ImageExtent>(capacity: 16)
+    for block in 0..<blocks {
+        let entry = image_le(image.bat.span(), image.slot(block), 8)
+        let state = entry & 7
+        if entry & ~(vhdx_file_offset | 7) != 0 || state == 4 || state == 5 ||
+           (state == vhdx_partial && !image.has_parent) { return .err("VHDX BAT state is reserved or requires a parent") }
+        let offset = entry & vhdx_file_offset
+        if offset == 0 && (state == vhdx_present || state == vhdx_partial) { return .err("VHDX present block has no file offset") }
+        if (state == 0 || state == 2) && offset != 0 { return .err("VHDX absent/zero block has reserved offset bits") }
+        if offset != 0 {
+            if !image_range(offset, image.block_bytes, image.file_bytes) || image_hits_metadata(regions.extents.span(), offset, image.block_bytes) { return .err("VHDX payload is truncated or overlaps metadata") }
+            if allocated.count() >= image_metadata_budget / 16 { return .err("VHDX payload map exceeds validation budget") }
+            guard case .ok(_) = allocated.try_append(ImageExtent(offset: offset, bytes: image.block_bytes)) else { return .err("VHDX payload validation allocation failed") }
+        }
+        if state == vhdx_partial {
+            let bitmap = image_le(image.bat.span(), image.bitmap_slot(block), 8)
+            if bitmap & 7 != vhdx_present { return .err("VHDX partial payload has no sector bitmap") }
+        }
+    }
+    let chunks = (blocks - 1) / image.chunk_ratio + 1
+    for chunk in 0..<chunks {
+        let slot = image.bitmap_slot(chunk * image.chunk_ratio)
+        if slot >= image.bat.count() { continue } // standalone final chunk has no bitmap slot
+        let entry = image_le(image.bat.span(), slot, 8)
+        if entry == 0 { continue }
+        if !image.has_parent { return .err("standalone VHDX must not allocate sector bitmaps") }
+        let offset = entry & vhdx_file_offset
+        if entry & ~vhdx_file_offset != vhdx_present || offset == 0 ||
+           !image_range(offset, vhdx_alignment, image.file_bytes) || image_hits_metadata(regions.extents.span(), offset, vhdx_alignment) {
+            return .err("invalid VHDX sector bitmap extent or state")
+        }
+        if allocated.count() >= image_metadata_budget / 16 { return .err("VHDX payload map exceeds validation budget") }
+        guard case .ok(_) = allocated.try_append(ImageExtent(offset: offset, bytes: vhdx_alignment)) else {
+            return .err("VHDX bitmap validation allocation failed")
+        }
+    }
+    if image.has_parent {
+        // Differencing BATs reserve a full final chunk before its bitmap entry.
+        // Payload slots beyond virtual capacity must not hide allocations.
+        for block in blocks..<chunks * image.chunk_ratio {
+            if image_le(image.bat.span(), image.slot(block), 8) != 0 { return .err("VHDX payload beyond virtual capacity") }
+        }
+    }
+    image_sort_extents(&allocated)
+    for index in 1..<allocated.count() {
+        if allocated[index - 1].offset + allocated[index - 1].bytes > allocated[index].offset { return .err("VHDX payload blocks overlap") }
+    }
+    return .ok(())
+}
+func open_vhdx(_ input: system.File, _ file_bytes: Int, _ mode: Mode,
+               _ path: Optional<core.Array<u8>>, _ context: inout ImageOpenContext) -> Result<OpenedImage, StaticString> {
+    var file = consume input
+    var header = vhdx_open_header(&file, u64(file_bytes))?
+    if vhdx_log_pending(header) {
+        if mode != .persistent { return .err(vhdx_replay_required) }
+        vhdx_replay(&file, &header, u64(file_bytes))?
+    }
+    guard case .ok(let info) = file.info() else { return .err("could not inspect VHDX after recovery") }
+    let regions = vhdx_regions(&file, header, u64(info.size))?
+    let metadata = vhdx_metadata(&file, regions)?
+    let blocks = (metadata.capacity - 1) / metadata.block + 1
+    let chunk_ratio = (u64(1) << 23) * 512 / metadata.block // Logical sectors covered by one bitmap block.
+    let chunks = (blocks - 1) / chunk_ratio + 1
+    let entries = if metadata.has_parent { chunks * (chunk_ratio + 1) } else { blocks + (blocks - 1) / chunk_ratio }
+    if entries > regions.bat_bytes / 8 || entries > u64(image_metadata_budget / 8) { return .err("VHDX BAT is too short or exceeds 64 MiB") }
+    guard case .ok(let bat) = image_read(&file, regions.bat_offset, Int(entries * 8)) else { return .err("could not read VHDX allocation table") }
+    var data_write_guid: [u8; 16] = [0; 16]
+    for index in 0..<16 { data_write_guid[index] = header.bytes[32 + index] }
+    var image = VhdxImage(file: consume file, header: consume header, capacity: metadata.capacity,
+        block_bytes: metadata.block, chunk_ratio: chunk_ratio, bat_offset: regions.bat_offset,
+        bat: consume bat, file_bytes: u64(info.size), writable: mode == .persistent, has_parent: metadata.has_parent,
+        bitmap_cache: core.buffer<u8>(capacity: 0))
+    vhdx_validate_bat(image, regions)?
+    if let locator = metadata.parent {
+        let parent_path = image_parent_path(path, locator.path.span())?
+        let parent = image_open_parent(parent_path, .vhdx, &context)?
+        let OpenedImage(image: parent_image, capacity: parent_capacity, format: _parent_format,
+            geometry: parent_geometry, data_write_guid: parent_guid) = consume parent
+        if parent_guid != .some(locator.linkage) { return .err("VHDX parent DataWriteGuid does not match linkage") }
+        if u64(parent_capacity) != metadata.capacity || parent_geometry.logical_bytes != 512 {
+            return .err("VHDX parent capacity or logical sector size does not match")
+        }
+        image.backing = .some(BackingImage(image: consume parent_image, capacity: u64(parent_capacity)))
+    }
+    return .ok(OpenedImage(image: Unique<any Image & Send>(core.unique(consume image)), capacity: Int(metadata.capacity),
+        format: .vhdx, geometry: Geometry(physical_bytes: metadata.physical), data_write_guid: .some(data_write_guid)))
+}

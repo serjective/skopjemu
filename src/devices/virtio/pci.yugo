@@ -1,0 +1,325 @@
+import base.lifecycle
+import core
+import base.diagnostics
+import base.memory
+import devices.pci
+import firmware
+import base.checkpoint
+
+const pci_common_base: u64 = 0
+const pci_common_bytes: u64 = 56
+const pci_notify_base: u64 = 0x1000
+const pci_isr_base: u64 = 0x2000
+const pci_device_base: u64 = 0x3000
+const pci_bar_bytes: u64 = 0x4000
+const pci_msix_bar_bytes: u64 = 0x8000 // power-of-two BAR covering table and PBA
+const pci_msix_table: u64 = 0x4000
+const pci_msix_pending: u64 = 0x5000
+const pci_msix_cap: u64 = 0x98 // follows the mandatory PCI_CFG capability
+const pci_notify_stride: u64 = 4 // notify_off_multiplier, bytes per queue
+const pci_vendor: u16 = 0x1af4 // assigned virtio vendor
+const pci_modern_device_first: u16 = 0x1040 // modern device ID = this + virtio ID
+// EDK II requires modern subsystem IDs >= 0x40 to avoid the legacy range.
+const pci_modern_subsystem_first: u16 = 0x40
+const pci_no_vector: u16 = 0xffff // VIRTIO_MSI_NO_VECTOR: this event has no interrupt mapping
+const pci_isr_queue: u8 = 1
+const pci_isr_config: u8 = 2
+const pci_config_vector: u64 = 16 // virtio_pci_common_cfg.config_msix_vector
+const pci_queue_vector: u64 = 26 // virtio_pci_common_cfg.queue_msix_vector
+const pci_cap_vendor: u8 = 9 // PCI_CAP_ID_VNDR, not a PCIe extended capability
+const pci_cap_common: u8 = 1
+const pci_cap_notify: u8 = 2
+const pci_cap_isr: u8 = 3
+const pci_cap_device: u8 = 4
+const pci_cap_access: u8 = 5 // mandatory alternative access through PCI config
+const pci_access_cap: u64 = 0x84
+const pci_queue_desc: u64 = 32
+const pci_queue_avail: u64 = 40
+const pci_queue_used: u64 = 48
+
+public struct Pci: pci.Device {
+    public func capture_state(_ report: inout diagnostics.Report, requester: u64) {
+        self.core.capture_state(&report, requester: requester)
+    }
+    public mutating func checkpoint(_ archive: inout checkpoint.Archive) -> Result<(), StaticString> {
+        archive.expect(self.has_msix)?
+        self.core.checkpoint(&archive)?
+        self.msix.checkpoint(&archive)?
+        archive.field(&self.queue_vectors)?
+        if self.queue_vectors.count() != self.core.queue_count() { return .err("invalid virtio checkpoint vectors") }
+        archive.field(&self.config_vector)?
+        archive.field(&self.feature_select)?
+        archive.field(&self.driver_select)?
+        archive.field(&self.selected_queue)?
+        archive.field(&self.isr)?
+        archive.field(&self.config_window_bar)?
+        archive.field(&self.config_window_offset)?
+        archive.field(&self.config_window_length)?
+        archive.field(&self.config_window_data)?
+        // Only the two defined ISR bits are ever set.
+        if self.isr & ~(pci_isr_queue | pci_isr_config) != 0 { return .err("invalid checkpoint virtio ISR status") }
+        if self.config_vector != pci_no_vector && Int(self.config_vector) >= self.msix.count() {
+            return .err("invalid virtio checkpoint config vector")
+        }
+        for vector in self.queue_vectors.span() {
+            if vector != pci_no_vector && Int(vector) >= self.msix.count() { return .err("invalid virtio checkpoint queue vector") }
+        }
+        return .ok(())
+    }
+    private var core: Core
+    private let has_msix: Bool
+    private var msix: pci.Msix
+    private var queue_vectors: core.Buffer<u16>
+    private var config_vector: u16 = pci_no_vector
+    private var feature_select: u32 = 0
+    private var driver_select: u32 = 0
+    private var selected_queue: u32 = 0
+    private var isr: u8 = 0
+    private var config_window_bar: u8 = 0
+    private var config_window_offset: u32 = 0
+    private var config_window_length: u32 = 0
+    private var config_window_data: u32 = 0
+    public func identity() -> pci.Identity {
+        let id = self.core.identity()
+        var class_code: u32 = 0xff0000 // vendor-specific class for generic devices
+        if id == 2 { class_code = 0x010000 } // mass storage / SCSI class, virtio binding
+        if id == 1 { class_code = 0x020000 } // network / Ethernet
+        if id == 16 { class_code = 0x038000 } // display / other, no VGA compatibility
+        if id == 18 { class_code = 0x098000 } // input / other
+        return pci.Identity(vendor: pci_vendor, device: pci_modern_device_first + u16(id), class_code: class_code,
+            revision: 1, subsystem_vendor: pci_vendor, subsystem_device: pci_modern_subsystem_first + u16(id))
+    }
+    public func bar(_ index: Int) -> pci.BarDefinition {
+        let bytes = if self.has_msix { pci_msix_bar_bytes } else { pci_bar_bytes }
+        return if index == 0 { pci.BarDefinition(bytes: bytes, wide: true) } else { pci.BarDefinition() }
+    }
+    public func capabilities() -> core.Array<u8> {
+        var bytes = core.buffer<u8>(capacity: 88)
+        // 0x40 common(16), 0x50 notify(20), 0x64 ISR(16), 0x74 device(16).
+        pci_capability(&bytes, 0x50, pci_cap_common, pci_common_base, pci_common_bytes)
+        pci_capability(&bytes, 0x64, pci_cap_notify, pci_notify_base, u64(self.core.queue_count()) * pci_notify_stride)
+        pci_capability(&bytes, if self.core.config_size() == 0 { u8(pci_access_cap) } else { 0x74 }, pci_cap_isr, pci_isr_base, 1)
+        pci_capability(&bytes, u8(pci_access_cap), pci_cap_device, pci_device_base, self.core.config_size())
+        pci_capability(&bytes, if self.has_msix { u8(pci_msix_cap) } else { 0 }, pci_cap_access, 0, 0)
+        if self.has_msix {
+            bytes.append(pci.msix_capability_id)
+            bytes.append(0) // end of conventional capability chain
+            firmware.little(&bytes, u64(self.msix.control()), 2)
+            // BIR[2:0]=0 selects BAR0; the remaining bits are byte offsets.
+            firmware.little(&bytes, pci_msix_table, 4)
+            firmware.little(&bytes, pci_msix_pending, 4)
+        }
+        return core.freeze(consume bytes)
+    }
+    public func irq() -> Bool { return !self.msix.is_enabled() && self.isr != 0 }
+    public mutating func next_message() -> Optional<pci.Message> { return self.msix.next_message() }
+    public mutating func config_access(_ offset: u64, _ width: Int, _ write: Bool, _ value: u64, _ ram: borrowing any memory.Dma) -> Result<Optional<u64>, StaticString> {
+        if self.has_msix && offset >= pci_msix_cap && offset < pci_msix_cap + 4 {
+            // Byte, word and DWORD config accesses may include the read-only
+            // capability header. Only MessageControl.Enable/FunctionMask change.
+            let shift = (offset - pci_msix_cap) * 8
+            let mask = ((u64(1) << u64(width * 8)) - 1) << shift
+            let old = u64(pci.msix_capability_id) | (u64(self.msix.control()) << 16)
+            if write { self.msix.set_control(u16(truncating: ((old & ~mask) | ((value << shift) & mask)) >> 16)) }
+            return .ok(.some(if write { 0 } else { (old & mask) >> shift }))
+        }
+        if offset < pci_access_cap + 4 || offset >= pci_access_cap + 20 { return .ok(.none) }
+        let field = (offset - pci_access_cap) & ~u64(3)
+        var word: u32 = 0
+        if field == 4 { word = u32(self.config_window_bar) }
+        if field == 8 { word = self.config_window_offset }
+        if field == 12 { word = self.config_window_length }
+        if field == 16 { word = self.config_window_data }
+        let shift = u32((offset % 4) * 8)
+        let mask = u32(truncating: (u64(1) << u64(width * 8)) - 1)
+        if write { word = (word & ~(mask << shift)) | ((u32(truncating: value) & mask) << shift) }
+        if field == 16 {
+            let length = u64(self.config_window_length)
+            let target = u64(self.config_window_offset)
+            // Inventory tools read unprogrammed windows. Return inert zeros without BAR
+            // access or ISR acknowledgement; malformed programmed windows still fail.
+            if !write && self.config_window_bar == 0 && target == 0 && length == 0 {
+                return .ok(.some(0))
+            }
+            if self.config_window_bar != 0 || (length != 1 && length != 2 && length != 4) {
+                return .err("invalid virtio PCI configuration window")
+            }
+            if target % length != 0 || !self.config_target(target, length) {
+                return .err("virtio PCI configuration window outside capability")
+            }
+            let result = self.access(0, target, Int(length), write, u64(word), ram)?
+            if !write { word = u32(result) }
+            self.config_window_data = word
+        } else if write {
+            if field == 4 { self.config_window_bar = u8(truncating: word) }
+            if field == 8 { self.config_window_offset = word }
+            if field == 12 { self.config_window_length = word }
+        }
+        return .ok(.some(if write { 0 } else { u64((word >> shift) & mask) }))
+    }
+    func config_target(_ offset: u64, _ length: u64) -> Bool {
+        if offset < pci_common_bytes { return length <= pci_common_bytes - offset }
+        if offset == pci_isr_base { return length == 1 }
+        if offset >= pci_device_base && offset - pci_device_base < self.core.config_size() { return length <= self.core.config_size() - (offset - pci_device_base) }
+        let end = pci_notify_base + u64(self.core.queue_count()) * pci_notify_stride
+        return offset >= pci_notify_base && offset < end && length <= end - offset
+    }
+    public mutating func reset() {
+        self.core.reset()
+        self.feature_select = 0
+        self.driver_select = 0
+        self.selected_queue = 0
+        self.isr = 0
+        self.config_vector = pci_no_vector
+        for index in 0..<self.queue_vectors.count() { self.queue_vectors[index] = pci_no_vector }
+        // Virtio reset unmaps events but preserves the surrounding PCI MSI-X state.
+        self.msix.clear_pending()
+    }
+    mutating func collect() {
+        let events = self.core.take_notifications()
+        if events.queues != 0 && !self.msix.is_enabled() { self.isr |= pci_isr_queue }
+        if events.config { self.isr |= pci_isr_config }
+        if self.msix.is_enabled() {
+            for index in 0..<self.queue_vectors.count() {
+                let vector = self.queue_vectors[index]
+                if events.queues & (u64(1) << u64(index)) != 0 && vector != pci_no_vector { self.msix.signal(Int(vector)) }
+            }
+            if events.config && self.config_vector != pci_no_vector { self.msix.signal(Int(self.config_vector)) }
+        }
+    }
+    public mutating func begin_retirement() { self.core.begin_retirement() }
+    public mutating func poll_retirement() -> Result<lifecycle.Retirement, StaticString> {
+        return self.core.poll_retirement()
+    }
+    public mutating func poll(_ ram: inout any memory.Dma) {
+        self.core.poll(&ram)
+        self.collect()
+    }
+    public mutating func pause(_ paused: Bool) { self.core.pause(paused) }
+    public mutating func idle_descriptor() -> Optional<i32> { return self.core.idle_descriptor() }
+    // Host controls must progress even while guest PCI bus mastering is disabled.
+    public mutating func poll_background() -> Result<(), StaticString> {
+        self.core.poll_controls()
+        return .ok(())
+    }
+    public mutating func access(_ bar: Int, _ offset: u64, _ width: Int, _ write: Bool, _ value: u64, _ ram: borrowing any memory.Dma) -> Result<u64, StaticString> {
+        if width != 1 && width != 2 && width != 4 && width != 8 { return .err("invalid virtio PCI access width") }
+        let bytes = if self.has_msix { pci_msix_bar_bytes } else { pci_bar_bytes }
+        if bar != 0 || offset >= bytes || u64(width) > bytes - offset { return .err("virtio PCI access outside BAR") }
+        if self.has_msix && offset >= pci_msix_table && offset < pci_msix_table + self.msix.table_bytes() {
+            return self.msix.table(offset - pci_msix_table, width, write, value)
+        }
+        if self.has_msix && offset >= pci_msix_pending && offset < pci_msix_pending + self.msix.pending_bytes() {
+            let pending = self.msix.pending(offset - pci_msix_pending, width)?
+            return .ok(if write { 0 } else { pending }) // PBA is read-only
+        }
+        if offset < pci_common_bytes {
+            if !write { return self.read_common(offset, width) }
+            self.write_common(offset, width, value, ram)?
+            self.collect()
+            return .ok(0)
+        }
+        if offset >= pci_device_base && offset < pci_device_base + self.core.config_size() {
+            if !write { return self.core.config_read(offset - pci_device_base, width) }
+            self.core.config_write(offset - pci_device_base, width, value)?
+            return .ok(0)
+        }
+        if offset == pci_isr_base {
+            if width != 1 { return .err("virtio PCI ISR requires a byte access") }
+            if write { return .ok(0) } // ISR is read-only
+            let value = self.isr
+            self.isr = 0 // PCI ISR is read-to-clear, unlike MMIO InterruptACK
+            return .ok(u64(value))
+        }
+        if offset >= pci_notify_base && offset < pci_notify_base + u64(self.core.queue_count()) * pci_notify_stride {
+            if offset % pci_notify_stride != 0 || (width != 2 && width != 4) { return .err("invalid virtio PCI notification access") }
+            if write { self.core.notify(u32(value & 0xffff)); self.collect() }
+            return .ok(0) // notification registers have no readable state
+        }
+        // Unadvertised padding between capability regions is reserved RAZ/WI.
+        return .ok(0)
+    }
+    func read_common(_ offset: u64, _ width: Int) -> Result<u64, StaticString> {
+        if width != pci_common_width(offset) { return .err("invalid virtio PCI common field width") }
+        let queue = self.core.queue_info(self.selected_queue)
+        switch offset {
+        case 0: return .ok(u64(self.feature_select))
+        case 4: return .ok(u64(self.core.feature_page(self.feature_select)))
+        case 8: return .ok(u64(self.driver_select))
+        case 12: return .ok(u64(self.core.driver_page(self.driver_select)))
+        case pci_config_vector: return .ok(u64(self.config_vector))
+        case pci_queue_vector:
+            return .ok(u64(if self.selected_queue < u32(self.queue_vectors.count()) { self.queue_vectors[Int(self.selected_queue)] } else { pci_no_vector }))
+        case 18: return .ok(u64(self.core.queue_count()))
+        case 20: return .ok(u64(self.core.device_status()))
+        case 21: return .ok(u64(self.core.generation() & 255))
+        case 22: return .ok(u64(self.selected_queue))
+        case 24: return .ok(u64(queue.size))
+        case 28: return .ok(if queue.ready { 1 } else { 0 })
+        case 30: return .ok(u64(self.selected_queue)) // multiplied by notify stride
+        default:
+            var address = queue.descriptors
+            if offset >= pci_queue_used { address = queue.used }
+            else if offset >= pci_queue_avail { address = queue.available }
+            return .ok(if offset % 8 == 4 { address >> 32 } else { address & 0xffffffff })
+        }
+    }
+    mutating func write_common(_ offset: u64, _ width: Int, _ value: u64, _ ram: borrowing any memory.Dma) -> Result<(), StaticString> {
+        if width != pci_common_width(offset) { return .err("invalid virtio PCI common field width") }
+        switch offset {
+        case 0: self.feature_select = u32(truncating: value)
+        case 8: self.driver_select = u32(truncating: value)
+        case 12: self.core.set_features(self.driver_select, u32(truncating: value))
+        case pci_config_vector: self.config_vector = self.valid_vector(value)
+        case pci_queue_vector:
+            if self.selected_queue < u32(self.queue_vectors.count()) { self.queue_vectors[Int(self.selected_queue)] = self.valid_vector(value) }
+        case 20:
+            if value == 0 { self.reset() } else { self.core.set_status(u32(value)) }
+        case 22: self.selected_queue = u32(value)
+        case 24: self.core.set_queue_size(self.selected_queue, u32(value))
+        case 28:
+            if value == 1 { self.core.enable_queue(self.selected_queue, ram) }
+            else if value != 0 { self.core.broken("invalid PCI queue enable value") }
+            // Without RING_RESET, only a whole-device reset can clear queue_enable.
+        case 32, 36, 40, 44, 48, 52: self.address_word(offset, u32(truncating: value))
+        default: {} // read-only fields
+        }
+        return .ok(())
+    }
+    func valid_vector(_ value: u64) -> u16 {
+        return if self.has_msix && value < u64(self.msix.count()) { u16(value) } else { pci_no_vector }
+    }
+    mutating func address_word(_ offset: u64, _ value: u32) {
+        let queue = self.core.queue_info(self.selected_queue)
+        var area: QueueArea = .descriptors
+        var address = queue.descriptors
+        if offset >= pci_queue_used { area = .used; address = queue.used }
+        else if offset >= pci_queue_avail { area = .available; address = queue.available }
+        address = if offset % 8 == 4 { (address & 0xffffffff) | (u64(value) << 32) } else { (address & 0xffffffff00000000) | u64(value) }
+        self.core.set_queue_address(self.selected_queue, area, address)
+    }
+}
+func pci_common_width(_ offset: u64) -> Int {
+    if offset == 20 || offset == 21 { return 1 }
+    if offset >= 16 && offset < 32 && offset % 2 == 0 { return 2 }
+    if offset % 4 == 0 && offset < pci_common_bytes { return 4 }
+    return 0
+}
+func pci_capability(_ bytes: inout core.Buffer<u8>, _ next: u8, _ kind: u8, _ offset: u64, _ length: u64) {
+    bytes.append(pci_cap_vendor)
+    bytes.append(next)
+    bytes.append(if kind == pci_cap_notify || kind == pci_cap_access { 20 } else { 16 })
+    bytes.append(kind)
+    firmware.little(&bytes, 0, 4) // BAR0, instance ID zero, two reserved bytes
+    firmware.little(&bytes, offset, 4)
+    firmware.little(&bytes, length, 4)
+    if kind == pci_cap_notify { firmware.little(&bytes, pci_notify_stride, 4) }
+    if kind == pci_cap_access { firmware.little(&bytes, 0, 4) } // pci_cfg_data
+}
+public func pci_transport(_ device: Unique<any Device>, msix: Bool = false) -> Pci {
+    assert(device.pointee.device_id() < 64) // assigned modern PCI virtio ID range
+    let queues = device.pointee.queue_count()
+    let vectors = core.buffer_repeating<u16>(pci_no_vector, count: queues)
+    // One vector per queue plus configuration; drivers may share any vector.
+    return Pci(core: device_core(consume device), has_msix: msix, msix: pci.msix(queues + 1), queue_vectors: consume vectors)
+}

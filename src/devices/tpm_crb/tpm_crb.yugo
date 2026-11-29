@@ -1,0 +1,211 @@
+import base.diagnostics
+import base.checkpoint
+import system
+import sync
+import core
+import devices.tpm
+import devices.peripheral
+
+// TCG PC Client Platform TPM Profile (PTP), CRB register map and locality0.
+// Only locality0 and polled completion are exposed. A fixed device-memory
+// buffer avoids guest DMA; the board supplies this device's physical base.
+public const crb_buffer_bytes: Int = 3968 // 4 KiB locality page minus the 128-byte register block
+public const crb_register_bytes: u64 = 128
+public const crb_region_bytes: u64 = 4096
+const loc_state: u64 = 0x00 // valid[7], activeLocality[4:2], assigned[1], !established[0]
+const loc_control: u64 = 0x08 // requestAccess[0], relinquish[1], seize[2], resetEstablishment[3]
+const loc_status: u64 = 0x0c // granted[0], beenSeized[1]
+const interface_id: u64 = 0x30 // PTP interface identifier followed by VID/DID
+const control_request: u64 = 0x40 // cmdReady[0], goIdle[1]; clear acknowledges request
+const control_status: u64 = 0x44 // fatalError[0], idle[1]
+const control_cancel: u64 = 0x48 // cancel[0], software clears after completion
+const control_start: u64 = 0x4c // start[0], TPM clears after response publication
+const command_size: u64 = 0x58
+const command_address: u64 = 0x5c // deliberately not 8-byte aligned: two dword registers
+const response_size: u64 = 0x64
+const response_address: u64 = 0x68
+const valid_locality: u64 = 1 << 7
+const locality_assigned: u64 = 1 << 1
+const request_access: u64 = 1 << 0
+const relinquish: u64 = 1 << 1
+const command_ready: u64 = 1 << 0
+const go_idle: u64 = 1 << 1
+const status_idle: u64 = 1 << 1
+const interface_crb: u64 = 1 // InterfaceType[3:0]=CRB
+const interface_version: u64 = 1 << 4 // InterfaceVersion[7:4]=CRB v1
+const interface_transfer_64: u64 = 3 << 11 // CapDataXferSizeSupport[12:11]=64-bit transfers
+const interface_supports_crb: u64 = 1 << 14
+const interface_select_crb: u64 = 1 << 17 // InterfaceSelector[18:17]=CRB, no FIFO alternative
+const interface_lock: u64 = 1 << 19 // IntfSelLock prevents changing interface until reset
+
+public struct Crb: peripheral.Device {
+    public mutating func checkpoint(_ archive: inout checkpoint.Archive) -> Result<(), StaticString> {
+        archive.tag("tpm-crb")?
+        archive.expect(self.physical_base)?
+        // Complete an already-submitted TPM command before capturing engine
+        // state. Publish its response in the stopped CRB, never resubmit it.
+        if !archive.restoring() {
+            let timeout_ns: Int = 30 * 1000 * 1000 * 1000
+            var started: Int = 0
+            unsafe { started = sync.monotonic_nanoseconds() }
+            while self.running {
+                self.poll()?
+                if !self.running { break }
+                unsafe {
+                    if sync.monotonic_nanoseconds() - started >= timeout_ns { return .err("TPM command is still pending; retry suspend") }
+                    let _ = system.os_clock().sleep(seconds: 0, nanoseconds: 1000000)
+                }
+            }
+        }
+        self.backend.pointee.checkpoint(&archive)?
+        archive.field(&self.bytes)?
+        archive.field(&self.granted)?
+        archive.field(&self.idle)?
+        archive.field(&self.cancelled)?
+        archive.field(&self.locked)?
+        if self.bytes.count() != crb_buffer_bytes { return .err("invalid saved TPM buffer") }
+        return .ok(())
+    }
+    private let physical_base: u64
+    private var backend: Unique<any tpm.Backend>
+    private var bytes: core.Buffer<u8>
+    private var granted: Bool = false
+    private var idle: Bool = true
+    private var running: Bool = false
+    private var cancelled: Bool = false
+    private var locked: Bool = false
+
+    public func capture_state(_ report: inout diagnostics.Report, at base: u64) {
+        report.group("tpm.crb", base)
+        report.flag("granted", self.granted)
+        report.flag("idle", self.idle)
+        report.flag("running", self.running)
+        report.flag("cancelled", self.cancelled)
+        report.flag("locked", self.locked)
+        // Only the frontend state is captured; the external TPM engine and its
+        // cryptographic/NV state are outside this stopped-CPU diagnostic boundary.
+        report.flag("engine_state_included", false)
+    }
+
+    public mutating func poll() -> Result<(), StaticString> {
+        if !self.running { return .ok(()) }
+        if let response = self.backend.pointee.poll()? {
+            if response.count() < tpm.header_bytes || response.count() > crb_buffer_bytes {
+                return .err("TPM backend response exceeds CRB buffer")
+            }
+            if tpm.big_endian(response.span(), 2, 4) != u64(response.count()) {
+                return .err("TPM backend returned an inconsistent response length")
+            }
+            // Commit bytes before clearing Start. The worker calls this only
+            // while all vCPUs are quiescent, so no guest sees a partial response.
+            for index in 0..<self.bytes.count() {
+                self.bytes[index] = if index < response.count() { response[index] } else { 0 }
+            }
+            self.running = false
+        }
+        return .ok(())
+    }
+    public mutating func access(_ offset: u64, _ width: Int, _ write: Bool, _ value: u64) -> Result<u64, StaticString> {
+        if width != 1 && width != 2 && width != 4 && width != 8 { return .err("invalid TPM CRB access width") }
+        if offset >= crb_region_bytes || u64(width) > crb_region_bytes - offset || offset % u64(width) != 0 {
+            return .err("unaligned or out-of-range TPM CRB access")
+        }
+        if offset >= crb_register_bytes {
+            let start = Int(offset - crb_register_bytes)
+            var result: u64 = 0
+            for index in 0..<width {
+                // CRB data is writable only in Ready/Completion. Ignore writes
+                // during execution: the engine already owns its command copy.
+                if write && self.granted && !self.idle && !self.running {
+                    self.bytes[start + index] = u8(truncating: value >> u64(index * 8))
+                }
+                result |= u64(self.bytes[start + index]) << u64(index * 8)
+            }
+            return .ok(if write { 0 } else { result })
+        }
+        if write { self.write_register(offset, width, value)?; return .ok(0) }
+        // Assemble subword/64-bit reads from byte lanes. This handles the command
+        // address's two dwords without host packing or unaligned pointer casts.
+        var result: u64 = 0
+        for index in 0..<width { result |= self.register_byte(offset + u64(index)) << u64(index * 8) }
+        return .ok(result)
+    }
+    func register_byte(_ offset: u64) -> u64 {
+        var origin: u64 = 0
+        var value: u64 = 0
+        let word = offset & ~u64(3)
+        if word == loc_state {
+            value = valid_locality | (if self.granted { locality_assigned } else { 0 }) |
+                (if self.backend.pointee.established() { 0 } else { 1 })
+        } else if word == loc_status { value = if self.granted { 1 } else { 0 } }
+        else if word == interface_id {
+            value = interface_crb | interface_version | interface_transfer_64 |
+                interface_supports_crb | interface_select_crb | (if self.locked { interface_lock } else { 0 })
+        } else if word == interface_id + 4 {
+            // Virtual implementation VID/DID=0: no claim to be a physical TPM
+            // vendor. TPM2_GetCapability reports the engine's own manufacturer.
+            value = 0
+        } else if word == control_status { value = if self.idle { status_idle } else { 0 } }
+        else if word == control_start { value = if self.running { 1 } else { 0 } }
+        else if word == control_cancel { value = if self.cancelled { 1 } else { 0 } }
+        else if word == command_size || word == response_size { value = u64(crb_buffer_bytes) }
+        else if offset >= command_address && offset < command_address + 8 {
+            origin = command_address
+            value = self.physical_base + crb_register_bytes
+        } else if offset >= response_address && offset < response_address + 8 {
+            origin = response_address
+            value = self.physical_base + crb_register_bytes
+        }
+        if origin == 0 { origin = word }
+        // Reserved/extension/interrupt registers are RAZ: no CRB extension,
+        // interrupt capability, FIFO interface or additional locality advertised.
+        return (value >> ((offset - origin) * 8)) & 255
+    }
+    mutating func write_register(_ offset: u64, _ width: Int, _ value: u64) -> Result<(), StaticString> {
+        if offset == loc_control && width == 4 {
+            // Locality0 cannot seize a higher-priority locality or reset the
+            // establishment bit. There are no other implemented localities.
+            if value & relinquish != 0 && !self.running { self.granted = false; self.idle = true }
+            else if value & request_access != 0 { self.granted = true }
+        } else if offset == interface_id && (width == 4 || width == 8) {
+            if value & interface_lock != 0 { self.locked = true }
+        } else if self.granted && width == 4 {
+            if offset == control_request && !self.running {
+                // Simultaneous contradictory requests are ignored. The guest
+                // must issue one of the PTP transitions at a time.
+                if value & (command_ready | go_idle) == go_idle { self.idle = true }
+                else if value & (command_ready | go_idle) == command_ready { self.idle = false }
+            } else if offset == control_start && value & 1 != 0 && !self.idle && !self.running {
+                self.start()?
+            } else if offset == control_cancel {
+                let requested = value & 1 != 0
+                if requested && !self.cancelled && self.running { self.backend.pointee.cancel()? }
+                self.cancelled = requested
+            }
+        }
+        // PTP fixed buffer address/size and read-only/reserved registers ignore
+        // writes. Software cannot redirect this device to arbitrary guest RAM.
+        return .ok(())
+    }
+    mutating func start() -> Result<(), StaticString> {
+        let length = tpm.big_endian(self.bytes.span(), 2, 4)
+        if length < u64(tpm.header_bytes) || length > u64(crb_buffer_bytes) {
+            // TPM_RC_COMMAND_SIZE (TPM2 library, format-zero code0x142). This is
+            // a guest command error, not a host failure or fabricated success.
+            // TPM_ST_NO_SESSIONS=0x8001, responseSize=10, responseCode=0x142.
+            let error: [u8; 10] = [0x80, 0x01, 0, 0, 0, 10, 0, 0, 0x01, 0x42]
+            for index in 0..<self.bytes.count() { self.bytes[index] = if index < 10 { error[index] } else { 0 } }
+            return .ok(())
+        }
+        var command = core.buffer<u8>(capacity: Int(length))
+        for index in 0..<Int(length) { command.append(self.bytes[index]) }
+        self.backend.pointee.submit(core.freeze(consume command))?
+        self.running = true
+        return .ok(())
+    }
+}
+public func crb(_ physical_base: u64, _ backend: Unique<any tpm.Backend>) -> Crb {
+    assert(physical_base % crb_region_bytes == 0 && physical_base <= 0xffffffffffffffff - crb_region_bytes)
+    return Crb(physical_base: physical_base, backend: consume backend,
+        bytes: core.buffer_repeating<u8>(0, count: crb_buffer_bytes))
+}

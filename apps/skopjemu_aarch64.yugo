@@ -1,0 +1,455 @@
+import core
+import sync
+import system
+import base.json_wire
+import host.counters as host_counters
+import machines.virt.cli
+import base.device_spec
+import machines.virt.boot
+import machines.virt.session
+import host.platform
+import frontend.display
+import services.clipboard_frontend
+import host.window_controls
+import services.guest_agent
+import frontend.display_cadence
+import host.display as host_display
+import frontend.input
+import frontend.screenshot
+import services.media_command
+import machines.virt.monitor
+const tty_escape: u8 = 1 // ASCII SOH, entered as Ctrl-A
+const nanoseconds_per_millisecond: Int = 1000 * 1000
+const exit_timeout: Int = 124 // conventional timeout(1) status
+const frontend_input_budget: Int = 128 // max events between terminal/control polls
+func now_ns() -> Int { unsafe { return sync.monotonic_nanoseconds() } }
+const media_line_bytes: Int = 4096 // bounded terminal command, including literal image path
+struct MediaPrompt {
+    var active: Bool = false
+    var line: core.Buffer<u8>
+    var revision: u64 = 0
+    var overflow: Bool = false
+    var skip_lf: Bool = false // accept pasted CRLF as one Enter
+    mutating func begin() {
+        self.active = true
+        self.overflow = false
+        self.line.clear()
+        platform.message("USB disk: unmount/eject inside the guest before host eject. Commands: status | eject | attach ro|rw|temp PATH")
+        let _ = platform.write(2, core.string_bytes("usb> "))
+    }
+    mutating func input(_ byte: u8, _ machine: borrowing session.Session, _ controls: inout monitor.Server) {
+        if byte == 27 || byte == 3 { // Escape or Ctrl-C cancels only the host prompt
+            self.active = false
+            self.line.clear()
+            platform.message("USB command cancelled")
+        } else if byte == b'\r' || byte == b'\n' {
+            self.active = false
+            self.skip_lf = byte == b'\r'
+            platform.message("")
+            if self.overflow {
+                self.line.clear()
+                return
+            }
+            switch media_command.parse(self.line.span()) {
+            case .err(let message): platform.message(message)
+            case .ok(let command):
+                switch command {
+                case .status: platform.message(machine.usb_disk_status().message)
+                case .eject:
+                    if case .err(let reason) = controls.request(.usb_eject, machine) { platform.message(reason) }
+                case .attach(let options):
+                    if case .err(let reason) = controls.request(.usb_attach(options), machine) { platform.message(reason) }
+                }
+            }
+            self.line.clear()
+        } else if self.overflow {
+            // Consume the rest of an oversized paste through Enter; never
+            // reinterpret a truncated host command as guest serial input.
+            return
+        } else if byte == 127 || byte == 8 {
+            if let _ = self.line.pop() { let _ = platform.write(2, core.string_bytes("\b \b")) }
+        } else if byte >= 32 {
+            if self.line.count() >= media_line_bytes {
+                self.overflow = true
+                self.line.clear()
+                platform.message("USB command too long; ignoring through Enter")
+            } else {
+                self.line.append(byte)
+                let echo: [u8; 1] = [byte]
+                let _ = platform.write(2, echo[0..<1])
+            }
+        }
+    }
+}
+// Interpret host escapes only on a TTY. Pipes carry arbitrary guest bytes.
+func serial_input(_ machine: borrowing session.Session, _ terminal: inout platform.Terminal,
+           _ escape: inout Bool, _ media: inout MediaPrompt, _ controls: inout monitor.Server) -> Result<Bool, StaticString> {
+    let bytes = terminal.input()?
+    var serial = core.buffer<u8>(capacity: bytes.count())
+    for byte in bytes.span() {
+        if !terminal.interactive { serial.append(byte); continue }
+        if media.skip_lf {
+            media.skip_lf = false
+            if byte == b'\n' { continue }
+        }
+        if media.active {
+            media.input(byte, machine, &controls)
+            continue
+        }
+        if escape {
+            escape = false
+            switch byte {
+            case b'x':
+                let _ = controls.request(.quit, machine)
+                return .ok(true)
+            case b'p':
+                let pause = !controls.paused(machine)
+                if case .err(let reason) = controls.request(if pause { .pause } else { .resume }, machine) { platform.message(reason) }
+                else { platform.message(if pause { "Paused" } else { "Running" }) }
+            case b'r':
+                serial.clear()
+                if case .err(let reason) = controls.request(.reset, machine) { platform.message(reason) }
+                else { platform.message("Reset requested") }
+            case b'u': media.begin()
+            case b'a': serial.append(tty_escape)
+            default: platform.message("Ctrl-A: x quit, p pause/resume, r reset, u USB media, a send Ctrl-A")
+            }
+        } else if byte == tty_escape { escape = true }
+        else { serial.append(byte) }
+    }
+    if !machine.input(serial.span()) { platform.message("Serial input queue full; input was not accepted.") }
+    return .ok(false)
+}
+func run(_ options: cli.Options, _ images: boot.Images) -> Result<Int, StaticString> {
+    var controls = monitor.server(options.monitor_directory, gdb: options.gdb)?
+    var window: Optional<window_controls.Port> = .none
+    var presenter = make_presenter(options.display, options.display_scaling, &window)?
+    var terminal = platform.open()?
+    if terminal.interactive { platform.message("Skopjemu: Ctrl-A x quits; Ctrl-A p pauses/resumes; Ctrl-A r resets; Ctrl-A u opens USB media controls.") }
+    var machine = session.start_images(images, ram_size: options.ram, backend: options.backend, jit: options.jit,
+        devices: attached_devices(options), machine: options.machine, cpus: options.cpus, pmu: options.pmu,
+        resume: if options.resume_prefix.count() == 0 { .none } else { .some(options.resume_prefix) }, monitor_debug: options.monitor_debug,
+        start_paused: options.start_paused)?
+    let result = run_loop(options, &machine, &terminal, &presenter.pointee, &controls, window)
+    // Restore host cursor ownership before joining, including error/timeout paths.
+    presenter.pointee.discard_input()
+    machine.stop()
+    controls.finish(machine)
+    if options.jit.statistics {
+        // The JIT prints its own counters when its CPU closes. This final
+        // stderr line adds whole-process host counters for private/benchmarks/jit_metrics.py.
+        var record = core.buffer<u8>(capacity: 256)
+        json_wire.text(&record, "{\"version\":1,\"kind\":\"aarch64-host\",")
+        host_counters.append_json(&record, host_counters.sample())
+        json_wire.text(&record, "}\n")
+        platform.write(2, record.span())?
+    }
+    if options.screenshot.count() != 0 {
+        guard let frame = display.capture(machine.display_snapshot()) else { return .err("no active scanout to capture") }
+        screenshot.save(options.screenshot.span(), frame)?
+    }
+    return result
+}
+// The guest devices the command line selected, whichever spelling it used.
+func attached_devices(_ options: cli.Options) -> session.Devices {
+    var attached = session.no_devices()
+    attached.disks = options.disks
+    attached.cdrom = options.cdrom
+    attached.cdrom_drive = options.cdrom_empty
+    attached.usb_disk = options.usb_disk
+    attached.usb = options.usb
+    attached.tpm = options.tpm
+    attached.networks = options.networks
+    attached.usb_network = options.usb_network
+    attached.shares = options.shares
+    attached.sound = options.sound
+    attached.audio_compatibility = options.audio_compatibility
+    attached.rng = options.rng
+    attached.balloon = options.balloon
+    attached.agent = options.guest_agent
+    attached.guest_exec = options.guest_exec
+    attached.clipboard = options.clipboard
+    attached.graphics = options.display != .none
+    attached.gpu = options.gpu
+    attached.pointer_mode = options.pointer
+    return attached
+}
+func make_presenter(_ mode: cli.DisplayMode, _ scaling: display.Scaling, _ window: inout Optional<window_controls.Port>) -> Result<Unique<any display.Presenter>, StaticString> {
+    if mode == .cocoa {
+        let presenter = host_display.open(scaling)?
+        window = .some(presenter.controls())
+        return .ok(Unique<any display.Presenter>(core.unique(consume presenter)))
+    }
+    return .ok(Unique<any display.Presenter>(core.unique(display.Headless())))
+}
+func synchronize_input(_ machine: borrowing session.Session, _ presenter: inout any display.Presenter,
+                       _ generation: inout u64) -> input.FrontendState {
+    let state = machine.input_frontend_state()
+    // Preserve generic queue invalidation even for a presenter without capture.
+    // A second synchronization after AppKit dispatch catches worker-side reset.
+    if state.generation != generation {
+        presenter.discard_input()
+        generation = state.generation
+    }
+    presenter.configure_input(state)
+    return state
+}
+struct GuiControls {
+    var console: window_controls.Console
+    var files: window_controls.FileControls
+    var generation: u64 = 0
+    var dvd_revision: u64 = 0
+    var usb_revision: Optional<u64> = .none
+
+    mutating func configure(_ port: window_controls.Port, _ machine: borrowing session.Session, clipboard: Bool) {
+        let state = machine.snapshot()
+        let input_state = machine.input_frontend_state()
+        let running = state.state == .running && input_state.enabled
+        let dvd = machine.cdrom_status()
+        let usb = machine.usb_disk_status()
+        let agent = machine.guest_status()
+        let transfer = machine.guest_transfer_status()
+        var available = window_controls.availability()
+        available.dvd(dvd, running: running)
+        if machine.usb_disk_configured() { available.usb(usb, running: running) }
+        available.files(agent, transfer, running: running)
+        self.generation = input_state.generation
+        port.configure(available, generation: self.generation, clipboard: clipboard)
+        if dvd.revision != self.dvd_revision {
+            self.dvd_revision = dvd.revision
+            port.dvd_status(dvd, error: dvd.phase == .failed)
+        }
+        if machine.usb_disk_configured() && self.usb_revision != .some(usb.revision) {
+            self.usb_revision = .some(usb.revision)
+            port.usb_status(usb, error: usb.phase == .failed)
+        }
+        self.console.synchronize(generation: input_state.generation, epoch: u64(state.epoch))
+        self.files.observe(port, transfer)
+    }
+    mutating func poll(_ port: window_controls.Port, _ machine: borrowing session.Session) {
+        let input_state = machine.input_frontend_state()
+        self.console.poll(port, running: input_state.enabled)
+        if self.console.input().count != 0 &&
+            machine.window_serial(self.console.input(), generation: input_state.generation) { self.console.delivered() }
+        if input_state.generation != self.generation { return }
+        if let action = port.action() {
+            switch action {
+            case .insert(let path):
+                if !machine.insert_cdrom(path, generation: .some(input_state.generation)) { port.report("ISO insertion is unavailable.") }
+            case .eject:
+                if !machine.eject_cdrom(generation: .some(input_state.generation)) { port.report("ISO eject is unavailable.") }
+            case .insert_folder(_), .replace_image(_), .replace_folder(_), .cancel_media:
+                // These controls are advertised only by the PC media provider.
+                port.report("This machine does not support folder or replacement media controls.")
+            case .attach(let options):
+                if !machine.attach_usb_disk(options, generation: .some(input_state.generation)) { port.report("USB image attachment is unavailable.") }
+            case .detach:
+                if !machine.eject_usb_disk(generation: .some(input_state.generation)) { port.report("USB disk eject is unavailable.") }
+            case .transfer(let request): window_controls.transfer(port, machine, request, generation: self.generation)
+            case .cancel_transfer: window_controls.cancel_transfer(port, machine)
+            }
+        }
+        if self.files.probe(machine.guest_status(), generation: input_state.generation, running: input_state.enabled) {
+            let _ = machine.guest_request(.info)
+        }
+    }
+}
+func gui_controls() -> GuiControls {
+    return GuiControls(console: window_controls.console(), files: window_controls.files())
+}
+func run_loop(_ options: cli.Options, _ machine: inout session.Session, _ terminal: inout platform.Terminal,
+              _ presenter: inout any display.Presenter, _ controls: inout monitor.Server,
+              _ window: Optional<window_controls.Port>) -> Result<Int, StaticString> {
+    let start = now_ns()
+    var display_revision: u64 = 0
+    var cadence = display_cadence.sixty_hz()
+    var clipboard_controls = clipboard_frontend.controls()
+    var gui: Optional<GuiControls> = if core.is_some(window) { .some(gui_controls()) } else { .none }
+    var input_generation = machine.input_generation()
+    var media = MediaPrompt(line: core.buffer<u8>(capacity: 128))
+    var dropped: u64 = 0
+    var escape = false
+    while true {
+        if controls.poll(machine) { return .ok(0) }
+        if let port = window {
+            if let state = inout gui { state.pointee.configure(port, machine, clipboard: options.clipboard) }
+        }
+        if options.display != .none {
+            let _ = synchronize_input(machine, &presenter, &input_generation)
+            // Dispatch first: a native refresh callback can publish an
+            // opportunity during this poll. Consume it before a terminal wait.
+            if case .close = presenter.poll() { return .ok(0) }
+            // Only sample the latest mailbox at a presentation opportunity.
+            // Skipped snapshots are self-contained; fences and guest execution
+            // never wait on this frontend schedule. Poll input on every loop.
+            if cadence.take_slot(at: now_ns(), timing: presenter.timing()) {
+                let update = machine.display_snapshot()
+                if update.revision != display_revision {
+                    presenter.present(update)?
+                    display_revision = update.revision
+                    // Commit dirty native content before sleeping. This poll
+                    // may deliver another token, which remains coalesced until
+                    // the next iteration; it never recursively submits a frame.
+                    if case .close = presenter.poll() { return .ok(0) }
+                }
+            }
+            if let size = presenter.next_size() { let _ = machine.request_display_size(size) }
+            let input_state = synchronize_input(machine, &presenter, &input_generation)
+            let generation = input_state.generation
+            // Bounded event draining keeps terminal serial and host controls
+            // responsive. The generation rejects input racing pause/reset.
+            clipboard_controls.poll(machine, &presenter)
+            for _ in 0..<frontend_input_budget {
+                guard let event = presenter.next_input() else { break }
+                if machine.input_event(event, generation: generation) == .overflow {
+                    presenter.discard_input()
+                    platform.message("Window input queue full; held keys and buttons were released.")
+                }
+            }
+        }
+        let bytes = machine.output()
+        if let port = window {
+            if let state = inout gui {
+                state.pointee.configure(port, machine, clipboard: options.clipboard)
+                state.pointee.console.receive(bytes.span())
+                state.pointee.poll(port, machine)
+            }
+        }
+        controls.record_serial(bytes.span())
+        platform.write(1, bytes.span())?
+        let media_status = machine.usb_disk_status()
+        if media_status.revision != media.revision {
+            media.revision = media_status.revision
+            platform.message(media_status.message)
+        }
+        let state = machine.snapshot()
+        if state.dropped > dropped { platform.message("Serial output truncated: consumer could not keep up."); dropped = state.dropped }
+        if state.state == .failed || state.state == .stopped || state.state == .suspended {
+            presenter.discard_input()
+            machine.stop()
+            let tail = machine.output()
+            controls.record_serial(tail.span())
+            platform.write(1, tail.span())?
+            if state.state == .failed {
+                platform.message(state.message)
+                platform.hex("Guest PC: ", state.pc)
+                platform.hex("Instruction/syndrome/address: ", state.detail)
+                if let address = state.virtual_address { platform.hex("Guest virtual address: ", address) }
+                return .ok(1)
+            }
+            return .ok(0)
+        }
+        if options.timeout > 0 && now_ns() - start >= options.timeout * nanoseconds_per_millisecond {
+            platform.message("guest execution timed out")
+            return .ok(exit_timeout)
+        }
+        let wait_ms = if options.display != .none {
+            core.min(platform.maximum_poll_wait_ms,
+                cadence.wait_milliseconds(at: now_ns(), timing: presenter.timing()))
+        } else { platform.maximum_poll_wait_ms }
+        let event = terminal.poll(wait_ms: wait_ms)?
+        // Terminal poll ABI: 2 requests shutdown; 1 means input is readable.
+        if event == 2 { return .ok(0) }
+        if event == 1 && serial_input(machine, &terminal, &escape, &media, &controls)? { return .ok(0) }
+    }
+}
+// A --device failure also shows the argument with a caret under the failing
+// byte; other failures have no single argument to point at.
+func report_parse_error(_ args: borrowing core.Array<core.Array<u8>>, _ error: cli.ParseError) {
+    platform.message(error.reason())
+    if let location = error.location() {
+        // Show the option as typed (--device or --net) before its value.
+        let option = if location.argument > 0 { args[location.argument - 1] } else { args[location.argument] }
+        let excerpt = device_spec.excerpt_for(option.span(), args[location.argument].span(), at: location.offset)
+        let _ = platform.write(2, excerpt.span())
+    }
+}
+// --device help lists the types this machine accepts; --device TYPE,help
+// describes one type, whether or not this machine offers it.
+func print_device_help(_ options: cli.Options) -> Bool {
+    switch options.device_help {
+    case .none: return false
+    case .types:
+        for device in cli.device_types() {
+            if cli.device_available(device, on: options.machine) { print(cli.device_usage(device)) }
+        }
+        print("Values use ,, for a literal comma. Each device uses the same slot as its legacy flag.")
+        return true
+    case .properties(let device):
+        print(cli.device_usage(device))
+        return true
+    }
+}
+func main() -> Int {
+    let allocator = core.allocator()
+    switch system.Environment.arguments(allocator: allocator) {
+    case .err(_): platform.message("could not read process arguments"); return 1
+    case .ok(let args):
+        switch cli.parse(args) {
+        case .err(let error): report_parse_error(args, error); return 2
+        case .ok(let options):
+            if print_device_help(options) { return 0 }
+            if options.help {
+                print("Skopjemu — AArch64 virt foundation")
+                print("--machine virt-aarch64-v1|virt-aarch64-v2 (default v1); v2: --cpus 1|2|4")
+                print("--image FILE [--backend interp|jit|hvf] [--ram-mib N] [--timeout-ms N]")
+                print("--jit-fallback allow|error (default allow); --jit-stats reports native, helper and fallback counts.")
+                print("--pmu none|virtual|cycles (default none); virtual requires interp or jit, cycles requires hvf.")
+                print("--kernel Image [--initrd FILE] [--append CMDLINE] [--ram-mib N] [--timeout-ms N]")
+                print("[--firmware CODE.fd] --uefi-vars PRIVATE_VARS.fd [--kernel Image --initrd FILE --append CMDLINE]")
+                print("Without --firmware, --uefi-vars selects bundled edk2/armvirt/code.fd beside the executable.")
+                print("Copy firmware/edk2/armvirt/vars-template.fd to a private per-VM file; never boot the shared template.")
+                print("UEFI uses HVF and 512 MiB.")
+                print("Linux defaults to HVF and 256 MiB; bare images default to interpreter and 64 MiB.")
+                print("--disk IMAGE attaches a read-only disk; --disk-format auto|raw|qcow2|vhdx selects its format.")
+                print("--disk-writable permits persistent writes.")
+                print("--disk-interface nvme selects PCI NVMe on v2; default virtio. Both use the same disk write modes.")
+                print("--disk-ephemeral permits temporary writes discarded on exit; mutually exclusive with --disk-writable.")
+                print("v2: --usb-disk IMAGE adds a USB disk; --usb-disk-format auto|raw|qcow2|vhdx selects its format.")
+                print("--usb-disk-writable persists writes; --usb-disk-ephemeral discards them on exit.")
+                print("v2: --cdrom-empty adds an empty USB DVD drive for live ISO insertion through the monitor.")
+                print("v2: --usb selects USB keyboard/pointer via xHCI; --cdrom ISO adds read-only USB DVD media and implies --usb.")
+                print("--audio host adds USB stereo playback through the default host output (HVF/v2); default: --audio none.")
+                print("--audio-compat standard|windows selects guest audio compatibility (requires --audio host; default standard).")
+                print("v2 UEFI: --tpm-swtpm DATA_SOCKET --tpm-control CONTROL_SOCKET attaches a dedicated TPM2 engine.")
+                print("--net user attaches virtio-net with NAT/DHCP; by default the guest reaches the host at 10.0.2.2.")
+                print("  Settings: ,net=A.B.C.D/N ,host= ,dns= ,dhcpstart= ,dhcp=on|off ,hostname= ,domainname=")
+                print("  ,dnssearch= (repeatable) ,restrict=on|off ,host-loopback=on|off ,ipv6=on ,ipv6-net=PREFIX/64")
+                print("  ,ipv6-host= ,ipv6-dns=.")
+                print("--net dgram,local=PATH,remote=PATH links virtio-net to a peer's Unix datagram socket (absolute paths;")
+                print("  no DHCP). Either form accepts ,mac=XX:XX:XX:XX:XX:XX.")
+                print("v2: --device virtio-net[,function=0..7][,id=NAME] adds up to 8 adapters as functions of PCI slot 2.")
+                print("--hostfwd tcp|udp:HOST:PORT-GUEST:PORT (repeatable; requires --net user). HOST and GUEST are empty,")
+                print("  IPv4, or [IPv6]; empty means 127.0.0.1 and the first DHCP lease. Example: --hostfwd tcp::2222-:22.")
+                print("--guest-agent attaches a QEMU Guest Agent serial channel (v2; guest service required).")
+                print("--guest-exec additionally allows monitor guest.exec to run guest programs through that agent.")
+                print("--monitor-debug allows monitor memory.write, breakpoints and single-stepping (interp/jit).")
+                print("--gdb serves the GDB remote protocol at MONITOR_DIR/gdb.sock (requires --monitor-dir; implies --monitor-debug).")
+                print("--start-paused stops before the first guest instruction; resume through the monitor, GDB or Ctrl-A p.")
+                print("--clipboard enables explicit UTF-8 text Copy/Paste through Linux spice-vdagent (v2).")
+                print("--balloon attaches virtio memory balloon/statistics (v2; monitor controls targets).")
+                print("--share TAG=PATH attaches a read-only folder; --share-rw enables persistent writes (v2 only).")
+                print("--share-profile enables per-operation filesystem timing; inspect with monitor fs stats.")
+                print("--share-uid UID and --share-gid GID project guest ownership (default 1000).")
+                print("--rng host attaches virtio-rng using operating-system entropy.")
+                print("--device TYPE[,KEY=VALUE]... attaches a device (repeatable); each legacy device flag above has a --device form.")
+                print("--device help lists this machine's device types; --device TYPE,help shows one type's properties.")
+                print("--display cocoa|headless attaches graphics, keyboard and pointer; serial stays on stdin/stdout.")
+                print("--gpu virtio|ramfb selects the guest display adapter (default virtio; ramfb requires UEFI).")
+                print("--pointer absolute|relative selects pointer axes (default absolute; requires --display).")
+                print("--display-scaling none|fit|sharp|integer pins guest pixels 1:1 by default; other modes enable resizing (requires --display cocoa).")
+                print("Cocoa mouse: Control-Option-M captures/releases in either pointer mode; also available in View.")
+                print("--resume PREFIX consumes a saved VM; supply its original machine and image options.")
+                print("--screenshot NEW.ppm saves the final active scanout on exit (requires --display).")
+                print("--monitor-dir NEW_DIRECTORY enables the local JSON monitor at NEW_DIRECTORY/control.sock.")
+                print("Serial: stdin/stdout. Diagnostics: stderr. TTY: Ctrl-A x quit, p pause/resume, r reset, u USB media controls, a literal Ctrl-A.")
+                return 0
+            }
+            switch cli.images(args, options) {
+            case .err(let error): platform.message(error); return 1
+            case .ok(let image):
+                switch run(options, image) { case .err(let error): platform.message(error); return 1; case .ok(let code): return code }
+            }
+        }
+    }
+}

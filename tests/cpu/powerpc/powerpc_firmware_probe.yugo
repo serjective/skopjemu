@@ -1,0 +1,351 @@
+import core
+import system
+import base.memory
+import machines.powermac.machine as powerpc_machine
+import machines.powermac
+import base.diagnostics
+import host.clock as host_clock
+import devices.ide
+import devices.storage
+import frontend.display
+import frontend.screenshot
+import devices.ohci
+import base.execution
+import sync
+
+const ram_bytes: u64 = 256 * 1024 * 1024
+const instructions_per_slice: Int = 256 // Matches the production epoch cancellation bound.
+const default_millions: Int = 100 // Forth initialization takes substantially more work than ROM relocation.
+const maximum_millions: Int = 10000 // Explicit bounded long-run investigation, at most ten billion attempts.
+const progress_interval: u64 = 100000000 // Report every 100 million attempts, never per MMIO word.
+const maximum_idle_events: u64 = 100000 // Separate work bound: timers may fire forever without executing an instruction.
+
+struct MediaStatistics {
+    var read_requests: u64 = 0
+    var requested_bytes: u64 = 0
+    var completed_bytes: u64 = 0
+    var failed_completions: u64 = 0
+    var last_read_offset: u64 = 0
+}
+// Observe the existing owned storage boundary without inspecting or changing
+// ATA/SCSI command semantics. This probe attaches only read-only optical media.
+struct ObservedMedia: storage.Backend {
+    var backend: Unique<any storage.Backend>
+    let statistics: sync.Shared<Mutex<MediaStatistics>>
+    func capacity_bytes() -> u64 { return self.backend.pointee.capacity_bytes() }
+    func read_only() -> Bool { return self.backend.pointee.read_only() }
+    mutating func submit(_ request: storage.Request) -> Bool {
+        if !self.backend.pointee.submit(request) { return false }
+        if request.operation == .read {
+            let statistics = core.lock_mutex(self.statistics.pointee)
+            statistics.pointee.read_requests += 1
+            statistics.pointee.requested_bytes += u64(request.count)
+            statistics.pointee.last_read_offset = request.offset
+        }
+        return true
+    }
+    mutating func poll() -> Optional<storage.Completion> {
+        guard let completion = self.backend.pointee.poll() else { return .none }
+        let statistics = core.lock_mutex(self.statistics.pointee)
+        if completion.success { statistics.pointee.completed_bytes += u64(completion.bytes.count()) }
+        else { statistics.pointee.failed_completions += 1 }
+        return .some(completion)
+    }
+    mutating func reset() { self.backend.pointee.reset() }
+}
+
+func message(_ text: StaticString) {
+    unsafe {
+        let _ = system.write(2, core.string_bytes(text))
+        let _ = system.write(2, core.string_bytes("\n"))
+    }
+}
+func value(_ label: StaticString, _ number: u64) {
+    let digits = core.string_bytes("0123456789abcdef")
+    var bytes: [u8; 19] = [0; 19] // 0x + sixteen hexadecimal digits + newline.
+    bytes[0] = b'0'
+    bytes[1] = b'x'
+    bytes[18] = b'\n'
+    for index in 0..<16 { bytes[index + 2] = digits[Int((number >> u64((15 - index) * 4)) & 15)] }
+    unsafe {
+        let _ = system.write(2, core.string_bytes(label))
+        let _ = system.write(2, bytes[0..<19])
+    }
+}
+func read_image(_ path: ReadSpan<u8>, maximum_bytes: Int = powermac.maximum_firmware_file_bytes) -> Result<core.Array<u8>, StaticString> {
+    unsafe {
+        guard case .ok(var file) = system.os_files().open(path, mode: .read, allocator: core.allocator()) else {
+            return .err("could not open probe boot image")
+        }
+        var bytes = core.buffer<u8>(capacity: powermac.rom_bytes)
+        var chunk: [u8; 4096] = [0; 4096]
+        while true {
+            guard case .ok(let count) = file.read(inout chunk[0..<4096]) else { return .err("could not read probe boot image") }
+            if count == 0 { break }
+            if count > maximum_bytes - bytes.count() { return .err("boot image exceeds probe bound") }
+            for byte in chunk[0..<count] { bytes.append(byte) }
+        }
+        return .ok(core.freeze(consume bytes))
+    }
+}
+func capture(_ machine: inout powerpc_machine.Epoch) -> Result<(), StaticString> {
+    var report = diagnostics.report()
+    machine.capture_state(&report)?
+    for entry in report.span() {
+        // Preserve the probe's CPU format and the board's section/requester
+        // identity while taking both from the same production epoch owner.
+        if entry.section != "powerpc.cpu" {
+            message(entry.section)
+            value("requester=", entry.instance)
+        }
+        value(entry.name, entry.value)
+        value("index=", entry.index)
+    }
+    return .ok(())
+}
+func retire(_ machine: inout powerpc_machine.Epoch) -> Result<(), StaticString> {
+    machine.begin_retirement()
+    // This probe attaches only synchronous software devices, including VGA
+    // and an empty OHCI bus. Asynchronous frontends need a session retirement
+    // loop which retains the epoch while polling; they are not probe options.
+    if machine.poll_retirement()? != .retired { return .err("probe device retirement unexpectedly remains pending") }
+    return .ok(())
+}
+func report_media(_ statistics: sync.Shared<Mutex<MediaStatistics>>) {
+    let state = core.lock_mutex(statistics.pointee)
+    value("media read requests=", state.pointee.read_requests)
+    value("media requested bytes=", state.pointee.requested_bytes)
+    value("media completed bytes=", state.pointee.completed_bytes)
+    value("media failed completions=", state.pointee.failed_completions)
+    value("media last read offset=", state.pointee.last_read_offset)
+}
+func flush_console(_ console: powermac.SerialConsole) -> Result<(), StaticString> {
+    if !console.pending() { return .ok(()) }
+    let completed = console.drain()
+    var bytes = core.buffer<u8>(capacity: completed.count())
+    for byte in completed.span() {
+        if byte.channel == .a { bytes.append(byte.value) } // The firmware fixture reports through SCC channel A.
+    }
+    var offset = 0
+    unsafe {
+        while offset < bytes.count() {
+            let output = bytes.span()
+            switch system.write(1, output[offset..<output.count]) {
+            case .err(let error): if error.kind != .interrupted { return .err("firmware console write failed") }
+            case .ok(let count):
+                if count <= 0 { return .err("firmware console short write") }
+                offset += count
+            }
+        }
+    }
+    return .ok(())
+}
+func finish(_ machine: inout powerpc_machine.Epoch, _ output: display.Port,
+            _ path: ReadSpan<u8>) -> Result<(), StaticString> {
+    // Retirement clears the live display mailbox. Retain its immutable tiles
+    // first, then release the epoch before encoding the optional screenshot.
+    let last_display = output.snapshot()
+    retire(&machine)?
+    if path.count == 0 { return .ok(()) }
+    // Capture only a complete frame already published by normal board service.
+    // Do not advance guest time or force a fresh sample after the stop boundary.
+    guard let frame = display.capture(last_display) else { return .err("no complete VGA frame was published") }
+    screenshot.save(path, frame)?
+    return .ok(())
+}
+func run(_ image: ReadSpan<u8>, millions: Int, optical: Optional<storage.Options>,
+         kernel: ReadSpan<u8>, initrd: ReadSpan<u8>, command_line: ReadSpan<u8>,
+         display_capture: ReadSpan<u8>) -> Result<Int, StaticString> {
+    let rom = powermac.load_rom(image)?
+    let ram_ranges: [memory.Range; 1] = [memory.Range(base: 0, bytes: ram_bytes)]
+    var ram = memory.allocate_ranges(ram_ranges[0..<1])?
+    var kernel_boot: Optional<powermac.KernelBoot> = .none
+    if kernel.count != 0 {
+        kernel_boot = .some(powermac.load_kernel(&ram, kernel: kernel, initrd: initrd, command_line: command_line)?)
+    }
+    let output = display.port()
+    let video: Optional<powermac.FirmwareDisplay> = if display_capture.count != 0 {
+        .some(powermac.firmware_display()?)
+    } else { .none }
+    let boot_device: powermac.BootDevice = if let _ = borrow optical { .optical } else { .disk }
+    var nvram = powermac.nvram() // Volatile bring-up image; this probe does not save firmware variables.
+    // Keep the image owner alive until all controller references are retired.
+    // This bring-up option attaches only read-only optical media, never a user disk.
+    let cdrom = storage.open(consume optical)?
+    let media_statistics = sync.shared(core.mutex(MediaStatistics()))
+    var primary = ide.empty_channel()
+    if let port = cdrom.port() {
+        let backend = Unique<any storage.Backend>(core.unique(port))
+        let observed = Unique<any storage.Backend>(core.unique(ObservedMedia(
+            backend: consume backend, statistics: media_statistics)))
+        primary = ide.channel(ide.optical(consume observed)?, ide.absent_drive())
+    }
+    let console = powermac.serial_console()
+    let interrupt = powermac.interrupt_line()
+    let options = powermac.BoardOptions(ram_bytes: ram_bytes, boot_device: boot_device,
+        kernel: kernel_boot, video: video, unix_seconds: host_clock.seed()?)
+    let ports = powermac.BoardPorts(console: console, interrupt: interrupt,
+        display_output: if let _ = video { .some(output) } else { .none })
+    var machine = powerpc_machine.construct(consume ram, rom: rom, options: options,
+        ports: ports, primary: consume primary, secondary: ide.empty_channel(), usb: ohci.controller())?
+    let maximum_instructions = u64(millions) * 1000000
+    var next_progress = progress_interval
+    var idle_events: u64 = 0
+    while machine.instruction_attempts() < maximum_instructions {
+        // MMIO may yield after a single instruction. Charge only attempted
+        // instructions, not a whole slice, and never use guest-writable TB for
+        // a host work limit. Bound the final slice to the remaining budget.
+        let remaining = maximum_instructions - machine.instruction_attempts()
+        let slice = Int(core.min(remaining, u64(instructions_per_slice)))
+        var step = machine.step(&nvram, budget: slice)
+        flush_console(console)?
+        if machine.instruction_attempts() >= next_progress {
+            value("progress instructions=", machine.instruction_attempts())
+            value("progress PC=", machine.pc())
+            report_media(media_statistics)
+            next_progress += progress_interval
+        }
+        if case .progress = step { continue }
+        // This probe supplies volatile NVRAM. A host-backed session must wait
+        // with cancellation/wakeup support here, rather than busy-spin against
+        // a guest instruction budget that pending I/O does not consume.
+        if case .waiting = step { return .err("volatile PowerPC probe unexpectedly awaited host-backed MMIO") }
+        var stop_status: Int = 2
+        var event = execution.Exit(kind: .idle, pc: machine.pc())
+        if case .idle(let pending) = step {
+            if let deadline = pending {
+                if idle_events < maximum_idle_events {
+                    idle_events += 1
+                    step = machine.advance_idle(deadline)
+                    if case .progress = step { continue }
+                } else {
+                    message("PowerPC probe idle event limit reached")
+                    stop_status = 124
+                }
+            } else { message("PowerPC CPU idle without a supported interrupt deadline") }
+        }
+        if case .transition(let request) = step {
+            message(if request == .power_off { "CUDA requested machine power-off" }
+                    else { "CUDA requested machine reset" })
+            message("PowerPC probe reached a machine transition; session lifecycle is not implemented")
+            value("PC=", machine.pc())
+            value("attempted instructions=", machine.instruction_attempts())
+            report_media(media_statistics)
+            capture(&machine)?
+            finish(&machine, output, display_capture)?
+            return .ok(2)
+        }
+        if case .failed(let failure) = step {
+            event = failure.event
+            if failure.stage != .backend { message(failure.message) }
+        }
+        message("PowerPC firmware probe stopped (this is not an OS boot)")
+        switch event.kind {
+        case .read: message("pending device read")
+        case .write: message("pending device write")
+        case .fault: message(event.detail)
+        case .idle: message("PowerPC CPU is idle")
+        default: message("CPU yielded before any board implementation")
+        }
+        value("PC=", machine.pc())
+        if event.kind == .idle { message("instruction unavailable for idle exit") }
+        else { value("instruction=", u64(event.instruction)) }
+        if event.width > 0 {
+            value("physical address=", event.address)
+            if let effective = event.virtual_address { value("effective address=", effective) }
+            value("access width=", u64(event.width))
+            value("value=", event.value)
+            if let second = event.second {
+                value("second physical address=", second.address)
+                value("second access width=", u64(second.width))
+                value("second value=", second.value)
+            }
+        } else {
+            // CPU-only faults have no resolved memory context. Address zero is
+            // valid; never present the Exit field's default as an actual access.
+            message("physical address unavailable")
+        }
+        value("attempted instructions=", machine.instruction_attempts())
+        value("idle events=", idle_events)
+        report_media(media_statistics)
+        capture(&machine)?
+        finish(&machine, output, display_capture)?
+        return .ok(stop_status) // Unsupported/idle or work limit; never a guest-acceptance pass.
+    }
+    value("instruction budget exhausted at PC=", machine.pc())
+    value("attempted instructions=", machine.instruction_attempts())
+    value("idle events=", idle_events)
+    report_media(media_statistics)
+    capture(&machine)?
+    finish(&machine, output, display_capture)?
+    return .ok(124)
+}
+func argument_matches(_ argument: ReadSpan<u8>, _ expected: StaticString) -> Bool {
+    let bytes = core.string_bytes(expected)
+    if argument.count != bytes.count { return false }
+    for index in 0..<bytes.count { if argument[index] != bytes[index] { return false } }
+    return true
+}
+func main() -> Int {
+    guard case .ok(let args) = system.Environment.arguments(allocator: core.allocator()) else { return 1 }
+    // An optional final pair composes with both existing media modes without
+    // changing their positional arguments. The shared writer uses create_new.
+    var argument_count = args.count()
+    var display_capture = core.freeze(core.buffer<u8>(capacity: 0))
+    if argument_count >= 3 && argument_matches(args[argument_count - 2].span(), "--display-capture") {
+        display_capture = args[argument_count - 1]
+        if display_capture.count() == 0 { message("--display-capture requires a new PPM path"); return 1 }
+        argument_count -= 2
+    }
+    if argument_count < 2 || argument_count > 7 {
+        message("powerpc-firmware-probe OPENBIOS-ELF [INSTRUCTION-MILLIONS [CDROM-ISO]]")
+        message("powerpc-firmware-probe OPENBIOS-ELF INSTRUCTION-MILLIONS --kernel ELF [INITRD [COMMAND-LINE]]")
+        message("Append --display-capture NEW.ppm to attach VGA and save its last complete frame on exit.")
+        return 1
+    }
+    var millions = default_millions
+    if argument_count >= 3 {
+        if args[2].count() == 0 || args[2].count() > 5 { return 1 }
+        millions = 0
+        for byte in args[2].span() {
+            if byte < b'0' || byte > b'9' { return 1 }
+            millions = millions * 10 + Int(byte - b'0')
+        }
+        if millions < 1 || millions > maximum_millions { message("probe instruction limit must be 1..10000 million"); return 1 }
+    }
+    var optical: Optional<storage.Options> = .none
+    var kernel = core.freeze(core.buffer<u8>(capacity: 0))
+    var initrd = core.freeze(core.buffer<u8>(capacity: 0))
+    var command_line = core.buffer<u8>(capacity: 0)
+    if argument_count >= 4 && argument_matches(args[3].span(), "--kernel") {
+        if argument_count < 5 { message("--kernel requires an ELF path"); return 1 }
+        switch read_image(args[4].span(), maximum_bytes: Int(ram_bytes)) {
+        case .err(let reason): message(reason); return 1
+        case .ok(let bytes): kernel = bytes
+        }
+        if kernel.count() == 0 { message("kernel ELF is empty"); return 1 }
+        if argument_count >= 6 {
+            switch read_image(args[5].span(), maximum_bytes: Int(ram_bytes)) {
+            case .err(let reason): message(reason); return 1
+            case .ok(let bytes): initrd = bytes
+            }
+        }
+        if argument_count == 7 {
+            for byte in args[6].span() { command_line.append(byte) }
+        } else {
+            for byte in core.string_bytes("console=ttyPZ0 rdinit=/init panic=-1") { command_line.append(byte) }
+        }
+    } else if argument_count == 4 {
+        optical = .some(storage.Options(path: sync.share_array(args[3]), mode: .read_only))
+    } else if argument_count > 4 { message("unexpected probe arguments"); return 1 }
+    switch read_image(args[1].span()) {
+    case .err(let reason): message(reason)
+    case .ok(let image):
+        switch run(image.span(), millions: millions, optical: consume optical,
+            kernel: kernel.span(), initrd: initrd.span(), command_line: command_line.span(), display_capture: display_capture.span()) {
+        case .ok(let status): return status
+        case .err(let reason): message(reason)
+        }
+    }
+    return 1
+}

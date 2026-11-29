@@ -1,0 +1,262 @@
+import core
+import base.device_spec
+import devices.network
+import machines.virt.machine
+import sync
+
+struct PendingNetwork {
+    var selection: network.Selection         // forwards resolved; mac as given
+    let position: Int                         // argument index; orders implicit functions
+    let function: Optional<device_spec.Value> // function=N as written
+    let id: Optional<device_spec.Value>       // id=NAME as written
+    let mac: Optional<device_spec.Value>      // mac= as written, for located conflicts
+    let from_flag: Bool                       // --net, which also takes the --hostfwd rules
+}
+func network_error(_ adapter: PendingNetwork, _ reason: StaticString) -> ParseError {
+    return .device(device_spec.Error(reason: reason, location: device_spec.Location(argument: adapter.position, offset: 0)))
+}
+
+// mac=, returned with its value so that conflicts can point at it.
+func decode_adapter_mac(_ spec: inout device_spec.Spec) -> Result<(Optional<network.MacAddress>, Optional<device_spec.Value>), device_spec.Error> {
+    guard let value = spec.optional("mac")? else { return .ok((.none, .none)) }
+    let address = device_spec.located(network.parse_mac(value.bytes.span()), value)?
+    return .ok((.some(address), .some(value)))
+}
+// User-network settings and hostfwd= rules, resolved against those settings.
+func user_selection(_ spec: inout device_spec.Spec, _ mac: Optional<network.MacAddress>) -> Result<network.Selection, device_spec.Error> {
+    let settings = network.decode_user_settings(&spec)?
+    let rules = spec.repeated("hostfwd", limit: network.forward_limit)?
+    var forwards = core.buffer<network.Forward>(capacity: rules.count())
+    for rule in rules {
+        let parsed = device_spec.located(network.parse_forward(rule.bytes.span()), rule)?
+        forwards.append(device_spec.located(network.resolve_forward(parsed, settings), rule)?)
+    }
+    // A conflicting listener involves two rules, so locate the device.
+    if case .err(let reason) = network.validate_forwards(settings, forwards.span()) { return .err(spec.error(reason)) }
+    let options = network.UserOptions(settings: settings, forwards: sync.freeze(consume forwards))
+    return .ok(network.Selection(attachment: .user(options), mac: mac))
+}
+func datagram_selection(_ spec: inout device_spec.Spec, _ mac: Optional<network.MacAddress>) -> Result<network.Selection, device_spec.Error> {
+    let rules = spec.repeated("hostfwd", limit: network.forward_limit)?
+    if rules.count() != 0 { return .err(rules[0].error("hostfwd requires backend=user; a datagram link has no NAT")) }
+    let link = network.decode_datagram(&spec)?
+    return .ok(network.Selection(attachment: .datagram(link), mac: mac))
+}
+// --device virtio-net[,backend=user|dgram,...][,function=N][,id=NAME][,mac=MAC].
+func decode_network(_ spec: inout device_spec.Spec, _ networks: inout core.Buffer<PendingNetwork>) -> Result<(), device_spec.Error> {
+    var datagram = false
+    if let backend = spec.optional("backend")? {
+        if equal(backend.bytes.span(), "dgram") { datagram = true }
+        else if !equal(backend.bytes.span(), "user") { return .err(backend.error("virtio-net backend must be user or dgram")) }
+    }
+    let function = spec.optional("function")?
+    let id = spec.optional("id")?
+    let (mac, mac_value) = decode_adapter_mac(&spec)?
+    let selection = if datagram { datagram_selection(&spec, mac)? } else { user_selection(&spec, mac)? }
+    spec.finish()?
+    networks.append(PendingNetwork(selection: selection, position: spec.argument, function: function, id: id,
+        mac: mac_value, from_flag: false))
+    return .ok(())
+}
+// One CDC-NCM adapter, independent of slot2's eight virtio functions. The
+// user backend's default MAC follows those eight addresses; datagram links
+// retain their path-derived identity. All backend settings share the parser.
+func decode_usb_network(_ spec: inout device_spec.Spec, _ options: inout Options) -> Result<(), device_spec.Error> {
+    if core.is_some(options.usb_network) { return .err(spec.error("only one usb-net device is supported")) }
+    var datagram = false
+    if let backend = spec.optional("backend")? {
+        if equal(backend.bytes.span(), "dgram") { datagram = true }
+        else if !equal(backend.bytes.span(), "user") { return .err(backend.error("usb-net backend must be user or dgram")) }
+    }
+    let (configured_mac, _) = decode_adapter_mac(&spec)?
+    let mac = if !datagram && core.is_none(configured_mac) { Optional<network.MacAddress>.some(network.default_user_mac_for(8)) } else { configured_mac }
+    let selection = if datagram { datagram_selection(&spec, mac)? } else { user_selection(&spec, mac)? }
+    spec.finish()?
+    options.usb_network = .some(selection)
+    options.usb = true
+    return .ok(())
+}
+// --net user[,SETTING=VALUE]...[,mac=MAC] or --net dgram,local=PATH,remote=PATH[,mac=MAC],
+// the legacy spelling of one --device virtio-net. Its forwarding rules are
+// the separate --hostfwd flags, which apply_forward_rules attaches.
+func decode_network_flag(_ args: borrowing core.Array<core.Array<u8>>, _ position: Int,
+                         _ networks: inout core.Buffer<PendingNetwork>) -> Result<(), device_spec.Error> {
+    var spec = device_spec.split(args[position].span(), argument: position)?
+    if spec.help { return .err(spec.error("--net has no help item; see --help")) }
+    if !spec.type_is("user") && !spec.type_is("dgram") {
+        return .err(spec.error("--net must be user or dgram,local=PATH,remote=PATH"))
+    }
+    let (mac, mac_value) = decode_adapter_mac(&spec)?
+    var selection = network.Selection(attachment: .user(network.default_user_options()), mac: mac)
+    if spec.type_is("user") {
+        let settings = network.decode_user_settings(&spec)?
+        let options = network.UserOptions(settings: settings, forwards: sync.freeze(core.buffer<network.Forward>(capacity: 0)))
+        selection = network.Selection(attachment: .user(options), mac: mac)
+    } else {
+        selection = network.Selection(attachment: .datagram(network.decode_datagram(&spec)?), mac: mac)
+    }
+    spec.finish()?
+    networks.append(PendingNetwork(selection: selection, position: position, function: .none, id: .none,
+        mac: mac_value, from_flag: true))
+    return .ok(())
+}
+// --hostfwd rules belong to the --net user adapter: they take its settings'
+// defaults, wherever --net appears on the command line.
+func apply_forward_rules(_ networks: inout core.Buffer<PendingNetwork>, _ rules: ReadSpan<network.ForwardRule>) -> Result<(), ParseError> {
+    if rules.count == 0 { return .ok(()) }
+    for index in 0..<networks.count() {
+        if !networks[index].from_flag { continue }
+        guard case .user(let options) = networks[index].selection.attachment else { break }
+        let forwards = network.resolve_forwards(rules, options.settings)?
+        let attached = network.UserOptions(settings: options.settings, forwards: sync.share_array(forwards))
+        networks[index].selection = network.Selection(attachment: .user(attached), mac: networks[index].selection.mac)
+        return .ok(())
+    }
+    for adapter in networks.span() {
+        if !adapter.from_flag {
+            return .err(network_error(adapter, "--hostfwd belongs to --net user; give hostfwd= on --device virtio-net instead"))
+        }
+    }
+    return .err(.usage("--hostfwd requires --net user"))
+}
+
+// Adapters in command-line order: --net is decoded before the devices, so it
+// moves to the place its argument had. At most nine entries.
+func networks_in_argument_order(_ pending: ReadSpan<PendingNetwork>) -> core.Array<PendingNetwork> {
+    var ordered = core.buffer<PendingNetwork>(capacity: pending.count)
+    for adapter in pending {
+        var index = ordered.count()
+        while index > 0 && ordered[index - 1].position > adapter.position { index -= 1 }
+        ordered.append(adapter)
+        var move = ordered.count() - 1
+        while move > index {
+            let earlier = ordered[move - 1]
+            ordered[move - 1] = ordered[move]
+            ordered[move] = earlier
+            move -= 1
+        }
+    }
+    return core.freeze(consume ordered)
+}
+// function=N: one decimal digit, 0..7 (three PCI function bits).
+func parse_network_function(_ bytes: ReadSpan<u8>) -> Result<Int, StaticString> {
+    let invalid: StaticString = "network adapter function must be 0..7"
+    if bytes.count != 1 || bytes[0] < b'0' || bytes[0] > b'9' { return .err(invalid) }
+    let function = Int(bytes[0] - b'0')
+    if function >= machine.maximum_network_adapters(.virt_aarch64_v2) { return .err(invalid) }
+    return .ok(function)
+}
+func function_taken(_ functions: ReadSpan<Int>, _ function: Int) -> Bool {
+    for taken in functions { if taken == function { return true } }
+    return false
+}
+// Functions for every adapter, in argument order. Explicit function= values
+// are reserved first, so an adapter without one never takes a function that
+// a later argument names; the rest take the lowest free function.
+func assign_network_functions(_ ordered: ReadSpan<PendingNetwork>, _ kind: machine.Kind) -> Result<core.Array<Int>, ParseError> {
+    let unassigned = -1
+    var functions = core.buffer<Int>(capacity: ordered.count)
+    for adapter in ordered {
+        guard let value = adapter.function else {
+            functions.append(unassigned)
+            continue
+        }
+        if !machine.has_pci(kind) { return .err(.device(value.error("function= requires --machine virt-aarch64-v2"))) }
+        let function = device_spec.located(parse_network_function(value.bytes.span()), value)?
+        if function_taken(functions.span(), function) {
+            return .err(.device(value.error("another network adapter already uses this function")))
+        }
+        functions.append(function)
+    }
+    for index in 0..<functions.count() {
+        if functions[index] != unassigned { continue }
+        var candidate = 0
+        while function_taken(functions.span(), candidate) { candidate += 1 }
+        functions[index] = candidate
+    }
+    return .ok(core.freeze(consume functions))
+}
+// Indices of `functions` sorted by function: attach, checkpoint and status
+// order. Insertion sort over at most eight entries.
+func by_function(_ functions: ReadSpan<Int>) -> core.Array<Int> {
+    var order = core.buffer<Int>(capacity: functions.count)
+    for index in 0..<functions.count {
+        var position = order.count()
+        while position > 0 && functions[order[position - 1]] > functions[index] { position -= 1 }
+        order.append(index)
+        var move = order.count() - 1
+        while move > position {
+            let earlier = order[move - 1]
+            order[move - 1] = order[move]
+            order[move] = earlier
+            move -= 1
+        }
+    }
+    return core.freeze(consume order)
+}
+// An explicit mac= equal to the address another user adapter takes by
+// default would give the guest two interfaces with one address.
+func default_mac_conflict(_ ordered: ReadSpan<PendingNetwork>, _ functions: ReadSpan<Int>) -> Result<(), ParseError> {
+    for index in 0..<ordered.count {
+        guard let value = ordered[index].mac else { continue }
+        guard let address = ordered[index].selection.mac else { continue }
+        for other in 0..<ordered.count {
+            if other == index || core.is_some(ordered[other].selection.mac) { continue }
+            guard case .user(_) = ordered[other].selection.attachment else { continue }
+            if network.default_user_mac_for(functions[other]) == address {
+                return .err(.device(value.error("this MAC is another user adapter's default; give that adapter mac= too")))
+            }
+        }
+    }
+    return .ok(())
+}
+// Give every adapter a function and an id, returning them in function order.
+// Unnamed adapters are net0, net1, ... in function order, skipping names an
+// explicit id= already uses, so net0 is normally function 0.
+func assign_networks(_ pending: ReadSpan<PendingNetwork>, _ kind: machine.Kind) -> Result<core.Array<machine.NetworkAttachment>, ParseError> {
+    let ordered = networks_in_argument_order(pending)
+    let limit = machine.maximum_network_adapters(kind)
+    if ordered.count() > limit {
+        return .err(network_error(ordered[limit], if machine.has_pci(kind) { "at most 8 network adapters are supported"
+            } else { "only one network device is supported on virt-aarch64-v1; more adapters require --machine virt-aarch64-v2" }))
+    }
+    let functions = assign_network_functions(ordered.span(), kind)?
+    default_mac_conflict(ordered.span(), functions.span())?
+    let order = by_function(functions.span())
+    var ids = core.buffer<core.Array<u8>>(capacity: ordered.count())
+    for index in order.span() {
+        guard let value = ordered[index].id else {
+            ids.append(core.freeze(core.buffer<u8>(capacity: 0)))
+            continue
+        }
+        if !network.valid_adapter_id(value.bytes.span()) {
+            return .err(.device(value.error("network adapter id must be 1..32 letters, digits, '-', '_' or '.'")))
+        }
+        if id_taken(ids.span(), value.bytes.span()) { return .err(.device(value.error("another network adapter already has this id"))) }
+        ids.append(value.bytes)
+    }
+    var next_generated = 0
+    for position in 0..<ids.count() {
+        if ids[position].count() != 0 { continue }
+        var candidate = network.default_adapter_id(next_generated)
+        while id_taken(ids.span(), candidate.span()) {
+            next_generated += 1
+            candidate = network.default_adapter_id(next_generated)
+        }
+        ids[position] = candidate
+        next_generated += 1
+    }
+    var selections = core.buffer<network.Selection>(capacity: ordered.count())
+    var attachments = core.buffer<machine.NetworkAttachment>(capacity: ordered.count())
+    for position in 0..<order.count() {
+        let adapter = ordered[order[position]]
+        selections.append(adapter.selection)
+        attachments.append(machine.NetworkAttachment(selection: adapter.selection, function: functions[order[position]], id: sync.share_array(ids[position])))
+    }
+    // Pairs of adapters (subnets, listeners, socket names, addresses): the
+    // later adapter in function order is the one reported.
+    if let conflict = network.adapter_conflict(selections.span()) {
+        return .err(network_error(ordered[order[conflict.adapter]], conflict.reason))
+    }
+    return .ok(core.freeze(consume attachments))
+}

@@ -1,0 +1,284 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import x86_page_fixture as paged
+import base.memory
+import test
+
+const data_address: u64 = 0x2000 // Packed m128 comparison sources require 16-byte alignment.
+const reset_mxcsr: u64 = 0x1f80
+const daz: u64 = 1 << 6
+const invalid_mask: u64 = 1 << 7
+const denormal_mask: u64 = 1 << 8
+const sentinel: u64 = 0xa5a5a5a55a5a5a5a
+func ram() -> memory.Ram {
+    let ranges = [memory.Range(base: 0, bytes: 16384)]
+    return test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+}
+func enable(_ cpu: inout x86.Cpu) {
+    if let old = cpu.controls {
+        var controls = old
+        controls.cr4 |= x86.cr4_osfxsr | x86.cr4_osxmmexcpt
+        cpu.controls = .some(controls)
+    }
+}
+func values(_ width: Int) -> [u64; 10] {
+    // Explicit order: -inf, -1, negative min-subnormal, -0, +0,
+    // positive min-subnormal, +1, +inf, QNaN, SNaN.
+    if width == 4 { return [0xff800000,0xbf800000,0x80000001,0x80000000,0,1,0x3f800000,0x7f800000,0x7fc12345,0x7f812345] }
+    return [0xfff0000000000000,0xbff0000000000000,0x8000000000000001,0x8000000000000000,
+        0,1,0x3ff0000000000000,0x7ff0000000000000,0x7ff8123456789abc,0x7ff0123456789abc]
+}
+func predicates(left: Int, right: Int, unordered: Bool) -> [Bool; 8] {
+    let equal = !unordered && left == right
+    let less = !unordered && left < right
+    let less_equal = equal || less
+    return [equal,less,less_equal,unordered,!equal,!less,!less_equal,!unordered]
+}
+func put_lane(_ value: inout x86.Xmm, _ lane: Int, width: Int, bits: u64) {
+    let bit = lane * width * 8
+    let shift = u64(bit % 64)
+    let mask: u64 = if width == 4 { 0xffffffff } else { 0xffffffffffffffff }
+    if bit < 64 { value.low = (value.low & ~(mask << shift)) | ((bits & mask) << shift) }
+    else { value.high = (value.high & ~(mask << shift)) | ((bits & mask) << shift) }
+}
+struct Expected { var bits: u64; var status: u64 }
+func expected_lane(left: Int, right: Int, predicate: Int, flush: Bool, width: Int) -> Expected {
+    let ranks: [Int; 10] = [-3,-2,-1,0,0,1,2,3,0,0]
+    let unordered = left >= 8 || right >= 8
+    let left_rank = if flush && (left == 2 || left == 5) { 0 } else { ranks[left] }
+    let right_rank = if flush && (right == 2 || right == 5) { 0 } else { ranks[right] }
+    let truth = predicates(left: left_rank, right: right_rank, unordered: unordered)
+    let signaling = predicate == 1 || predicate == 2 || predicate == 5 || predicate == 6
+    let denormal = left == 2 || left == 5 || right == 2 || right == 5
+    let status: u64 = if unordered { if signaling || left == 9 || right == 9 { 1 } else { 0 } }
+        else { if !flush && denormal { 2 } else { 0 } }
+    let mask: u64 = if width == 4 { 0xffffffff } else { 0xffffffffffffffff }
+    return Expected(bits: if truth[predicate] { mask } else { 0 }, status: status)
+}
+@test func packed_mask_decode_keeps_precision_extent_and_predicate_distinct() {
+    for width in [4,8] {
+        for predicate in 0..<8 {
+            for rex in [u8(0x45),u8(0x4d)] {
+                // NP/66 0F C2 /r imm8: CMPPS/CMPPD. Skip padding NOP for NP.
+                let bytes: [u8; 6] = [if width == 4 { 0x90 } else { 0x66 },rex,0x0f,0xc2,0xc1,u8(predicate)]
+                let start = if width == 4 { 1 } else { 0 }
+                let decoded = test.expect_ok(x86.decode(bytes[start..<6]))
+                assert(decoded.operation == .compare_packed_float_mask && decoded.vector_element_bytes == width)
+                assert(decoded.destination.register == 8 && decoded.source.register == 9)
+                assert(decoded.destination.width == 16 && decoded.source.width == 16 && decoded.memory_alignment == 16)
+                assert(decoded.second_source.immediate == u64(predicate))
+                for end in start..<6 { assert(test.expect_err(x86.decode(bytes[start..<end])) == .need_byte) }
+            }
+        }
+        for immediate in [u8(8),31,128,255] {
+            let bytes: [u8; 5] = [if width == 4 { 0x90 } else { 0x66 },0x0f,0xc2,0xc1,immediate]
+            assert(test.expect_err(x86.decode(bytes[(if width == 4 { 1 } else { 0 })..<5])) == .unsupported)
+        }
+    }
+    let locked: [u8; 5] = [0xf0,0x0f,0xc2,0xc1,0]
+    let conflict: [u8; 6] = [0xf3,0x66,0x0f,0xc2,0xc1,0]
+    assert(test.expect_err(x86.decode(locked[0..<5])) == .invalid)
+    assert(test.expect_err(x86.decode(conflict[0..<6])) == .unsupported)
+}
+@test func all_packed_predicates_compare_independent_lanes_with_daz_and_aliases() {
+    for width in [4,8] {
+        let samples = values(width)
+        for predicate in 0..<8 {
+            for form in 0..<3 {
+                var memory = ram()
+                let start = if width == 4 { 1 } else { 0 }
+                let source = if form == 1 { 8 } else { 9 }
+                let bytes: [u8; 6] = [if width == 4 { 0x90 } else { 0x66 },0x4d,0x0f,0xc2,
+                    if form == 2 { 0x03 } else { u8(0xc0 | (source & 7)) },u8(predicate)]
+                test.expect_ok(memory.copy(bytes[0..<6], at: 0))
+                var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+                for flush in [false,true] {
+                    for left in 0..<10 {
+                        for right in 0..<10 {
+                            var cpu = x86.interpreter(entry: u64(start))
+                            cpu.cpu.mxcsr = reset_mxcsr | 0xe020 | (if flush { daz } else { 0 })
+                            var expected = x86.Xmm()
+                            var status: u64 = 0
+                            for lane in 0..<(16 / width) {
+                                let left_index = (left + lane * 3) % 10
+                                let right_index = if form == 1 { left_index } else { (right + lane * 7) % 10 }
+                                put_lane(&cpu.cpu.xmm[8], lane, width: width, bits: samples[left_index])
+                                put_lane(&cpu.cpu.xmm[source], lane, width: width, bits: samples[right_index])
+                                let result = expected_lane(left: left_index, right: right_index, predicate: predicate, flush: flush, width: width)
+                                put_lane(&expected, lane, width: width, bits: result.bits)
+                                status |= result.status
+                            }
+                            cpu.cpu.gpr[11] = data_address
+                            test.expect_ok(memory.write(data_address, 8, cpu.cpu.xmm[source].low))
+                            test.expect_ok(memory.write(data_address + 8, 8, cpu.cpu.xmm[source].high))
+                            cpu.cpu.flags.defer_arithmetic(x86.flags_add, width: 1, left: 127, right: 1, result: 128)
+                            let old = cpu.cpu
+                            jit.machine.cpu = old
+                            assert(cpu.run(&memory, budget: 1).kind == .timeslice && jit.run(&memory, budget: 1).kind == .timeslice)
+                            for actual in [cpu.cpu,jit.machine.cpu] {
+                                assert(actual.xmm[8].low == expected.low && actual.xmm[8].high == expected.high)
+                                assert(actual.mxcsr == old.mxcsr | status && actual.retired == 1 && actual.rip == 6)
+                                assert(actual.flags.read() == old.flags.read() && actual.flags.operation == x86.flags_add)
+                                for register in 0..<16 {
+                                    assert(actual.gpr[register] == old.gpr[register])
+                                    if register != 8 { assert(actual.xmm[register].low == old.xmm[register].low && actual.xmm[register].high == old.xmm[register].high) }
+                                }
+                            }
+                        }
+                    }
+                }
+                assert(jit.statistics.native_instructions == 200 && jit.statistics.compilations == 1)
+                assert(jit.statistics.fallback_instructions == 0 && jit.statistics.predicate_helpers == 0)
+            }
+        }
+    }
+}
+@test func packed_input_exceptions_from_distinct_lanes_commit_together_or_preserve_every_lane() {
+    for width in [4,8] {
+        let samples = values(width)
+        for mode in [x86.Mode.protected32,.long64] {
+            for lane in 0..<(16 / width) {
+                for masks in [invalid_mask,denormal_mask,invalid_mask | denormal_mask] {
+                    for native in [false,true] {
+                        var memory = ram()
+                        let start = if width == 4 { 1 } else { 0 }
+                        let bytes: [u8; 5] = [if width == 4 { 0x90 } else { 0x66 },0x0f,0xc2,0xc0,0] // CMPEQPS/PD XMM0,XMM0.
+                        test.expect_ok(memory.copy(bytes[0..<5], at: 0))
+                        var cpu = x86.interpreter(entry: u64(start), mode: mode)
+                        enable(&cpu.cpu)
+                        cpu.cpu.mxcsr = (reset_mxcsr | 0x20) & ~masks
+                        put_lane(&cpu.cpu.xmm[0], lane, width: width, bits: samples[9]) // SNaN raises IE in one lane.
+                        let other = (lane + 1) % (16 / width)
+                        put_lane(&cpu.cpu.xmm[0], other, width: width, bits: samples[5]) // DE belongs to a different lane.
+                        cpu.cpu.flags.defer_arithmetic(x86.flags_add, width: 1, left: 127, right: 1, result: 128)
+                        let old = cpu.cpu
+                        var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+                        jit.machine.cpu = old
+                        let fault = if native { jit.run(&memory, budget: 1) } else { cpu.run(&memory, budget: 1) }
+                        var stopped = if native { jit.machine.cpu } else { cpu.cpu }
+                        assert(fault.kind == .guest_trap && fault.value == 19 && stopped.retired == 0 && stopped.rip == u64(start))
+                        assert(stopped.mxcsr == old.mxcsr | 3 && stopped.xmm[0].low == old.xmm[0].low && stopped.xmm[0].high == old.xmm[0].high)
+                        assert(stopped.flags.read() == old.flags.read() && stopped.flags.operation == x86.flags_add)
+                        stopped.mxcsr |= masks
+                        if native { jit.machine.cpu = stopped } else { cpu.cpu = stopped }
+                        assert((if native { jit.run(&memory, budget: 1) } else { cpu.run(&memory, budget: 1) }).kind == .timeslice)
+                        let actual = if native { jit.machine.cpu } else { cpu.cpu }
+                        var expected = x86.Xmm(low: ~u64(0), high: ~u64(0)) // Every non-NaN lane equals itself.
+                        put_lane(&expected, lane, width: width, bits: 0)
+                        assert(actual.xmm[0].low == expected.low && actual.xmm[0].high == expected.high)
+                        assert(actual.mxcsr == reset_mxcsr | 0x23 && actual.retired == 1)
+                        if native { assert(jit.statistics.native_instructions == 1 && jit.statistics.predicate_helpers == 1 && jit.statistics.fallback_instructions == 0) }
+                    }
+                }
+            }
+        }
+    }
+}
+@test func packed_alignment_then_page_fault_precede_numeric_status() {
+    for paging in [x86.PagingMode.legacy32,.pae32,.long64] {
+        for width in [4,8] {
+            for native in [false,true] {
+                var memory = paged.ram()
+                var cpu = paged.engine(&memory, paging)
+                enable(&cpu.cpu)
+                let start = if width == 4 { 1 } else { 0 }
+                let bytes: [u8; 5] = [if width == 4 { 0x90 } else { 0x66 },0x0f,0xc2,0x03,1] // CMPLTPS/PD XMM0,[RBX].
+                test.expect_ok(memory.copy(bytes[0..<5], at: paged.code_physical))
+                cpu.cpu.rip += u64(start)
+                cpu.cpu.gpr[3] = paged.data_linear + paged.page_bytes + 1 // Unaligned and unmapped.
+                cpu.cpu.mxcsr = reset_mxcsr & ~invalid_mask
+                let samples = values(width)
+                put_lane(&cpu.cpu.xmm[0], 0, width: width, bits: samples[8])
+                cpu.cpu.xmm[0].high = sentinel
+                let old = cpu.cpu
+                var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+                jit.machine.cpu = old
+                for stage in 0..<3 {
+                    let fault = if native { jit.run(&memory, budget: 1) } else { cpu.run(&memory, budget: 1) }
+                    var stopped = if native { jit.machine.cpu } else { cpu.cpu }
+                    let vector: u64 = if stage == 0 { 13 } else { if stage == 1 { 14 } else { 19 } }
+                    assert(fault.kind == .guest_trap && fault.value == vector && stopped.retired == 0)
+                    assert(stopped.xmm[0].low == old.xmm[0].low && stopped.xmm[0].high == sentinel)
+                    assert(stopped.mxcsr == old.mxcsr | (if stage == 2 { 1 } else { 0 }))
+                    if stage == 0 { assert(stopped.paging.cr2 == old.paging.cr2) }
+                    if stage == 1 { assert(stopped.paging.cr2 == paged.data_linear + paged.page_bytes) }
+                    stopped.gpr[3] = if stage == 0 { paged.data_linear + paged.page_bytes }
+                        else { paged.data_linear + paged.page_bytes - 16 } // Last complete aligned m128.
+                    if native { jit.machine.cpu = stopped } else { cpu.cpu = stopped }
+                }
+                if native { assert(jit.statistics.fallback_instructions == 0) }
+            }
+        }
+    }
+}
+@test func packed_relative_source_address_includes_trailing_predicate_byte() {
+    for width in [4,8] {
+        for alternate in [false,true] {
+            var memory = ram()
+            // End the instruction at a 16-byte boundary; [RIP/EIP+0] points
+            // after imm8 and therefore satisfies the required source alignment.
+            let bytes: [u8; 10] = [if alternate { 0x67 } else { 0x90 },if width == 4 { 0x90 } else { 0x66 },0x0f,0xc2,0x05,0,0,0,0,0]
+            // For NP use an explicit address prefix when needed, with the
+            // padding NOP kept before the instruction rather than inside it.
+            let source: u64 = 0x110
+            let start = source - 10
+            test.expect_ok(memory.copy(bytes[0..<10], at: start))
+            if width == 4 && alternate {
+                // 67 NP encoding occupies nine bytes; move 67 after padding.
+                test.expect_ok(memory.write(start, 1, 0x90))
+                test.expect_ok(memory.write(start + 1, 1, 0x67))
+            }
+            let opcode_bytes: u64 = 8 // 0F C2, ModR/M, disp32, imm8.
+            let mandatory_prefix: u64 = if width == 8 { 1 } else { 0 }
+            let address_prefix: u64 = if alternate { 1 } else { 0 }
+            let entry = source - opcode_bytes - mandatory_prefix - address_prefix
+            let cpu = x86.interpreter(entry: entry)
+            var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+            assert(jit.run(&memory, budget: 1).kind == .timeslice)
+            assert(jit.machine.cpu.xmm[0].low == ~u64(0) && jit.machine.cpu.xmm[0].high == ~u64(0) && jit.machine.cpu.rip == source)
+            assert(jit.statistics.native_instructions == 1 && jit.statistics.fallback_instructions == 0)
+        }
+    }
+}
+@test func completed_packed_masks_and_flags_survive_later_native_store_fault() {
+    var memory = paged.ram()
+    var cpu = paged.engine(&memory, .long64)
+    enable(&cpu.cpu)
+    // ADD CL,1; CMPEQPS XMM0,XMM1; MOVUPS [RDI],XMM0.
+    let bytes: [u8; 10] = [0x80,0xc1,1,0x0f,0xc2,0xc1,0,0x0f,0x11,0x07]
+    test.expect_ok(memory.copy(bytes[0..<10], at: paged.code_physical))
+    cpu.cpu.gpr[1] = 127
+    cpu.cpu.gpr[7] = paged.data_linear + paged.page_bytes
+    cpu.cpu.xmm[0] = x86.Xmm(low: 0x8000000000000000, high: 0x7fc000003f800000)
+    cpu.cpu.xmm[1] = x86.Xmm(low: 0x0000000080000000, high: 0x3f80000040000000)
+    var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+    let fault = jit.run(&memory, budget: 3)
+    assert(fault.kind == .guest_trap && fault.value == 14 && jit.machine.cpu.retired == 2 && jit.machine.cpu.rip == paged.code_linear + 7)
+    assert(jit.machine.cpu.xmm[0].low == ~u64(0) && jit.machine.cpu.xmm[0].high == 0)
+    assert(jit.machine.cpu.flags.read() & x86.arithmetic_flags == 0x890 && jit.machine.cpu.flags.operation == x86.flags_add)
+    assert(jit.statistics.native_instructions == 2 && jit.machine.cpu.mxcsr == reset_mxcsr)
+    paged.map(&memory, .long64, linear: paged.data_linear + paged.page_bytes, physical: paged.other_data,
+        flags: paged.user_rw | paged.accessed | paged.dirty)
+    jit.machine.cpu.xmm[1] = x86.Xmm() // Resume at store; do not recompute the masks.
+    assert(jit.run(&memory, budget: 1).kind == .timeslice)
+    assert(test.expect_ok(memory.read(paged.other_data, 8)) == ~u64(0) && test.expect_ok(memory.read(paged.other_data + 8, 8)) == 0)
+    assert(jit.statistics.fallback_instructions == 0)
+}
+@test func dense_packed_comparisons_keep_bounded_native_ir_without_helpers() {
+    for width in [4,8] {
+        var memory = ram()
+        let bytes: [u8; 5] = [if width == 4 { 0x90 } else { 0x66 },0x0f,0xc2,0xc1,0]
+        let start = if width == 4 { 1 } else { 0 }
+        let length = 5 - start
+        let instructions = 20 // Exceeds one block's raw IR capacity.
+        for index in 0..<instructions { test.expect_ok(memory.copy(bytes[start..<5], at: u64(index * length))) }
+        test.expect_ok(memory.write(u64(instructions * length), 1, 0xf4)) // Bound decoding with HLT outside budget.
+        var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+        assert(jit.run(&memory, budget: instructions).kind == .timeslice)
+        // EQ alternates all-ones NaN masks and zeros; every even comparison
+        // compares QNaNs to zero without raising invalid.
+        assert(jit.machine.cpu.xmm[0].low == 0 && jit.machine.cpu.xmm[0].high == 0 && jit.machine.cpu.mxcsr == reset_mxcsr)
+        assert(jit.statistics.native_instructions == u64(instructions) && jit.statistics.compilations > 1)
+        assert(jit.statistics.fallback_instructions == 0 && jit.statistics.predicate_helpers == 0)
+    }
+}

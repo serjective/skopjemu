@@ -1,0 +1,172 @@
+import core
+import system
+import sync
+import test
+import machines.virt.cli
+import base.memory
+import base.loader
+import base.execution
+import base.diagnostics
+import host.hvf.hvf_async
+import host.hvf.hvf_run
+
+const mailbox: u64 = memory.ram_base + 65536 // independent fixture's shared words
+const uart_address: u64 = 0x09000000 // PL011 UARTDR; only the test supplies its value
+const deadline_nanoseconds: Int = 5 * 1000 * 1000 * 1000 // hang bound, not a speed target
+const aarch64_instruction_bytes: u64 = 4 // fixed-width A64 instruction, including LDR
+const benchmark_requests: Int = 2048 // amortize startup without a timing pass/fail threshold
+func sleep(_ nanoseconds: Int) { unsafe { let _ = system.os_clock().sleep(seconds: 0, nanoseconds: nanoseconds) } }
+func now() -> Int { unsafe { return sync.monotonic_nanoseconds() } }
+func progress_after(_ ram: memory.ConcurrentRam, _ before: u64) -> Bool {
+    let deadline = now() + deadline_nanoseconds
+    while now() < deadline {
+        if test.expect_ok(ram.load_acquire(mailbox, width: .doubleword)) > before { return true }
+        sync.yield_thread()
+    }
+    return false
+}
+func await_read(_ pool: inout hvf_async.Pool) {
+    let deadline = now() + deadline_nanoseconds
+    while now() < deadline {
+        let event = pool.run_shared(budget: 1)
+        if event.kind == .read {
+            assert(event.cpu == 0 && event.address == uart_address && event.width == 4)
+            return
+        }
+        assert(event.kind == .timeslice || event.kind == .cpu_local || event.kind == .progress)
+    }
+    assert(false)
+}
+func captured(_ report: borrowing diagnostics.Report, _ section: StaticString,
+              _ name: StaticString, cpu: u64 = 0) -> u64 {
+    for value in report.span() {
+        if value.section == section && value.name == name && value.instance == cpu {
+            return value.value
+        }
+    }
+    assert(false)
+    return 0
+}
+func check(_ image: sync.Array<u8>, _ token: hvf_run.Token, _ completion: u64) {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    let entry = test.expect_ok(loader.load(&ram, image.span()))
+    let shared = memory.into_concurrent(consume ram)
+    var pool = test.expect_ok(hvf_async.create(shared, entry: entry, stack: 0, dtb: 0, cpus: 2, token: token))
+    test.expect_err(pool.queue_completion(completion))
+    test.expect_ok(pool.start_cpu(1, execution.CpuStart(entry: entry, context: 1)))
+    await_read(&pool)
+    let before = test.expect_ok(shared.load_acquire(mailbox, width: .doubleword))
+    // No coordinator run/complete/poll calls occur during either observation.
+    // The former rendezvous scheduler cannot satisfy this progress contract.
+    assert(progress_after(shared, before))
+    token.kick_cpu(0) // CPU0 is waiting for MMIO; this must leave CPU1 live
+    let after_kick = test.expect_ok(shared.load_acquire(mailbox, width: .doubleword))
+    assert(progress_after(shared, after_kick))
+    test.expect_ok(pool.pause(true))
+    let stopped = test.expect_ok(shared.load_acquire(mailbox, width: .doubleword))
+    let ticks = pool.counter()
+    sleep(5 * 1000 * 1000)
+    assert(test.expect_ok(shared.load_acquire(mailbox, width: .doubleword)) == stopped)
+    assert(pool.counter() == ticks)
+    var report = diagnostics.report()
+    test.expect_ok(pool.capture_state(&report))
+    // Quiescence retained CPU0's pending instruction and CPU1's cancelled reply.
+    test.expect_ok(pool.queue_completion(completion))
+    test.expect_ok(pool.pause(true)) // repeated pause must flush a newly queued response
+    test.expect_ok(pool.pause(false))
+    await_read(&pool)
+    assert(test.expect_ok(shared.load_acquire(mailbox + 8, width: .doubleword)) == completion)
+    assert(progress_after(shared, stopped))
+
+    // A queued response cannot be mistaken for an applied native completion.
+    // Pause flushes it, but executes neither the following STLR nor another LDR.
+    test.expect_err(pool.queue_pair_completion(0, 0))
+    let request_pc = pool.pc()
+    let paused_value = completion + 100
+    test.expect_ok(pool.queue_completion(paused_value))
+    test.expect_err(pool.queue_completion(paused_value))
+    test.expect_err(pool.complete(paused_value))
+    test.expect_ok(pool.pause(true))
+    var flushed = diagnostics.report()
+    test.expect_ok(pool.capture_state(&flushed))
+    assert(captured(flushed, "hvf.pool", "flushed_completions") == 2)
+    assert(captured(flushed, "aarch64.cpu", "pending_completion") == 0)
+    assert(captured(flushed, "aarch64.cpu", "PC") == request_pc + aarch64_instruction_bytes)
+    assert(captured(flushed, "aarch64.cpu", "X") == paused_value)
+    assert(test.expect_ok(shared.load_acquire(mailbox + 8, width: .doubleword)) == completion)
+    test.expect_ok(pool.pause(false))
+    await_read(&pool)
+    assert(test.expect_ok(shared.load_acquire(mailbox + 8, width: .doubleword)) == paused_value)
+
+    // Consecutive queued completions travel with run commands. Check the guest's
+    // published values independently of the host's accepted-message accounting.
+    var last_value = paused_value
+    let queued_requests = 32
+    for index in 0..<queued_requests {
+        last_value = u64(index + 1)
+        test.expect_ok(pool.queue_completion(last_value))
+        await_read(&pool)
+        assert(test.expect_ok(shared.load_acquire(mailbox + 8, width: .doubleword)) == last_value)
+    }
+    var batched = diagnostics.report()
+    test.expect_ok(pool.capture_state(&batched))
+    assert(captured(batched, "hvf.requests", "batched_completions") == u64(queued_requests))
+    // Restart the live peer after capture, then close with a queued CPU0 response.
+    test.expect_ok(pool.complete(last_value))
+    await_read(&pool)
+    test.expect_ok(pool.queue_completion(last_value + 1))
+    test.expect_ok(pool.close())
+    test.expect_err(pool.capture_state(&report))
+    test.expect_err(pool.queue_completion(0))
+    assert(test.expect_ok(shared.load_acquire(mailbox + 8, width: .doubleword)) == last_value)
+    let closed = test.expect_ok(shared.load_acquire(mailbox, width: .doubleword))
+    sleep(1000 * 1000)
+    assert(test.expect_ok(shared.load_acquire(mailbox, width: .doubleword)) == closed)
+}
+func benchmark(_ image: sync.Array<u8>, queued: Bool) -> Int {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    let entry = test.expect_ok(loader.load(&ram, image.span()))
+    let shared = memory.into_concurrent(consume ram)
+    var pool = test.expect_ok(hvf_async.create(shared, entry: entry, stack: 0, dtb: 0,
+        cpus: 2, token: hvf_run.token()))
+    test.expect_ok(pool.start_cpu(1, execution.CpuStart(entry: entry, context: 1)))
+    await_read(&pool)
+    let peer_before = test.expect_ok(shared.load_acquire(mailbox, width: .doubleword))
+    let started = now()
+    for index in 0..<benchmark_requests {
+        if queued { test.expect_ok(pool.queue_completion(u64(index + 1))) }
+        else { test.expect_ok(pool.complete(u64(index + 1))) }
+        await_read(&pool)
+    }
+    let elapsed = now() - started
+    assert(test.expect_ok(shared.load_acquire(mailbox + 8, width: .doubleword)) == u64(benchmark_requests))
+    assert(test.expect_ok(shared.load_acquire(mailbox, width: .doubleword)) > peer_before)
+    test.expect_ok(pool.close())
+    return elapsed
+}
+func main() -> Int {
+    let arguments = test.expect_ok(system.Environment.arguments(allocator: core.allocator()))
+    assert(arguments.count() == 2 || arguments.count() == 3)
+    let image = test.expect_ok(cli.read_image(arguments[1].span(), 1024 * 1024))
+    if arguments.count() == 3 {
+        assert(cli.equal(arguments[2].span(), "--benchmark"))
+        // Alternate paired trials to expose timing drift. Output is four
+        // decimal lines per record: trial, mode (0 sync/1 queued), count, ns.
+        for trial in 0..<6 {
+            for slot in 0..<2 {
+                let mode = (trial + slot) % 2
+                let elapsed = benchmark(image, queued: mode == 1)
+                print(trial)
+                print(mode)
+                print(benchmark_requests)
+                print(elapsed)
+            }
+        }
+        return 0
+    }
+    let token = hvf_run.token()
+    // Reuse the supervisor token across epochs, as a session reset does.
+    for epoch in 1..<4 { check(image, token, u64(epoch)) }
+    print("independent CPUs PASS: peer progress, targeted kick, queued completion, pause/capture flush, teardown and fresh epochs")
+    return 0
+}

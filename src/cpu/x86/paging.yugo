@@ -1,0 +1,375 @@
+import core
+import base.memory
+
+public const physical_address_bits: u64 = 36
+public const physical_address_mask: u64 = (u64(1) << physical_address_bits) - 1
+public const page_bytes: u64 = 4096
+const page_offset_mask: u64 = page_bytes - 1
+const frame_mask: u64 = physical_address_mask & ~page_offset_mask
+const legacy_frame_mask: u64 = 0xfffff000 // CR3/PDE/PTE physical bits 31:12.
+const address_field_mask: u64 = (u64(1) << 52) - 1 // PAE/IA-32e address field ends at bit 51.
+const entry_present: u64 = 1 << 0
+const entry_writable: u64 = 1 << 1
+const entry_user: u64 = 1 << 2
+const entry_write_through: u64 = 1 << 3
+const entry_cache_disable: u64 = 1 << 4
+const entry_accessed: u64 = 1 << 5
+const entry_dirty: u64 = 1 << 6
+const entry_large: u64 = 1 << 7 // PS in directory entries; PAT in a 4-KiB leaf.
+const entry_global: u64 = 1 << 8
+const entry_software: u64 = 7 << 9 // Bits 11:9 available to software.
+const entry_execute_disable: u64 = u64(1) << 63
+const large_pat: u64 = 1 << 12 // PAT moves to bit 12 for a large leaf.
+const pae_root_alignment: u64 = 32 // Four 64-bit PDPTE registers.
+const legacy_large_bytes: u64 = 4 * 1024 * 1024
+const extended_large_bytes: u64 = 2 * 1024 * 1024
+const page_fault_vector: u64 = 14
+const general_protection_vector: u64 = 13
+const fault_present: u32 = 1 << 0
+const fault_write: u32 = 1 << 1
+const fault_user: u32 = 1 << 2
+const fault_reserved: u32 = 1 << 3
+const fault_execute: u32 = 1 << 4
+
+public enum PagingMode: core.Equatable {
+    case disabled
+    case legacy32
+    case pae32
+    case long64
+}
+public enum Access: core.Equatable { case read; case write; case execute }
+func physical_access(_ access: Access) -> memory.Access {
+    switch access {
+    case .read: return .read
+    case .write: return .write
+    case .execute: return .execute
+    }
+}
+
+// This is the decoded paging context, not a second set of guest CR registers.
+// CPU control-register transitions must install it only after their validation.
+// Canonical walks are uncached. The JIT watches their physical dependencies
+// before retaining native windows, so ordinary PTE writes are immediately
+// visible. PAE's architecturally saved PDPTE registers are the sole exception.
+public struct Paging {
+    public var mode: PagingMode = .disabled
+    public var root: u64 = 0 // Raw CR3: the selected paging mode masks ignored bits.
+    public var write_protect: Bool = false // CR0.WP: supervisor writes obey R/W.
+    public var execute_disable: Bool = false // IA32_EFER.NXE, not a per-page permission.
+    public var legacy_large_pages: Bool = false // CR4.PSE affects only non-PAE paging.
+    public var cr2: u64 = 0 // Most recent #PF linear address; #GP/host errors preserve it.
+    private var pae_loaded: Bool = false
+    private var pae_roots: [u64; 4] = [0; 4]
+
+    public func same_context(_ other: borrowing Paging) -> Bool {
+        // CR2 records a fault; it never selects a translation. Saved legacy
+        // PAE PDPTEs do select translations, even when both CR3 values match.
+        if !self.same_translation_rules(other) || self.root != other.root || self.pae_loaded != other.pae_loaded { return false }
+        for index in 0..<4 {
+            if self.pae_roots[index] != other.pae_roots[index] { return false }
+        }
+        return true
+    }
+
+    // The same paging mode and permission rules (CR0.WP, EFER.NXE, CR4.PSE),
+    // perhaps in a different address space: the CR3 root and loaded legacy
+    // PAE roots may differ.
+    public func same_translation_rules(_ other: borrowing Paging) -> Bool {
+        return self.mode == other.mode && self.write_protect == other.write_protect &&
+            self.execute_disable == other.execute_disable && self.legacy_large_pages == other.legacy_large_pages
+    }
+
+    public mutating func load_pae_root(_ ram: borrowing memory.Ram, cr3: u64) -> Result<(), CpuError> {
+        // Validate all four PDPTEs before committing: invalid present entries raise #GP, not #PF; absent entries allow arbitrary bits.
+        let base = cr3 & (u64(0xffffffff) & ~(pae_root_alignment - 1))
+        let permitted = frame_mask | entry_present | entry_write_through | entry_cache_disable | entry_software
+        var roots: [u64; 4] = [0; 4]
+        for index in 0..<4 {
+            let value = physical_read(ram, base + u64(index * 8), width: 8)?
+            if value & entry_present != 0 && value & ~permitted != 0 {
+                return .err(.guest(GuestFault(vector: general_protection_vector, error_code: .some(0))))
+            }
+            roots[index] = value
+        }
+        self.root = cr3
+        self.pae_roots = roots
+        self.pae_loaded = true
+        return .ok(())
+    }
+}
+// Closed value for CPU field initialization: identity translation, no saved
+// PDPTE registers and CR2=0. The configurable factory below is runtime code.
+public const initial_paging: Paging = Paging()
+public func paging(mode: PagingMode = .disabled, root: u64 = 0, write_protect: Bool = false,
+                   execute_disable: Bool = false, legacy_large_pages: Bool = false, cr2: u64 = 0) -> Paging {
+    return Paging(mode: mode, root: root, write_protect: write_protect, execute_disable: execute_disable,
+                  legacy_large_pages: legacy_large_pages, cr2: cr2)
+}
+public struct Translation {
+    public var physical: u64 = 0
+    public var page_size: u64 = page_bytes
+    public var writable: Bool = true // Combined R/W bits, before CR0.WP override.
+    public var user: Bool = true // Combined U/S bits.
+    public var executable: Bool = true
+    public var global: Bool = false // Leaf G bit; CR4.PGE determines retention.
+    public var dirty: Bool = false
+    // True only when every walked entry already has A, or a canonical walk
+    // has completed those updates. Saved legacy PAE PDPTEs have no A bit.
+    public var accessed: Bool = true
+    // Physical dependency pages, not guest virtual pages. PAE's saved root is
+    // intentionally absent: changing its source RAM does not reload PDPTEs.
+    public var table_pages: [u64; 4] = [0; 4]
+    public var table_count: Int = 0
+}
+func physical_read(_ ram: borrowing memory.Ram, _ address: u64, width: Int) -> Result<u64, CpuError> {
+    switch ram.cpu_read(address, width) {
+    case .ok(let value): return .ok(value)
+    case .err(let message): return .err(.host(message))
+    }
+}
+func set_entry_flags(_ ram: inout memory.Ram, address: u64, width: Int, value: u64, flags: u64) -> Result<(), CpuError> {
+    if value & flags == flags { return .ok(()) }
+    // RAM is exclusively owned during a walk. Use its canonical writer so
+    // table/code witnesses see hardware A/D writes just like software writes.
+    // Only A/D flags change, so the dependency log marks the write as one no
+    // translation depends on (memory.WatchedWrite.translation_flags).
+    switch ram.cpu_write_translation_flags(address, width, value | flags) {
+    case .ok(_): return .ok(())
+    case .err(let message): return .err(.host(message))
+    }
+}
+func page_fault(_ paging: inout Paging, linear: u64, access: Access, user: Bool,
+                present: Bool = false, reserved: Bool = false) -> CpuError {
+    var code: u32 = 0
+    if present { code |= fault_present }
+    if access == .write { code |= fault_write }
+    if user { code |= fault_user }
+    if reserved { code |= fault_reserved }
+    // Without SMEP, I/D requires both PAE and NXE.
+    if access == .execute && paging.mode != .legacy32 && paging.execute_disable { code |= fault_execute }
+    paging.cr2 = linear
+    return .guest(GuestFault(vector: page_fault_vector, error_code: .some(code), address: .some(linear)))
+}
+func collect_entry(_ result: inout Translation, _ entry: u64, physical: u64) {
+    assert(result.table_count < 4)
+    result.table_pages[result.table_count] = physical & ~page_offset_mask
+    result.table_count += 1
+    result.accessed = result.accessed && entry & entry_accessed != 0
+    result.writable = result.writable && entry & entry_writable != 0
+    result.user = result.user && entry & entry_user != 0
+    result.executable = result.executable && entry & entry_execute_disable == 0
+}
+func finish_translation(_ paging: inout Paging, _ ram: inout memory.Ram, _ result: Translation,
+                        linear: u64, access: Access, user: Bool, entry_address: u64,
+                        entry: u64, width: Int, bytes: u64, update_flags: Bool) -> Result<Translation, CpuError> {
+    let protected_write = access == .write && (user || paging.write_protect) && !result.writable
+    if (user && !result.user) || protected_write || (access == .execute && !result.executable) {
+        return .err(page_fault(&paging, linear: linear, access: access, user: user, present: true))
+    }
+    if access == .write && update_flags {
+        set_entry_flags(&ram, address: entry_address, width: width, value: entry, flags: entry_accessed | entry_dirty)?
+    }
+    var completed = result
+    let physical_mask = if width == 4 { legacy_frame_mask } else { frame_mask }
+    completed.physical = (entry & physical_mask & ~(bytes - 1)) | (linear & (bytes - 1))
+    completed.page_size = bytes
+    completed.global = entry & entry_global != 0
+    completed.accessed = result.accessed || update_flags
+    completed.dirty = entry & entry_dirty != 0 || (access == .write && update_flags)
+    return .ok(completed)
+}
+func walk_legacy(_ paging: inout Paging, _ ram: inout memory.Ram, linear: u64, access: Access, user: Bool, update_flags: Bool) -> Result<Translation, CpuError> {
+    var result = Translation()
+    var table = paging.root & legacy_frame_mask
+    for shift in [u64(22), 12] { // Ten-bit directory and table indices.
+        let address = table + ((linear >> shift) & 1023) * 4
+        let entry = physical_read(ram, address, width: 4)?
+        if entry & entry_present == 0 { return .err(page_fault(&paging, linear: linear, access: access, user: user)) }
+        let large = shift == 22 && paging.legacy_large_pages && entry & entry_large != 0
+        // No PSE-36: a 4-MiB PDE reserves bits 21:13; bit 12 is PAT.
+        let reserved = (legacy_large_bytes - 1) & ~page_offset_mask & ~large_pat
+        if large && entry & reserved != 0 {
+            return .err(page_fault(&paging, linear: linear, access: access, user: user, present: true, reserved: true))
+        }
+        collect_entry(&result, entry, physical: address)
+        if update_flags { set_entry_flags(&ram, address: address, width: 4, value: entry, flags: entry_accessed)? }
+        if large || shift == 12 {
+            return finish_translation(&paging, &ram, result, linear: linear, access: access, user: user,
+                entry_address: address, entry: entry, width: 4, bytes: if large { legacy_large_bytes } else { page_bytes }, update_flags: update_flags)
+        }
+        // PDE.PS is ignored when CR4.PSE is clear.
+        table = entry & legacy_frame_mask
+    }
+    return .err(.host("x86 legacy page walk did not reach a leaf"))
+}
+func walk_extended(_ paging: inout Paging, _ ram: inout memory.Ram, linear: u64, access: Access, user: Bool, update_flags: Bool) -> Result<Translation, CpuError> {
+    let long_mode = paging.mode == .long64
+    var result = Translation()
+    var table = paging.root & frame_mask
+    var first_shift: u64 = 39
+    if !long_mode {
+        if !paging.pae_loaded { return .err(.unsupported("PAE PDPTE registers have not been loaded")) }
+        let root = paging.pae_roots[Int((linear >> 30) & 3)]
+        if root & entry_present == 0 { return .err(page_fault(&paging, linear: linear, access: access, user: user)) }
+        table = root & frame_mask
+        first_shift = 21
+    } else if paging.root & ~physical_address_mask != 0 {
+        return .err(.guest(GuestFault(vector: general_protection_vector, error_code: .some(0))))
+    }
+    var shift = first_shift
+    while true {
+        let address = table + ((linear >> shift) & 511) * 8
+        let entry = physical_read(ram, address, width: 8)?
+        if entry & entry_present == 0 { return .err(page_fault(&paging, linear: linear, access: access, user: user)) }
+        // Bits 62:52 are ignored in IA-32e but reserved in legacy PAE.
+        var reserved = if long_mode { address_field_mask & ~physical_address_mask } else { ~physical_address_mask & ~entry_execute_disable }
+        if !paging.execute_disable { reserved |= entry_execute_disable }
+        if shift > 21 { reserved |= entry_large } // No 1-GiB pages or PS in PML4.
+        let large = shift == 21 && entry & entry_large != 0
+        if large { reserved |= (extended_large_bytes - 1) & ~page_offset_mask & ~large_pat }
+        if entry & reserved != 0 {
+            return .err(page_fault(&paging, linear: linear, access: access, user: user, present: true, reserved: true))
+        }
+        collect_entry(&result, entry, physical: address)
+        if update_flags { set_entry_flags(&ram, address: address, width: 8, value: entry, flags: entry_accessed)? }
+        if large || shift == 12 {
+            return finish_translation(&paging, &ram, result, linear: linear, access: access, user: user,
+                entry_address: address, entry: entry, width: 8, bytes: if large { extended_large_bytes } else { page_bytes }, update_flags: update_flags)
+        }
+        table = entry & frame_mask
+        shift -= 9
+    }
+}
+func walk(_ paging: inout Paging, _ ram: inout memory.Ram, linear: u64,
+          access: Access, user: Bool, update_flags: Bool) -> Result<Translation, CpuError> {
+    if paging.mode == .disabled { return .ok(Translation(physical: linear)) }
+    if (paging.mode == .long64 && !canonical(linear)) || (paging.mode != .long64 && linear > u64(0xffffffff)) {
+        return .err(.guest(GuestFault(vector: general_protection_vector, error_code: .some(0), address: .some(linear))))
+    }
+    if paging.mode == .legacy32 { return walk_legacy(&paging, &ram, linear: linear, access: access, user: user, update_flags: update_flags) }
+    return walk_extended(&paging, &ram, linear: linear, access: access, user: user, update_flags: update_flags)
+}
+
+
+public func translate(_ paging: inout Paging, _ ram: inout memory.Ram, linear: u64,
+                      access: Access, user: Bool = false) -> Result<Translation, CpuError> {
+    var result = walk(&paging, &ram, linear: linear, access: access, user: user, update_flags: true)?
+    // Board address lines act after paging, including on MMIO bus addresses.
+    // Page-table accesses use the same physical bus through cpu_read/write.
+    result.physical = ram.cpu_address(result.physical)
+    return .ok(result)
+}
+public func probe_translation(_ paging: Paging, _ ram: inout memory.Ram, linear: u64,
+                              access: Access, user: Bool = false) -> Result<Translation, CpuError> {
+    // A refill is not an architectural access. Share validation with the real
+    // walker, but neither modify RAM nor publish CR2. Inout RAM is needed by
+    // that shared implementation; update_flags=false forbids every A/D write.
+    // Pending A/D work requires canonical completion of the whole instruction:
+    // setting D speculatively could change an RMW operand that aliases its PTE.
+    var probe = paging
+    var result = walk(&probe, &ram, linear: linear, access: access, user: user, update_flags: false)?
+    result.physical = ram.cpu_address(result.physical)
+    return .ok(result)
+}
+
+struct ResolvedAccess {
+    var first_physical: u64
+    var second_physical: u64 = 0 // Used only when first_bytes < width; zero is valid.
+    var first_bytes: Int
+    var width: Int
+}
+func resolved_physical_byte(_ access: ResolvedAccess, _ index: Int) -> u64 {
+    return if index < access.first_bytes { access.first_physical + u64(index) }
+        else { access.second_physical + u64(index - access.first_bytes) }
+}
+func resolved_subrange(_ access: ResolvedAccess, offset: Int, width: Int) -> ResolvedAccess {
+    // Derive an already checked component view without another walk or A/D
+    // update. The original range owns permission/backing validation; physical
+    // address zero remains valid in either fragment.
+    assert(offset >= 0 && width > 0 && offset <= access.width-width)
+    let first_bytes = if offset < access.first_bytes { core.min(width,access.first_bytes-offset) } else { width }
+    return ResolvedAccess(first_physical: resolved_physical_byte(access,offset),
+        second_physical: if first_bytes < width { access.second_physical } else { 0 },
+        first_bytes: first_bytes,width: width)
+}
+func read_resolved_scalar(_ ram: borrowing memory.Ram, _ access: ResolvedAccess) -> Result<u64, CpuError> {
+    assert(access.width == 1 || access.width == 2 || access.width == 4 || access.width == 8)
+    if access.first_bytes == access.width { return physical_read(ram,access.first_physical,width: access.width) }
+    var value: u64 = 0
+    for index in 0..<access.width {
+        value |= physical_read(ram,resolved_physical_byte(access,index),width: 1)? << u64(index*8)
+    }
+    return .ok(value)
+}
+func resolve_range(_ paging: inout Paging, _ ram: inout memory.Ram, linear: u64,
+                    width: Int, access: Access, user: Bool, require_backing: Bool = true,
+                    alignment: Int = 1) -> Result<ResolvedAccess, CpuError> {
+    // Scalar, descriptor-table, XMM and x87/FX environment extents. Scalar
+    // accessors retain power-of-two widths and a u64 result.
+    if width != 1 && width != 2 && width != 4 && width != 6 && width != 8 && width != 10 && width != 16 &&
+       width != fpu_environment_small_bytes && width != fpu_environment_bytes &&
+       width != fpu_state_small_bytes && width != fpu_state_bytes && width != fx_state_bytes &&
+       width != fx_environment_bytes && width != fx_fpu_bytes && width != fx_xmm_bytes {
+        return .err(.host("invalid x86 memory access width"))
+    }
+    if u64(width - 1) > ~u64(0) - linear {
+        return .err(.guest(GuestFault(vector: general_protection_vector, error_code: .some(0), address: .some(linear))))
+    }
+    let first = translate(&paging, &ram, linear: linear, access: access, user: user)?
+    let first_bytes = core.min(width, Int(page_bytes - (linear & page_offset_mask)))
+    if require_backing && !ram.cpu_contains(first.physical, u64(first_bytes), access: physical_access(access)) { return .err(.host("x86 linear access reaches unbacked physical memory")) }
+    var result = ResolvedAccess(first_physical: first.physical, first_bytes: first_bytes, width: width)
+    if first_bytes != width {
+        let second_linear = linear + u64(first_bytes)
+        let second = translate(&paging, &ram, linear: second_linear, access: access, user: user)?
+        if require_backing && !ram.cpu_contains(second.physical, u64(width - first_bytes), access: physical_access(access)) { return .err(.host("x86 linear access reaches unbacked physical memory")) }
+        result.second_physical = second.physical
+    }
+    // #PF (including a later page and write permissions) precedes #AC. Both
+    // checks finish before data access; A/D updates may already be visible.
+    check_data_alignment(linear: linear,alignment: alignment)?
+    return .ok(result)
+}
+func resolve_access(_ paging: inout Paging, _ ram: inout memory.Ram, linear: u64,
+                    width: Int, access: Access, user: Bool, alignment: Int = 1) -> Result<ResolvedAccess, CpuError> {
+    if width != 1 && width != 2 && width != 4 && width != 8 { return .err(.host("invalid x86 scalar access width")) }
+    return resolve_range(&paging, &ram, linear: linear, width: width, access: access, user: user, alignment: alignment)
+}
+public func read_linear(_ paging: inout Paging, _ ram: inout memory.Ram, linear: u64, width: Int,
+                        access: Access = .read, user: Bool = false, alignment: Int = 1) -> Result<u64, CpuError> {
+    if paging.mode == .disabled {
+        check_data_alignment(linear: linear,alignment: alignment)?
+        return physical_read(ram, linear, width: width)
+    }
+    let resolved = resolve_access(&paging, &ram, linear: linear, width: width, access: access, user: user, alignment: alignment)?
+    return read_resolved_scalar(ram,resolved)
+}
+public func write_linear(_ paging: inout Paging, _ ram: inout memory.Ram, linear: u64, width: Int,
+                         value: u64, user: Bool = false, alignment: Int = 1) -> Result<(), CpuError> {
+    if paging.mode == .disabled {
+        check_data_alignment(linear: linear,alignment: alignment)?
+        switch ram.cpu_write(linear, width, value) {
+        case .ok(_): return .ok(())
+        case .err(let message): return .err(.host(message))
+        }
+    }
+    // Translate and validate both physical fragments before changing data.
+    // Page-table A/D writes are translation side effects and can precede a
+    // fault on the second page; register/flag/PC and data commits cannot.
+    let resolved = resolve_access(&paging, &ram, linear: linear, width: width, access: .write, user: user, alignment: alignment)?
+    if resolved.first_bytes == width {
+        switch ram.cpu_write(resolved.first_physical, width, value) {
+        case .ok(_): return .ok(())
+        case .err(let message): return .err(.host(message))
+        }
+    }
+    for index in 0..<width {
+        let physical = if index < resolved.first_bytes { resolved.first_physical + u64(index) }
+                       else { resolved.second_physical + u64(index - resolved.first_bytes) }
+        switch ram.cpu_write(physical, 1, (value >> u64(index * 8)) & 255) {
+        case .ok(_): {}
+        case .err(let message): return .err(.host(message))
+        }
+    }
+    return .ok(())
+}

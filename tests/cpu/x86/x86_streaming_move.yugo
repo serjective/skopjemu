@@ -1,0 +1,285 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import x86_page_fixture as paged
+import base.memory
+import test
+
+const data_address: u64 = 0x3000 // Final page in a 16-KiB RAM fixture.
+const source_low: u64 = 0x7f80000180000000 // SNaN and signed zero remain raw bits.
+const source_high: u64 = 0x0123456789abcdef
+const old_low: u64 = 0xfedcba9876543210
+const old_high: u64 = 0x8000000000000001
+const sticky_mxcsr: u64 = 0xffbf // Valid controls/status with DAZ clear; moves preserve every bit.
+struct Form { var prefix: Bool; var map38: Bool = false; var opcode: u8; var load: Bool = false }
+func forms() -> [Form; 4] {
+    // MOVNTDQA 66 0F38 2A; MOVNTDQ 66 0F E7; MOVNTPS/PD NP/66 0F 2B.
+    return [Form(prefix: true, map38: true, opcode: 0x2a, load: true),
+        Form(prefix: true, opcode: 0xe7), Form(prefix: false, opcode: 0x2b), Form(prefix: true, opcode: 0x2b)]
+}
+struct Encoding { var bytes: [u8; 7] = [0; 7]; var length: Int = 0 }
+func encoded(_ form: Form, rex: u8 = 0, modrm: u8 = 3) -> Encoding {
+    var result = Encoding()
+    if form.prefix {
+        result.bytes[result.length] = 0x66
+        result.length += 1
+    }
+    if rex != 0 {
+        result.bytes[result.length] = rex
+        result.length += 1
+    }
+    result.bytes[result.length] = 0x0f
+    result.length += 1
+    if form.map38 {
+        result.bytes[result.length] = 0x38
+        result.length += 1
+    }
+    result.bytes[result.length] = form.opcode
+    result.bytes[result.length + 1] = modrm
+    result.length += 2
+    return result
+}
+func ram() -> memory.Ram {
+    let ranges = [memory.Range(base: 0, bytes: 16384)]
+    return test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+}
+func enable(_ cpu: inout x86.Cpu) {
+    if let saved = cpu.controls {
+        var controls = saved
+        controls.cr4 |= x86.cr4_osfxsr
+        cpu.controls = .some(controls)
+    }
+}
+func same(_ actual: x86.Xmm, low: u64, high: u64) { assert(actual.low == low && actual.high == high) }
+@test func streaming_move_decode_requires_memory_correct_prefix_and_fixed_xmm_width() {
+    for form in forms() {
+        for rex in [u8(0x45),u8(0x4d)] {
+            let code = encoded(form, rex: rex)
+            let decoded = test.expect_ok(x86.decode(code.bytes[0..<code.length]))
+            let vector = if form.load { decoded.destination } else { decoded.source }
+            let memory_operand = if form.load { decoded.source } else { decoded.destination }
+            assert(decoded.operation == .vector_move && decoded.memory_alignment == 16)
+            assert(vector.kind == .vector_register && vector.width == 16 && vector.register == 8)
+            assert(memory_operand.kind == .memory && memory_operand.width == 16 && memory_operand.address.base == 11)
+            for length in 0..<code.length { assert(test.expect_err(x86.decode(code.bytes[0..<length])) == .need_byte) }
+        }
+        let invalid = encoded(form, modrm: 0xc1) // Every NT XMM form forbids register r/m.
+        assert(test.expect_err(x86.decode(invalid.bytes[0..<invalid.length])) == .invalid)
+        let code = encoded(form)
+        var locked: [u8; 8] = [0; 8]
+        for index in 0..<code.length { locked[index + 1] = code.bytes[index] }
+        locked[0] = 0xf0
+        assert(test.expect_err(x86.decode(locked[0..<(code.length + 1)])) == .invalid)
+        locked[0] = 0xf3
+        if form.opcode == 0x2b && !form.prefix {
+            // F3 0F 2B is the distinct SSE4a scalar MOVNTSS store.
+            assert(test.expect_ok(x86.decode(locked[0..<(code.length + 1)])).destination.width == 4)
+        } else { assert(test.expect_err(x86.decode(locked[0..<(code.length + 1)])) == .unsupported) }
+    }
+    let mmx: [u8; 3] = [0x0f,0xe7,3] // MOVNTQ uses the separate physical MMX bank.
+    let no_prefix: [u8; 4] = [0x0f,0x38,0x2a,3]
+    assert(test.expect_ok(x86.decode(mmx[0..<3])).source.kind == .mmx_register)
+    assert(test.expect_err(x86.decode(no_prefix[0..<4])) == .unsupported)
+}
+@test func streaming_moves_preserve_raw_bits_flags_mxcsr_and_exact_memory_extent() {
+    for mode in [x86.Mode.protected32,.long64] {
+        for form in forms() {
+            for native in [false,true] {
+                var memory = ram()
+                let extended = mode == .long64
+                let code = encoded(form, rex: if extended { 0x4d } else { 0 })
+                test.expect_ok(memory.copy(code.bytes[0..<code.length], at: 0))
+                test.expect_ok(memory.write(data_address, 8, source_low))
+                test.expect_ok(memory.write(data_address + 8, 8, source_high))
+                test.expect_ok(memory.write(data_address - 1, 1, 73))
+                test.expect_ok(memory.write(data_address + 16, 1, 99))
+                var cpu = x86.interpreter(mode: mode)
+                enable(&cpu.cpu)
+                let vector = if extended { 8 } else { 0 }
+                cpu.cpu.xmm[vector] = x86.Xmm(low: old_low, high: old_high)
+                cpu.cpu.gpr[if extended { 11 } else { 3 }] = data_address
+                cpu.cpu.mxcsr = sticky_mxcsr
+                cpu.cpu.flags.defer_arithmetic(x86.flags_subtract, width: 4, left: 0, right: 1, result: 0xffffffff)
+                var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+                jit.machine.cpu = cpu.cpu
+                let event = if native { jit.run(&memory, budget: 1) } else { cpu.run(&memory, budget: 1) }
+                let actual = if native { jit.machine.cpu } else { cpu.cpu }
+                assert(event.kind == .timeslice && actual.retired == 1 && actual.rip == u64(code.length))
+                assert(actual.flags.operation == x86.flags_subtract && actual.flags.read() == 0x97 && actual.mxcsr == sticky_mxcsr)
+                if form.load { same(actual.xmm[vector], low: source_low, high: source_high) }
+                else {
+                    same(actual.xmm[vector], low: old_low, high: old_high)
+                    assert(test.expect_ok(memory.read(data_address, 8)) == old_low && test.expect_ok(memory.read(data_address + 8, 8)) == old_high)
+                }
+                assert(test.expect_ok(memory.read(data_address - 1, 1)) == 73 && test.expect_ok(memory.read(data_address + 16, 1)) == 99)
+                if native { assert(jit.statistics.native_instructions == 1 && jit.statistics.fallback_instructions == 0 && jit.statistics.memory_helpers == 0) }
+            }
+        }
+    }
+}
+@test func streaming_move_alignment_and_page_faults_precede_any_data_commit() {
+    for form in forms() {
+        for paging in [x86.PagingMode.legacy32,.pae32,.long64] {
+            for native in [false,true] {
+                var memory = paged.ram()
+                var cpu = paged.engine(&memory, paging)
+                enable(&cpu.cpu)
+                let code = encoded(form)
+                test.expect_ok(memory.copy(code.bytes[0..<code.length], at: paged.code_physical))
+                let last = paged.data_linear + paged.page_bytes - 16
+                let physical = paged.data_physical + paged.page_bytes - 16
+                test.expect_ok(memory.write(physical, 8, source_low))
+                test.expect_ok(memory.write(physical + 8, 8, source_high))
+                cpu.cpu.xmm[0] = x86.Xmm(low: old_low, high: old_high)
+                cpu.cpu.mxcsr = sticky_mxcsr
+                var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+                jit.machine.cpu = cpu.cpu
+                // Every misalignment faults, including all possible page splits.
+                for offset in 1..<17 {
+                    if native { jit.machine.cpu.gpr[3] = last + u64(offset) } else { cpu.cpu.gpr[3] = last + u64(offset) }
+                    let event = if native { jit.run(&memory, budget: 1) } else { cpu.run(&memory, budget: 1) }
+                    let stopped = if native { jit.machine.cpu } else { cpu.cpu }
+                    assert(event.kind == .guest_trap && event.value == (if offset == 16 { 14 } else { 13 }))
+                    assert(stopped.retired == 0 && stopped.rip == paged.code_linear && stopped.mxcsr == sticky_mxcsr)
+                    same(stopped.xmm[0], low: old_low, high: old_high)
+                    assert(test.expect_ok(memory.read(physical, 8)) == source_low && test.expect_ok(memory.read(physical + 8, 8)) == source_high)
+                }
+                if native { jit.machine.cpu.gpr[3] = last } else { cpu.cpu.gpr[3] = last }
+                assert((if native { jit.run(&memory, budget: 1) } else { cpu.run(&memory, budget: 1) }).kind == .timeslice)
+                let actual = if native { jit.machine.cpu } else { cpu.cpu }
+                if form.load { same(actual.xmm[0], low: source_low, high: source_high) }
+                else { assert(test.expect_ok(memory.read(physical, 8)) == old_low && test.expect_ok(memory.read(physical + 8, 8)) == old_high) }
+                assert(actual.mxcsr == sticky_mxcsr)
+                if native { assert(jit.statistics.fallback_instructions == 0) }
+            }
+        }
+    }
+}
+@test func streaming_store_read_only_faults_and_loads_preserve_permissions() {
+    for form in forms() {
+        for paging in [x86.PagingMode.legacy32,.pae32,.long64] {
+            for native in [false,true] {
+                var memory = paged.ram()
+                var cpu = paged.engine(&memory, paging)
+                enable(&cpu.cpu)
+                let code = encoded(form)
+                test.expect_ok(memory.copy(code.bytes[0..<code.length], at: paged.code_physical))
+                paged.map(&memory, paging, linear: paged.data_linear, physical: paged.data_physical, flags: paged.present | paged.user)
+                test.expect_ok(memory.write(paged.data_physical, 8, source_low))
+                test.expect_ok(memory.write(paged.data_physical + 8, 8, source_high))
+                cpu.cpu.xmm[0] = x86.Xmm(low: old_low, high: old_high)
+                cpu.cpu.mxcsr = sticky_mxcsr
+                var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+                jit.machine.cpu = cpu.cpu
+                let event = if native { jit.run(&memory, budget: 1) } else { cpu.run(&memory, budget: 1) }
+                let actual = if native { jit.machine.cpu } else { cpu.cpu }
+                if form.load {
+                    assert(event.kind == .timeslice && actual.retired == 1)
+                    same(actual.xmm[0], low: source_low, high: source_high)
+                } else {
+                    assert(event.kind == .guest_trap && event.value == 14 && actual.retired == 0)
+                    assert(actual.paging.cr2 == paged.data_linear)
+                    same(actual.xmm[0], low: old_low, high: old_high)
+                }
+                assert(test.expect_ok(memory.read(paged.data_physical, 8)) == source_low && test.expect_ok(memory.read(paged.data_physical + 8, 8)) == source_high)
+                assert(actual.mxcsr == sticky_mxcsr)
+                if native { assert(jit.statistics.fallback_instructions == 0) }
+            }
+        }
+    }
+}
+@test func streaming_moves_rip_relative_addresses_and_dense_legacy_guards() {
+    for form in forms() {
+        var memory = ram()
+        let code = encoded(form, modrm: 5) // RIP+disp32 in long mode.
+        let length = code.length + 4
+        let displacement = data_address - u64(length)
+        test.expect_ok(memory.copy(code.bytes[0..<code.length], at: 0))
+        test.expect_ok(memory.write(u64(code.length), 4, displacement))
+        test.expect_ok(memory.write(data_address, 8, source_low))
+        test.expect_ok(memory.write(data_address + 8, 8, source_high))
+        var cpu = x86.interpreter()
+        cpu.cpu.xmm[0] = x86.Xmm(low: old_low, high: old_high)
+        var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+        assert(jit.run(&memory, budget: 1).kind == .timeslice && jit.machine.cpu.rip == u64(length))
+        if form.load { same(jit.machine.cpu.xmm[0], low: source_low, high: source_high) }
+        else { assert(test.expect_ok(memory.read(data_address, 8)) == old_low && test.expect_ok(memory.read(data_address + 8, 8)) == old_high) }
+        assert(jit.statistics.fallback_instructions == 0)
+    }
+    for form in forms() {
+        var memory = ram()
+        let code = encoded(form, modrm: 0x84)
+        var full: [u8; 12] = [0; 12]
+        full[0] = 0x64 // FS:[EBX+ECX*8+disp32], displacement zero.
+        for index in 0..<code.length { full[index + 1] = code.bytes[index] }
+        full[code.length + 1] = 0xcb // SIB scale 8, ECX index, EBX base.
+        let length = code.length + 6
+        let count = 96
+        for index in 0..<count { test.expect_ok(memory.copy(full[0..<length], at: u64(index * length))) }
+        test.expect_ok(memory.write(data_address, 8, source_low))
+        test.expect_ok(memory.write(data_address + 8, 8, source_high))
+        var cpu = x86.interpreter(mode: .protected32)
+        enable(&cpu.cpu)
+        cpu.cpu.fs.base = 0x1000
+        cpu.cpu.gpr[3] = data_address - cpu.cpu.fs.base - 8
+        cpu.cpu.gpr[1] = 1
+        cpu.cpu.xmm[0] = x86.Xmm(low: old_low, high: old_high)
+        cpu.cpu.mxcsr = sticky_mxcsr
+        cpu.cpu.flags.defer_arithmetic(x86.flags_subtract, width: 4, left: 0, right: 1, result: 0xffffffff)
+        var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+        assert(jit.run(&memory, budget: count).kind == .timeslice && jit.machine.cpu.retired == u64(count))
+        if form.load { same(jit.machine.cpu.xmm[0], low: source_low, high: source_high) }
+        else { assert(test.expect_ok(memory.read(data_address, 8)) == old_low && test.expect_ok(memory.read(data_address + 8, 8)) == old_high) }
+        assert(jit.machine.cpu.mxcsr == sticky_mxcsr && jit.machine.cpu.flags.operation == x86.flags_subtract)
+        assert(jit.statistics.native_instructions == u64(count) && jit.statistics.fallback_instructions == 0 && jit.statistics.memory_helpers == 0)
+        assert(jit.statistics.compilations > 1)
+    }
+}
+@test func cached_streaming_moves_check_vector_enable_before_memory() {
+    for form in forms() {
+        var memory = ram()
+        let code = encoded(form)
+        test.expect_ok(memory.copy(code.bytes[0..<code.length], at: 0))
+        var cpu = x86.interpreter(mode: .protected32)
+        enable(&cpu.cpu)
+        cpu.cpu.gpr[3] = data_address
+        var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+        assert(jit.run(&memory, budget: 1).kind == .timeslice)
+        for stage in 0..<3 {
+            jit.machine.cpu.rip = 0
+            jit.machine.cpu.gpr[3] = 0x5001 // Unbacked and unaligned: #UD/#NM still precede #GP.
+            jit.machine.cpu.xmm[0] = x86.Xmm(low: old_low, high: old_high)
+            jit.machine.cpu.mxcsr = sticky_mxcsr
+            var controls = test.expect_some(jit.machine.cpu.controls)
+            controls.cr0 |= x86.cr0_ts
+            if stage == 0 { controls.cr0 |= x86.cr0_em } else { controls.cr0 &= ~x86.cr0_em }
+            if stage == 1 { controls.cr4 &= ~x86.cr4_osfxsr } else { controls.cr4 |= x86.cr4_osfxsr }
+            jit.machine.cpu.controls = .some(controls)
+            let event = jit.run(&memory, budget: 1)
+            assert(event.kind == .guest_trap && event.value == (if stage < 2 { 6 } else { 7 }))
+            same(jit.machine.cpu.xmm[0], low: old_low, high: old_high)
+            assert(jit.machine.cpu.mxcsr == sticky_mxcsr && jit.machine.cpu.retired == 1)
+        }
+        assert(jit.statistics.fallback_instructions == 0)
+    }
+}
+@test func streaming_stores_invalidate_previously_compiled_code() {
+    for form in forms() {
+        if form.load { continue }
+        var memory = ram()
+        let target: u64 = 0x1000 // Separate compiled page, replaced through a streaming store.
+        let old: [u8; 5] = [0xb8,1,0,0,0] // MOV EAX,1.
+        test.expect_ok(memory.copy(old[0..<5], at: target))
+        let code = encoded(form)
+        test.expect_ok(memory.copy(code.bytes[0..<code.length], at: 0))
+        var jit = test.expect_ok(x86_jit.create(x86.interpreter(entry: target), fallback: .error))
+        assert(jit.run(&memory, budget: 1).kind == .timeslice && jit.machine.cpu.gpr[0] == 1)
+        jit.machine.cpu.rip = 0
+        jit.machine.cpu.gpr[3] = target
+        // MOV EAX,2 followed by NOPs, little-endian in both source qwords.
+        jit.machine.cpu.xmm[0] = x86.Xmm(low: 0x90909000000002b8, high: 0x9090909090909090)
+        assert(jit.run(&memory, budget: 1).kind == .timeslice && jit.statistics.memory_helpers == 1)
+        jit.machine.cpu.rip = target
+        assert(jit.run(&memory, budget: 1).kind == .timeslice && jit.machine.cpu.gpr[0] == 2)
+        assert(jit.statistics.invalidations > 0 && jit.statistics.fallback_instructions == 0)
+    }
+}

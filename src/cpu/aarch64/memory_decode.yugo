@@ -1,0 +1,115 @@
+import core
+import base.memory
+import base.execution
+
+public enum MemoryAddress: core.Equatable { case literal; case offset; case preindex; case postindex; case register_offset }
+public struct DecodedMemory {
+    public let access: Access
+    public let addressing: MemoryAddress
+    public let rt: Int
+    public let rn: Int
+    public let rt2: Int = 31
+    public let pair: Bool = false
+    public let displacement: u64 = 0
+    public let index: Int = 31
+    public let extend: Int = 3
+    public let scaled: Bool = false
+}
+public func decode_memory(_ op: u32) -> Optional<DecodedMemory> {
+    let rt = Int(op & 31)
+    let rn = Int((op >> 5) & 31)
+    // Literal LDR: opc[31:30]=W/X/LDRSW/PRFM. PRFM is unsupported.
+    if op & 0x3f000000 == 0x18000000 {
+        let kind = (op >> 30) & 3
+        if kind == 3 { return .none }
+        let width = if kind == 1 { 8 } else { 4 }
+        return .some(DecodedMemory(access: Access(width: width, bits: if kind == 0 { 32 } else { 64 }, load: true, signed: kind == 2),
+            addressing: .literal, rt: rt, rn: 31, displacement: sext(u64((op >> 5) & 0x7ffff), 19) << 2))
+    }
+    if op & 0x3e000000 == 0x28000000 {
+        let opc = (op >> 30) & 3
+        let mode = (op >> 23) & 3
+        let rt2 = Int((op >> 10) & 31)
+        let load = op & (1 << 22) != 0 // L[22] distinguishes loads from stores
+        let signed_word = opc == 1
+        let writeback = mode == 1 || mode == 3
+        // Signed pairs exist only as temporal loads. opc=11 is unallocated
+        // in our baseline profile; do not accept later extension encodings.
+        if opc == 3 || (signed_word && (!load || mode == 0)) { return .none }
+        // Preserve the profile's rejection of constrained-unpredictable
+        // destination duplication and writeback overlap. Offset forms may
+        // use Rn as either source/destination, including LDNP/STNP.
+        if load && rt == rt2 { return .none }
+        if writeback && rn != 31 && (rn == rt || rn == rt2) { return .none }
+        let width = if opc == 2 { 8 } else { 4 }
+        // LDPSW scales imm7 by four bytes but writes two sign-extended X
+        // registers. Non-temporal hints have no effect without a cache model.
+        let bits = if signed_word { 64 } else { width * 8 }
+        return .some(DecodedMemory(access: Access(width: width, bits: bits, load: load, signed: signed_word),
+            addressing: if mode == 1 { .postindex } else { if mode == 3 { .preindex } else { .offset } },
+            rt: rt, rn: rn, rt2: rt2, pair: true, displacement: sext(u64((op >> 15) & 127), 7) &* u64(width)))
+    }
+    guard let access = scalar_kind(op) else { return .none }
+    if op & 0x3b000000 == 0x39000000 {
+        return .some(DecodedMemory(access: access, addressing: .offset, rt: rt, rn: rn, displacement: u64((op >> 10) & 4095) * u64(access.width)))
+    }
+    if op & 0x3b200000 == 0x38000000 {
+        let mode = (op >> 10) & 3
+        if mode == 2 || (mode != 0 && rn != 31 && rn == rt) { return .none }
+        return .some(DecodedMemory(access: access, addressing: if mode == 1 { .postindex } else { if mode == 3 { .preindex } else { .offset } },
+            rt: rt, rn: rn, displacement: sext(u64((op >> 12) & 511), 9)))
+    }
+    let extend = Int((op >> 13) & 7)
+    if extend != 2 && extend != 3 && extend != 6 && extend != 7 { return .none }
+    return .some(DecodedMemory(access: access, addressing: .register_offset, rt: rt, rn: rn,
+        index: Int((op >> 16) & 31), extend: extend, scaled: op & (1 << 12) != 0))
+}
+public func execute_memory(_ machine: inout Interpreter, _ ram: inout memory.Ram, _ d: DecodedMemory, fast_ram: Bool = false) -> execution.Exit {
+    let literal = d.addressing == .literal
+    if !literal && !sp_aligned(machine.cpu, d.rn) {
+        machine.cpu.synchronous(ec_sp_alignment, 0, machine.cpu.pc)
+        return execution.Exit(kind: .progress)
+    }
+    let base = if literal { machine.cpu.pc } else { machine.cpu.reg(d.rn, sp: true) }
+    var offset = d.displacement
+    if d.addressing == .register_offset {
+        offset = machine.cpu.reg(d.index)
+        if d.extend == 2 { offset &= 0xffffffff }
+        if d.extend == 6 { offset = sext(offset & 0xffffffff, 32) }
+        if d.scaled { offset &*= u64(d.access.width) }
+    }
+    let adjusted = base &+ offset
+    let writeback = d.addressing == .postindex || d.addressing == .preindex
+    let address = if d.addressing == .postindex { base } else { adjusted }
+    let location = Location(address: address, adjusted: adjusted, writeback: writeback,
+        complex: writeback || d.addressing == .register_offset)
+    if !d.pair {
+        if fast_ram {
+            if let event = fast_scalar_transfer(&machine, &ram, d.access, location, d.rt, d.rn) { return event }
+        }
+        return scalar_transfer(&machine, &ram, d.access, location, d.rt, d.rn, literal)
+    }
+    let kind: AccessKind = if d.access.load { .read } else { .write }
+    var plan = AccessPlan()
+    switch prepare_access(machine.cpu, ram, address, d.access.width, d.access.width * 2, kind) {
+    case .err(let error): return access_error(&machine, error, kind)
+    case .ok(let value): plan = value
+    }
+    if plan.mmio { return execution.fault(machine.cpu.pc, 0, "paired access requires physical RAM") }
+    if d.access.load {
+        var first = read_plan(ram, plan, 0, d.access.width)
+        var second = read_plan(ram, plan, d.access.width, d.access.width)
+        if d.access.signed {
+            first = sext(first, d.access.width * 8)
+            second = sext(second, d.access.width * 8)
+        }
+        machine.cpu.put(d.rt, first, bits: d.access.bits)
+        machine.cpu.put(d.rt2, second, bits: d.access.bits)
+    } else {
+        write_plan(&ram, plan, 0, d.access.width, machine.cpu.reg(d.rt))
+        write_plan(&ram, plan, d.access.width, d.access.width, machine.cpu.reg(d.rt2))
+    }
+    if writeback { machine.cpu.put(d.rn, adjusted, sp: true) }
+    machine.cpu.pc &+= 4
+    return execution.Exit(kind: .progress)
+}

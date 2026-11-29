@@ -1,0 +1,258 @@
+import core
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import base.memory
+import test
+
+func ram_fixture() -> memory.Ram {
+    let regions = [memory.Range(base: 0, bytes: 16384)]
+    return test.expect_ok(memory.allocate_ranges(regions[0..<1]))
+}
+func compare(_ actual: borrowing x86.Cpu, _ expected: borrowing x86.Cpu) {
+    for index in 0..<16 { assert(actual.gpr[index] == expected.gpr[index]) }
+    assert(actual.flags.read() == expected.flags.read())
+    assert(actual.rip == expected.rip && actual.retired == expected.retired && actual.halted == expected.halted)
+}
+@test func native_register_blocks_match_interpreter_at_every_budget_tail() {
+    // MOV ECX,10; XOR EAX,EAX; ADD EAX,ECX; SUB ECX,1; JNZ -7; JMP -2.
+    let bytes: [u8; 16] = [0xb9, 10, 0, 0, 0, 0x31, 0xc0, 0x01, 0xc8, 0x83, 0xe9, 1, 0x75, 0xf9, 0xeb, 0xfe]
+    for mode in [x86.Mode.protected32, x86.Mode.long64] {
+        var ram = ram_fixture()
+        test.expect_ok(ram.copy(bytes[0..<16], at: 1))
+        for budget in 0..<40 {
+            var reference = x86.interpreter(entry: 1, mode: mode)
+            var jit = test.expect_ok(x86_jit.create(x86.interpreter(entry: 1, mode: mode), fallback: .error))
+            assert(reference.run(&ram, budget: budget).kind == jit.run(&ram, budget: budget).kind)
+            compare(jit.machine.cpu, reference.cpu)
+            assert(jit.statistics.native_instructions == u64(budget) && jit.statistics.fallback_instructions == 0)
+            assert(jit.machine.counter() == reference.counter())
+        }
+    }
+}
+@test func native_arithmetic_preserves_width_aliases_carries_and_condition_codes() {
+    var ram = ram_fixture()
+    var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+    // Group 1 /0..7 with byte, word, dword and qword operand sizes, and
+    // ModR/M selecting CL/CH, CX, ECX or RCX as destination and immediate -1.
+    let edges: [u64; 8] = [0, 1, 0x7f, 0x80, 0x7fff, 0x80000000, 0x7fffffffffffffff, 0xffffffffffffffff]
+    for size in 0..<5 {
+        for group in 0..<8 {
+            var bytes: [u8; 4] = [0; 4]
+            var length = 0
+            if size == 2 {
+                bytes[length] = 0x66
+                length += 1
+            }
+            if size == 4 {
+                bytes[length] = 0x48
+                length += 1
+            }
+            bytes[length] = if size < 2 { 0x80 } else { 0x83 }
+            length += 1
+            bytes[length] = 0xc0 | (u8(group) << 3) | (if size == 1 { u8(5) } else { 1 })
+            length += 1
+            bytes[length] = 0xff
+            length += 1
+            test.expect_ok(ram.copy(bytes[0..<length], at: 0))
+            for edge in edges {
+                for carry in 0..<2 {
+                    var reference = x86.interpreter()
+                    reference.cpu.gpr[1] = edge
+                    reference.cpu.flags.set(0x802 | u64(carry))
+                    jit.machine.cpu = reference.cpu
+                    assert(reference.run(&ram, budget: 1).kind == .timeslice)
+                    assert(jit.run(&ram, budget: 1).kind == .timeslice)
+                    compare(jit.machine.cpu, reference.cpu)
+                }
+            }
+        }
+    }
+}
+@test func invalidated_code_never_reuses_published_native_bytes() {
+    var ram = ram_fixture()
+    let bytes: [u8; 7] = [0xb8, 11, 0, 0, 0, 0xeb, 0xf9] // MOV EAX,11; JMP 0.
+    test.expect_ok(ram.copy(bytes[0..<7], at: 0))
+    var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+    assert(jit.run(&ram, budget: 20).kind == .timeslice && jit.machine.cpu.gpr[0] == 11)
+    assert(jit.statistics.linked_blocks > 0)
+    let compiled = jit.statistics.compilations
+    test.expect_ok(ram.write(1, 1, 29))
+    assert(jit.run(&ram, budget: 20).kind == .timeslice && jit.machine.cpu.gpr[0] == 29)
+    assert(jit.statistics.compilations > compiled && jit.statistics.invalidations != 0)
+    test.expect_ok(jit.close())
+    assert(jit.run(&ram, budget: 1).kind == .fault)
+}
+@test func lookahead_faults_and_helpers_preserve_a_native_prefix() {
+    var ram = ram_fixture()
+    // INC EAX is FF /0 in long mode. Fetching beyond RAM must fault only
+    // after the preceding register operation has retired.
+    let increment: [u8; 2] = [0xff, 0xc0]
+    test.expect_ok(ram.copy(increment[0..<2], at: 16382))
+    var jit = test.expect_ok(x86_jit.create(x86.interpreter(entry: 16382)))
+    assert(jit.run(&ram, budget: 2).kind == .fault)
+    assert(jit.machine.cpu.gpr[0] == 1 && jit.machine.cpu.retired == 1 && jit.machine.counter() == 2)
+    assert(jit.statistics.native_instructions == 1)
+}
+@test func protected_mode_fetch_checks_the_limit_before_wrapping_the_next_eip() {
+    // MOV EAX,42 may end at CS's flat 4-GiB limit, but not straddle it.
+    // Both source regions have independent backing; the middle is a RAM hole.
+    let address_space_bytes: u64 = u64(1) << 32
+    let backing_bytes: u64 = 16384
+    let regions = [memory.Range(base: 0, bytes: backing_bytes),
+                   memory.Range(base: address_space_bytes - backing_bytes, bytes: backing_bytes)]
+    var ram = test.expect_ok(memory.allocate_ranges(regions[0..<2]))
+    let bytes: [u8; 5] = [0xb8, 42, 0, 0, 0]
+    test.expect_ok(ram.copy(bytes[0..<2], at: address_space_bytes - 2))
+    test.expect_ok(ram.copy(bytes[2..<5], at: 0))
+    var reference = x86.interpreter(entry: address_space_bytes - 2, mode: .protected32)
+    var jit = test.expect_ok(x86_jit.create(x86.interpreter(entry: address_space_bytes - 2, mode: .protected32)))
+    let reference_fault = reference.run(&ram, budget: 1)
+    let native_fault = jit.run(&ram, budget: 1)
+    assert(reference_fault.kind == .guest_trap && reference_fault.value == 13)
+    assert(native_fault.kind == .guest_trap && native_fault.value == 13)
+    assert(jit.machine.pc() == address_space_bytes - 2 && jit.machine.cpu.retired == 0)
+    compare(jit.machine.cpu, reference.cpu)
+    test.expect_ok(ram.copy(bytes[0..<5], at: address_space_bytes - 5))
+    test.expect_ok(ram.write(0, 1, 0xf4)) // HLT after valid instruction-boundary wrap.
+    reference.cpu.rip = address_space_bytes - 5
+    jit.machine.cpu.rip = address_space_bytes - 5
+    assert(reference.run(&ram, budget: 2).kind == .idle)
+    assert(jit.run(&ram, budget: 2).kind == .idle)
+    compare(jit.machine.cpu, reference.cpu)
+    assert(jit.machine.cpu.gpr[0] == 42 && jit.machine.pc() == 1 && jit.machine.cpu.retired == 2)
+}
+@test func guarded_ram_loops_match_reference_including_cross_page_helpers() {
+    // MOV ECX,10; ADD qword [RBX],1; SUB ECX,1; JNZ -9; HLT.
+    let bytes: [u8; 15] = [0xb9, 10, 0, 0, 0, 0x48, 0x83, 0x03, 1, 0x83, 0xe9, 1, 0x75, 0xf7, 0xf4]
+    for address in [u64(0x2000), 0x2003, 0x2ffc] {
+        var reference_ram = ram_fixture()
+        var native_ram = ram_fixture()
+        test.expect_ok(reference_ram.copy(bytes[0..<15], at: 0))
+        test.expect_ok(native_ram.copy(bytes[0..<15], at: 0))
+        var reference = x86.interpreter()
+        reference.cpu.gpr[3] = address
+        var initial = x86.interpreter()
+        initial.cpu.gpr[3] = address
+        var jit = test.expect_ok(x86_jit.create(consume initial))
+        assert(reference.run(&reference_ram, budget: 40).kind == .idle)
+        assert(jit.run(&native_ram, budget: 40).kind == .idle)
+        compare(jit.machine.cpu, reference.cpu)
+        assert(test.expect_ok(native_ram.read(address, 8)) == 10)
+        assert(jit.machine.counter() == reference.counter())
+        if address == 0x2ffc { assert(jit.statistics.memory_helpers == 10) }
+        else { assert(jit.statistics.native_memory == 20 && jit.statistics.memory_helpers == 0) }
+    }
+}
+// MOV ECX,10; ADD qword [RBX],1; SUB ECX,1; JNZ -9; HLT. With RBX at
+// straddling_qword, every ADD completes through the memory helper and the
+// run loop resumes at SUB (helper_resume_pc).
+let helper_loop: [u8; 15] = [0xb9, 10, 0, 0, 0, 0x48, 0x83, 0x03, 1, 0x83, 0xe9, 1, 0x75, 0xf7, 0xf4]
+const straddling_qword: u64 = 0x2ffc // Bytes 0x2ffc-0x3003 span two 4-KiB pages: no single RAM window.
+const helper_resume_pc: u64 = 9 // SUB ECX,1, which ends the loop with JNZ.
+const subtrahend_offset: u64 = 11 // SUB ECX,imm8 is 83 /5 ib: the immediate is its third byte.
+func helper_loop_interpreter() -> x86.Interpreter {
+    var interpreter = x86.interpreter()
+    interpreter.cpu.gpr[3] = straddling_qword
+    return consume interpreter
+}
+@test func direct_entries_after_memory_helpers_match_the_interpreter_at_every_budget() {
+    // Loop work: MOV, ten ADD/SUB/JNZ iterations and HLT, 32 units.
+    for budget in 0..<40 {
+        var reference_ram = ram_fixture()
+        var native_ram = ram_fixture()
+        test.expect_ok(reference_ram.copy(helper_loop[0..<15], at: 0))
+        test.expect_ok(native_ram.copy(helper_loop[0..<15], at: 0))
+        var reference = helper_loop_interpreter()
+        var jit = test.expect_ok(x86_jit.create(helper_loop_interpreter()))
+        assert(reference.run(&reference_ram, budget: budget).kind == jit.run(&native_ram, budget: budget).kind)
+        compare(jit.machine.cpu, reference.cpu)
+        assert(test.expect_ok(native_ram.read(straddling_qword, 8)) == test.expect_ok(reference_ram.read(straddling_qword, 8)))
+        assert(jit.machine.counter() == reference.counter())
+    }
+    var ram = ram_fixture()
+    test.expect_ok(ram.copy(helper_loop[0..<15], at: 0))
+    var jit = test.expect_ok(x86_jit.create(helper_loop_interpreter()))
+    assert(jit.run(&ram, budget: 40).kind == .idle)
+    assert(test.expect_ok(ram.read(straddling_qword, 8)) == 10 && jit.statistics.memory_helpers == 10)
+    // Fetch and lookup entries: the MOV block, the SUB block (whose JNZ finds
+    // no link to the ADD yet) and the ADD block. Each later helper resumes at
+    // SUB, whose link the first visit published: the other nine ADDs.
+    assert(jit.statistics.direct_entries == 9 && jit.statistics.native_entries == 12)
+}
+@test func direct_entry_observes_a_code_edit_made_between_runs() {
+    // MOV, ADD, SUB, JNZ and a second ADD: ECX is 9 at helper_resume_pc,
+    // whose link the first SUB published. Replacing SUB ECX,1 with SUB ECX,3
+    // then ends the loop at ECX 6, 3 and 0, after four ADDs in all. The live
+    // link must not run the old SUB.
+    const first_run_work: Int = 5
+    const new_subtrahend: u64 = 3
+    var reference_ram = ram_fixture()
+    var native_ram = ram_fixture()
+    test.expect_ok(reference_ram.copy(helper_loop[0..<15], at: 0))
+    test.expect_ok(native_ram.copy(helper_loop[0..<15], at: 0))
+    var reference = helper_loop_interpreter()
+    var jit = test.expect_ok(x86_jit.create(helper_loop_interpreter()))
+    assert(reference.run(&reference_ram, budget: first_run_work).kind == .timeslice)
+    assert(jit.run(&native_ram, budget: first_run_work).kind == .timeslice)
+    assert(jit.machine.cpu.rip == helper_resume_pc && jit.machine.cpu.gpr[1] == 9)
+    let compiled = jit.statistics.compilations
+    test.expect_ok(reference_ram.write(subtrahend_offset, 1, new_subtrahend))
+    test.expect_ok(native_ram.write(subtrahend_offset, 1, new_subtrahend))
+    assert(reference.run(&reference_ram, budget: 40).kind == .idle)
+    assert(jit.run(&native_ram, budget: 40).kind == .idle)
+    compare(jit.machine.cpu, reference.cpu)
+    assert(jit.machine.counter() == reference.counter())
+    assert(test.expect_ok(native_ram.read(straddling_qword, 8)) == 4)
+    assert(test.expect_ok(reference_ram.read(straddling_qword, 8)) == 4)
+    // The edited SUB block is compiled again rather than entered stale.
+    assert(jit.statistics.compilations > compiled)
+}
+@test func interior_memory_fault_restores_precise_flags_and_registers() {
+    // ADD EAX,1; MOV RCX,[RBX]; ADD EAX,2. The middle load crosses RAM's end.
+    let bytes: [u8; 9] = [0x83, 0xc0, 1, 0x48, 0x8b, 0x0b, 0x83, 0xc0, 2]
+    var ram = ram_fixture()
+    test.expect_ok(ram.copy(bytes[0..<9], at: 0))
+    var reference = x86.interpreter()
+    reference.cpu.gpr[0] = 0x7fffffff
+    reference.cpu.gpr[1] = 123
+    reference.cpu.gpr[3] = 16380
+    var initial = x86.interpreter()
+    initial.cpu = reference.cpu
+    var jit = test.expect_ok(x86_jit.create(consume initial, fallback: .error))
+    assert(reference.run(&ram, budget: 3).kind == .fault)
+    assert(jit.run(&ram, budget: 3).kind == .fault)
+    compare(jit.machine.cpu, reference.cpu)
+    assert(jit.machine.pc() == 3 && jit.machine.cpu.gpr[1] == 123)
+    assert(jit.machine.counter() == 2 && jit.statistics.native_instructions == 1)
+}
+@test func native_store_to_current_code_exits_before_stale_following_instruction() {
+    // MOV byte [RBX],2; MOV EAX,1. RBX points to the second MOV's immediate.
+    let bytes: [u8; 9] = [0xc6, 0x03, 2, 0xb8, 1, 0, 0, 0, 0xf4]
+    var ram = ram_fixture()
+    test.expect_ok(ram.copy(bytes[0..<9], at: 0))
+    var initial = x86.interpreter()
+    initial.cpu.gpr[3] = 4
+    var jit = test.expect_ok(x86_jit.create(consume initial))
+    assert(jit.run(&ram, budget: 3).kind == .idle)
+    assert(jit.machine.cpu.gpr[0] == 2 && jit.machine.cpu.retired == 3)
+    assert(jit.statistics.memory_helpers == 1)
+}
+@test func new_code_watch_revokes_a_previously_writable_native_ram_window() {
+    // First fill a writable data-page window. Another interpreter then watches
+    // that page as code; the next store must invalidate its decoded instruction.
+    let store: [u8; 4] = [0xc6, 0x03, 0xf4, 0xf4] // MOV byte [RBX],HLT; HLT.
+    var ram = ram_fixture()
+    test.expect_ok(ram.copy(store[0..<4], at: 0))
+    var initial = x86.interpreter()
+    initial.cpu.gpr[3] = 0x2000
+    var jit = test.expect_ok(x86_jit.create(consume initial))
+    assert(jit.run(&ram, budget: 1).kind == .timeslice)
+    test.expect_ok(ram.write(0x2000, 1, 0x90)) // NOP for the other CPU's decoder.
+    var other = x86.interpreter(entry: 0x2000)
+    assert(other.run(&ram, budget: 1).kind == .timeslice)
+    jit.machine.cpu.rip = 0
+    assert(jit.run(&ram, budget: 1).kind == .timeslice)
+    other.cpu.rip = 0x2000
+    assert(other.run(&ram, budget: 1).kind == .idle)
+    assert(jit.statistics.memory_helpers == 1)
+}

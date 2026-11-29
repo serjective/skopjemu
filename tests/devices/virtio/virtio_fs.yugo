@@ -1,0 +1,100 @@
+import core
+import base.memory
+import services.shared_fs
+import test
+import devices.virtio
+import sync
+
+const request_address: u64 = memory.ram_base + 65536
+const reply_address: u64 = request_address + 4096
+struct State {
+    var submitted: Optional<sync.Array<u8>> = .none
+    var reply: Optional<Result<sync.Array<u8>, StaticString>> = .none
+    var forgets: u64 = 0
+    var resets: Int = 0
+}
+struct Port: shared_fs.Connection {
+    let state: sync.Shared<Mutex<State>>
+    public func submit(_ bytes: sync.Array<u8>, capacity: Int) -> Bool {
+        core.lock_mutex(self.state.pointee).pointee.submitted = .some(bytes)
+        return true
+    }
+    public func take() -> Optional<Result<sync.Array<u8>, StaticString>> {
+        let state = core.lock_mutex(self.state.pointee)
+        let reply = state.pointee.reply
+        state.pointee.reply = .none
+        return reply
+    }
+    public func forget(_ value: shared_fs.Forget) -> Result<(), StaticString> {
+        core.lock_mutex(self.state.pointee).pointee.forgets += value.count
+        return .ok(())
+    }
+    public func reset() { core.lock_mutex(self.state.pointee).pointee.resets += 1 }
+    public func idle() -> Bool { return false } // Host I/O intentionally never completes.
+}
+func chain(_ size: u64, capacity: u64) -> virtio.Chain {
+    var segments = core.buffer<virtio.Segment>(capacity: 4)
+    // Split across the FUSE header, proving gathering is independent of buffers.
+    segments.append(virtio.Segment(physical: request_address, length: 13, writable: false))
+    segments.append(virtio.Segment(physical: request_address + 13, length: size - 13, writable: false))
+    if capacity != 0 {
+        segments.append(virtio.Segment(physical: reply_address, length: 7, writable: true))
+        segments.append(virtio.Segment(physical: reply_address + 7, length: capacity - 7, writable: true))
+    }
+    return virtio.Chain(head: 0, segments: core.freeze(consume segments), readable: size, writable: capacity)
+}
+func header(_ ram: inout memory.Ram, size: u64, opcode: u64, unique: u64) {
+    test.expect_ok(ram.write(request_address, 4, size))
+    test.expect_ok(ram.write(request_address + 4, 4, opcode))
+    test.expect_ok(ram.write(request_address + 8, 8, unique))
+    test.expect_ok(ram.write(request_address + 16, 8, 1))
+}
+@test func immutable_submission_priority_progress_and_retirement() {
+    let state = sync.shared(core.mutex(State()))
+    var device = virtio.fs(shared_fs.bytes(core.string_bytes("files")), Unique<any shared_fs.Connection>(core.unique(Port(state: state))))
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    assert(device.device_id() == 26 && device.queue_count() == 2 && device.features() == 0)
+    assert(test.expect_ok(device.config_read(36, 4)) == 1)
+    assert(test.expect_ok(device.config_read(0, 1)) == u64(b'f'))
+    header(&ram, size: 40, opcode: 5, unique: 123)
+    assert(test.expect_ok(device.process(1, chain(40, capacity: 64), &memory.dma_mut(&ram).pointee, 0)) == .none)
+    test.expect_ok(ram.write(request_address + 8, 8, 999)) // Cannot change an accepted request.
+    let copied = test.expect_some(core.lock_mutex(state.pointee).pointee.submitted)
+    assert(shared_fs.little(copied.span(), 8, 8) == 123)
+    header(&ram, size: 48, opcode: 2, unique: 0)
+    test.expect_ok(ram.write(request_address + 40, 8, 3))
+    assert(test.expect_some(test.expect_ok(device.process(0, chain(48, capacity: 0), &memory.dma_mut(&ram).pointee, 0))) == 0)
+    assert(core.lock_mutex(state.pointee).pointee.forgets == 3)
+    core.lock_mutex(state.pointee).pointee.reply = .some(.ok(sync.share_array(shared_fs.response(123, core.string_bytes("abc")))))
+    assert(test.expect_some(test.expect_ok(device.process(1, chain(40, capacity: 64), &memory.dma_mut(&ram).pointee, 0))) == 19)
+    assert(test.expect_ok(ram.read(reply_address + 8, 8)) == 123)
+    assert(test.expect_ok(ram.read(reply_address + 16, 1)) == u64(b'a'))
+    device.begin_retirement()
+    assert(test.expect_ok(device.poll_retirement()) == .retired)
+    assert(core.lock_mutex(state.pointee).pointee.resets == 1)
+}
+
+@test func malformed_priority_is_rejected_before_forget_and_batch_is_bounded() {
+    let state = sync.shared(core.mutex(State()))
+    var device = virtio.fs(shared_fs.bytes(core.string_bytes("batch")), Unique<any shared_fs.Connection>(core.unique(Port(state: state))))
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    header(&ram, size: 48, opcode: 2, unique: 0)
+    test.expect_ok(ram.write(request_address + 40, 8, 2))
+    let _ = test.expect_err(device.process(0, chain(48, capacity: 16), &memory.dma_mut(&ram).pointee, 0))
+    assert(core.lock_mutex(state.pointee).pointee.forgets == 0)
+    device.reset()
+    const records: u64 = 100
+    const batch_bytes: u64 = 48 + records * 16 // Header, count/padding, node/count records.
+    header(&ram, size: batch_bytes, opcode: 42, unique: 0)
+    test.expect_ok(ram.write(request_address + 40, 4, records))
+    for index in 0..<Int(records) {
+        test.expect_ok(ram.write(request_address + 48 + u64(index) * 16, 8, u64(index + 2)))
+        test.expect_ok(ram.write(request_address + 56 + u64(index) * 16, 8, 1))
+    }
+    assert(test.expect_ok(device.process(0, chain(batch_bytes, capacity: 0), &memory.dma_mut(&ram).pointee, 0)) == .none)
+    assert(core.lock_mutex(state.pointee).pointee.forgets == 64)
+    // The remaining records use the original snapshot, even after hostile edits.
+    test.expect_ok(ram.write(request_address + 56 + 64 * 16, 8, 1000))
+    assert(test.expect_some(test.expect_ok(device.process(0, chain(batch_bytes, capacity: 0), &memory.dma_mut(&ram).pointee, 0))) == 0)
+    assert(core.lock_mutex(state.pointee).pointee.forgets == 100)
+}

@@ -1,0 +1,230 @@
+import base.memory
+import core
+
+const interrupt_gate: u64 = 14 // IDT type 1110b: 32-bit or IA-32e interrupt gate.
+const trap_gate: u64 = 15 // IDT type 1111b preserves IF on entry.
+const interrupt_gate16: u64 = 6 // Legacy 286 gate: word frame and 16-bit target offset.
+const trap_gate16: u64 = 7 // Legacy word trap gate preserves IF.
+const double_fault_vector: u64 = 8
+const overflow_vector: u64 = 4 // INTO's software exception; no error code, saved PC follows INTO.
+const stack_fault_vector: u64 = 12
+const gate_ist_mask: u64 = 7 << 32 // IA-32e gate bits 34:32 select TSS.IST1..7.
+const gate_high_reserved: u64 = 0x1f << 32 // Final gate dword bits 4:0 must be zero; remaining bits are ignored.
+
+public enum ExceptionDelivery { case entered; case replaced; case shutdown }
+// Source controls gate DPL checks, saved RF and double-fault classification.
+// An external vector is not a processor fault even if its number is 8/13/14.
+public enum ExceptionSource: core.Equatable { case fault; case software; case external }
+struct ExceptionGate {
+    let target: u64
+    let selector: u16
+    let interrupt: Bool
+    let ist: u8
+    let width: Int // Gate type selects frame slots independently of CS.D and SS.B.
+}
+func idt_fault(_ vector: u64, present: Bool = true) -> CpuError {
+    // Selector-form error code: IDT bit 1, vector index in bits 10:3, EXT=0.
+    return .guest(GuestFault(vector: if present { 13 } else { 11 }, error_code: .some(u32(vector * 8 + 2))))
+}
+func read_exception_gate(_ cpu: inout Cpu, _ ram: inout memory.Ram, vector: u64,
+                         software: Bool) -> Result<ExceptionGate, CpuError> {
+    if vector > 255 { return .err(.host("x86 exception vector exceeds IDT range")) }
+    let long_mode = ia32e_active(cpu)
+    let bytes: u64 = if long_mode { 16 } else { 8 }
+    let offset = vector * bytes
+    if offset + bytes - 1 > u64(cpu.idtr.limit) { return .err(idt_fault(vector)) }
+    // Even a noncanonical IDT address must report the selected gate in the error code.
+    if offset + bytes - 1 > ~u64(0) - cpu.idtr.base { return .err(idt_fault(vector)) }
+    let linear = cpu.idtr.base + offset
+    if long_mode && (!canonical(linear) || !canonical(linear + bytes - 1)) { return .err(idt_fault(vector)) }
+    if !long_mode && linear + bytes - 1 > full_legacy_limit {
+        return .err(.unsupported("x86 IDT access across the 32-bit linear boundary is not implemented"))
+    }
+    // IDT and GDT reads are implicit supervisor accesses, even at CPL3.
+    let low = read_linear(&cpu.paging, &ram, linear: linear, width: 8, user: false)?
+    let high = if long_mode { read_linear(&cpu.paging, &ram, linear: linear + 8, width: 8, user: false)? } else { 0 }
+    let kind = (low >> 40) & 31 // S must be zero as part of the type check.
+    let word_gate = !long_mode && (kind == interrupt_gate16 || kind == trap_gate16)
+    if kind != interrupt_gate && kind != trap_gate && !word_gate {
+        if !long_mode && kind == 5 {
+            return .err(.unsupported("x86 task gates are not implemented"))
+        }
+        return .err(idt_fault(vector))
+    }
+    if long_mode && high & gate_high_reserved != 0 { return .err(idt_fault(vector)) }
+    if software && u64(cpu.privilege) > ((low >> 45) & 3) { return .err(idt_fault(vector)) }
+    if low & descriptor_present == 0 { return .err(idt_fault(vector, present: false)) }
+    let target = if word_gate { low & width_mask(2) } else {
+        (low & 65535) | ((low >> 32) & 0xffff0000) | ((high & 0xffffffff) << 32)
+    }
+    return .ok(ExceptionGate(target: target, selector: u16(truncating: low >> 16),
+        interrupt: kind == interrupt_gate || kind == interrupt_gate16,
+        ist: if long_mode { u8((low & gate_ist_mask) >> 32) } else { 0 },
+        width: if long_mode { 8 } else { if word_gate { 2 } else { 4 } }))
+}
+func exception_code(_ cpu: inout Cpu, _ ram: inout memory.Ram, selector: u16,
+                    returning: Bool) -> Result<SegmentDescriptor, CpuError> {
+    let requested = u8(selector & selector_rpl)
+    if returning && requested < cpu.privilege { return .err(selector_fault(selector)) }
+    let loaded = read_descriptor(&cpu, &ram, selector: selector,
+        address_error_code: u32(selector & ~selector_rpl))?
+    let cache = decoded_segment(loaded.bits, selector: selector)
+    if loaded.bits & descriptor_application == 0 || !cache.executable { return .err(selector_fault(selector)) }
+    let required = if returning { requested } else { cpu.privilege }
+    if cache.privilege > required || (returning && !cache.conforming && cache.privilege != required) {
+        return .err(selector_fault(selector))
+    }
+    if loaded.bits & descriptor_present == 0 { return .err(selector_fault(selector, present: false)) }
+    return .ok(loaded)
+}
+func exception_stack_fault() -> CpuError { return .guest(GuestFault(vector: stack_fault_vector, error_code: .some(0))) }
+func enter_exception_checked(_ cpu: inout Cpu, _ ram: inout memory.Ram, _ fault: GuestFault,
+                             return_pc: u64, source: ExceptionSource) -> Result<(), CpuError> {
+    if cpu.mode == .real16 { return enter_real_exception(&cpu, &ram, vector: fault.vector, return_pc: return_pc) }
+    let from_virtual = virtual_8086(cpu)
+    let gate = read_exception_gate(&cpu, &ram, vector: fault.vector, software: source == .software)?
+    if from_virtual && gate.width != 4 {
+        return .err(.unsupported("x86 virtual-8086 exception delivery requires a 32-bit gate"))
+    }
+    let loaded = exception_code(&cpu, &ram, selector: gate.selector, returning: false)?
+    var target_code = decoded_segment(loaded.bits, selector: gate.selector)
+    if from_virtual && (target_code.conforming || target_code.privilege != 0) {
+        return .err(selector_fault(gate.selector))
+    }
+    let privilege = if target_code.conforming { cpu.privilege } else { target_code.privilege }
+    target_code.selector = (gate.selector & ~selector_rpl) | u16(privilege)
+    let privilege_change = privilege != cpu.privilege
+    let long_mode = ia32e_active(cpu)
+    if long_mode && (!target_code.long_code || target_code.default32) { return .err(selector_fault(gate.selector)) }
+    let width = gate.width
+    // IA-32e gates always save RSP and use 64-bit stack addressing, even
+    // when interrupted CS is compatibility code. Preserve the old pointer
+    // as data when a TSS/IST stack replaces it; only the new stack is accessed.
+    let old_pointer = cpu.gpr[stack_pointer] & (if long_mode { ~u64(0) } else { width_mask(stack_width(cpu)) })
+    let handler_mode: Mode = if long_mode { .long64 } else { .protected32 }
+    var stack = ExceptionStack(segment: cpu.ss, mode: handler_mode, pointer: old_pointer, privilege: privilege)
+    if privilege_change || gate.ist != 0 { stack = exception_stack(&cpu, &ram, privilege: privilege, ist: gate.ist)? }
+    let pointer_bytes = if long_mode { 8 } else { if stack.segment.default32 { 4 } else { 2 } }
+    stack.pointer &= width_mask(pointer_bytes)
+    let save_stack = long_mode || privilege_change
+    var frame_bytes = if save_stack { 5 * width } else { 3 * width }
+    if from_virtual { frame_bytes += 4 * width } // ES, DS, FS, GS precede the ordinary outer frame.
+    if let _ = fault.error_code { frame_bytes += width }
+    // Segment stack-space checks precede the target limit/canonical check and
+    // all frame stores. Page faults on individual pushes may leave earlier
+    // memory writes, but architectural SP/CS/RIP/flags commit only on success.
+    if long_mode {
+        if !canonical(stack.pointer) { return .err(exception_stack_fault()) }
+        stack.pointer &= ~u64(15) // IA-32e interrupt stacks align down to sixteen bytes.
+    } else {
+        let stack_error = if privilege_change { stack_selector_fault(stack.segment.selector) } else { exception_stack_fault() }
+        if stack.pointer < u64(frame_bytes) { return .err(stack_error) }
+        switch cached_segment_linear(stack.segment, mode: cpu.mode, segment: .ss,
+                                     offset: stack.pointer - u64(frame_bytes), bytes: frame_bytes, access: .write) {
+        case .ok(_): {}
+        case .err(let error):
+            if case .guest(_) = error { return .err(stack_error) }
+            return .err(error)
+        }
+    }
+    if (long_mode && !canonical(gate.target)) || (!long_mode && gate.target > target_code.limit) {
+        return .err(protection_fault())
+    }
+    access_descriptor(&cpu, &ram, loaded)?
+    if let descriptor = stack.descriptor { access_descriptor(&cpu, &ram, descriptor)? }
+    var saved_flags = cpu.flags.read()
+    // Software interrupts consume RF before saving flags; faults save RF=1. Failed delivery must preserve live flags.
+    if source == .software { saved_flags &= ~resume_flag }
+    else if source == .fault && fault.vector != double_fault_vector { saved_flags |= resume_flag }
+    // External interrupts preserve RF rather than forcing the fault-entry value of one.
+    if from_virtual {
+        frame_push(&cpu, &ram, &stack, value: u64(cpu.gs.selector), width: width)?
+        frame_push(&cpu, &ram, &stack, value: u64(cpu.fs.selector), width: width)?
+        frame_push(&cpu, &ram, &stack, value: u64(cpu.ds.selector), width: width)?
+        frame_push(&cpu, &ram, &stack, value: u64(cpu.es.selector), width: width)?
+    }
+    if save_stack {
+        frame_push(&cpu, &ram, &stack, value: u64(cpu.ss.selector), width: width)?
+        // Save the old ESP/SP according to the gate width, even when the old
+        // stack's address width was smaller. Addressing still uses SS.B.
+        frame_push(&cpu, &ram, &stack, value: cpu.gpr[stack_pointer], width: width)?
+    }
+    frame_push(&cpu, &ram, &stack, value: saved_flags, width: width)?
+    frame_push(&cpu, &ram, &stack, value: u64(cpu.cs.selector), width: width)?
+    frame_push(&cpu, &ram, &stack, value: return_pc, width: width)?
+    if let code = fault.error_code { frame_push(&cpu, &ram, &stack, value: u64(code), width: width)? }
+    var cleared = trap_flag | nested_task_flag | resume_flag | virtual_mode_flag
+    if gate.interrupt { cleared |= interrupt_flag }
+    cpu.flags.set(cpu.flags.read() & ~cleared)
+    cpu.write_register(stack_pointer, width: pointer_bytes, value: stack.pointer)
+    cpu.ss = stack.segment
+    cpu.cs = target_code
+    cpu.mode = handler_mode
+    cpu.privilege = privilege
+    if from_virtual {
+        // Arbitrary paragraph selectors are not protected-mode descriptors.
+        // Make them unusable only after the complete monitor frame is stored.
+        let cleared_segment = SegmentCache(selector: 0, limit: 0, usable: false, default32: false)
+        cpu.es = cleared_segment
+        cpu.ds = cleared_segment
+        cpu.fs = cleared_segment
+        cpu.gs = cleared_segment
+    }
+    cpu.rip = gate.target
+    cpu.ss_inhibit = false
+    cpu.sti_inhibit = false
+    cpu.halted = false
+    return .ok(())
+}
+public func enter_exception(_ cpu: inout Cpu, _ ram: inout memory.Ram, _ fault: GuestFault,
+                            return_pc: u64, source: ExceptionSource = .fault) -> Result<(), CpuError> {
+    switch enter_exception_checked(&cpu, &ram, fault, return_pc: return_pc, source: source) {
+    case .ok(_): return .ok(())
+    case .err(let error):
+        // EXT applies to hardware delivery, including prior CPU exceptions, but never to page-fault error codes.
+        if source != .software {
+            if case .guest(let secondary) = error {
+                if (secondary.vector >= 10 && secondary.vector <= 13) || secondary.vector == alignment_check_vector {
+                    if let code = secondary.error_code {
+                        return .err(.guest(GuestFault(vector: secondary.vector, error_code: .some(code | 1), address: secondary.address)))
+                    }
+                }
+            }
+        }
+        return .err(error)
+    }
+}
+func contributory_exception(_ vector: u64) -> Bool {
+    return vector == 0 || (vector >= 10 && vector <= 13)
+}
+public func deliver_exception(_ cpu: inout Cpu, _ ram: inout memory.Ram, _ fault: GuestFault,
+                              return_pc: u64, source: ExceptionSource = .fault) -> Result<ExceptionDelivery, CpuError> {
+    if cpu.shutdown { return .ok(.shutdown) }
+    let original_pc = cpu.rip
+    var pending = fault
+    var saved_pc = return_pc
+    var pending_source = source
+    // A benign -> contributory -> page -> double-fault chain needs at most
+    // four entry attempts. Delivery errors in this subset are #GP/#NP/#SS/#PF.
+    for attempt in 0..<4 {
+        switch enter_exception(&cpu, &ram, pending, return_pc: saved_pc, source: pending_source) {
+        case .ok(_): return .ok(if attempt == 0 { .entered } else { .replaced })
+        case .err(let error):
+            guard case .guest(let secondary) = error else { return .err(error) }
+            if pending_source == .fault && pending.vector == double_fault_vector {
+                cpu.shutdown = true
+                return .ok(.shutdown)
+            }
+            // Every INT n is benign for double-fault classification, even INT 8/13/14.
+            let double_fault = pending_source == .fault &&
+                ((contributory_exception(pending.vector) && contributory_exception(secondary.vector)) ||
+                 (pending.vector == page_fault_vector && (contributory_exception(secondary.vector) || secondary.vector == page_fault_vector)))
+            pending = if double_fault { GuestFault(vector: double_fault_vector, error_code: .some(0)) } else { secondary }
+            // A fault while delivering INT n/INT3 reports that instruction,
+            // rather than its successful trap return PC. It has not retired.
+            saved_pc = original_pc
+            pending_source = .fault
+        }
+    }
+    return .err(.host("x86 exception delivery exceeded its bounded escalation chain"))
+}

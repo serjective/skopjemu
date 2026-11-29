@@ -1,0 +1,214 @@
+import cpu.aarch64
+import cpu.aarch64.jit as aarch64_jit
+import core
+import jit.host as host_jit
+import jit.aarch64 as jit_aarch64
+import jit.dispatch as jit_dispatch
+import jit.float as jit_float
+import jit.ir as jit_ir
+import jit.ir.optimize as jit_ir_optimize
+import base.memory
+import raw
+import test
+import machines.user_mode
+
+const fp_access: u64 = 3 << 20 // CPACR_EL1.FPEN=11
+const seeded_status: u64 = (1 << 27) | 2 // FPSR.QC | DZC
+const flush_default_nan: u64 = (1 << 24) | (1 << 25) // FPCR.FZ | DN
+
+struct Environment { let control: u64; let status: u64 }
+unsafe func environment() -> Environment {
+    let values = asm("mrs {control}, fpcr\nmrs {status}, fpsr", control: out u64, status: out u64)
+    return Environment(control: values.0, status: values.1)
+}
+unsafe func install(_ state: Environment) {
+    asm("msr fpcr, {control}\nmsr fpsr, {status}", control: in state.control, status: in state.status)
+}
+
+@test func comparison_ir_spills_relations_preserves_dead_status_and_restores_host() {
+    for single in [false, true] {
+        for promote in [false, true] {
+            let one: u64 = if single { 0x3f800000 } else { 0x3ff0000000000000 }
+            let two: u64 = if single { 0x40000000 } else { 0x4000000000000000 }
+            let nan: u64 = if single { 0x7fc00042 } else { 0x7ff8000000000042 }
+            let descriptor: u64 = if single { 0 } else { jit_float.double_precision }
+            var program = jit_ir.program()
+            let _ = program.emit(.fp_guard)
+            var inputs: [Int; 26] = [0; 26]
+            var relations: [Int; 26] = [0; 26]
+            for index in 0..<26 {
+                let bits = program.load(index * 8)
+                inputs[index] = program.emit(.fp_from_bits, bits)
+            }
+            let two_bits = program.constant(two)
+            let other = program.emit(.fp_from_bits, two_bits)
+            // Only this dead signaling comparison raises IOC. Twenty-six
+            // live FP operands and integer results force both register classes
+            // through spill reloads; the final quiet comparison sees a qNaN.
+            let _ = program.emit(.fp_compare, inputs[25], other, value: descriptor | jit_float.compare_signal_all_nans)
+            for index in 0..<26 { relations[index] = program.emit(.fp_compare, inputs[index], other, value: descriptor) }
+            for index in 0..<26 { program.store((26 + index) * 8, relations[index]) }
+            let pc = program.constant(4)
+            program.store(52 * 8, pc) // slots 0..25 inputs, 26..51 relations, 52 PC, 53 FPSR
+            let optimized = test.expect_ok(jit_ir_optimize.optimize(program, state_bytes: 54 * 8, cache_state: promote))
+            let words = test.expect_ok(jit_aarch64.emit(optimized, state_bytes: 54 * 8,
+                link: .some(jit_dispatch.Block(instructions: 1, key_offset: 52 * 8))))
+            var code = test.expect_ok(host_jit.allocate())
+            let entry = test.expect_ok(code.publish(words.span()))
+            var links = core.buffer_repeating<jit_dispatch.Entry>(jit_dispatch.Entry(host_entry: nil), count: jit_dispatch.slots)
+            var state: [u64; 54] = [0; 54]
+            for index in 0..<26 { state[index] = if index == 25 { nan } else { if index % 2 == 0 { one } else { two } } }
+            unsafe {
+                let entries = links.mutable_span()
+                var frame = jit_dispatch.Frame(entries: raw.as_const(&entries[0]), ram: nil, store_guards: nil,
+                    epoch: 1, remaining: 1, fp_allowed: 1, fp_control: flush_default_nan,
+                    fp_status: seeded_status, fp_status_offset: 53 * 8)
+                let saved = environment()
+                let sentinel = Environment(control: 1 << 22, status: 1 << 4) // host +infinity rounding/IXC
+                install(sentinel)
+                code.execute_linked(entry, state: raw.erase(&state), frame: &frame)
+                let restored = environment()
+                install(saved)
+                assert(restored.control == sentinel.control && restored.status == sentinel.status)
+                assert(frame.native_float == 27 && frame.executed == 1 && frame.fp_active == 0)
+                assert(frame.fp_status == seeded_status | 1) // dead FCMPE retained IOC
+            }
+            for index in 0..<26 {
+                let expected: u64 = if index == 25 { 4 } else { if index % 2 == 0 { 1 } else { 2 } }
+                assert(state[26 + index] == expected) // portable unordered/less/equal, not host NZCV
+            }
+            assert(state[52] == 4 && state[53] == seeded_status | 1)
+        }
+    }
+}
+
+@test func comparison_ir_rejects_missing_guards_reserved_bits_and_wrong_register_classes() {
+    for scenario in 0..<6 {
+        var program = jit_ir.program()
+        if scenario != 0 { let _ = program.emit(.fp_guard) }
+        let bits = program.constant(0)
+        let scalar = program.emit(.fp_from_bits, bits)
+        let descriptor: u64 = if scenario == 1 { 2 } else { if scenario == 2 { 16 } else { 0 } }
+        let left = if scenario == 3 { bits } else { scalar }
+        let right = if scenario == 4 { bits } else { scalar }
+        let result = program.emit(.fp_compare, left, right, value: descriptor)
+        if scenario == 5 { let _ = program.emit(.fp_to_bits, result) } // comparison result is integer
+        test.expect_err(jit_ir.validate(program, state_bytes: 8))
+    }
+    test.expect_none(jit_float.comparison_descriptor(precision: .half, signaling: false))
+}
+
+@test func native_comparisons_match_canonical_flags_status_and_zero_operands() {
+    // Independent IEEE samples: -infinity, -1, -0, +0, +1, subnormal,
+    // quiet NaN, signaling NaN. Zero forms must ignore a NaN in Vm.
+    let singles: [u64; 8] = [0xff800000,0xbf800000,0x80000000,0,0x3f800000,1,0x7fc00042,0x7f800042]
+    let doubles: [u64; 8] = [0xfff0000000000000,0xbff0000000000000,0x8000000000000000,0,
+                           0x3ff0000000000000,1,0x7ff8000000000042,0x7ff0000000000042]
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    for single in [false, true] {
+        for signaling in [false, true] {
+            for zero in [false, true] {
+                // FCMP/FCMPE S/D1,S/D2 or #0.0. type[22], signal[4], zero[3].
+                let word = (if zero { u32(0x1e202028) } else { u32(0x1e222020) }) |
+                    (if single { 0 } else { u32(1) << 22 }) | (if signaling { 16 } else { 0 })
+                test.expect_ok(ram.write(memory.ram_base, 4, u64(word)))
+                test.expect_ok(ram.write(memory.ram_base + 4, 4, 0x14000000)) // B .
+                for left in 0..<8 {
+                    for right in 0..<8 {
+                        for control in [u64(0), flush_default_nan] {
+                            var reference = aarch64.interpreter(entry: memory.ram_base, stack: 0, dtb: 0)
+                            reference.cpu.cpacr = fp_access
+                            reference.cpu.fpcr = control
+                            reference.cpu.fpsr = seeded_status
+                            reference.cpu.v[1] = aarch64.Vector(low: if single { singles[left] } else { doubles[left] }, high: 123)
+                            reference.cpu.v[2] = aarch64.Vector(low: if single { singles[right] } else { doubles[right] }, high: 456)
+                            var compiled = test.expect_ok(aarch64_jit.create(reference, policy: .error))
+                            let expected = reference.run(&ram, budget: 2)
+                            let actual = compiled.run(&ram, budget: 2)
+                            assert(user_mode.same_exit(actual, expected) && user_mode.same_cpu(compiled.machine.cpu, reference.cpu))
+                            assert(compiled.statistics.block_float == 1 && compiled.statistics.helpers == 0)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@test func conditional_comparisons_suppress_exceptions_for_every_false_condition() {
+    // Independent truth masks indexed by the input NZCV nibble.
+    let truth: [u64; 16] = [0xf0f0,0x0f0f,0xcccc,0x3333,0xff00,0x00ff,0xaaaa,0x5555,
+                           0x0c0c,0xf3f3,0xaa55,0x55aa,0x0a05,0xf5fa,0xffff,0xffff]
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    for single in [false, true] {
+        for signaling in [false, true] {
+            for condition in 0..<16 {
+                for flags in 0..<16 {
+                    let otherwise = (flags + 7) % 16
+                    // FCCMP(E) S/D1,S/D2,#nzcv,cond; NZCV[3:0], E[4], cond[15:12].
+                    let word = u32(0x1e220420) | u32(otherwise) | (u32(condition) << 12) |
+                        (if single { 0 } else { u32(1) << 22 }) | (if signaling { 16 } else { 0 })
+                    test.expect_ok(ram.write(memory.ram_base, 4, u64(word)))
+                    test.expect_ok(ram.write(memory.ram_base + 4, 4, 0x14000000))
+                    var reference = aarch64.interpreter(entry: memory.ram_base, stack: 0, dtb: 0)
+                    reference.cpu.pstate |= u64(flags) << 28
+                    reference.cpu.cpacr = fp_access
+                    reference.cpu.fpcr = flush_default_nan
+                    reference.cpu.fpsr = seeded_status
+                    reference.cpu.v[1].low = if single { 0x7f800042 } else { 0x7ff0000000000042 } // sNaN
+                    reference.cpu.v[2].low = 1 // subnormal: FZ would raise IDC if evaluated
+                    var compiled = test.expect_ok(aarch64_jit.create(reference, policy: .error))
+                    let expected = reference.run(&ram, budget: 2)
+                    let actual = compiled.run(&ram, budget: 2)
+                    assert(user_mode.same_exit(actual, expected) && user_mode.same_cpu(compiled.machine.cpu, reference.cpu))
+                    let taken = truth[condition] & (u64(1) << u64(flags)) != 0
+                    assert(compiled.machine.cpu.pstate >> 28 == (if taken { 3 } else { u64(otherwise) }))
+                    assert(compiled.machine.cpu.fpsr == seeded_status | (if taken { 0x81 } else { 0 })) // IOC|IDC only if active
+                    assert(compiled.statistics.helpers == 0 && compiled.statistics.block_float == 1)
+                }
+            }
+        }
+    }
+}
+
+@test func conditional_compare_access_traps_even_when_its_condition_is_false() {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    // ADD X4,#1; FCCMPE D1,D2,#10,EQ (false); ADD X4,#1.
+    let words: [u32; 3] = [0x91000484,0x1e62043a,0x91000484]
+    for index in 0..<3 { test.expect_ok(ram.write(memory.ram_base + u64(index * 4), 4, u64(words[index]))) }
+    test.expect_ok(ram.protect(memory.Range(base: memory.ram_base, bytes: 4096), permissions: 5)) // ELF R/X
+    var reference = aarch64.interpreter(entry: memory.ram_base, stack: 0, dtb: 0)
+    reference.cpu.user_environment = true
+    reference.cpu.pstate = 0 // EL0t, Z=0
+    reference.cpu.fpsr = seeded_status
+    var compiled = test.expect_ok(aarch64_jit.create(reference, policy: .error))
+    let expected = reference.run(&ram, budget: 3)
+    let actual = compiled.run(&ram, budget: 3)
+    assert(user_mode.same_exit(actual, expected) && user_mode.same_cpu(compiled.machine.cpu, reference.cpu))
+    assert(actual.kind == .guest_trap && actual.pc == memory.ram_base + 4 && actual.value >> 26 == 7)
+    assert(compiled.machine.cpu.x[4] == 1 && compiled.machine.cpu.ticks == 2 && compiled.machine.cpu.fpsr == seeded_status)
+    assert(compiled.statistics.fp_exits == 1 && compiled.statistics.block_float == 0)
+}
+
+@test func comparison_flags_and_status_recover_before_failed_memory() {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    // FCMPE D1,D2; ADD X4,#1; LDR XZR,[X3],#8; B .
+    let words: [u32; 4] = [0x1e622030,0x91000484,0xf840847f,0x14000000]
+    for index in 0..<4 { test.expect_ok(ram.write(memory.ram_base + u64(index * 4), 4, u64(words[index]))) }
+    test.expect_ok(ram.protect(memory.Range(base: memory.ram_base, bytes: 4096), permissions: 5))
+    var reference = aarch64.interpreter(entry: memory.ram_base, stack: 0, dtb: 0)
+    reference.cpu.user_environment = true
+    reference.cpu.pstate = 0
+    reference.cpu.cpacr = fp_access
+    reference.cpu.fpsr = seeded_status
+    reference.cpu.v[1].low = 0x7ff8000000000042 // qNaN signals for FCMPE
+    reference.cpu.x[3] = memory.ram_base + 0x8000 // no ELF data permissions
+    var compiled = test.expect_ok(aarch64_jit.create(reference, policy: .error))
+    let expected = reference.run(&ram, budget: 16)
+    let actual = compiled.run(&ram, budget: 16)
+    assert(user_mode.same_exit(actual, expected) && user_mode.same_cpu(compiled.machine.cpu, reference.cpu))
+    assert(actual.kind == .guest_trap && actual.pc == memory.ram_base + 8)
+    assert(compiled.machine.cpu.pstate >> 28 == 3 && compiled.machine.cpu.fpsr == seeded_status | 1)
+    assert(compiled.machine.cpu.x[4] == 1 && compiled.machine.cpu.x[3] == memory.ram_base + 0x8000)
+    assert(compiled.statistics.block_float == 1 && compiled.statistics.memory_exits == 1)
+}

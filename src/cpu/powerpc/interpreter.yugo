@@ -1,0 +1,624 @@
+import core
+import raw
+import base.memory
+import base.execution
+import base.mapped_memory
+import base.diagnostics
+import sync
+
+const reset_vector: u32 = 0xfff00100 // High exception prefix + system reset offset.
+const device_word_bytes: Int = 4 // Ordered bus words for a word-aligned, non-doubleword-aligned FP operand.
+const device_word_mask: u64 = 0xffffffff // Low 32 physical-byte bits of each word completion.
+// A successful arithmetic/branch/FP instruction changes register values only.
+// Canonical time-base reads also report register-only completion, while keeping
+// their exact instruction timing. Other system, cache, memory and exceptional
+// paths require checking memory/context witnesses before retaining validation.
+public enum InstructionEffects: core.Equatable { case registers; case memory_or_context }
+public struct FetchedExecution {
+    public let event: execution.Exit
+    public let effects: InstructionEffects = .memory_or_context
+}
+struct Rom {
+    let base: u32
+    let bytes: core.Array<u8>
+    let executable: Bool
+    func contains(_ address: u32, _ width: Int) -> Bool {
+        return address >= self.base && width <= self.bytes.count() &&
+            u64(address - self.base) <= u64(self.bytes.count() - width)
+    }
+    func read(_ address: u32, _ width: Int) -> u64 {
+        var value: u64 = 0
+        let offset = Int(address - self.base)
+        for index in 0..<width { value |= u64(self.bytes[offset + index]) << u64(index * 8) }
+        return value
+    }
+}
+public struct Interpreter: execution.Backend {
+    public var cpu: Cpu
+    // Retained witnesses keep this identity alive. Copies may share it while
+    // their immutable ROM snapshot agrees; remapping creates a new identity so
+    // two copies cannot publish different ROMs with equal numeric revisions.
+    private var context_owner: sync.Shared<u8>
+    private var translations: TranslationCache
+    private var rom: Optional<Rom> = .none
+    private var pending: Optional<ScalarTransfer> = .none
+    private var pending_pair: Bool = false
+    private var pending_trace: Bool = false // Trace belongs to the deferred instruction, not the next run.
+    private var irq: Bool = false
+    private var paused: Bool = false
+    private var closed: Bool = false
+    // Board time and execution accounting belong to this backend epoch. Guest
+    // mttbl/mttbu writes change only the architectural TB, never device clocks
+    // or the host's work budget. Idle advances time without attempting code.
+    private var elapsed_ticks: u64 = 0
+    private var attempted_instructions: u64 = 0
+
+    public func capabilities() -> execution.Capabilities {
+        return execution.Capabilities(precise_instructions: true, deterministic_time: true)
+    }
+    public func pc() -> u64 { return u64(self.cpu.pc) }
+    public func counter() -> u64 { return self.elapsed_ticks }
+    public func instruction_attempts() -> u64 { return self.attempted_instructions }
+    public func frequency() -> u64 { return u64(timebase_frequency_hz) }
+    public func next_interrupt_deadline() -> Optional<u64> {
+        // Same monotonic tick domain as counter()/advance_idle(), never the
+        // guest-writable TB. IRQ/DEC delivery in this profile requires MSR[EE].
+        if self.cpu.msr & msr_ee == 0 { return .none }
+        if self.irq || self.cpu.decrementer_pending { return .some(self.elapsed_ticks) }
+        // A negative DEC must wrap through the positive range before the next
+        // zero-to-minus-one transition; it is not an already pending interrupt.
+        let remaining = u64(self.cpu.decrementer) + 1
+        if remaining > 0xffffffffffffffff - self.elapsed_ticks { return .none }
+        return .some(self.elapsed_ticks + remaining)
+    }
+    public mutating func set_irq(_ asserted: Bool) { self.irq = asserted }
+    mutating func deliver_pending_interrupt() -> Bool {
+        if self.cpu.msr & msr_ee == 0 { return false }
+        let following_pc = self.cpu.pc
+        if self.irq {
+            enter_exception(&self.cpu, vector: vector_external, saved_pc: following_pc)
+            return true
+        }
+        if self.cpu.decrementer_pending {
+            self.cpu.decrementer_pending = false
+            enter_exception(&self.cpu, vector: vector_decrementer, saved_pc: following_pc)
+            return true
+        }
+        return false
+    }
+    mutating func trace_completed_instruction() {
+        // Sample asynchronous interrupts again before trace; completion may have enabled or asserted one.
+        if !self.deliver_pending_interrupt() { take_instruction_trace(&self.cpu) }
+    }
+    public mutating func advance_idle(_ deadline: u64) {
+        if deadline <= self.elapsed_ticks { return }
+        let ticks = deadline - self.elapsed_ticks
+        advance_time(&self.cpu, ticks: ticks)
+        self.elapsed_ticks = deadline
+    }
+    public mutating func pause(_ enabled: Bool) -> Result<(), StaticString> {
+        self.paused = enabled
+        return .ok(())
+    }
+    public mutating func close() -> Result<(), StaticString> {
+        self.pending = .none
+        self.pending_pair = false
+        self.pending_trace = false
+        self.rom = .none
+        self.closed = true
+        return .ok(())
+    }
+    public mutating func map_readonly(_ region: borrowing mapped_memory.Region, executable: Bool) -> Result<(), StaticString> {
+        if case .some(_) = self.rom { return .err("PowerPC interpreter supports one immutable ROM mapping") }
+        if region.base > 0xffffffff || region.size > 0x100000000 - region.base {
+            return .err("PowerPC ROM exceeds the 32-bit physical address space")
+        }
+        // The PowerMac ROM is immutable. Own a snapshot so no host pointer or
+        // external lifetime enters CPU state; changed contents require remapping.
+        self.rom = .some(Rom(base: u32(region.base), bytes: region.snapshot(), executable: executable))
+        self.context_owner = sync.shared(u8(0))
+        return .ok(())
+    }
+    public mutating func unmap_readonly(_ base: u64, _ size: u64) -> Result<(), StaticString> {
+        if let rom = self.rom {
+            if u64(rom.base) == base && u64(rom.bytes.count()) == size {
+                self.rom = .none
+                self.context_owner = sync.shared(u8(0))
+                return .ok(())
+            }
+        }
+        return .err("PowerPC ROM mapping was not found")
+    }
+    public mutating func capture_state(_ report: inout diagnostics.Report) -> Result<(), StaticString> {
+        report.group("powerpc.cpu")
+        for index in 0..<32 { report.value("GPR", u64(self.cpu.gpr[index]), index: u64(index)) }
+        for index in 0..<32 { report.value("FPR", self.cpu.fpr[index], index: u64(index)) }
+        report.value("FPSCR", u64(self.cpu.fpscr))
+        report.value("PC", u64(self.cpu.pc))
+        report.value("MSR", u64(self.cpu.msr))
+        report.value("CR", u64(self.cpu.cr))
+        report.value("XER", u64(self.cpu.xer))
+        report.value("LR", u64(self.cpu.lr))
+        report.value("CTR", u64(self.cpu.ctr))
+        report.value("SRR0", u64(self.cpu.srr0))
+        report.value("SRR1", u64(self.cpu.srr1))
+        report.value("DAR", u64(self.cpu.dar))
+        report.value("DSISR", u64(self.cpu.dsisr))
+        report.value("TB", self.cpu.timebase)
+        report.value("DEC", u64(self.cpu.decrementer))
+        report.value("HID0", u64(self.cpu.hid0))
+        report.value("HID1", u64(hid1_clock_configuration))
+        report.value("IABR", u64(self.cpu.iabr))
+        report.value("DABR", u64(self.cpu.dabr))
+        report.value("EAR", u64(self.cpu.ear))
+        report.value("ICTC", u64(self.cpu.ictc))
+        report.value("THRM1", u64(self.cpu.thermal.threshold(0)))
+        report.value("THRM2", u64(self.cpu.thermal.threshold(1)))
+        report.value("THRM3", u64(self.cpu.thermal.thrm3()))
+        report.value("MMCR0", u64(self.cpu.performance.mmcr0()))
+        report.value("MMCR1", u64(self.cpu.performance.mmcr1()))
+        report.value("SIA", u64(self.cpu.performance.sia()))
+        for index in 0..<4 { report.value("PMC", u64(self.cpu.performance.pmc(index)), index: u64(index)) }
+        report.value("SDR1", u64(self.cpu.sdr1))
+        for index in 0..<4 {
+            report.value("IBATU", u64(self.cpu.ibat[index].upper), index: u64(index))
+            report.value("IBATL", u64(self.cpu.ibat[index].lower), index: u64(index))
+            report.value("DBATU", u64(self.cpu.dbat[index].upper), index: u64(index))
+            report.value("DBATL", u64(self.cpu.dbat[index].lower), index: u64(index))
+        }
+        for index in 0..<16 { report.value("SR", u64(self.cpu.segment[index]), index: u64(index)) }
+        report.value("elapsed_ticks", self.elapsed_ticks)
+        report.value("instruction_attempts", self.attempted_instructions)
+        report.group("powerpc.tlb")
+        report.value("hits", self.translations.hits())
+        report.value("misses", self.translations.misses())
+        report.value("invalidations", self.translations.invalidations())
+        return .ok(())
+    }
+    public mutating func complete(_ value: u64) -> Result<(), StaticString> {
+        if self.pending_pair { return .err("PowerPC doubleword access requires both word completions") }
+        return self.finish_memory(value)
+    }
+    public mutating func complete_pair(_ first: u64, _ second: u64) -> Result<(), StaticString> {
+        if !self.pending_pair { return .err("PowerPC paired completion without a pending word pair") }
+        // Pair order follows physical addresses. Join wire bytes before the
+        // ordinary scalar completion applies PowerPC's guest byte order.
+        let value = (first & device_word_mask) | ((second & device_word_mask) << 32)
+        return self.finish_memory(value)
+    }
+    mutating func finish_memory(_ value: u64) -> Result<(), StaticString> {
+        guard let transfer = self.pending else { return .err("PowerPC completion without a pending access") }
+        // Board scalars use physical byte order, like Ram.read/write. Convert at
+        // the CPU boundary; byte-reversed instructions already use that order.
+        let mask = scalar_mask(transfer.width)
+        let word = if transfer.byte_reverse { value & mask } else { reverse_bytes(value, width: transfer.width) }
+        complete_scalar(&self.cpu, transfer, value: word)
+        self.pending = .none
+        self.pending_pair = false
+        let trace = self.pending_trace
+        self.pending_trace = false
+        if trace { self.trace_completed_instruction() }
+        return .ok(())
+    }
+    mutating func translation_exit(_ error: TranslationError, instruction: u32) -> execution.Exit {
+        switch error {
+        case .guest(let fault):
+            memory_exception(&self.cpu, fault)
+            return execution.Exit(kind: .progress)
+        case .alignment(let effective):
+            alignment_exception(&self.cpu, instruction: instruction, effective: effective)
+            return execution.Exit(kind: .progress)
+        case .unsupported(let detail), .host(let detail):
+            return execution.fault(self.pc(), instruction, detail)
+        }
+    }
+    func scalar_access_fault(_ instruction: u32, _ transfer: ScalarTransfer,
+                             physical: u32, detail: StaticString) -> execution.Exit {
+        // Translation already resolved the first byte. Retain that address,
+        // including physical zero, without publishing a completable bus access.
+        // The nonzero width distinguishes this context from a CPU-only fault.
+        let value = if transfer.store { scalar_store_value(self.cpu, transfer) & scalar_mask(transfer.width) } else { u64(0) }
+        let wire_value = if transfer.byte_reverse { value } else { reverse_bytes(value, width: transfer.width) }
+        return execution.Exit(kind: .fault, address: u64(physical),
+            virtual_address: .some(u64(transfer.effective_address)), value: wire_value,
+            width: transfer.width, pc: self.pc(), instruction: instruction, detail: detail)
+    }
+    mutating func memory_access(_ ram: inout memory.Ram, _ instruction: u32,
+                                _ transfer: ScalarTransfer) -> execution.Exit {
+        if take_fp_unavailable(&self.cpu, transfer) { return execution.Exit(kind: .progress) }
+        let prepared: ScalarAccess
+        switch prepare_scalar_cached(self.cpu, ram, transfer, cache: &self.translations) {
+        case .ok(let access): prepared = access
+        case .err(let error): return self.translation_exit(error, instruction: instruction)
+        }
+        let backing = classify_scalar_backing(ram, prepared)
+        if backing == .contiguous_ram || backing == .split_ram {
+            switch execute_prepared_scalar(&self.cpu, &ram, prepared, contiguous: backing == .contiguous_ram) {
+            case .ok(_): return execution.Exit(kind: .cpu_local)
+            case .err(let error): return self.translation_exit(error, instruction: instruction)
+            }
+        }
+        let physical = prepared.translations[0].physical_address
+        if backing == .mixed_ram_device {
+            return self.scalar_access_fault(instruction, transfer, physical: physical,
+                detail: "PowerPC transfer crosses RAM and device memory")
+        }
+        if backing == .split_external {
+            return self.scalar_access_fault(instruction, transfer, physical: physical,
+                detail: "noncontiguous PowerPC device transfer")
+        }
+        if transfer.reserve || transfer.conditional {
+            return self.scalar_access_fault(instruction, transfer, physical: physical,
+                detail: "PowerPC reservations on device/ROM memory are unsupported")
+        }
+        if let rom = self.rom {
+            if rom.contains(physical, transfer.width) {
+                if transfer.store {
+                    return self.scalar_access_fault(instruction, transfer, physical: physical,
+                        detail: "PowerPC write to immutable ROM")
+                }
+                let value = rom.read(physical, transfer.width)
+                let word = if transfer.byte_reverse { value } else { reverse_bytes(value, width: transfer.width) }
+                guard case .ok(_) = commit_histories(&ram, prepared.translations[0..<transfer.width]) else {
+                    return self.scalar_access_fault(instruction, transfer, physical: physical,
+                        detail: "PowerPC ROM access history commit failed")
+                }
+                complete_scalar(&self.cpu, transfer, value: word)
+                return execution.Exit(kind: .cpu_local)
+            }
+            // A split device access must not publish its first word when the
+            // other word belongs to immutable CPU-owned storage.
+            for index in 0..<transfer.width {
+                if rom.contains(prepared.translations[index].physical_address, 1) {
+                    return self.scalar_access_fault(instruction, transfer, physical: physical,
+                        detail: "PowerPC transfer crosses ROM and device memory")
+                }
+            }
+        }
+        // FP doubles need only word alignment; ordered bus pairs may expose first-word effects while FPR/RA/PC wait for both.
+        let physical_alignment = physical % u32(transfer.width)
+        let word_pair = transfer.width == 2 * device_word_bytes && physical_alignment == u32(device_word_bytes)
+        if !word_pair && physical_alignment != 0 {
+            return self.scalar_access_fault(instruction, transfer, physical: physical,
+                detail: "unaligned PowerPC device access is unsupported")
+        }
+        // Translation is complete before publishing the bus transaction. Only
+        // successful completion commits GPRs/FPRs/RA/PC; a failed device access stops
+        // the session. R/C records the translation/access attempt here.
+        guard case .ok(_) = commit_histories(&ram, prepared.translations[0..<transfer.width]) else {
+            return self.scalar_access_fault(instruction, transfer, physical: physical,
+                detail: "PowerPC device access history commit failed")
+        }
+        let value = scalar_store_value(self.cpu, transfer)
+        let mask = scalar_mask(transfer.width)
+        let wire_value = if transfer.byte_reverse { value & mask } else { reverse_bytes(value, width: transfer.width) }
+        self.pending = .some(transfer)
+        self.pending_pair = word_pair
+        if transfer.store { self.cpu.reservation = .none }
+        return execution.Exit(kind: if transfer.store { .write } else { .read }, address: u64(physical),
+            virtual_address: .some(u64(transfer.effective_address)),
+            value: if word_pair { wire_value & device_word_mask } else { wire_value },
+            width: if word_pair { device_word_bytes } else { transfer.width },
+            second: if word_pair { .some(execution.MemoryAccess(address: u64(physical) + u64(device_word_bytes),
+                value: wire_value >> 32, width: device_word_bytes)) } else { .none },
+            pc: self.pc(), instruction: instruction)
+    }
+    // JIT and interpreter share attempt charging, fetch history and all guest
+    // exception boundaries. Only a successful prepare authorizes execution.
+    public mutating func begin_run(budget: Int) -> Optional<execution.Exit> {
+        if self.closed { return .some(execution.fault(self.pc(), 0, "PowerPC interpreter is closed")) }
+        if case .some(_) = self.pending { return .some(execution.fault(self.pc(), 0, "uncompleted PowerPC memory access")) }
+        if self.paused || budget <= 0 { return .some(execution.Exit(kind: .timeslice)) }
+        // RAM is exclusively borrowed only within this run; board DMA, backing
+        // replacement and stopped-owner edits require fresh mappings on reentry.
+        self.translations.clear()
+        return .none
+    }
+    public mutating func prepare_instruction(_ ram: inout memory.Ram) -> Result<PreparedInstruction, execution.Exit> {
+        if let stopped = self.begin_instruction() { return .err(stopped) }
+        return self.fetch_instruction(&ram)
+    }
+    // Shared by canonical fetch and guarded JIT reentry. Even a cached fetch
+    // must deliver pending interrupts, honor sleep/alignment and charge exactly
+    // one attempt before computing its native decrementer/budget limit.
+    public mutating func begin_instruction() -> Optional<execution.Exit> {
+        if self.deliver_pending_interrupt() { return .some(execution.Exit(kind: .progress)) }
+        if self.cpu.msr & msr_pow != 0 && self.cpu.hid0 & (hid0_doze | hid0_nap) != 0 {
+            return .some(execution.Exit(kind: .idle))
+        }
+        if self.cpu.pc & 3 != 0 { return .some(execution.fault(self.pc(), 0, "unaligned PowerPC instruction address")) }
+        self.attempted_instructions += 1
+        self.elapsed_ticks += 1
+        advance_time(&self.cpu, ticks: 1)
+        return .none
+    }
+    // Requires a successful begin_instruction for this PC. The caller either
+    // uses this canonical fetch or a still-protected JIT fetch certificate;
+    // neither path may charge the same attempt a second time.
+    public mutating func fetch_instruction(_ ram: inout memory.Ram) -> Result<PreparedInstruction, execution.Exit> {
+        let fetched: Translation
+        switch self.translations.resolve(self.cpu, ram, effective: self.cpu.pc, access: .fetch) {
+        case .ok(let translation): fetched = translation
+        case .err(let error): return .err(self.translation_exit(error, instruction: 0))
+        }
+        let physical = fetched.physical_address
+        var word: u64 = 0
+        if ram.contains(u64(physical), 4) {
+            guard case .ok(let value) = read_big(ram, physical: physical, width: 4) else {
+                return .err(execution.fault(self.pc(), 0, "PowerPC instruction RAM read failed"))
+            }
+            word = value
+        } else if let rom = self.rom {
+            if !rom.executable || !rom.contains(physical, 4) {
+                return .err(execution.fault(self.pc(), 0, "PowerPC fetch outside executable memory"))
+            }
+            word = reverse_bytes(rom.read(physical, 4), width: 4)
+        } else { return .err(execution.fault(self.pc(), 0, "PowerPC fetch outside RAM")) }
+        guard case .ok(let history_changed) = commit_history_changed(&ram, fetched) else {
+            return .err(execution.fault(self.pc(), 0, "PowerPC fetch history commit failed"))
+        }
+        let instruction = u32(word)
+        // Fetch/ISI precedes IABR, which matches effective PC and outranks decode and operand faults.
+        if self.cpu.instruction_breakpoint_matches() {
+            let saved_pc = self.cpu.pc
+            enter_exception(&self.cpu, vector: vector_instruction_breakpoint, saved_pc: saved_pc)
+            return .err(execution.Exit(kind: .progress))
+        }
+        return .ok(PreparedInstruction(word: instruction, mapping: fetched, link_safe: !history_changed,
+            dependencies: translation_dependencies(self.cpu, fetched, effective: self.cpu.pc)))
+    }
+    public mutating func execute_fetched(_ ram: inout memory.Ram, _ instruction: u32) -> execution.Exit {
+        return self.execute_fetched_with_effects(&ram, instruction).event
+    }
+    public mutating func execute_fetched_with_effects(_ ram: inout memory.Ram, _ instruction: u32) -> FetchedExecution {
+        // Sample the execution context before mtmsr can change SE/BE.
+        // An entered exception or failed access never reaches completion;
+        // neither may be overwritten by a post-instruction trace.
+        let trace = instruction_requests_trace(self.cpu.msr, instruction)
+        var effects = InstructionEffects.registers
+        var outcome = decode_750_extensions(instruction)
+        if outcome == .other { outcome = execute_integer(&self.cpu, instruction) }
+        if outcome == .other { outcome = execute_branch(&self.cpu, instruction) }
+        if outcome == .other {
+            var system_effects = InstructionEffects.memory_or_context
+            outcome = execute_system_effects(&self.cpu, instruction, effects: &system_effects)
+            if outcome != .other { effects = system_effects }
+            // Decode/privilege checks must succeed before invalidation.
+            // tlbie RB: primary opcode 31, XO 306; RB is bits 11:15.
+            if outcome == .completed && instruction >> 26 == 31 && (instruction >> 1) & 1023 == 306 {
+                self.translations.invalidate(self.cpu.gpr[Int((instruction >> 11) & 31)])
+            }
+        }
+        if outcome == .other { outcome = execute_floating_move(&self.cpu, instruction) }
+        if outcome == .other { outcome = execute_floating_arithmetic(&self.cpu, instruction) }
+        if outcome == .other { outcome = execute_floating_fused(&self.cpu, instruction) }
+        if outcome == .other { outcome = execute_floating_estimate(&self.cpu, instruction) }
+        if outcome == .other { outcome = execute_floating_convert(&self.cpu, instruction) }
+        if outcome == .other { outcome = execute_floating_compare(&self.cpu, instruction) }
+        if outcome == .other { outcome = execute_fpscr(&self.cpu, instruction) }
+        if outcome == .other {
+            effects = .memory_or_context
+            switch execute_cache_cached(&self.cpu, &ram, instruction, cache: &self.translations) {
+            case .ok(let result): outcome = result
+            case .err(let error): return FetchedExecution(event: self.translation_exit(error, instruction: instruction))
+            }
+        }
+        if outcome == .other {
+            switch decode_memory(self.cpu, instruction) {
+            case .scalar(let transfer):
+                let event = self.memory_access(&ram, instruction, transfer)
+                if event.kind == .read || event.kind == .write { self.pending_trace = trace }
+                if event.kind != .cpu_local { return FetchedExecution(event: event) }
+                outcome = .completed
+            case .multiple(let transfer):
+                switch execute_register_transfer_with_rom(&self.cpu, &ram, transfer, rom: self.rom, cache: &self.translations) {
+                case .ok(let result): outcome = result
+                case .err(let error): return FetchedExecution(event: self.translation_exit(error, instruction: instruction))
+                }
+            case .invalid: outcome = .invalid
+            case .unsupported, .other: outcome = .unsupported
+            }
+        }
+        if outcome == .invalid {
+            let saved_pc = self.cpu.pc
+            enter_exception(&self.cpu, vector: vector_program, saved_pc: saved_pc, syndrome: program_illegal)
+            return FetchedExecution(event: execution.Exit(kind: .progress))
+        }
+        if outcome == .exception { return FetchedExecution(event: execution.Exit(kind: .progress)) }
+        if outcome != .completed { return FetchedExecution(event: execution.fault(self.pc(), instruction, "PowerPC instruction is not implemented")) }
+        if trace {
+            self.trace_completed_instruction()
+            return FetchedExecution(event: execution.Exit(kind: .progress))
+        }
+        return FetchedExecution(event: execution.Exit(kind: .cpu_local), effects: effects)
+    }
+    public mutating func run(_ ram: inout memory.Ram, budget: Int) -> execution.Exit {
+        if let stopped = self.begin_run(budget: budget) { return stopped }
+        for _ in 0..<budget {
+            let prepared: PreparedInstruction
+            switch self.prepare_instruction(&ram) {
+            case .err(let event): return event
+            case .ok(let fetched): prepared = fetched
+            }
+            // Inspect the completion in place. Projecting its whole Exit on
+            // every successful instruction adds an unnecessary aggregate copy
+            // to the interpreter's hot loop; only a real exit needs that value.
+            let completed = self.execute_fetched_with_effects(&ram, prepared.word)
+            if completed.event.kind != .cpu_local { return completed.event }
+        }
+        return execution.Exit(kind: .timeslice)
+    }
+
+}
+public func interpreter(entry: u32 = reset_vector) -> Interpreter {
+    return Interpreter(cpu: Cpu(pc: entry), context_owner: sync.shared(u8(0)), translations: translation_cache())
+}
+
+// A successful prepare charged exactly one attempt and checked fetch permission,
+// history and breakpoints, canonically or through the JIT's protected certificate.
+// The mapping contains guest values, never a retained host pointer.
+public struct PreparedInstruction {
+    public let word: u32
+    public let mapping: Translation
+    // A history write ends native windows: setting R can modify executable
+    // bytes. Once R is set, native stores must guard its physical PTE page.
+    public let link_safe: Bool
+    public let dependencies: TranslationDependencies = TranslationDependencies()
+    public func history_page() -> Optional<u32> {
+        if let history = self.mapping.history { return .some(history.descriptor_physical >> 12) }
+        return .none
+    }
+}
+public struct NativeRamPage {
+    public let physical_page: u32
+    public let history_page: Optional<u32>
+    public let dependencies: TranslationDependencies = TranslationDependencies()
+}
+// Why a read-only native authorization cannot cover this access. These are
+// optimization limits, not guest exceptions; the canonical path decides the
+// architectural outcome and performs any required history update in order.
+public enum NativeRamLimit {
+    case unsupported; case watchpoint; case cross_page; case translation
+    case rom; case outside_ram; case partial_backing
+    case history_unavailable; case history_pending
+}
+public const code_page_bytes: u32 = 4096 // Smallest translated page in the supported 750 profile.
+
+extension Interpreter {
+    // Requires a live JIT source/PTE/context certificate and a successful
+    // begin_instruction. Restoring the canonical ITLB matters even when native
+    // execution needs no walk: later guest PTE stores without tlbie must retain
+    // the same stale mapping and live R/C merge behavior as canonical fetch.
+    public mutating func reuse_fetch(_ prepared: PreparedInstruction) {
+        self.translations.reuse_fetch(self.cpu, effective: self.cpu.pc, mapping: prepared.mapping)
+    }
+    public mutating func protect_native_translation(_ ram: inout memory.Ram, effective: u32,
+        access: AccessKind, dependencies: TranslationDependencies) -> NativeDependencyProtection {
+        return self.translations.protect_native(self.cpu, &ram, effective: effective,
+            access: access, dependencies: dependencies)
+    }
+    public func native_block_limit(_ budget: Int) -> Int {
+        // Called after prepare_instruction. Tracing and instruction/data
+        // breakpoints keep the reference path until native recovery exists.
+        if self.cpu.msr & (msr_se | msr_be) != 0 || self.cpu.iabr & iabr_enabled != 0 ||
+           self.cpu.dabr & (dabr_read | dabr_write) != 0 { return 0 }
+        if self.cpu.msr & msr_ee == 0 { return budget }
+        if self.cpu.decrementer_pending { return core.min(budget, 1) }
+        // prepare already advanced DEC for instruction one. Execute the word
+        // that causes underflow, then return before the next instruction's IRQ
+        // check, exactly like run(). Native blocks cannot write DEC or MSR.
+        let until_interrupt = u64(self.cpu.decrementer) + 2
+        return Int(core.min(u64(budget), until_interrupt))
+    }
+    public func lookahead_word(_ ram: borrowing memory.Ram, first: PreparedInstruction, index: Int) -> Optional<u32> {
+        assert(index >= 0)
+        let page_offset = self.cpu.pc & (code_page_bytes - 1)
+        if u64(page_offset) + u64(index) * 4 >= u64(code_page_bytes) { return .none }
+        if index == 0 { return .some(first.word) }
+        let physical = first.mapping.physical_address + u32(index * 4)
+        // One effective page has uniform permissions and a contiguous physical
+        // mapping. Lookahead has no exceptions, attempts, history or MMIO effects.
+        // The owning worker cannot run DMA while this CPU borrow is active.
+        if ram.contains(u64(physical), 4) {
+            guard case .ok(let word) = read_big(ram, physical: physical, width: 4) else { return .none }
+            return .some(u32(word))
+        }
+        if let rom = self.rom {
+            if rom.executable && rom.contains(physical, 4) {
+                return .some(u32(reverse_bytes(rom.read(physical, 4), width: 4)))
+            }
+        }
+        return .none
+    }
+    public mutating func retire_native(_ instructions: Int) {
+        assert(instructions > 0)
+        // Native integer/RAM blocks cannot observe TB/DEC internally. Their
+        // first fetch has already charged one tick; no fallback charges it again.
+        let additional = u64(instructions - 1)
+        self.attempted_instructions += additional
+        self.elapsed_ticks += additional
+        advance_time(&self.cpu, ticks: additional)
+    }
+    public mutating func native_ram_access(_ ram: borrowing memory.Ram, _ transfer: ScalarTransfer) -> Result<NativeRamPage, NativeRamLimit> {
+        // Read-only authorization, never speculative R/C updates. Pending
+        // history completes through the reference helper first, preserving loads that
+        // read their own PTE before its history bits are committed.
+        if transfer.bank != .general || transfer.reserve || transfer.conditional || transfer.external_control { return .err(.unsupported) }
+        if self.cpu.dabr & (dabr_read | dabr_write) != 0 { return .err(.watchpoint) }
+        let offset = transfer.effective_address & page_offset_mask
+        if u64(offset) + u64(transfer.width) > u64(page_bytes) { return .err(.cross_page) }
+        guard case .ok(let mapping) = self.translations.resolve(self.cpu, ram, effective: transfer.effective_address,
+            access: if transfer.store { .write } else { .read }) else { return .err(.translation) }
+        let base = mapping.physical_address & physical_page_mask
+        if !ram.contains(u64(base), u64(page_bytes)) {
+            if let rom = self.rom {
+                if rom.contains(mapping.physical_address, transfer.width) { return .err(.rom) }
+            }
+            if ram.contains(u64(mapping.physical_address), u64(transfer.width)) { return .err(.partial_backing) }
+            return .err(.outside_ram)
+        }
+        var history_page: Optional<u32> = .none
+        if let history = mapping.history {
+            guard case .ok(let current) = read_big(ram, physical: history.descriptor_physical, width: 4) else { return .err(.history_unavailable) }
+            let required = u64(history.descriptor & (pte_referenced | pte_changed))
+            if current & required != required { return .err(.history_pending) }
+            history_page = .some(history.descriptor_physical >> 12)
+        }
+        // Use the current software TLB, including its architectural stale
+        // mapping until tlbie, rather than silently walking replacement PTEs.
+        return .ok(NativeRamPage(physical_page: base >> 12, history_page: history_page,
+            dependencies: translation_dependencies(self.cpu, mapping, effective: transfer.effective_address)))
+    }
+    public mutating func native_ram_page(_ ram: borrowing memory.Ram, _ transfer: ScalarTransfer) -> Optional<NativeRamPage> {
+        guard case .ok(let mapping) = self.native_ram_access(ram, transfer) else { return .none }
+        return .some(mapping)
+    }
+}
+
+// Controls on which native fetch/RAM authorization depends. GPR/FPR values,
+// flags, PC, TB/DEC and reservations are deliberately absent: native entry and
+// canonical preparation observe those live. Extend this snapshot if a new
+// native instruction depends on another execution control.
+public struct NativeContext {
+    private let owner: sync.Shared<u8>
+    private let invalidations: u64
+    private let msr: u32
+    private let hid0: u32
+    private let iabr: u32
+    private let dabr: u32
+    private let sdr1: u32
+    private let segment: [u32; 16]
+    private let ibat: [Bat; 4]
+    private let dbat: [Bat; 4]
+
+    public func unchanged(_ machine: borrowing Interpreter) -> Bool {
+        unsafe {
+            if raw.address(&self.owner.pointee) != raw.address(&machine.context_owner.pointee) { return false }
+        }
+        if self.invalidations != machine.translations.invalidations() || self.invalidations == ~u64(0) {
+            return false
+        }
+        let cpu = borrow machine.cpu
+        if self.msr != cpu.pointee.msr || self.hid0 != cpu.pointee.hid0 || self.iabr != cpu.pointee.iabr || self.dabr != cpu.pointee.dabr { return false }
+        // SR/BAT edits cannot affect physical-mode accesses. A later MSR
+        // transition must fail the comparison above before using those values.
+        if self.msr & (msr_ir | msr_dr) == 0 { return true }
+        if self.sdr1 != cpu.pointee.sdr1 { return false }
+        for index in 0..<16 { if self.segment[index] != cpu.pointee.segment[index] { return false } }
+        for index in 0..<4 {
+            if self.msr & msr_ir != 0 && (self.ibat[index].upper != cpu.pointee.ibat[index].upper ||
+                self.ibat[index].lower != cpu.pointee.ibat[index].lower) { return false }
+            if self.msr & msr_dr != 0 && (self.dbat[index].upper != cpu.pointee.dbat[index].upper ||
+                self.dbat[index].lower != cpu.pointee.dbat[index].lower) { return false }
+        }
+        return true
+    }
+}
+extension Interpreter {
+    public func observe_native_context() -> NativeContext {
+        return NativeContext(owner: self.context_owner,
+            invalidations: self.translations.invalidations(), msr: self.cpu.msr,
+            hid0: self.cpu.hid0, iabr: self.cpu.iabr, dabr: self.cpu.dabr,
+            sdr1: self.cpu.sdr1, segment: self.cpu.segment, ibat: self.cpu.ibat, dbat: self.cpu.dbat)
+    }
+}

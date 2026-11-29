@@ -1,0 +1,107 @@
+import base.execution
+import base.memory
+
+// Four 128-bit SIMD structure registers require at most 64 validated bytes.
+struct AccessPlan { var physical: [u64; 64] = [0; 64]; var mmio: Bool = false }
+func prepare_access(_ cpu: Cpu, _ ram: borrowing memory.Ram, _ va: u64, _ width: Int, _ count: Int, _ kind: AccessKind) -> Result<AccessPlan, TranslationError> {
+    if cpu.sctlr & sctlr_a != 0 && va & u64(width - 1) != 0 { return .err(abort_at(va, fsc_alignment)) }
+    var plan = AccessPlan()
+    var page = Translation(address: 0, device: false)
+    for index in 0..<count {
+        let address = va &+ u64(index)
+        if cpu.user_environment || index == 0 || address & page_offset == 0 { page = translate(cpu, ram, address, kind)? }
+        else { page = Translation(address: page.address &+ 1, device: page.device) }
+        if page.device && va & u64(width - 1) != 0 { return .err(abort_at(va, fsc_alignment)) }
+        plan.physical[index] = page.address
+        let mmio = !ram.contains(page.address, 1)
+        if mmio && page.address >= memory.ram_base { return .err(.unsupported("access beyond physical guest RAM")) }
+        if index == 0 { plan.mmio = mmio }
+        else if mmio != plan.mmio || (mmio && page.address != plan.physical[0] &+ u64(index)) {
+            return .err(.unsupported("access spans physical device boundaries"))
+        }
+    }
+    return .ok(plan)
+}
+func access_error(_ machine: inout Interpreter, _ error: TranslationError, _ kind: AccessKind) -> execution.Exit {
+    switch error {
+    case .unsupported(let detail): return execution.fault(machine.cpu.pc, 0, detail)
+    case .abort(let fault): machine.cpu.abort(fault, kind); return execution.Exit(kind: .progress)
+    }
+}
+public func stack_alignment_mask(_ cpu: Cpu) -> u64 {
+    let control: u64 = if cpu.user() { sctlr_sa0 } else { sctlr_sa }
+    // SP alignment is 16 bytes, independently of the load/store access width.
+    return if cpu.sctlr & control != 0 { 15 } else { 0 }
+}
+public func data_alignment_required(_ cpu: Cpu, device: Bool) -> Bool { return device || cpu.sctlr & sctlr_a != 0 }
+func sp_aligned(_ cpu: Cpu, _ rn: Int) -> Bool {
+    return rn != 31 || cpu.reg(31, sp: true) & stack_alignment_mask(cpu) == 0
+}
+func read_plan(_ ram: borrowing memory.Ram, _ plan: AccessPlan, _ start: Int, _ width: Int) -> u64 {
+    var result: u64 = 0
+    for index in 0..<width {
+        // All bytes were validated before any instruction state was committed.
+        switch ram.read(plan.physical[start + index], 1) {
+        case .ok(let value): result |= value << u64(index * 8)
+        case .err(_): {}
+        }
+    }
+    return result
+}
+func write_plan(_ ram: inout memory.Ram, _ plan: AccessPlan, _ start: Int, _ width: Int, _ value: u64) {
+    for index in 0..<width { let _ = ram.write(plan.physical[start + index], 1, value >> u64(index * 8)) }
+}
+func scalar_transfer(_ machine: inout Interpreter, _ ram: inout memory.Ram, _ access: Access, _ location: Location, _ rt: Int, _ rn: Int, _ require_ram: Bool) -> execution.Exit {
+    let kind: AccessKind = if access.load { .read } else { .write }
+    var plan = AccessPlan()
+    switch prepare_access(machine.cpu, ram, location.address, access.width, access.width, kind) {
+    case .err(let error): return access_error(&machine, error, kind)
+    case .ok(let value): plan = value
+    }
+    if plan.mmio {
+        if require_ram || location.complex { return execution.fault(machine.cpu.pc, 0, "complex MMIO addressing is not supported") }
+        var event = machine.defer_access(if access.load { .read } else { .write }, plan.physical[0],
+            machine.cpu.reg(rt) & mask(access.width * 8), access.width, if access.load { rt } else { 31 }, access.bits,
+            if access.signed { access.width * 8 } else { 0 })
+        event.virtual_address = .some(location.address)
+        return event
+    }
+    if access.load {
+        let value = read_plan(ram, plan, 0, access.width)
+        machine.cpu.put(rt, if access.signed { sext(value, access.width * 8) } else { value }, bits: access.bits)
+    } else { write_plan(&ram, plan, 0, access.width, machine.cpu.reg(rt)) }
+    if location.writeback { machine.cpu.put(rn, location.adjusted, sp: true) }
+    machine.cpu.pc &+= 4
+    return execution.Exit(kind: .progress)
+}
+// The JIT's checked RAM path performs one translation and one scalar transfer.
+// Any uncertainty returns to the reference preflight before state is changed:
+// cross-page, invalid permission, alignment, backing hole, and device accesses
+// keep exactly the existing fault/MMIO path and its ordering.
+func fast_scalar_transfer(_ machine: inout Interpreter, _ ram: inout memory.Ram, _ access: Access, _ location: Location, _ rt: Int, _ rn: Int) -> Optional<execution.Exit> {
+    let address = location.address
+    let misaligned = address & u64(access.width - 1) != 0
+    if machine.cpu.sctlr & sctlr_a != 0 && misaligned { return .none }
+    if (address & page_offset) + u64(access.width) > page_offset + 1 { return .none }
+    let kind: AccessKind = if access.load { .read } else { .write }
+    if machine.cpu.user_environment {
+        let permission: memory.Access = if access.load { .read } else { .write }
+        if case .err(_) = ram.authorize(address, count: u64(access.width), access: permission) { return .none }
+    }
+    guard case .ok(let translated) = translate(machine.cpu, ram, address, kind) else { return .none }
+    if translated.device && misaligned { return .none }
+    if !ram.contains(translated.address, u64(access.width)) { return .none }
+    if access.load {
+        guard case .ok(let value) = ram.read(translated.address, access.width) else { return .none }
+        machine.cpu.put(rt, if access.signed { sext(value, access.width * 8) } else { value }, bits: access.bits)
+    } else {
+        if case .err(_) = ram.write(translated.address, access.width, machine.cpu.reg(rt)) { return .none }
+    }
+    if location.writeback { machine.cpu.put(rn, location.adjusted, sp: true) }
+    machine.cpu.pc &+= 4
+    return .some(execution.Exit(kind: .progress))
+}
+func memory_step(_ machine: inout Interpreter, _ op: u32, _ ram: inout memory.Ram) -> Optional<execution.Exit> {
+    guard let decoded = decode_memory(op) else { return .none }
+    return .some(execute_memory(&machine, &ram, decoded))
+}

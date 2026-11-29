@@ -1,0 +1,153 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import x86_page_fixture as paged
+import test
+
+const code: u64 = paged.code_physical
+const efer_selector: u32 = 0xc0000080
+const efer_nx: u64 = 1 << 11 // EFER.NXE remains available without long mode.
+const long_msrs: [u32;6] = [0xc0000081,0xc0000082,0xc0000084,0xc0000100,0xc0000101,0xc0000102]
+
+func expect_gp(_ error: x86.CpuError) {
+    switch error {
+    case .guest(let fault): assert(fault.vector == 13 && test.expect_some(fault.error_code) == 0)
+    default: assert(false)
+    }
+}
+
+@test func cpu_profiles_reset_in_real_mode_and_retain_legacy_capabilities() {
+    for profile in [x86.Profile.x86,.x64] {
+        let cpu = x86.reset_cpu(profile: profile)
+        assert(cpu.profile == profile && cpu.mode == .real16)
+        assert(cpu.cs.base+cpu.rip == 0xfffffff0)
+        assert(profile.supports(.real16) && profile.supports(.protected32))
+        assert(profile.supports(.long64) == (profile == .x64))
+    }
+    let ram = paged.ram()
+    // EFER.NXE and CR4.PAE are legal on the 32-bit profile. An empty,
+    // RAM-backed PDPTE table is valid even though it maps no linear addresses.
+    var cpu = x86.real_mode_cpu(profile: .x86)
+    test.expect_ok(x86.write_msr(&cpu,ram,selector: efer_selector,value: efer_nx))
+    test.expect_ok(x86.write_control(&cpu,ram,selector: 4,value: 1 << 5))
+    test.expect_ok(x86.write_control(&cpu,ram,selector: 3,value: paged.root_physical))
+    for reserved in [u64(1),1 << 8,1 << 10] { // EFER.SCE, LME, LMA.
+        expect_gp(test.expect_err(x86.write_msr(&cpu,ram,selector: efer_selector,value: efer_nx | reserved)))
+        assert(test.expect_ok(x86.read_msr(cpu,selector: efer_selector)) == efer_nx)
+    }
+    expect_gp(test.expect_err(x86.write_control(&cpu,ram,selector: 4,value: (1 << 5) | (1 << 16)))) // FSGSBASE absent.
+    assert(test.expect_ok(x86.read_control(cpu,selector: 4)) == 1 << 5)
+    test.expect_ok(x86.write_control(&cpu,ram,selector: 0,value: (1 << 31) | 1)) // PG|PE.
+    assert(cpu.mode == .protected32 && cpu.paging.mode == .pae32 && cpu.paging.execute_disable)
+    assert(test.expect_ok(x86.read_msr(cpu,selector: efer_selector)) == efer_nx)
+}
+
+@test func native_cpuid_is_profile_specific_even_after_reusing_the_same_code_address() {
+    var ram = paged.ram()
+    let bytes: [u8;3] = [0x0f,0xa2,0xf4] // CPUID; HLT bounds native lookahead.
+    test.expect_ok(ram.copy(bytes[0..<3],at: code))
+    for mode in [x86.Mode.real16,.protected32] {
+        var jit = test.expect_ok(x86_jit.create(x86.interpreter(),fallback: if mode == .real16 { .allow } else { .error }))
+        for profile in [x86.Profile.x64,.x86,.x64,.x86] {
+            for leaf in [u32(1),7,0x80000001,0x80000008] {
+                var reference = x86.interpreter(entry: code,mode: mode,profile: profile)
+                reference.cpu.gpr[0] = u64(leaf)
+                jit.machine.cpu = reference.cpu
+                assert(reference.run(&ram,budget: 1).kind == .timeslice)
+                assert(jit.run(&ram,budget: 1).kind == .timeslice)
+                for cpu in [reference.cpu,jit.machine.cpu] {
+                    let wide = profile == .x64
+                    if leaf == 1 {
+                        assert((cpu.gpr[1] & (1 << 13) != 0) == wide) // CMPXCHG16B.
+                        assert(cpu.gpr[2] & (1 << 6) != 0) // PAE.
+                    } else if leaf == 7 {
+                        assert((cpu.gpr[3] & 1 != 0) == wide) // FSGSBASE.
+                    } else if leaf == 0x80000001 {
+                        let long_features: u64 = (1 << 11) | (1 << 29) // SYSCALL, LM.
+                        let legacy_features: u64 = (1 << 20) | (1 << 27) // NX, RDTSCP.
+                        assert(cpu.gpr[2] == legacy_features | (if wide { long_features } else { 0 }))
+                        assert(cpu.gpr[1] == (1 << 5) | (if wide { u64(1) } else { 0 })) // LZCNT, LAHF64.
+                    } else {
+                        assert(cpu.gpr[0] == 36 | ((if wide { u64(48) } else { 32 }) << 8))
+                    }
+                    assert(cpu.rip == code+2 && cpu.retired == 1)
+                }
+            }
+        }
+        if mode == .protected32 {
+            assert(jit.statistics.compilations == 2 && jit.statistics.context_changes == 3)
+            assert(jit.statistics.fallback_instructions == 0)
+        } // Real-mode CPUID currently uses checked interpreter fallback.
+    }
+}
+
+@test func absent_long_mode_msrs_fault_in_both_engines_before_effects() {
+    for mode in [x86.Mode.real16,.protected32] {
+        for writing in [false,true] {
+            for prefix in [false,true] {
+                var ram = paged.ram()
+                // ADD BL,1; RDMSR/WRMSR; HLT. Entering at the MSR also tests
+                // native WRMSR specialization on a known selector.
+                let bytes: [u8;6] = [0x80,0xc3,1,0x0f,if writing { 0x30 } else { 0x32 },0xf4]
+                test.expect_ok(ram.copy(bytes[0..<6],at: code))
+                var jit = test.expect_ok(x86_jit.create(x86.interpreter(),fallback: if mode == .real16 { .allow } else { .error }))
+                for profile in [x86.Profile.x64,.x86,.x64] {
+                    for selector in long_msrs {
+                        let entry = if prefix { code } else { code+3 }
+                        var reference = x86.interpreter(entry: entry,mode: mode,profile: profile)
+                        reference.cpu.gpr[1] = u64(selector)
+                        reference.cpu.gpr[3] = 255
+                        reference.cpu.flags.set(2)
+                        // Zero is a valid write for every tested selector.
+                        // Distinct old values expose an erroneous native commit.
+                        reference.cpu.syscall.star = 1 << 32
+                        reference.cpu.syscall.lstar = 0x1234
+                        reference.cpu.syscall.fmask = 0x200
+                        reference.cpu.syscall.kernel_gs_base = 0x5678
+                        reference.cpu.fs.base = 0x6000
+                        reference.cpu.gs.base = 0x7000
+                        let before = reference.cpu
+                        jit.machine.cpu = before
+                        let budget = if prefix { 2 } else { 1 }
+                        let interpreted = reference.run(&ram,budget: budget)
+                        let compiled = jit.run(&ram,budget: budget)
+                        for exit in [interpreted,compiled] {
+                            if profile == .x86 {
+                                assert(exit.kind == .guest_trap && exit.value == 13 && exit.argument2 == 0 && exit.pc == code+3)
+                            } else { assert(exit.kind == .timeslice) }
+                        }
+                        for cpu in [reference.cpu,jit.machine.cpu] {
+                            if profile == .x86 {
+                                assert(cpu.rip == code+3 && cpu.retired == (if prefix { u64(1) } else { 0 }))
+                                assert(cpu.gpr[0] == 0 && cpu.gpr[2] == 0)
+                                assert(cpu.syscall.star == before.syscall.star && cpu.syscall.lstar == before.syscall.lstar)
+                                assert(cpu.syscall.fmask == before.syscall.fmask && cpu.syscall.kernel_gs_base == before.syscall.kernel_gs_base)
+                                assert(cpu.fs.base == before.fs.base && cpu.gs.base == before.gs.base)
+                            } else { assert(cpu.rip == code+5 && cpu.retired == u64(budget)) }
+                            assert(cpu.gpr[3] == (if prefix { u64(0) } else { 255 }))
+                            assert(cpu.flags.read() == (if prefix { u64(0x57) } else { 2 })) // ADD ZF/AF/PF/CF.
+                        }
+                    }
+                }
+                if mode == .protected32 { assert(jit.statistics.fallback_instructions == 0) }
+            }
+        }
+    }
+}
+
+@test func checked_jit_efer_writes_cannot_enable_long_mode_on_x86() {
+    var ram = paged.ram()
+    let bytes: [u8;3] = [0x0f,0x30,0xf4] // WRMSR; HLT.
+    test.expect_ok(ram.copy(bytes[0..<3],at: code))
+    var jit = test.expect_ok(x86_jit.create(x86.interpreter(entry: code,mode: .protected32,profile: .x86),fallback: .error))
+    for value in [efer_nx,u64(1 << 8),1,1 << 10] {
+        jit.machine.cpu.rip = code
+        jit.machine.cpu.gpr[0] = value
+        jit.machine.cpu.gpr[1] = u64(efer_selector)
+        let exit = jit.run(&ram,budget: 1)
+        if value == efer_nx { assert(exit.kind == .timeslice && jit.machine.cpu.rip == code+2) }
+        else { assert(exit.kind == .guest_trap && exit.value == 13 && jit.machine.cpu.rip == code) }
+        assert(test.expect_ok(x86.read_msr(jit.machine.cpu,selector: efer_selector)) == efer_nx)
+    }
+    assert(jit.machine.cpu.retired == 1 && jit.machine.cpu.profile == .x86)
+    assert(jit.statistics.fallback_instructions == 0)
+}

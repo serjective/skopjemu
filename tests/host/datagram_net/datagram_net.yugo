@@ -1,0 +1,305 @@
+import core
+import base.checkpoint
+import devices.network
+import services.network_control
+import host.descriptor
+import host.datagram_net as host_datagram_net
+import host.network_select as network_select
+import sync
+import system
+import test
+
+// The --net dgram backend against real Unix datagram sockets in a private
+// directory under /tmp. The test plays the peer (and a stranger) with
+// host.descriptor endpoints and drives the backend as virtio-net would:
+// poll, then receive/transmit. Counters come from the control channel.
+
+const ethernet_frame_bytes: Int = 60 // minimum Ethernet frame without FCS
+const largest_frame_bytes: Int = 1514 // 1500-byte MTU plus the 14-byte header
+const runt_bytes: Int = 10            // shorter than an Ethernet header
+const jumbo_bytes: Int = 1600         // longer than any frame without FCS
+const guest_queue_frames: Int = 64    // the backend's receive queue bound
+// Polling is paced at 1 ms; tests wait at most this long for the next poll.
+const poll_deadline_ns: Int = 2 * 1000 * 1000 * 1000
+
+struct Fixture {
+    var owner: system.TemporaryDirectory
+    let prefix: core.Array<u8>
+}
+func fixture() -> Fixture {
+    unsafe {
+        let parent = test.expect_ok(system.os_files().directory(core.string_bytes("/tmp"), allocator: core.allocator()))
+        provide system.Entropy = system.os_entropy() {
+            let owner = test.expect_ok(system.temporary_directory(parent: parent, allocator: core.allocator()))
+            var prefix = core.buffer<u8>(capacity: 64)
+            for byte in core.string_bytes("/tmp/") { prefix.append(byte) }
+            for byte in owner.name() { prefix.append(byte) }
+            prefix.append(b'/')
+            return Fixture(owner: consume owner, prefix: core.freeze(consume prefix))
+        }
+    }
+}
+func path(_ fixture: borrowing Fixture, _ name: StaticString) -> core.Array<u8> {
+    var bytes = core.buffer<u8>(capacity: fixture.prefix.count() + 16)
+    for byte in fixture.prefix.span() { bytes.append(byte) }
+    for byte in core.string_bytes(name) { bytes.append(byte) }
+    return core.freeze(consume bytes)
+}
+func exists(_ fixture: borrowing Fixture, _ name: StaticString) -> Bool {
+    return switch fixture.owner.directory().pointee.info(core.string_bytes(name), allocator: core.allocator()) {
+    case .ok(_): true
+    case .err(_): false
+    }
+}
+func endpoint(_ fixture: borrowing Fixture, _ name: StaticString) -> descriptor.DatagramEndpoint {
+    let endpoint_path = path(fixture, name)
+    return switch descriptor.bind_datagram(endpoint_path.span()) {
+    case .ok(let bound): consume bound
+    case .err(_): test.fail("could not bind a test endpoint")
+    }
+}
+func peer(_ fixture: borrowing Fixture, _ name: StaticString) -> descriptor.DatagramPeer {
+    let peer_path = path(fixture, name)
+    return switch descriptor.datagram_peer(peer_path.span()) {
+    case .ok(let value): value
+    case .err(_): test.fail("could not form a test peer")
+    }
+}
+func options(_ fixture: borrowing Fixture) -> network.DatagramOptions {
+    return network.DatagramOptions(local: sync.share_array(path(fixture, "guest.sock")), remote: sync.share_array(path(fixture, "peer.sock")))
+}
+func link_channel(_ fixture: borrowing Fixture) -> network_control.Channel {
+    let selection = network.Selection(attachment: .datagram(options(fixture)), mac: .none)
+    return network_control.selected_channel(.some(selection))
+}
+func now_ns() -> Int {
+    unsafe { return sync.monotonic_nanoseconds() }
+}
+func frame(_ count: Int, _ fill: u8) -> core.Array<u8> { return core.freeze(core.buffer_repeating<u8>(fill, count: count)) }
+func counters(_ control: borrowing network_control.Channel) -> network_control.DatagramCounters {
+    guard let datagram = control.status().datagram else { test.fail("datagram status missing") }
+    return datagram.counters
+}
+// Poll until a frame reaches the guest queue or the deadline passes. The
+// backend polls its socket at most once per millisecond.
+func next_frame(_ backend: inout any network.Backend) -> Optional<core.Array<u8>> {
+    let deadline = now_ns() + poll_deadline_ns
+    while now_ns() < deadline {
+        test.expect_ok(backend.poll())
+        if let frame = test.expect_ok(backend.receive()) { return .some(frame) }
+    }
+    return .none
+}
+// Poll for a short while to let the backend drain whatever is queued.
+func settle(_ backend: inout any network.Backend) {
+    let deadline = now_ns() + 20 * 1000 * 1000
+    while now_ns() < deadline { test.expect_ok(backend.poll()) }
+}
+
+@test func peer_frames_reach_the_guest_and_strangers_and_bad_sizes_are_counted() {
+    var fixture = fixture()
+    {
+        let control = link_channel(fixture)
+        let factory = test.expect_ok(host_datagram_net.factory(options(fixture), control))
+        var backend = test.expect_ok(factory.pointee.create())
+        let peer_end = endpoint(fixture, "peer.sock")
+        let stranger = endpoint(fixture, "stranger.sock")
+        let guest = peer(fixture, "guest.sock")
+        assert(stranger.send(frame(ethernet_frame_bytes, 0x01).span(), to: guest) == .sent)
+        assert(peer_end.send(frame(runt_bytes, 0x02).span(), to: guest) == .sent)
+        assert(peer_end.send(frame(jumbo_bytes, 0x03).span(), to: guest) == .sent)
+        assert(peer_end.send(frame(largest_frame_bytes, 0x04).span(), to: guest) == .sent)
+        assert(peer_end.send(frame(ethernet_frame_bytes, 0x05).span(), to: guest) == .sent)
+        let first = test.expect_some(next_frame(&backend.pointee))
+        assert(first.count() == largest_frame_bytes && first[0] == 0x04)
+        let second = test.expect_some(next_frame(&backend.pointee))
+        assert(second.count() == ethernet_frame_bytes && second[0] == 0x05)
+        let seen = counters(control)
+        assert(seen.received == 2 && seen.dropped_foreign == 1 && seen.dropped_size == 2)
+        let stranger_path = path(fixture, "stranger.sock")
+        let status = test.expect_some(control.status().datagram)
+        assert(core.bytes_equal(status.last_foreign_sender.span(), stranger_path.span()))
+    }
+    assert(!exists(fixture, "guest.sock"))
+    test.expect_ok(fixture.owner.cleanup())
+}
+@test func transmitted_frames_reach_the_peer_and_an_absent_peer_is_not_a_failure() {
+    var fixture = fixture()
+    {
+        let control = link_channel(fixture)
+        let factory = test.expect_ok(host_datagram_net.factory(options(fixture), control))
+        var backend = test.expect_ok(factory.pointee.create())
+        // No peer yet: the frame is lost, as on a cable to an unpowered switch.
+        test.expect_ok(backend.pointee.transmit(frame(ethernet_frame_bytes, 0x10)))
+        let peer_end = endpoint(fixture, "peer.sock")
+        test.expect_ok(backend.pointee.transmit(frame(largest_frame_bytes, 0x11)))
+        var received = core.buffer_repeating<u8>(0, count: largest_frame_bytes + 1)
+        var source = core.buffer<u8>(capacity: descriptor.maximum_socket_path_bytes)
+        switch peer_end.receive(received.mutable_span(), from: peer(fixture, "guest.sock"), &source) {
+        case .datagram(let count, let sender): assert(count == largest_frame_bytes && sender == .peer && received[0] == 0x11)
+        default: assert(false)
+        }
+        settle(&backend.pointee)
+        let seen = counters(control)
+        assert(seen.sent == 1 && seen.dropped_unreachable == 1)
+        // A frame virtio-net would never produce is a device error.
+        assert(test.expect_err(backend.pointee.transmit(frame(runt_bytes, 0x12))) == "invalid datagram network frame length")
+    }
+    test.expect_ok(fixture.owner.cleanup())
+}
+@test func a_full_guest_queue_leaves_frames_in_the_socket() {
+    var fixture = fixture()
+    {
+        let control = link_channel(fixture)
+        let factory = test.expect_ok(host_datagram_net.factory(options(fixture), control))
+        var backend = test.expect_ok(factory.pointee.create())
+        let peer_end = endpoint(fixture, "peer.sock")
+        let guest = peer(fixture, "guest.sock")
+        let total = guest_queue_frames + 6
+        for index in 0..<total { assert(peer_end.send(frame(ethernet_frame_bytes, u8(index)).span(), to: guest) == .sent) }
+        settle(&backend.pointee)
+        // Only the queue bound has left the socket so far.
+        assert(counters(control).received == u64(guest_queue_frames))
+        for index in 0..<total {
+            let next = test.expect_some(next_frame(&backend.pointee))
+            assert(next[0] == u8(index))
+        }
+        assert(counters(control).received == u64(total))
+    }
+    test.expect_ok(fixture.owner.cleanup())
+}
+@test func an_unplugged_cable_drops_both_directions_and_old_frames() {
+    var fixture = fixture()
+    {
+        let control = link_channel(fixture)
+        let factory = test.expect_ok(host_datagram_net.factory(options(fixture), control))
+        var backend = test.expect_ok(factory.pointee.create())
+        let peer_end = endpoint(fixture, "peer.sock")
+        let guest = peer(fixture, "guest.sock")
+        // Queued before the cable is pulled; it must not survive the change.
+        assert(peer_end.send(frame(ethernet_frame_bytes, 0x20).span(), to: guest) == .sent)
+        settle(&backend.pointee)
+        test.expect_ok(control.request(.link(false)))
+        backend.pointee.poll_controls()
+        assert(control.status().phase == .complete && !backend.pointee.link_up())
+        test.expect_ok(backend.pointee.transmit(frame(ethernet_frame_bytes, 0x21)))
+        assert(peer_end.send(frame(ethernet_frame_bytes, 0x22).span(), to: guest) == .sent)
+        settle(&backend.pointee)
+        assert(test.expect_ok(backend.pointee.receive()) == .none)
+        test.expect_ok(control.request(.link(true)))
+        backend.pointee.poll_controls()
+        assert(backend.pointee.link_up())
+        settle(&backend.pointee)
+        assert(test.expect_ok(backend.pointee.receive()) == .none)
+        var received = core.buffer_repeating<u8>(0, count: largest_frame_bytes + 1)
+        var source = core.buffer<u8>(capacity: descriptor.maximum_socket_path_bytes)
+        switch peer_end.receive(received.mutable_span(), from: guest, &source) {
+        case .empty: {}
+        default: assert(false)
+        }
+        assert(counters(control).sent == 0)
+    }
+    test.expect_ok(fixture.owner.cleanup())
+}
+@test func reset_and_each_new_epoch_discard_stale_frames() {
+    var fixture = fixture()
+    {
+        let control = link_channel(fixture)
+        let factory = test.expect_ok(host_datagram_net.factory(options(fixture), control))
+        let peer_end = endpoint(fixture, "peer.sock")
+        let guest = peer(fixture, "guest.sock")
+        {
+            var backend = test.expect_ok(factory.pointee.create())
+            assert(peer_end.send(frame(ethernet_frame_bytes, 0x30).span(), to: guest) == .sent)
+            settle(&backend.pointee)
+            backend.pointee.reset()
+            assert(control.status().available && backend.pointee.link_up())
+            settle(&backend.pointee)
+            assert(test.expect_ok(backend.pointee.receive()) == .none)
+        }
+        // Between epochs nobody owns the link; the socket name stays bound.
+        assert(!control.status().available && exists(fixture, "guest.sock"))
+        assert(peer_end.send(frame(ethernet_frame_bytes, 0x31).span(), to: guest) == .sent)
+        var next_epoch = test.expect_ok(factory.pointee.create())
+        assert(control.status().available)
+        settle(&next_epoch.pointee)
+        assert(test.expect_ok(next_epoch.pointee.receive()) == .none)
+        assert(peer_end.send(frame(ethernet_frame_bytes, 0x32).span(), to: guest) == .sent)
+        assert(test.expect_some(next_frame(&next_epoch.pointee))[0] == 0x32)
+    }
+    assert(!exists(fixture, "guest.sock"))
+    test.expect_ok(fixture.owner.cleanup())
+}
+@test func forwarding_is_refused_before_it_becomes_pending() {
+    var fixture = fixture()
+    {
+        let control = link_channel(fixture)
+        let factory = test.expect_ok(host_datagram_net.factory(options(fixture), control))
+        let _backend = test.expect_ok(factory.pointee.create())
+        let rule = test.expect_ok(network.parse_forward(core.string_bytes("tcp::2222-:22")))
+        assert(test.expect_err(control.request(.add(rule))) == "port forwarding requires --net user")
+        let status = control.status()
+        assert(status.phase == .idle && status.backend == .datagram && status.configuration.forwards.count() == 0)
+    }
+    test.expect_ok(fixture.owner.cleanup())
+}
+@test func an_existing_local_path_fails_before_any_backend_exists() {
+    var fixture = fixture()
+    {
+        let _occupant = endpoint(fixture, "guest.sock")
+        let control = link_channel(fixture)
+        switch host_datagram_net.factory(options(fixture), control) {
+        case .ok(_): assert(false)
+        case .err(let reason): assert(core.bytes_equal(core.string_bytes(reason), core.string_bytes(descriptor.bind_error_reason(.exists))))
+        }
+        assert(!control.status().available)
+    }
+    test.expect_ok(fixture.owner.cleanup())
+}
+@test func a_checkpoint_keeps_the_cable_state_and_drops_frames_in_flight() {
+    var fixture = fixture()
+    {
+        let control = link_channel(fixture)
+        let factory = test.expect_ok(host_datagram_net.factory(options(fixture), control))
+        var saved_bytes = core.freeze(core.buffer<u8>(capacity: 0))
+        {
+            var backend = test.expect_ok(factory.pointee.create())
+            test.expect_ok(control.request(.link(false)))
+            backend.pointee.poll_controls()
+            var archive = checkpoint.saving()
+            test.expect_ok(backend.pointee.checkpoint(&archive))
+            saved_bytes = test.expect_ok(archive.finish())
+            // Reconnect after saving, so restoring must bring the cable state back.
+            test.expect_ok(control.request(.link(true)))
+            backend.pointee.poll_controls()
+        }
+        var restored = test.expect_ok(factory.pointee.create())
+        assert(restored.pointee.link_up())
+        let peer_end = endpoint(fixture, "peer.sock")
+        let guest = peer(fixture, "guest.sock")
+        assert(peer_end.send(frame(ethernet_frame_bytes, 0x40).span(), to: guest) == .sent)
+        var archive = test.expect_ok(checkpoint.restoring(saved_bytes))
+        test.expect_ok(restored.pointee.checkpoint(&archive))
+        assert(!restored.pointee.link_up() && !control.status().configuration.link_enabled)
+        test.expect_ok(control.request(.link(true)))
+        restored.pointee.poll_controls()
+        settle(&restored.pointee)
+        assert(test.expect_ok(restored.pointee.receive()) == .none)
+    }
+    test.expect_ok(fixture.owner.cleanup())
+}
+@test func derived_addresses_follow_the_local_path() {
+    // Expected values: Python hashlib.sha256 over the path bytes, first three
+    // octets, after Skopjemu's locally administered prefix 02:53:4b.
+    let a = test.expect_ok(network_select.derived_mac(core.string_bytes("/tmp/sk-link/a.sock")))
+    let b = test.expect_ok(network_select.derived_mac(core.string_bytes("/tmp/sk-link/b.sock")))
+    let expected_a: [u8; 6] = [0x02, 0x53, 0x4b, 0xf1, 0xd1, 0xb4]
+    let expected_b: [u8; 6] = [0x02, 0x53, 0x4b, 0x07, 0x06, 0xd2]
+    assert(a == network.MacAddress(octets: expected_a))
+    assert(b == network.MacAddress(octets: expected_b))
+    let configured = network.MacAddress(octets: [0x02, 0x00, 0x00, 0x00, 0x00, 0x09])
+    let datagram = network.DatagramOptions(local: sync.freeze(core.buffer_repeating<u8>(b'/', count: 1)), remote: sync.freeze(core.buffer_repeating<u8>(b'/', count: 1)))
+    assert(test.expect_ok(network_select.address(network.Selection(attachment: .datagram(datagram), mac: .some(configured)))) == configured)
+    let user = network.default_user_options()
+    assert(test.expect_ok(network_select.address(network.Selection(attachment: .user(user), mac: .none))) == network.default_user_mac)
+}

@@ -1,0 +1,600 @@
+import core
+import devices.storage
+import sync
+
+public enum Medium: core.Equatable { case disk; case optical }
+public enum Direction: core.Equatable { case none; case input; case output }
+public struct Plan { public let direction: Direction; public let bytes: u64 }
+public enum Read { case waiting; case data(core.Array<u8>); case failed }
+public enum Progress { case waiting; case done; case failed }
+const test_unit_ready: u8 = 0x00
+const request_sense: u8 = 0x03
+const inquiry: u8 = 0x12
+const mode_sense6: u8 = 0x1a
+const start_stop: u8 = 0x1b
+const prevent_allow: u8 = 0x1e
+const read_capacity10: u8 = 0x25
+const read10: u8 = 0x28
+const write10: u8 = 0x2a
+const synchronize_cache: u8 = 0x35
+const read_toc: u8 = 0x43
+const get_configuration: u8 = 0x46
+const get_event_status: u8 = 0x4a
+const mode_sense10: u8 = 0x5a
+const read16: u8 = 0x88
+const write16: u8 = 0x8a
+const synchronize_cache16: u8 = 0x91
+const service_action_in16: u8 = 0x9e
+const read12: u8 = 0xa8
+const write12: u8 = 0xaa
+const sense_not_ready: u8 = 2
+const sense_medium_error: u8 = 3
+const sense_illegal_request: u8 = 5
+const sense_unit_attention: u8 = 6 // SPC UNIT ATTENTION sense key
+const sense_data_protect: u8 = 7
+const asc_medium_changed: u8 = 0x28
+const optical_block_bytes: u64 = 2048 // MMC DVD-ROM logical block size
+const media_class: u8 = 1 << 4 // GET EVENT STATUS NOTIFICATION request/supported-class bit4
+const media_event_none: u8 = 0
+const media_event_inserted: u8 = 2 // MMC Media Event: New Media
+const media_event_removed: u8 = 3 // MMC Media Event: Media Removal
+const media_status_open: u8 = 1 << 0 // Media Status.Door or Tray Open
+const media_status_present: u8 = 1 << 1 // Media Status.Media Present
+const asc_invalid_command: u8 = 0x20
+const asc_lba_range: u8 = 0x21
+const asc_invalid_field: u8 = 0x24
+const asc_write_protected: u8 = 0x27
+const asc_medium_absent: u8 = 0x3a
+const asc_read_error: u8 = 0x11
+const asc_write_error: u8 = 0x0c // SBC: WRITE ERROR, including host sync failure
+const force_unit_access: u8 = 1 << 3 // SBC WRITE(10/12/16), CDB byte1.FUA
+const caching_page: u8 = 0x08 // SBC caching mode page
+const write_cache_enable: u8 = 1 << 2 // caching page byte2.WCE
+const start_stop_unsupported: u8 = 0xfc // byte4[7:2]: power condition, reserved and NO_FLUSH; only START/LOEJ supported
+const data_command_unsupported: u8 = 0x07 // byte1[2:0]: reserved/RARC, FUA_NV and obsolete RELADR; no extensions supported
+const asc_media_removal: u8 = 0x53 // ASCQ02: media removal prevented
+public struct Target {
+    private var backend: Optional<Unique<any storage.Backend>>
+    private let medium: Medium
+    private let block_bytes: u64
+    private var present: Bool = true
+    private var tray_open: Bool = false
+    // Two coalesced transitions retain removal before insertion when the host
+    // swaps faster than the guest polls. Sense and MMC events are independent.
+    private var removed_attention: Bool = false
+    private var inserted_attention: Bool = false
+    private var removed_event: Bool = false
+    private var inserted_event: Bool = false
+    private var removal_prevented: Bool = false
+    private var sense_key: u8 = 0
+    private var sense_code: u8 = 0
+    private var sense_qualifier: u8 = 0
+    private var failed: Bool = false
+    private var response: core.Array<u8>
+    private var response_index: Int = 0
+    private var remaining: u64 = 0
+    private var stream: Bool = false
+    private var offset: u64 = 0
+    private var waiting: Bool = false
+    private var inflight_bytes: Int = 0
+    private var writing: Bool = false
+    private var stable: Bool = false
+    private var flush_pending: Bool = false
+    private var host_flush_waiting: Bool = false
+    public func prevents_removal() -> Bool { return self.removal_prevented }
+    public func medium_present() -> Bool { return self.present }
+    public func tray_is_open() -> Bool { return self.tray_open }
+    public func has_image() -> Bool { return if let _ = borrow self.backend { true } else { false } }
+    // Reconstruct the physical tray across board epochs. A newly created
+    // target has no in-flight command or media-change notifications to cancel.
+    public mutating func restore_open_tray() {
+        assert(self.medium == .optical)
+        self.tray_open = true
+        self.present = false
+    }
+    public func can_insert() -> Bool { return !self.removal_prevented && (!self.has_image() || self.tray_open) }
+    // The transport calls this only between commands. Replacing the backend
+    // invalidates old completions before publishing the new media geometry.
+    public mutating func replace_optical(_ backend: Optional<Unique<any storage.Backend>>) {
+        assert(self.medium == .optical)
+        let opening_tray = !self.tray_open
+        self.reset_io()
+        self.backend = consume backend
+        let loaded = self.has_image()
+        self.tray_open = !loaded
+        self.present = loaded
+        if loaded {
+            assert(self.capacity_blocks() != 0)
+            self.inserted_attention = true
+            self.inserted_event = true
+        } else if opening_tray {
+            self.removed_attention = true
+            self.inserted_attention = false
+            self.removed_event = true
+            self.inserted_event = false
+        }
+    }
+    // Used only while constructing a fresh board, before any guest command.
+    public mutating func restore_tray(_ open: Bool) {
+        self.tray_open = open
+        self.present = self.has_image() && !open
+    }
+    mutating func reset_io() {
+        if let backend = inout self.backend { backend.pointee.pointee.reset() }
+    }
+    mutating func submit(_ request: storage.Request) -> Bool {
+        guard let backend = inout self.backend else { return false }
+        return backend.pointee.pointee.submit(request)
+    }
+    mutating func poll_io() -> Optional<storage.Completion> {
+        guard let backend = inout self.backend else { return .none }
+        return backend.pointee.pointee.poll()
+    }
+    // Called only between BOT commands. The controller gates guest traffic
+    // until this flush finishes, so its completion has exactly one consumer.
+    public mutating func flush_for_removal() -> Progress {
+        if !self.host_flush_waiting {
+            if !self.submit(storage.Request(operation: .flush, bytes: storage.empty_payload())) { return .waiting }
+            self.host_flush_waiting = true
+        }
+        guard let completion = self.poll_io() else { return .waiting }
+        self.host_flush_waiting = false
+        return if completion.success { .done } else { .failed }
+    }
+    public func command_failed() -> Bool { return self.failed }
+    // ATAPI reports the command's sense key in its Error register without
+    // consuming REQUEST SENSE. Transport parameter rejection shares that sense.
+    public func command_sense_key() -> u8 { return self.sense_key }
+    public mutating func reject_invalid_field() -> Plan { return self.failure(sense_illegal_request, asc_invalid_field) }
+    func write_protected() -> Bool {
+        if self.medium == .optical { return true }
+        guard let backend = borrow self.backend else { return true }
+        return backend.pointee.pointee.read_only()
+    }
+    public func capacity_blocks() -> u64 {
+        guard let backend = borrow self.backend else { return 0 }
+        return backend.pointee.pointee.capacity_bytes() / self.block_bytes
+    }
+    public mutating func reset() {
+        self.reset_io()
+        self.host_flush_waiting = false
+        self.response = storage.empty_bytes()
+        self.response_index = 0
+        self.remaining = 0
+        self.waiting = false
+        self.writing = false
+        self.flush_pending = false
+        self.stream = false
+        self.failed = false
+        self.sense_key = 0
+        self.sense_code = 0
+        self.sense_qualifier = 0
+    }
+    // Explicit full optical-device reset, separate from command/transport
+    // recovery. SRST, DEVICE RESET and board reset close and unlock the tray
+    // and clear media-change state. USB BOT reset still calls reset()
+    // above, preserving the physical tray and unobserved media notifications.
+    public mutating func reset_optical_device() {
+        assert(self.medium == .optical)
+        self.reset()
+        self.tray_open = false
+        self.present = self.has_image()
+        self.removal_prevented = false
+        self.removed_attention = false
+        self.inserted_attention = false
+        self.removed_event = false
+        self.inserted_event = false
+    }
+    mutating func failure(_ key: u8, _ code: u8, qualifier: u8 = 0) -> Plan {
+        self.failed = true
+        self.sense_key = key
+        self.sense_code = code
+        self.sense_qualifier = qualifier
+        self.remaining = 0
+        return Plan(direction: .none, bytes: 0)
+    }
+    mutating func reply(_ bytes: core.Buffer<u8>, _ allocation: u64) -> Plan {
+        var result = consume bytes
+        while u64(result.count()) > allocation { let _ = result.pop() }
+        self.remaining = u64(result.count())
+        self.response = core.freeze(consume result)
+        return Plan(direction: if self.remaining == 0 { .none } else { .input }, bytes: self.remaining)
+    }
+    public mutating func command(_ cdb: ReadSpan<u8>) -> Plan {
+        self.failed = false
+        self.remaining = 0
+        self.response = storage.empty_bytes()
+        self.response_index = 0
+        self.stream = false
+        self.writing = false
+        self.flush_pending = false
+        if self.waiting {
+            // This target has no command queue. A transport must finish or
+            // reset its current request before submitting another CDB. Cancel
+            // the old generation so its completion cannot become new data.
+            self.reset_io()
+            self.waiting = false
+            return self.failure(sense_illegal_request, asc_invalid_field)
+        }
+        if cdb.count == 0 { return self.failure(sense_illegal_request, asc_invalid_field) }
+        let opcode = cdb[0]
+        let group = opcode >> 5 // SPC command group encodes the fixed CDB length
+        let minimum = if group == 0 { 6 } else if group == 4 { 16 } else if group == 5 { 12 } else { 10 }
+        if cdb.count < minimum { return self.failure(sense_illegal_request, asc_invalid_field) }
+        if opcode == inquiry { return self.inquiry(cdb) }
+        if opcode == request_sense { return self.request_sense(cdb) }
+        // MMC drive information and event polling work without loaded media and
+        // do not consume UNIT ATTENTION. Data/ready commands report it first.
+        if opcode == get_event_status { return self.event_status(cdb) }
+        if opcode == get_configuration { return self.configuration(cdb) }
+        if let code = self.take_attention() { return self.failure(sense_unit_attention, code) }
+        if opcode == start_stop {
+            if cdb[1] != 0 { return self.failure(sense_illegal_request, asc_invalid_field) } // no IMMED completion
+            if cdb[3] != 0 || cdb[4] & start_stop_unsupported != 0 { return self.failure(sense_illegal_request, asc_invalid_field) }
+            if cdb[4] & 2 != 0 && self.medium == .optical { // LOEJ, removable attachment
+                if cdb[4] & 1 == 0 && self.removal_prevented { return self.failure(sense_illegal_request, asc_media_removal, qualifier: 2) }
+                let open = cdb[4] & 1 == 0
+                if self.tray_open != open {
+                    self.tray_open = open
+                    self.present = !open && self.has_image()
+                    if open {
+                        self.removed_attention = true
+                        self.inserted_attention = false
+                        self.removed_event = true
+                        self.inserted_event = false
+                    } else if self.present {
+                        self.inserted_attention = true
+                        self.inserted_event = true
+                    }
+                }
+            }
+            // The disk is fixed media. STOP drains its host cache before CSW;
+            // there is no physical eject or power-management state to emulate.
+            if self.medium == .disk && cdb[4] & 1 == 0 && !self.write_protected() { self.flush_pending = true }
+            return Plan(direction: .none, bytes: 0)
+        }
+        if opcode == prevent_allow {
+            if cdb[4] > 1 { return self.failure(sense_illegal_request, asc_invalid_field) }
+            self.removal_prevented = cdb[4] != 0
+            return Plan(direction: .none, bytes: 0)
+        }
+        if opcode == mode_sense6 || opcode == mode_sense10 { return self.mode_sense(cdb, opcode == mode_sense10) }
+        if !self.present { return self.failure(sense_not_ready, asc_medium_absent) }
+        switch opcode {
+        case test_unit_ready:
+            return Plan(direction: .none, bytes: 0)
+        case synchronize_cache, synchronize_cache16:
+            // SBC SYNCHRONIZE CACHE: reject IMMED/SYNC_NV; flushing the whole
+            // image is a valid superset of the requested logical-block range.
+            if cdb[1] != 0 { return self.failure(sense_illegal_request, asc_invalid_field) }
+            let sixteen = opcode == synchronize_cache16
+            let lba = number(cdb, 2, if sixteen { 8 } else { 4 })
+            let count = number(cdb, if sixteen { 10 } else { 7 }, if sixteen { 4 } else { 2 })
+            if count > self.capacity_blocks() || lba > self.capacity_blocks() - count { return self.failure(sense_illegal_request, asc_lba_range) }
+            self.flush_pending = !self.write_protected()
+            return Plan(direction: .none, bytes: 0)
+        case read_capacity10:
+            var bytes = core.buffer<u8>(capacity: 8)
+            let last = self.capacity_blocks() - 1
+            be(&bytes, if last > 0xffffffff { 0xffffffff } else { last }, 4)
+            be(&bytes, self.block_bytes, 4)
+            return self.reply(consume bytes, 8)
+        case service_action_in16:
+            if cdb[1] & 31 != 0x10 { return self.failure(sense_illegal_request, asc_invalid_field) } // READ CAPACITY(16)
+            var bytes = core.buffer_repeating<u8>(0, count: 32)
+            put_be(&bytes, 0, self.capacity_blocks() - 1, 8)
+            put_be(&bytes, 8, self.block_bytes, 4)
+            if self.medium != .optical {
+                if let backend = borrow self.backend {
+                    // SBC READ CAPACITY(16), byte13 LBPPBE: log2 logical
+                    // blocks per physical block. Lowest aligned LBA is zero.
+                    bytes[13] = backend.pointee.pointee.geometry().physical_exponent()
+                }
+            }
+            return self.reply(consume bytes, number(cdb, 10, 4))
+        case read10, read12, read16, write10, write12, write16:
+            let writing = opcode == write10 || opcode == write12 || opcode == write16
+            if writing && self.write_protected() { return self.failure(sense_data_protect, asc_write_protected) }
+            let sixteen = opcode == read16 || opcode == write16
+            let ten = opcode == read10 || opcode == write10
+            let lba = number(cdb, 2, if sixteen { 8 } else { 4 })
+            let count = if ten { number(cdb, 7, 2) } else if sixteen { number(cdb, 10, 4) } else { number(cdb, 6, 4) }
+            if cdb[1] & 0xe0 != 0 { return self.failure(sense_illegal_request, asc_invalid_field) } // no protection information
+            // DPO is a cache-placement hint; FUA is implemented by stable writes.
+            // Reject FUA_NV, reserved and obsolete relative-address bits.
+            if cdb[1] & data_command_unsupported != 0 { return self.failure(sense_illegal_request, asc_invalid_field) }
+            if count > self.capacity_blocks() || lba > self.capacity_blocks() - count { return self.failure(sense_illegal_request, asc_lba_range) }
+            self.stream = !writing
+            self.writing = writing
+            self.stable = cdb[1] & force_unit_access != 0
+            self.offset = lba * self.block_bytes
+            self.remaining = count * self.block_bytes
+            // SBC FUA also applies to reads. Drain earlier cached writes first
+            // so the bytes returned by pread agree with synchronized media.
+            self.flush_pending = !writing && self.stable && count != 0 && !self.write_protected()
+            let direction: Direction = if self.remaining == 0 { .none } else if writing { .output } else { .input }
+            return Plan(direction: direction, bytes: self.remaining)
+        case read_toc: return self.toc(cdb)
+        default: return self.failure(sense_illegal_request, asc_invalid_command)
+        }
+    }
+    mutating func inquiry(_ cdb: ReadSpan<u8>) -> Plan {
+        let peripheral: u8 = if self.medium == .optical { 5 } else { 0 } // MMC CD/DVD or SBC disk
+        if cdb[1] & 1 != 0 {
+            if cdb[2] != 0 { return self.failure(sense_illegal_request, asc_invalid_field) }
+            var bytes = core.buffer<u8>(capacity: 5)
+            bytes.append(peripheral)
+            bytes.append(0) // Supported VPD Pages
+            be(&bytes, 1, 2)
+            bytes.append(0) // only this VPD page; no fabricated serial identity
+            return self.reply(consume bytes, number(cdb, 3, 2))
+        }
+        if cdb[2] != 0 { return self.failure(sense_illegal_request, asc_invalid_field) }
+        var bytes = core.buffer_repeating<u8>(0, count: 36)
+        bytes[0] = peripheral
+        bytes[1] = if self.medium == .optical { 0x80 } else { 0 } // removable medium
+        bytes[2] = 5
+        bytes[3] = 2 // response data format
+        bytes[4] = 31 // additional bytes after byte4
+        ascii(&bytes, 8, 8, "SKOPJEMU")
+        ascii(&bytes, 16, 16, if self.medium == .optical { "Virtual DVD-ROM" } else { "Virtual USB disk" })
+        ascii(&bytes, 32, 4, "0001")
+        return self.reply(consume bytes, number(cdb, 3, 2))
+    }
+    mutating func take_attention() -> Optional<u8> {
+        if self.removed_attention {
+            self.removed_attention = false
+            return .some(asc_medium_absent)
+        }
+        if self.inserted_attention {
+            self.inserted_attention = false
+            return .some(asc_medium_changed)
+        }
+        return .none
+    }
+    mutating func request_sense(_ cdb: ReadSpan<u8>) -> Plan {
+        if cdb[1] & 1 != 0 { return self.failure(sense_illegal_request, asc_invalid_field) } // fixed format only
+        if self.sense_key == 0 {
+            if let code = self.take_attention() {
+                self.sense_key = sense_unit_attention
+                self.sense_code = code
+                self.sense_qualifier = 0
+            }
+        }
+        var bytes = core.buffer_repeating<u8>(0, count: 18)
+        bytes[0] = 0x70 // current fixed-format sense, no valid information field
+        bytes[2] = self.sense_key
+        bytes[7] = 10 // additional sense length
+        bytes[12] = self.sense_code
+        bytes[13] = self.sense_qualifier
+        self.sense_key = 0
+        self.sense_code = 0
+        self.sense_qualifier = 0
+        return self.reply(consume bytes, u64(cdb[4]))
+    }
+    mutating func mode_sense(_ cdb: ReadSpan<u8>, _ ten: Bool) -> Plan {
+        let page = cdb[2] & 63
+        let control = cdb[2] >> 6 // current/changeable/default/saved values
+        if cdb[3] != 0 || control == 3 { return self.failure(sense_illegal_request, asc_invalid_field) }
+        if page != 0 && page != 0x3f && !(page == 0x2a && self.medium == .optical) && !(page == caching_page && self.medium == .disk) { return self.failure(sense_illegal_request, asc_invalid_field) }
+        let header = if ten { 8 } else { 4 }
+        var bytes = core.buffer_repeating<u8>(0, count: header)
+        let device_parameters = if ten { 3 } else { 2 }
+        if self.write_protected() { bytes[device_parameters] = 0x80 } // WriteProtect
+        else { bytes[device_parameters] = 0x10 } // DPOFUA: accepts DPO and implements FUA
+        if self.medium == .disk && (page == caching_page || page == 0x3f) {
+            let start = bytes.count()
+            for _ in 0..<20 { bytes.append(0) } // SBC caching page: two-byte header + 18 parameter bytes
+            bytes[start] = caching_page
+            bytes[start + 1] = 18
+            // Host writes may be cached until FUA/flush. Mode parameters are
+            // fixed, so changeable values are zero and MODE SELECT is rejected.
+            if control != 1 && !self.write_protected() { bytes[start + 2] = write_cache_enable }
+        }
+        if self.medium == .optical && (page == 0x2a || page == 0x3f) {
+            let start = bytes.count()
+            for _ in 0..<28 { bytes.append(0) }
+            bytes[start] = 0x2a // MMC CD/DVD capabilities and mechanical status page
+            bytes[start + 1] = 26
+            if control != 1 { // capabilities are not changeable
+                bytes[start + 2] = 0x08 // DVD-ROM read, no writable-media profiles
+                bytes[start + 6] = 0x29 // tray mechanism[7:5]=1, eject[3], lock supported[0]
+                if self.removal_prevented { bytes[start + 6] |= 1 << 1 } // Lock State
+            }
+        }
+        let mode_data_length = u64(bytes.count() - 2) // MODE SENSE(10) excludes its two-byte length
+        if ten { put_be(&bytes, 0, mode_data_length, 2) }
+        else { bytes[0] = u8(bytes.count() - 1) }
+        let allocation = if ten { number(cdb, 7, 2) } else { u64(cdb[4]) }
+        return self.reply(consume bytes, allocation)
+    }
+    mutating func toc(_ cdb: ReadSpan<u8>) -> Plan {
+        if self.medium != .optical { return self.failure(sense_illegal_request, asc_invalid_command) }
+        // Oak's DOS CD driver uses byte 9's legacy format when the MMC format is zero.
+        // Ignoring it returns the wrong TOC length and leaves the driver waiting.
+        let mmc_format = cdb[2] & 0x0f // MMC format occupies byte2[3:0].
+        let legacy_format = cdb[9] >> 6 // SFF-8020i format occupies byte9[7:6].
+        let format = if mmc_format != 0 { mmc_format } else { legacy_format }
+        if format > 1 || (cdb[6] > 1 && cdb[6] != 0xaa) { return self.failure(sense_illegal_request, asc_invalid_field) }
+        let msf = cdb[1] & 2 != 0
+        var bytes = core.buffer<u8>(capacity: 20)
+        be(&bytes, 0, 2) // filled after track records
+        bytes.append(1) // first track/session
+        bytes.append(1) // last track/session
+        if cdb[6] != 0xaa { toc_track(&bytes, 1, 0, msf) }
+        if format == 0 { toc_track(&bytes, 0xaa, self.capacity_blocks(), msf) } // lead-out
+        let toc_data_length = u64(bytes.count() - 2) // excludes the length field itself
+        put_be(&bytes, 0, toc_data_length, 2)
+        return self.reply(consume bytes, number(cdb, 7, 2))
+    }
+    mutating func configuration(_ cdb: ReadSpan<u8>) -> Plan {
+        if self.medium != .optical { return self.failure(sense_illegal_request, asc_invalid_command) }
+        var bytes = core.buffer_repeating<u8>(0, count: 8)
+        put_be(&bytes, 6, if self.present { 0x0010 } else { 0 }, 2) // DVD-ROM profile, or no current medium
+        let feature = number(cdb, 2, 2)
+        if feature == 0 {
+            be(&bytes, 0, 2) // Profile List feature
+            bytes.append(3) // current + persistent, version0
+            bytes.append(4) // one four-byte profile descriptor
+            be(&bytes, 0x0010, 2)
+            bytes.append(if self.present { 1 } else { 0 }) // profile descriptor.Current
+            bytes.append(0)
+        }
+        let configuration_data_length = u64(bytes.count() - 4) // excludes the four-byte length
+        put_be(&bytes, 0, configuration_data_length, 4)
+        return self.reply(consume bytes, number(cdb, 7, 2))
+    }
+    mutating func event_status(_ cdb: ReadSpan<u8>) -> Plan {
+        // MMC GET EVENT STATUS NOTIFICATION: polled Media class only. Keep
+        // notifications through short header probes; a full descriptor consumes
+        // one coalesced transition. Other SCSI commands do not clear this queue.
+        if self.medium != .optical || cdb[1] != 1 { return self.failure(sense_illegal_request, asc_invalid_field) }
+        let requested = cdb[4] & media_class != 0
+        var bytes = core.buffer_repeating<u8>(0, count: if requested { 8 } else { 4 })
+        put_be(&bytes, 0, if requested { 6 } else { 2 }, 2)
+        bytes[2] = if requested { 4 } else { 0x80 } // Media class4, or NEA (no requested class available)
+        bytes[3] = media_class
+        if requested {
+            let event = if self.removed_event { media_event_removed }
+                else if self.inserted_event { media_event_inserted } else { media_event_none }
+            bytes[4] = event
+            bytes[5] = if self.tray_open { media_status_open } else if self.present { media_status_present } else { 0 }
+            if number(cdb, 7, 2) >= 8 {
+                if event == media_event_removed { self.removed_event = false }
+                else if event == media_event_inserted { self.inserted_event = false }
+            }
+        }
+        return self.reply(consume bytes, number(cdb, 7, 2))
+    }
+    public mutating func write(_ bytes: ReadSpan<u8>) -> Progress {
+        // One bounded transport payload per request. NAK retries poll the same
+        // owned request, never submit it twice; ACK follows host completion.
+        if !self.writing || bytes.count <= 0 || bytes.count > storage.maximum_request_bytes || u64(bytes.count) > self.remaining {
+            let _ = self.failure(sense_illegal_request, asc_invalid_field)
+            return .failed
+        }
+        if self.waiting {
+            if let completion = self.poll_io() {
+                self.waiting = false
+                if !completion.success || bytes.count != self.inflight_bytes {
+                    let _ = self.failure(sense_medium_error, asc_write_error)
+                    return .failed
+                }
+                self.offset += u64(self.inflight_bytes)
+                self.remaining -= u64(self.inflight_bytes)
+                return .done
+            }
+        } else {
+            var payload = core.buffer<u8>(capacity: bytes.count)
+            for byte in bytes { payload.append(byte) }
+            let request = storage.Request(operation: .write, offset: self.offset, count: bytes.count,
+                bytes: sync.freeze(consume payload), stable: self.stable)
+            if self.submit(request) {
+                self.waiting = true
+                self.inflight_bytes = bytes.count
+            }
+        }
+        return .waiting
+    }
+    public mutating func finish() -> Progress {
+        if self.failed { return .failed }
+        if !self.flush_pending { return .done }
+        if self.waiting {
+            if let completion = self.poll_io() {
+                self.waiting = false
+                self.flush_pending = false
+                if !completion.success {
+                    let _ = self.failure(sense_medium_error, asc_write_error)
+                    return .failed
+                }
+                return .done
+            }
+        } else {
+            // Defer side effects until the transport accepts the command and
+            // polls status (or FUA read data). Reset discards this generation,
+            // not completed writes.
+            self.waiting = self.submit(storage.Request(operation: .flush, bytes: storage.empty_payload()))
+        }
+        return .waiting
+    }
+    public mutating func read(_ maximum: Int) -> Read {
+        if maximum <= 0 { return .data(storage.empty_bytes()) }
+        if self.flush_pending {
+            switch self.finish() {
+            case .waiting: return .waiting
+            case .failed: return .failed
+            case .done: {}
+            }
+        }
+        if self.response_index == self.response.count() && self.stream && self.remaining != 0 {
+            if self.waiting {
+                if let completion = self.poll_io() {
+                    self.waiting = false
+                    // Taking the completion apart leaves `data` as the only
+                    // handle to the read chunk (up to 1 MiB), so it becomes
+                    // this target's response in place.
+                    let storage.Completion(success: success, bytes: data) = consume completion
+                    if !success || data.count() != self.inflight_bytes {
+                        let _ = self.failure(sense_medium_error, asc_read_error)
+                        return .failed
+                    }
+                    self.response = sync.local_array(consume data)
+                    self.response_index = 0
+                } else { return .waiting }
+            } else {
+                let count = Int(if self.remaining < u64(maximum) { self.remaining } else { u64(maximum) })
+                let chunk = if count > storage.maximum_request_bytes { storage.maximum_request_bytes } else { count }
+                let request = storage.Request(operation: .read, offset: self.offset, count: chunk, bytes: storage.empty_payload())
+                if self.submit(request) { self.waiting = true; self.inflight_bytes = chunk }
+                return .waiting
+            }
+        }
+        let available = self.response.count() - self.response_index
+        let count = if available < maximum { available } else { maximum }
+        var bytes = core.buffer<u8>(capacity: count)
+        let source = self.response.span()
+        for index in 0..<count { bytes.append(source[self.response_index + index]) }
+        self.response_index += count
+        self.remaining -= u64(count)
+        if self.stream { self.offset += u64(count) }
+        return .data(core.freeze(consume bytes))
+    }
+}
+func number(_ bytes: ReadSpan<u8>, _ offset: Int, _ width: Int) -> u64 {
+    var value: u64 = 0
+    for index in 0..<width { value = (value << 8) | u64(bytes[offset + index]) }
+    return value
+}
+func be(_ bytes: inout core.Buffer<u8>, _ value: u64, _ width: Int) {
+    for index in 0..<width { bytes.append(u8(truncating: value >> u64((width - index - 1) * 8))) }
+}
+func put_be(_ bytes: inout core.Buffer<u8>, _ offset: Int, _ value: u64, _ width: Int) {
+    for index in 0..<width { bytes[offset + index] = u8(truncating: value >> u64((width - index - 1) * 8)) }
+}
+func ascii(_ bytes: inout core.Buffer<u8>, _ offset: Int, _ width: Int, _ value: StaticString) {
+    let text = core.string_bytes(value)
+    for index in 0..<width { bytes[offset + index] = if index < text.count { text[index] } else { b' ' } }
+}
+func toc_track(_ bytes: inout core.Buffer<u8>, _ track: u8, _ lba: u64, _ msf: Bool) {
+    bytes.append(0)
+    bytes.append(0x14) // ADR=1 Q-channel address, CONTROL=4 data track
+    bytes.append(track)
+    bytes.append(0)
+    if msf {
+        let frames = lba + 150 // MSF starts with a two-second lead-in, 75 frames/second
+        bytes.append(0)
+        bytes.append(u8(truncating: frames / (60 * 75)))
+        bytes.append(u8((frames / 75) % 60))
+        bytes.append(u8(frames % 75))
+    } else { be(&bytes, lba, 4) }
+}
+public func target(_ backend: Unique<any storage.Backend>, medium: Medium = .optical) -> Target {
+    let block_bytes: u64 = if medium == .optical { 2048 } else { 512 }
+    assert(backend.pointee.capacity_bytes() >= block_bytes && backend.pointee.capacity_bytes() % block_bytes == 0)
+    return Target(backend: .some(consume backend), medium: medium, block_bytes: block_bytes, response: storage.empty_bytes())
+}
+
+public func empty_optical_target() -> Target {
+    return Target(backend: .none, medium: .optical, block_bytes: optical_block_bytes,
+        present: false, response: storage.empty_bytes())
+}

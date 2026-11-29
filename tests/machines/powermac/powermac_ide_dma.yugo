@@ -1,0 +1,296 @@
+import core
+import devices.ide
+import ide_fixture
+import base.memory
+import machines.powermac
+import test
+import sync
+
+// Independent PowerMac encodings: channels 0x16/0x1a route to DMA sources 2/3
+// and disk sources 13/14. No production decoder constants are used here.
+const macio_base: u64 = 0x80000000
+const primary_ide: u64 = macio_base + 0x20000
+const secondary_ide: u64 = macio_base + 0x21000
+const primary_dma: u64 = macio_base + 0x8000 + 0x16 * 128
+const secondary_dma: u64 = macio_base + 0x8000 + 0x1a * 128
+const pic_base: u64 = macio_base + 0x40000
+const pic_iack: u64 = pic_base + 0x200a0
+const pic_eoi: u64 = pic_base + 0x200b0
+const ram_bytes: u64 = 1024 * 1024
+const payload: u64 = 4096
+const disk_irq: u64 = 1 << 30
+const dma_irq: u64 = 1 << 31
+struct Fixture {
+    var ram: memory.Ram
+    var host: powermac.UniNorth
+    let line: powermac.InterruptLine
+    let disk: sync.Shared<Mutex<ide_fixture.State>>
+    let optical: sync.Shared<Mutex<ide_fixture.State>>
+}
+func write(_ fixture: inout Fixture, _ address: u64, _ value: u64, width: Int = 4) {
+    test.expect_ok(fixture.host.access(address, width: width, write: true, value: value, ram: memory.dma(fixture.ram).pointee))
+}
+func read(_ fixture: inout Fixture, _ address: u64, width: Int = 4) -> u64 {
+    return test.expect_ok(fixture.host.access(address, width: width, write: false, ram: memory.dma(fixture.ram).pointee))
+}
+func task(_ fixture: inout Fixture, _ channel: u64, _ register: Int, _ value: u64) {
+    write(&fixture, channel + u64(register * 16), value, width: 1)
+}
+func map_and_route(_ fixture: inout Fixture) {
+    test.expect_ok(fixture.host.bus.config_function(0x60, 0x10, 4, true, macio_base, memory.dma(fixture.ram).pointee))
+    // Internal DMA and IRQs work with PCI bus mastering off and INTx disabled.
+    test.expect_ok(fixture.host.bus.config_function(0x60, 4, 2, true, 0x402, memory.dma(fixture.ram).pointee))
+    write(&fixture, pic_base + 0x20080, 0)
+    for source in [2, 3, 13, 14] {
+        let source_offset = u64(source * 32)
+        write(&fixture, pic_base + 0x10000 + source_offset, 0x00450040 + u64(source)) // Level, priority5, vector64+source.
+        write(&fixture, pic_base + 0x10010 + source_offset, 1)
+    }
+}
+func fixture() -> Fixture {
+    let regions = [memory.Range(base: 0, bytes: ram_bytes)]
+    let ram = test.expect_ok(memory.allocate_ranges(regions[0..<1]))
+    let disk = ide_fixture.state(8 * 512)
+    let optical = ide_fixture.state(8 * 2048)
+    let primary = ide.channel(test.expect_ok(ide.disk(ide_fixture.backend(disk))), ide.absent_drive())
+    let secondary = ide.channel(test.expect_ok(ide.optical(ide_fixture.backend(optical, writable: false))), ide.absent_drive())
+    let line = powermac.interrupt_line()
+    let pic = powermac.interrupt_controller(output: .some(line))
+    var host = powermac.uninorth(interrupts: .some(pic))
+    host.bus.attach(powermac.macio_with_ide(powermac.serial_console(), consume primary, consume secondary, interrupts: .some(pic)))
+    var result = Fixture(ram: consume ram, host: consume host, line: line, disk: disk, optical: optical)
+    map_and_route(&result)
+    return consume result
+}
+func descriptor(_ fixture: inout Fixture, at address: u64, command: u64, count: u64 = 0, data: u64 = 0) {
+    test.expect_ok(fixture.ram.write(address, 4, count | (command << 16)))
+    test.expect_ok(fixture.ram.write(address + 4, 4, data))
+    test.expect_ok(fixture.ram.write(address + 8, 8, 0))
+}
+func start(_ fixture: inout Fixture, _ channel: u64, at address: u64 = 0) {
+    write(&fixture, channel + 12, address)
+    write(&fixture, channel, 0x80008000) // Mask and set RUN.
+}
+func disk_command(_ fixture: inout Fixture, _ command: u64, sectors: u64 = 1) {
+    task(&fixture, primary_ide, 6, 0xe0) // LBA28, device0, high address bits zero.
+    task(&fixture, primary_ide, 2, sectors)
+    task(&fixture, primary_ide, 3, 1)
+    task(&fixture, primary_ide, 4, 0)
+    task(&fixture, primary_ide, 5, 0)
+    task(&fixture, primary_ide, 7, command)
+}
+func poll(_ fixture: inout Fixture) { test.expect_ok(fixture.host.poll(&memory.dma_mut(&fixture.ram).pointee)) }
+func drain(_ fixture: inout Fixture, _ channel: u64) {
+    for _ in 0..<64 {
+        poll(&fixture)
+        if read(&fixture, channel + 4) & 0x400 == 0 { return } // ACTIVE.
+    }
+    test.fail("MacIO IDE DMA list did not stop")
+}
+func read_list(_ fixture: inout Fixture, count: u64 = 512, data: u64 = payload) {
+    descriptor(&fixture, at: 0, command: 0x3030, count: count, data: data) // INPUT_LAST, always interrupt, STREAM0.
+    descriptor(&fixture, at: 16, command: 0x7000) // STOP.
+}
+func write_list(_ fixture: inout Fixture) {
+    descriptor(&fixture, at: 0, command: 0x1030, count: 512, data: payload) // OUTPUT_LAST, always interrupt.
+    descriptor(&fixture, at: 16, command: 0x7000)
+    for index in 0..<512 { test.expect_ok(fixture.ram.write(payload + u64(index), 1, u64(index & 255))) }
+}
+
+@test func primary_scatter_read_wakes_from_endpoint_readiness_and_acknowledges_both_irq_sources() {
+    var fixture = fixture()
+    descriptor(&fixture, at: 0, command: 0x2000, count: 1, data: payload + 1) // INPUT_MORE.
+    descriptor(&fixture, at: 16, command: 0x2000, count: 511, data: payload + 100)
+    descriptor(&fixture, at: 32, command: 0x3030, count: 512, data: payload + 1024)
+    descriptor(&fixture, at: 48, command: 0x7000)
+    start(&fixture, primary_dma)
+    poll(&fixture) // The engine can be started before the ATA command.
+    assert(fixture.host.bus.next_poll_microseconds() == .none)
+    disk_command(&fixture, 0xc8, sectors: 2)
+    assert(fixture.host.bus.next_poll_microseconds() == .some(1000))
+    fixture.host.tick(10) // Submit the read.
+    fixture.host.tick(11) // Data ready; the captured descriptor must wake immediately.
+    assert(fixture.host.bus.next_poll_microseconds() == .some(0))
+    drain(&fixture, primary_dma)
+    assert(read(&fixture, primary_ide + 0x300) == (dma_irq | disk_irq))
+    assert(read(&fixture, secondary_ide + 0x300) == 0)
+    assert(fixture.line.asserted() && read(&fixture, pic_iack) == 0x42)
+    write(&fixture, primary_ide + 0x300, dma_irq)
+    write(&fixture, pic_eoi, 0)
+    assert(fixture.line.asserted() && read(&fixture, pic_iack) == 0x4d)
+    assert(read(&fixture, primary_ide + 0x70, width: 1) == 0x50)
+    write(&fixture, pic_eoi, 0)
+    assert(!fixture.line.asserted() && fixture.host.bus.next_poll_microseconds() == .none)
+    let media = core.lock_mutex(fixture.disk.pointee)
+    assert(test.expect_ok(fixture.ram.read(payload + 1, 1)) == u64(media.pointee.bytes[512]))
+    for index in 0..<511 { assert(test.expect_ok(fixture.ram.read(payload + 100 + u64(index), 1)) == u64(media.pointee.bytes[513 + index])) }
+    for index in 0..<512 { assert(test.expect_ok(fixture.ram.read(payload + 1024 + u64(index), 1)) == u64(media.pointee.bytes[1024 + index])) }
+}
+
+@test func secondary_atapi_dma_uses_pio_cdb_and_completes_after_stop() {
+    var fixture = fixture()
+    read_list(&fixture, count: 4096)
+    task(&fixture, secondary_ide, 1, 1) // PACKET Features.DMA.
+    task(&fixture, secondary_ide, 4, 0) // DMA ignores the PIO phase byte limit.
+    task(&fixture, secondary_ide, 5, 0)
+    task(&fixture, secondary_ide, 7, 0xa0)
+    start(&fixture, secondary_dma)
+    poll(&fixture)
+    assert(fixture.host.bus.next_poll_microseconds() == .none) // Waiting for CDB is guest work.
+    let cdb: [u8; 12] = [0x28, 0, 0, 0, 0, 1, 0, 0, 2, 0, 0, 0] // SCSI READ(10): two CD blocks from LBA1.
+    for word in 0..<6 { write(&fixture, secondary_ide, u64(cdb[word * 2]) | (u64(cdb[word * 2 + 1]) << 8), width: 2) }
+    drain(&fixture, secondary_dma)
+    assert(read(&fixture, secondary_ide + 0x300) == dma_irq)
+    assert(fixture.host.bus.next_poll_microseconds() == .some(1000)) // SCSI finish still needs service.
+    poll(&fixture)
+    assert(read(&fixture, secondary_ide + 0x300) == (dma_irq | disk_irq))
+    assert(read(&fixture, primary_ide + 0x300) == 0)
+    assert(read(&fixture, pic_iack) == 0x43)
+    write(&fixture, secondary_ide + 0x300, dma_irq)
+    write(&fixture, pic_eoi, 0)
+    assert(read(&fixture, pic_iack) == 0x4e)
+    assert(read(&fixture, secondary_ide + 0x20, width: 1) == 3) // C/D=1 and I/O=1, command complete.
+    let _ = read(&fixture, secondary_ide + 0x70, width: 1)
+    write(&fixture, pic_eoi, 0)
+    assert(!fixture.line.asserted() && fixture.host.bus.next_poll_microseconds() == .none)
+    let media = core.lock_mutex(fixture.optical.pointee)
+    for index in 0..<4096 { assert(test.expect_ok(fixture.ram.read(payload + u64(index), 1)) == u64(media.pointee.bytes[2048 + index])) }
+}
+
+@test func final_dma_write_is_owned_until_durable_completion_with_a_future_idle_deadline() {
+    var fixture = fixture()
+    write_list(&fixture)
+    core.lock_mutex(fixture.disk.pointee).pointee.hold = true
+    disk_command(&fixture, 0xca)
+    start(&fixture, primary_dma)
+    drain(&fixture, primary_dma)
+    assert(read(&fixture, primary_ide + 0x300) == dma_irq)
+    assert(fixture.host.bus.next_poll_microseconds() == .some(1000))
+    poll(&fixture) // Submit the device-owned final write after STOP.
+    assert(core.lock_mutex(fixture.disk.pointee).pointee.submissions == 1)
+    test.expect_ok(fixture.ram.clear(payload, count: 512))
+    fixture.host.tick(1000)
+    poll(&fixture)
+    assert(fixture.host.bus.next_poll_microseconds() == .some(2000)) // Held host I/O does not request a zero-time spin.
+    assert(read(&fixture, primary_ide + 0x300) == dma_irq)
+    write(&fixture, primary_ide + 0x300, dma_irq)
+    core.lock_mutex(fixture.disk.pointee).pointee.hold = false
+    fixture.host.tick(2000)
+    assert(read(&fixture, primary_ide + 0x300) == disk_irq && fixture.line.asserted())
+    assert(fixture.host.bus.next_poll_microseconds() == .none)
+    let media = core.lock_mutex(fixture.disk.pointee)
+    assert(media.pointee.stable_writes == 1)
+    for index in 0..<512 { assert(media.pointee.bytes[512 + index] == u8(truncating: index)) }
+}
+
+@test func late_host_write_failure_is_an_ata_error_after_successful_dma_delivery() {
+    var fixture = fixture()
+    write_list(&fixture)
+    disk_command(&fixture, 0xca)
+    start(&fixture, primary_dma)
+    drain(&fixture, primary_dma)
+    core.lock_mutex(fixture.disk.pointee).pointee.fail = true
+    poll(&fixture)
+    poll(&fixture)
+    assert(read(&fixture, primary_dma + 4) == 0x8000) // STOP, no DEAD: the DMA transfer succeeded.
+    assert(test.expect_ok(fixture.ram.read(12, 4)) == 0x84000000)
+    assert(read(&fixture, primary_ide + 0x300) == (dma_irq | disk_irq))
+    assert(read(&fixture, primary_ide + 0x70, width: 1) == 0x41)
+    assert(read(&fixture, primary_ide + 0x10, width: 1) == 0x40) // UNC, failed sector remains current.
+    assert(read(&fixture, primary_ide + 0x20, width: 1) == 1 && read(&fixture, primary_ide + 0x30, width: 1) == 1)
+    assert(core.lock_mutex(fixture.disk.pointee).pointee.stable_writes == 0)
+    assert(fixture.host.bus.next_poll_microseconds() == .none)
+}
+
+@test func nien_masks_only_disk_irq_and_invalid_dma_buffer_does_not_consume_media_data() {
+    var fixture = fixture()
+    read_list(&fixture, data: ram_bytes - 4) // Complete buffer preflight fails before consuming ATA input.
+    write(&fixture, primary_ide + 0x160, 2, width: 1) // nIEN.
+    disk_command(&fixture, 0xc8)
+    fixture.host.tick(1)
+    fixture.host.tick(2)
+    start(&fixture, primary_dma)
+    drain(&fixture, primary_dma)
+    assert(read(&fixture, primary_dma + 4) == 0x8800 && fixture.line.asserted())
+    assert(test.expect_ok(fixture.ram.read(12, 4)) == 0x8c000200) // Full 512-byte residual, DEAD|ACTIVE|RUN.
+    assert(read(&fixture, primary_ide + 0x300) == dma_irq)
+    assert(read(&fixture, primary_ide + 0x160, width: 1) == 0x58) // Data still pending.
+    write(&fixture, primary_dma, 0x80000000) // Clear RUN/DEAD before repairing the descriptor.
+    write(&fixture, primary_ide + 0x300, dma_irq)
+    read_list(&fixture)
+    start(&fixture, primary_dma)
+    drain(&fixture, primary_dma)
+    assert(read(&fixture, primary_ide + 0x300) == dma_irq) // nIEN hides the now-completed ATA command.
+    write(&fixture, primary_ide + 0x300, dma_irq)
+    assert(!fixture.line.asserted())
+    write(&fixture, primary_ide + 0x160, 0, width: 1)
+    assert(fixture.line.asserted() && read(&fixture, primary_ide + 0x300) == disk_irq)
+    assert(core.lock_mutex(fixture.disk.pointee).pointee.submissions == 1)
+}
+
+@test func software_reset_discards_partial_dma_and_preserves_the_endpoint_capability() {
+    var fixture = fixture()
+    descriptor(&fixture, at: 0, command: 0x1030, count: 3, data: payload) // Short list, incomplete ATA sector.
+    descriptor(&fixture, at: 16, command: 0x7000)
+    disk_command(&fixture, 0xca)
+    start(&fixture, primary_dma)
+    drain(&fixture, primary_dma)
+    assert(read(&fixture, primary_ide + 0x300) == dma_irq)
+    assert(core.lock_mutex(fixture.disk.pointee).pointee.submissions == 0)
+    write(&fixture, primary_ide + 0x160, 4, width: 1) // SRST discards the incomplete ATA sector.
+    write(&fixture, primary_dma, 0x80000000) // DMA has an independent stop/acknowledgment path.
+    write(&fixture, primary_ide + 0x300, dma_irq)
+    write(&fixture, primary_ide + 0x160, 0, width: 1)
+    assert(!fixture.line.asserted() && read(&fixture, primary_dma + 4) == 0)
+    assert(read(&fixture, primary_ide + 0x300) == 0 && fixture.host.bus.next_poll_microseconds() == .none)
+    write_list(&fixture)
+    disk_command(&fixture, 0xca)
+    start(&fixture, primary_dma)
+    drain(&fixture, primary_dma)
+    poll(&fixture)
+    poll(&fixture)
+    assert(core.lock_mutex(fixture.disk.pointee).pointee.stable_writes == 1) // DMA capability survived reset.
+    assert(read(&fixture, primary_ide + 0x70, width: 1) == 0x50)
+}
+
+@test func srst_retires_an_accepted_write_before_the_next_dma_command() {
+    var fixture = fixture()
+    write_list(&fixture)
+    core.lock_mutex(fixture.disk.pointee).pointee.hold = true
+    disk_command(&fixture, 0xca)
+    start(&fixture, primary_dma)
+    drain(&fixture, primary_dma)
+    poll(&fixture) // The old write is now backend-owned.
+    write(&fixture, primary_ide + 0x160, 4, width: 1)
+    assert(fixture.host.bus.next_poll_microseconds() == .none)
+    write(&fixture, primary_dma, 0x80000000)
+    write(&fixture, primary_ide + 0x300, dma_irq)
+    write(&fixture, primary_ide + 0x160, 0, width: 1)
+    read_list(&fixture)
+    disk_command(&fixture, 0xc8)
+    start(&fixture, primary_dma)
+    poll(&fixture)
+    assert(read(&fixture, primary_ide + 0x300) == 0 && !fixture.line.asserted())
+    assert(core.lock_mutex(fixture.disk.pointee).pointee.submissions == 1)
+    core.lock_mutex(fixture.disk.pointee).pointee.hold = false
+    drain(&fixture, primary_dma)
+    assert(core.lock_mutex(fixture.disk.pointee).pointee.stable_writes == 1)
+    for index in 0..<512 { assert(test.expect_ok(fixture.ram.read(payload + u64(index), 1)) == u64(index & 255)) }
+    assert(read(&fixture, primary_ide + 0x300) == (dma_irq | disk_irq))
+}
+
+@test func pio_pending_storage_has_a_deadline_but_waiting_for_guest_bytes_does_not() {
+    var fixture = fixture()
+    disk_command(&fixture, 0x20) // PIO READ SECTORS uses the same storage-progress deadline.
+    assert(fixture.host.bus.next_poll_microseconds() == .some(1000))
+    poll(&fixture)
+    poll(&fixture)
+    assert(fixture.host.bus.next_poll_microseconds() == .none) // DRQ waits for the guest, not host work.
+    for _ in 0..<256 { let _ = read(&fixture, primary_ide, width: 2) }
+    let _ = read(&fixture, primary_ide + 0x70, width: 1)
+    disk_command(&fixture, 0xe7) // FLUSH CACHE needs asynchronous completion service too.
+    fixture.host.tick(0xffffffffffffffff - 500)
+    assert(fixture.host.bus.next_poll_microseconds() == .some(0xffffffffffffffff)) // Saturate rather than wrap early.
+    poll(&fixture)
+    assert(fixture.host.bus.next_poll_microseconds() == .none)
+}

@@ -1,0 +1,525 @@
+import core
+import base.diagnostics
+import frontend.display
+import host.clock as host_clock
+import devices.ide_media
+import frontend.input
+import devices.ohci
+import machines.powermac.boot as powerpc_boot
+import machines.powermac.machine as powerpc_machine
+import machines.powermac
+import sync
+import devices.usb
+import base.wake_signal
+
+// Portable session core with fixed IDE media and optional software VGA.
+// No native window, terminal or file policy. Shared USB classes own HID reports;
+// this module selects their host input source and cold-attachment policy.
+public enum Clock { case host; case fixed(u32) }
+public enum InputDevices { case adb; case usb(input.PointerMode) }
+public struct Configuration {
+    public let firmware: sync.Array<u8>
+    public let options: powerpc_boot.Options
+    public let kernel: Optional<powerpc_boot.KernelImages>
+    public let clock: Clock = .host
+    public let initially_paused: Bool = false
+    public let inputs: InputDevices = .adb
+}
+public enum State: core.Equatable { case starting; case running; case paused; case retiring; case stopped; case failed }
+public struct Snapshot {
+    public var state: State = .starting
+    public var epoch: u64 = 0
+    public var pc: u64 = 0
+    public var ticks: u64 = 0
+    public var instructions: u64 = 0
+    public var waiting: Bool = false
+    public var finished: Bool = false // Owned resources have left scope; the worker thread is finishing.
+    public var message: StaticString = ""
+    public var failure: Optional<powerpc_machine.Failure> = .none
+}
+public enum CaptureState: core.Equatable { case idle; case pending; case ready; case failed; case cancelled }
+public enum CaptureReason: core.Equatable { case requested; case failure }
+public struct Capture {
+    public var state: CaptureState = .idle
+    public let reason: CaptureReason = .requested
+    public let sequence: u64 = 0 // Host request identity, monotonic across epochs.
+    public let epoch: u64 = 0
+    public let failure: Optional<powerpc_machine.Failure> = .none
+    public var values: Optional<sync.Array<diagnostics.Value>> = .none
+    public var message: StaticString = ""
+}
+struct Control {
+    var stop: Bool = false
+    var reset: Bool = false
+    var paused: Bool = false
+    var accept_input: Bool = false
+    var input_generation: u64 = 0
+    var persistence_failed: Bool = false
+    var snapshot: Snapshot = Snapshot()
+    var capture: Capture
+}
+struct SharedState {
+    let control: Mutex<Control>
+    let console: powermac.SerialConsole
+    let inputs: InputDevices
+    let keyboard: input.Port // ADB consumes both event kinds from this port.
+    let pointer: input.Port // USB owns separate keyboard/pointer consumers.
+    let output: display.Port
+    let retired_output: Mutex<Optional<display.Update>>
+    let wakeup: wake_signal.Signal
+}
+struct Job {
+    let configuration: Configuration
+    let media: ide_media.Media
+    let nvram: powermac.Nvram
+    let shared: sync.Shared<SharedState>
+}
+enum End { case reset; case stop; case power_off; case failure(powerpc_machine.Failure); case host_failure(StaticString) }
+const external_wait_ns: Int = 100 * 1000 * 1000 // Fallback predicate recheck; input/control/storage notify immediately.
+const retirement_wait_ns: Int = 1000 * 1000 // One-ms poll for Retirable objects without a completion signal.
+const nanoseconds_per_tick: u64 = 1000000000 / u64(powermac.timebase_hz) // Functional 25-MHz board ticks.
+
+// The control lock serializes producer acceptance with the barrier. Device
+// consumers never acquire it. SCC construction clears its own byte queues;
+// disabling producer acceptance before retirement prevents arrivals in between.
+func release_device_input(_ shared: sync.Shared<SharedState>) {
+    shared.pointee.keyboard.clear()
+    shared.pointee.pointer.clear()
+}
+func release_input(_ shared: sync.Shared<SharedState>, _ control: inout Control) {
+    control.input_generation &+= 1
+    release_device_input(shared)
+}
+func input_barrier(_ shared: sync.Shared<SharedState>, _ control: inout Control) {
+    control.accept_input = false
+    release_input(shared, &control)
+}
+func cancel_capture(_ control: inout Control) {
+    if control.capture.state == .pending { control.capture.state = .cancelled }
+}
+func pointer_mode(_ devices: InputDevices) -> input.PointerMode {
+    switch devices { case .adb: return .relative; case .usb(let mode): return mode }
+}
+func input_source(_ event: input.Event, _ shared: sync.Shared<SharedState>) -> Optional<input.Port> {
+    switch shared.pointee.inputs {
+    case .adb:
+        switch event {
+        case .absolute(_, _), .scroll(_, _): return .none // Classic ADB mouse has no absolute reports or wheel.
+        default: return .some(shared.pointee.keyboard)
+        }
+    case .usb(let mode):
+        switch event {
+        case .key(_, _): return .some(shared.pointee.keyboard)
+        case .absolute(_, _): if mode != .absolute { return .none }
+        case .relative(_, _): if mode != .relative { return .none }
+        default: {}
+        }
+        return .some(shared.pointee.pointer)
+    }
+}
+func usb_controller(_ shared: sync.Shared<SharedState>) -> Result<ohci.Controller, StaticString> {
+    var controller = ohci.controller()
+    if case .usb(let mode) = shared.pointee.inputs {
+        // Match the stable keyboard1/pointer2 ordering used by the Arm xHCI
+        // attachment. These are the same full-speed classes, with no PPC state.
+        let keyboard = usb.hid(.keyboard, shared.pointee.keyboard)
+        controller.attach_at(1, usb.peripheral(Unique<any usb.Device>(core.unique(consume keyboard))))?
+        let pointer = usb.hid(.pointer, shared.pointee.pointer, pointer_mode: mode)
+        controller.attach_at(2, usb.peripheral(Unique<any usb.Device>(core.unique(consume pointer))))?
+    }
+    return .ok(consume controller)
+}
+public struct Session {
+    private let shared: sync.Shared<SharedState>
+    private var threads: core.Buffer<Thread<Int>>
+
+    public func snapshot() -> Snapshot { return core.lock_mutex(self.shared.pointee.control).pointee.snapshot }
+    public func input_state() -> input.FrontendState {
+        let control = core.lock_mutex(self.shared.pointee.control)
+        return input.FrontendState(mode: pointer_mode(self.shared.pointee.inputs), enabled: control.pointee.accept_input && !control.pointee.paused &&
+            !control.pointee.reset && !control.pointee.stop, generation: control.pointee.input_generation)
+    }
+    public func submit(_ event: input.Event, generation: u64) -> input.Acceptance {
+        let control = core.lock_mutex(self.shared.pointee.control)
+        if !control.pointee.accept_input || control.pointee.paused || control.pointee.reset || control.pointee.stop ||
+            generation != control.pointee.input_generation { return .inactive }
+        if case .release_all = event {
+            // The producer has discarded earlier native events (focus/capture
+            // barrier) and remains valid for later events in this generation.
+            // Bumping the frontend generation here would make its next sync
+            // discard newly acquired mouse capture and unrelated serial input.
+            // Device ports advance their own barriers, releasing held state.
+            release_device_input(self.shared)
+            return .accepted
+        }
+        guard let source = input_source(event, self.shared) else { return .inactive }
+        if !source.submit(event) {
+            // Losing synchronization in either device releases both. A key must
+            // not remain held when pointer overflow invalidates the frontend.
+            release_input(self.shared, &control.pointee)
+            return .overflow
+        }
+        return .accepted
+    }
+    public func serial_input(_ bytes: ReadSpan<u8>, generation: u64) -> input.Acceptance {
+        let control = core.lock_mutex(self.shared.pointee.control)
+        if !control.pointee.accept_input || control.pointee.paused || control.pointee.reset || control.pointee.stop ||
+            generation != control.pointee.input_generation { return .inactive }
+        let sender = self.shared.pointee.console.input(.a)
+        switch sender.submit(bytes, generation: sender.generation()) {
+        case .accepted: return .accepted
+        case .full: return .overflow
+        case .closed, .stale: return .inactive
+        }
+    }
+    public func output() -> core.Array<powermac.SerialByte> { return self.shared.pointee.console.drain() }
+    public func display_output() -> display.Update {
+        let retained = core.lock_mutex(self.shared.pointee.retired_output)
+        if let update = retained.pointee { return update }
+        return self.shared.pointee.output.snapshot()
+    }
+    public func captured_state() -> Capture { return core.lock_mutex(self.shared.pointee.control).pointee.capture }
+    public func request_capture() -> Optional<u64> {
+        let sequence: u64
+        {
+            let control = core.lock_mutex(self.shared.pointee.control)
+            if !control.pointee.paused || control.pointee.snapshot.state != .paused || control.pointee.reset ||
+                control.pointee.stop || control.pointee.capture.state == .pending { return .none }
+            sequence = control.pointee.capture.sequence &+ 1
+            control.pointee.capture = Capture(state: .pending, sequence: sequence, epoch: control.pointee.snapshot.epoch)
+        }
+        self.shared.pointee.wakeup.wake()
+        return .some(sequence)
+    }
+    public func pause(_ enabled: Bool) {
+        {
+            let control = core.lock_mutex(self.shared.pointee.control)
+            if control.pointee.snapshot.finished || control.pointee.stop { return }
+            if control.pointee.paused != enabled { input_barrier(self.shared, &control.pointee) }
+            if !enabled { cancel_capture(&control.pointee) }
+            control.pointee.paused = enabled
+        }
+        self.shared.pointee.wakeup.wake()
+    }
+    public func reset() -> Bool {
+        {
+            let control = core.lock_mutex(self.shared.pointee.control)
+            if control.pointee.snapshot.finished || control.pointee.stop || control.pointee.persistence_failed { return false }
+            control.pointee.reset = true
+            cancel_capture(&control.pointee)
+            input_barrier(self.shared, &control.pointee)
+        }
+        self.shared.pointee.wakeup.wake()
+        return true
+    }
+    public func request_stop() {
+        {
+            let control = core.lock_mutex(self.shared.pointee.control)
+            if !control.pointee.stop { input_barrier(self.shared, &control.pointee) }
+            cancel_capture(&control.pointee)
+            control.pointee.stop = true
+        }
+        self.shared.pointee.wakeup.wake()
+    }
+    public mutating func stop() {
+        self.request_stop()
+        // Final shutdown must join accepted file writes/syncs. request_stop is
+        // the nonblocking control; stop/destruction can wait for host I/O.
+        while let thread = self.threads.pop() { let _ = core.join(consume thread) }
+    }
+    deinit { self.stop() }
+}
+
+func command(_ shared: sync.Shared<SharedState>) -> Optional<End> {
+    let control = core.lock_mutex(shared.pointee.control)
+    if control.pointee.stop { return .some(.stop) }
+    if control.pointee.reset {
+        control.pointee.reset = false
+        return .some(.reset)
+    }
+    return .none
+}
+func publish_epoch(_ shared: sync.Shared<SharedState>, _ epoch: borrowing powerpc_machine.Epoch,
+                   state: State, waiting: Bool = false) {
+    let control = core.lock_mutex(shared.pointee.control)
+    control.pointee.snapshot.state = state
+    control.pointee.snapshot.pc = epoch.pc()
+    control.pointee.snapshot.ticks = epoch.counter()
+    control.pointee.snapshot.instructions = epoch.instruction_attempts()
+    control.pointee.snapshot.waiting = waiting
+    control.pointee.accept_input = state == .running && !control.pointee.paused && !control.pointee.reset && !control.pointee.stop
+}
+func persistence_failure(_ shared: sync.Shared<SharedState>, _ message: StaticString) {
+    let control = core.lock_mutex(shared.pointee.control)
+    control.pointee.persistence_failed = true
+    control.pointee.reset = false
+    control.pointee.snapshot.message = message
+    // The epoch owner publishes the terminal state together with its retained
+    // exit context after retirement. Do not expose a half-built failed snapshot.
+    input_barrier(shared, &control.pointee)
+}
+func poll_nvram(_ nvram: inout powermac.Nvram, _ shared: sync.Shared<SharedState>) -> Result<powermac.NvramDurability, StaticString> {
+    switch nvram.poll_durability() {
+    case .err(let message): persistence_failure(shared, message); return .err(message)
+    case .ok(let state): return .ok(state)
+    }
+}
+func end_for(_ step: powerpc_machine.Step) -> Optional<End> {
+    switch step {
+    case .failed(let failure): return .some(.failure(failure))
+    case .transition(let request): return .some(if request == .reset { .reset } else { .power_off })
+    case .retiring: return .some(.host_failure("PowerMac worker tried to run a retiring epoch"))
+    default: return .none
+    }
+}
+func capture_values(_ epoch: inout powerpc_machine.Epoch, _ nvram: borrowing powermac.Nvram,
+                    _ media: borrowing ide_media.Media, epoch_number: u64) -> Result<core.Array<diagnostics.Value>, StaticString> {
+    var report = diagnostics.report()
+    report.group("powerpc.session")
+    report.value("epoch", epoch_number)
+    epoch.capture_state(&report)?
+    nvram.capture_state(&report)
+    // Storage workers may finish host I/O during capture. Each mailbox snapshot
+    // is synchronized, but these records are evidence, not a save-state ABI.
+    media.capture_state(&report)
+    return .ok(report.finish())
+}
+func finish_capture(_ capture: inout Capture, _ result: Result<core.Array<diagnostics.Value>, StaticString>) {
+    switch consume result {
+    case .ok(let values):
+        capture.values = .some(sync.share_array(consume values))
+        capture.state = .ready
+    case .err(let message):
+        capture.message = message
+        capture.state = .failed
+    }
+}
+func capture_paused(_ epoch: inout powerpc_machine.Epoch, _ nvram: borrowing powermac.Nvram,
+                    _ media: borrowing ide_media.Media, _ shared: sync.Shared<SharedState>) {
+    let request = core.lock_mutex(shared.pointee.control).pointee.capture
+    if request.state != .pending { return }
+    let result = capture_values(&epoch, nvram, media, epoch_number: request.epoch)
+    let control = core.lock_mutex(shared.pointee.control)
+    // Capture runs without holding the frontend lock. Resume/reset/stop can
+    // cancel it; an old result must never publish into a replacement request.
+    if control.pointee.capture.sequence != request.sequence || control.pointee.capture.state != .pending { return }
+    if !control.pointee.paused || control.pointee.reset || control.pointee.stop ||
+        control.pointee.snapshot.epoch != request.epoch {
+        cancel_capture(&control.pointee)
+        return
+    }
+    finish_capture(&control.pointee.capture, result)
+}
+func capture_failure(_ epoch: inout powerpc_machine.Epoch, _ nvram: borrowing powermac.Nvram,
+                     _ media: borrowing ide_media.Media, _ shared: sync.Shared<SharedState>,
+                     _ failure: powerpc_machine.Failure) {
+    let previous = core.lock_mutex(shared.pointee.control).pointee.capture
+    let number = core.lock_mutex(shared.pointee.control).pointee.snapshot.epoch
+    var capture = Capture(state: .pending, reason: .failure, sequence: previous.sequence &+ 1,
+        epoch: number, failure: .some(failure))
+    finish_capture(&capture, capture_values(&epoch, nvram, media, epoch_number: number))
+    // Automatic failure evidence describes the failing epoch even if stop/reset
+    // arrived during collection. Its epoch/sequence never claim current state.
+    core.lock_mutex(shared.pointee.control).pointee.capture = capture
+}
+func run_epoch(_ epoch: inout powerpc_machine.Epoch, _ nvram: inout powermac.Nvram,
+               _ media: borrowing ide_media.Media, _ shared: sync.Shared<SharedState>) -> End {
+    while true {
+        let observed = shared.pointee.wakeup.observe() // Observe before checking every authoritative predicate.
+        if let action = command(shared) { return action }
+        switch poll_nvram(&nvram, shared) {
+        case .err(let message):
+            if let event = epoch.pending_memory() {
+                return .failure(powerpc_machine.Failure(stage: .memory, event: event, message: message))
+            }
+            return .host_failure(message)
+        case .ok(_): {}
+        }
+        if core.lock_mutex(shared.pointee.control).pointee.paused {
+            publish_epoch(shared, epoch, state: .paused, waiting: if let _ = epoch.pending_memory() { true } else { false })
+            capture_paused(&epoch, nvram, media, shared)
+            let _ = shared.pointee.wakeup.wait(observed, nanoseconds: external_wait_ns)
+            continue
+        }
+        let step = epoch.step(&nvram, budget: powerpc_machine.maximum_slice_instructions)
+        if let end = end_for(step) {
+            publish_epoch(shared, epoch, state: .retiring)
+            return end
+        }
+        publish_epoch(shared, epoch, state: .running, waiting: if case .waiting = step { true } else { false })
+        switch step {
+        case .waiting:
+            let _ = shared.pointee.wakeup.wait(observed, nanoseconds: external_wait_ns)
+        case .idle(let pending):
+            guard let deadline = pending else {
+                let _ = shared.pointee.wakeup.wait(observed, nanoseconds: external_wait_ns)
+                continue
+            }
+            let ticks = core.min(deadline - epoch.counter(), powerpc_machine.maximum_idle_ticks)
+            let duration = Int(ticks * nanoseconds_per_tick)
+            var before: Int = 0
+            unsafe { before = sync.monotonic_nanoseconds() }
+            let _ = shared.pointee.wakeup.wait(observed, nanoseconds: duration)
+            var elapsed: Int = 0
+            unsafe { elapsed = core.max(0, sync.monotonic_nanoseconds() - before) }
+            // Spurious/input wakeups do not imply the full timeout elapsed.
+            // Check controls before advancing; pause/reset may have arrived in wait.
+            {
+                let control = core.lock_mutex(shared.pointee.control)
+                if control.pointee.paused || control.pointee.reset || control.pointee.stop { continue }
+            }
+            let advance = core.min(ticks, u64(elapsed) / nanoseconds_per_tick)
+            if let end = end_for(epoch.advance_idle(epoch.counter() + advance)) {
+                publish_epoch(shared, epoch, state: .retiring)
+                return end
+            }
+        default: {}
+        }
+    }
+}
+func retire_epoch(_ epoch: inout powerpc_machine.Epoch, _ nvram: inout powermac.Nvram,
+                  _ shared: sync.Shared<SharedState>) {
+    {
+        let control = core.lock_mutex(shared.pointee.control)
+        input_barrier(shared, &control.pointee)
+    }
+    // VGA retirement clears its live mailbox. Preserve the last complete,
+    // immutable publication before that teardown, never resample dying VRAM.
+    core.lock_mutex(shared.pointee.retired_output).pointee = .some(shared.pointee.output.snapshot())
+    epoch.begin_retirement()
+    switch nvram.reset() {
+    case .err(let message): persistence_failure(shared, message)
+    case .ok(_): {}
+    }
+    while true {
+        let observed = shared.pointee.wakeup.observe()
+        publish_epoch(shared, epoch, state: .retiring)
+        switch epoch.poll_retirement() {
+        case .ok(let state): if state == .retired { return }
+        case .err(let message):
+            // An error does not release retained device resources. Keep the
+            // epoch alive and retry; never drop live GPU/USB work on this path.
+            core.lock_mutex(shared.pointee.control).pointee.snapshot.message = message
+        }
+        let _ = shared.pointee.wakeup.wait(observed, nanoseconds: retirement_wait_ns)
+    }
+}
+func stopped(_ end: End, _ shared: sync.Shared<SharedState>) {
+    let control = core.lock_mutex(shared.pointee.control)
+    control.pointee.accept_input = false
+    cancel_capture(&control.pointee)
+    control.pointee.snapshot.waiting = false
+    switch end {
+    case .failure(let failure):
+        control.pointee.snapshot.state = .failed
+        control.pointee.snapshot.failure = .some(failure)
+        control.pointee.snapshot.message = failure.message
+    case .host_failure(let message):
+        control.pointee.snapshot.state = .failed
+        control.pointee.snapshot.message = message
+    default: control.pointee.snapshot.state = .stopped
+    }
+}
+func wait_stopped(_ nvram: inout powermac.Nvram, _ shared: sync.Shared<SharedState>) -> End {
+    while true {
+        let observed = shared.pointee.wakeup.observe()
+        if let action = command(shared) { return action }
+        if !core.lock_mutex(shared.pointee.control).pointee.persistence_failed {
+            if case .err(let message) = poll_nvram(&nvram, shared) {
+                stopped(.host_failure(message), shared)
+            }
+        }
+        let _ = shared.pointee.wakeup.wait(observed, nanoseconds: external_wait_ns)
+    }
+}
+func run_owned(_ configuration: Configuration, media owned_media: ide_media.Media, nvram owned_nvram: powermac.Nvram,
+               shared: sync.Shared<SharedState>) -> Result<(), StaticString> {
+    var media = consume owned_media
+    var nvram = powermac.deferred_nvram(consume owned_nvram, wakeup: .some(shared.pointee.wakeup))?
+    nvram.reset()?
+    media.set_wakeup(.some(shared.pointee.wakeup))
+    let prepared = powerpc_boot.prepare(configuration.firmware.span(), options: configuration.options, kernel: configuration.kernel)?
+    let ports = powermac.BoardPorts(console: shared.pointee.console, interrupt: powermac.interrupt_line(),
+        adb_input: if case .adb = shared.pointee.inputs { .some(shared.pointee.keyboard) } else { .none },
+        display_output: if let _ = configuration.options.video { .some(shared.pointee.output) } else { .none })
+    while true {
+        if core.lock_mutex(shared.pointee.control).pointee.stop { break }
+        {
+            let control = core.lock_mutex(shared.pointee.control)
+            input_barrier(shared, &control.pointee)
+            let next = control.pointee.snapshot.epoch &+ 1
+            control.pointee.snapshot = Snapshot(epoch: next)
+        }
+        shared.pointee.output.clear()
+        // Clear the live port first: switching away from a retained old frame
+        // must expose a new blank revision until this epoch publishes scanout.
+        core.lock_mutex(shared.pointee.retired_output).pointee = .none
+        let seconds: u32
+        switch configuration.clock { case .host: seconds = host_clock.seed()?; case .fixed(let value): seconds = value }
+        var end = End.stop
+        {
+            switch prepared.epoch(&media, ports: ports, usb: usb_controller(shared)?, unix_seconds: seconds) {
+            case .err(let message): end = .host_failure(message)
+            case .ok(var epoch):
+                end = run_epoch(&epoch, &nvram, media, shared)
+                if case .failure(let failure) = end {
+                    publish_epoch(shared, epoch, state: .retiring)
+                    capture_failure(&epoch, nvram, media, shared, failure)
+                }
+                retire_epoch(&epoch, &nvram, shared)
+            }
+        } // Retired backend/board/RAM are dropped before creating another epoch.
+        if core.lock_mutex(shared.pointee.control).pointee.persistence_failed {
+            if case .failure(_) = end {} // Preserve the pending memory exit when available.
+            else { end = .host_failure("PowerMac NVRAM persistence failed; reopen the session image") }
+        }
+        if case .reset = end { continue }
+        stopped(end, shared)
+        if case .stop = end { break }
+        if case .stop = wait_stopped(&nvram, shared) { break }
+    }
+    // Final release also drains a detached NVRAM write. Media destruction below
+    // joins its accepted I/O; neither owner can disappear while host work runs.
+    if !core.lock_mutex(shared.pointee.control).pointee.persistence_failed {
+        while true {
+            let observed = shared.pointee.wakeup.observe()
+            if poll_nvram(&nvram, shared)? == .stable { break }
+            let _ = shared.pointee.wakeup.wait(observed, nanoseconds: external_wait_ns)
+        }
+    }
+    return .ok(())
+}
+func worker(_ job: Job) -> Int {
+    let Job(configuration: configuration, media: media, nvram: nvram, shared: shared) = consume job
+    let result = run_owned(configuration, media: consume media, nvram: consume nvram, shared: shared)
+    // run_owned has dropped its file/worker owners before this final publication.
+    let control = core.lock_mutex(shared.pointee.control)
+    control.pointee.accept_input = false
+    control.pointee.snapshot.finished = true
+    switch result {
+    case .err(let message):
+        control.pointee.snapshot.state = .failed
+        control.pointee.snapshot.message = message
+        return 1
+    case .ok(_):
+        if control.pointee.snapshot.state != .failed { control.pointee.snapshot.state = .stopped }
+        return 0
+    }
+}
+public func start(_ configuration: Configuration, media: ide_media.Media,
+                  nvram: powermac.Nvram) -> Result<Session, StaticString> {
+    powermac.validate_ram_size(configuration.options.ram_bytes)?
+    let console = powermac.serial_console()
+    let signal = console.activity().shared_signal()
+    let shared = sync.shared(SharedState(control: core.mutex(Control(paused: configuration.initially_paused, capture: Capture())),
+        console: console, inputs: configuration.inputs, keyboard: input.port(wakeup: .some(signal)),
+        pointer: input.port(wakeup: .some(signal)), output: display.port(),
+        retired_output: core.mutex(Optional<display.Update>.none), wakeup: signal))
+    var threads = core.buffer<Thread<Int>>(capacity: 1)
+    let job = Job(configuration: configuration, media: consume media, nvram: consume nvram, shared: shared)
+    switch core.try_spawn(worker, consume job) {
+    case .err(_): return .err("could not start PowerMac worker")
+    case .ok(let thread): threads.append(consume thread)
+    }
+    return .ok(Session(shared: shared, threads: consume threads))
+}

@@ -1,0 +1,291 @@
+import base.memory
+import cpu.powerpc
+import cpu.powerpc.jit as powerpc_jit
+import raw
+import test
+
+const entry: u32 = 0x1000
+const other: u32 = entry + 16 // Distinct dispatch slot, same already-watched source page.
+const data: u32 = 0x4000
+const syscall_vector: u32 = 0xc00
+const external_vector: u32 = 0x500
+const rfi: u32 = 0x4c000064 // Exact no-operand rfi encoding, primary19/XO50.
+func ram_fixture() -> memory.Ram {
+    let ranges = [memory.Range(base: 0, bytes: 1024 * 1024)]
+    return test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+}
+func put(_ ram: inout memory.Ram, _ address: u32, _ word: u32) {
+    test.expect_ok(powerpc.write_big(&ram, physical: address, width: 4, value: u64(word)))
+}
+func loop(_ ram: inout memory.Ram, at: u32, first: u32) {
+    put(&ram, at, first)
+    put(&ram, at + 4, 0x4bfffffc) // b -4.
+}
+func cpu() -> powerpc_jit.Jit {
+    var jit = test.expect_ok(powerpc_jit.create(powerpc.interpreter(entry: entry)))
+    jit.machine.cpu.msr = 0
+    return consume jit
+}
+func enter(_ jit: inout powerpc_jit.Jit, _ ram: inout memory.Ram, pc: u32, msr: u32, budget: Int = 8) {
+    jit.machine.cpu.pc = pc
+    jit.machine.cpu.msr = msr
+    assert(jit.run(&ram, budget: budget).kind == .timeslice)
+}
+func expect_cpu(_ actual: borrowing powerpc.Cpu, _ expected: borrowing powerpc.Cpu) {
+    for index in 0..<32 { assert(actual.gpr[index] == expected.gpr[index]) }
+    assert(actual.pc == expected.pc && actual.msr == expected.msr)
+    assert(actual.srr0 == expected.srr0 && actual.srr1 == expected.srr1)
+    assert(actual.timebase == expected.timebase && actual.decrementer == expected.decrementer)
+    assert(actual.decrementer_pending == expected.decrementer_pending)
+}
+
+@test func system_calls_and_returns_reuse_controls_without_changing_exception_or_tick_boundaries() {
+    var ram = ram_fixture()
+    put(&ram, entry, 0x38630001) // addi r3,r3,1; sc; b entry.
+    put(&ram, entry + 4, 0x44000002)
+    put(&ram, entry + 8, 0x4bfffff8)
+    put(&ram, syscall_vector, 0x38840002) // Handler: addi r4,r4,2; rfi.
+    put(&ram, syscall_vector + 4, rfi)
+    var jit = cpu()
+    jit.machine.cpu.msr = powerpc.msr_pr | powerpc.msr_ee
+    var reference = powerpc.interpreter(entry: entry)
+    reference.cpu = jit.machine.cpu
+    for _ in 0..<64 {
+        assert(reference.run(&ram, budget: 32).kind == .progress)
+        assert(jit.run(&ram, budget: 32).kind == .progress)
+        expect_cpu(jit.machine.cpu, reference.cpu)
+        assert(jit.pc() == u64(syscall_vector)) // Stop at the vector, before the handler.
+    }
+    assert(jit.machine.cpu.gpr[3] == 64 && jit.machine.cpu.gpr[4] == 126)
+    assert(jit.instruction_attempts() == 317 && jit.counter() == 317) // First sc takes2, then5 per round.
+    assert(jit.statistics.context_resumes > 100 && jit.statistics.fast_entries > 100)
+}
+
+@test func pending_irq_precedes_a_restored_context_without_charging_an_attempt() {
+    var ram = ram_fixture()
+    loop(&ram, at: entry, first: 0x38630001)
+    put(&ram, external_vector, rfi)
+    var jit = cpu()
+    jit.machine.cpu.msr = powerpc.msr_ee
+    for index in 0..<4 {
+        assert(jit.run(&ram, budget: 8).kind == .timeslice)
+        let ticks = jit.counter()
+        jit.set_irq(true)
+        assert(jit.run(&ram, budget: 8).kind == .progress)
+        assert(jit.pc() == u64(external_vector) && jit.counter() == ticks)
+        assert(jit.machine.cpu.srr0 == entry && jit.machine.cpu.gpr[3] == u32((index + 1) * 4))
+        jit.set_irq(false)
+        assert(jit.run(&ram, budget: 1).kind == .timeslice) // Only rfi; no user instruction yet.
+        assert(jit.pc() == u64(entry) && jit.counter() == ticks + 1)
+    }
+    assert(jit.statistics.context_resumes >= 4 && jit.instruction_attempts() == 36)
+}
+
+@test func restoring_and_evicting_bat_contexts_cannot_reuse_another_contexts_mapping() {
+    var ram = ram_fixture()
+    loop(&ram, at: entry, first: 0x80640000) // lwz r3,0(r4).
+    const bat_bytes: u32 = 128 * 1024 // Minimum 750 BAT block.
+    for index in 0..<5 { put(&ram, data + u32(index) * bat_bytes, u32(17 + index)) }
+    var jit = cpu()
+    jit.machine.cpu.msr = powerpc.msr_dr
+    jit.machine.cpu.dbat[0].upper = 0x20000002 // Supervisor-valid 128-KiB alias.
+    jit.machine.cpu.gpr[4] = 0x20004000
+    for _ in 0..<4 {
+        for index in 0..<4 {
+            jit.machine.cpu.dbat[0].lower = u32(index) * bat_bytes | 2 // PP10, read/write.
+            assert(jit.run(&ram, budget: 8).kind == .timeslice)
+            assert(jit.machine.cpu.gpr[3] == u32(17 + index))
+        }
+    }
+    assert(jit.statistics.context_resumes >= 12)
+    // Restore an older epoch, then introduce a fifth context. New epoch IDs
+    // must come from the allocator, never by incrementing the restored old ID.
+    let order = [0, 4, 1, 2, 3, 0, 4, 2]
+    for index in order {
+        jit.machine.cpu.dbat[0].lower = u32(index) * bat_bytes | 2
+        assert(jit.run(&ram, budget: 8).kind == .timeslice)
+        assert(jit.machine.cpu.gpr[3] == u32(17 + index))
+    }
+    jit.machine.cpu.dbat[0].lower = 0 // Same EA with PP00 must fault, never revive RW authorization.
+    assert(jit.run(&ram, budget: 1).kind == .progress)
+    assert(jit.pc() == 0x300 && jit.machine.cpu.dar == 0x20004000)
+}
+
+@test func recurring_contexts_keep_their_own_fetch_links_and_ram_entries_for_identical_guest_addresses() {
+    var ram = ram_fixture()
+    loop(&ram, at: entry, first: 0x80640000) // lwz r3,0(r4); b entry.
+    const bat_bytes: u32 = 128 * 1024 // Minimum 750 BAT block, with distinct physical data per context.
+    put(&ram, data, 17)
+    put(&ram, data + bat_bytes, 29)
+    var jit = cpu()
+    jit.machine.cpu.msr = powerpc.msr_dr
+    jit.machine.cpu.dbat[0].upper = 0x20000002 // Same supervisor-valid EA in both contexts.
+    jit.machine.cpu.gpr[4] = 0x20004000
+    for index in 0..<2 {
+        jit.machine.cpu.dbat[0].lower = u32(index) * bat_bytes | 2 // PP10, read/write.
+        assert(jit.run(&ram, budget: 8).kind == .timeslice)
+        assert(jit.machine.cpu.gpr[3] == (if index == 0 { u32(17) } else { u32(29) }))
+    }
+    let refills = jit.statistics.memory_refills
+    let generations = jit.statistics.source_generation_hits
+    let fast = jit.statistics.fast_entries
+    let linked = jit.statistics.linked_blocks
+    let resumes = jit.statistics.context_resumes
+    for _ in 0..<8 {
+        for index in 0..<2 {
+            jit.machine.cpu.dbat[0].lower = u32(index) * bat_bytes | 2
+            assert(jit.run(&ram, budget: 8).kind == .timeslice)
+            assert(jit.machine.cpu.gpr[3] == (if index == 0 { u32(17) } else { u32(29) }))
+        }
+    }
+    // Controls and dependencies are unchanged on every resumption. Another
+    // context's identical PC/EA must not displace the still-valid native bank.
+    assert(jit.statistics.context_resumes == resumes + 16)
+    assert(jit.statistics.memory_refills == refills)
+    assert(jit.statistics.source_generation_hits == generations)
+    assert(jit.statistics.fast_entries == fast + 16)
+    assert(jit.statistics.linked_blocks == linked + 48) // Four two-instruction blocks per run, three linked.
+    assert(jit.statistics.native_memory == 72 && jit.instruction_attempts() == 144)
+}
+
+@test func identical_virtual_pcs_retain_distinct_native_sources_until_an_inactive_source_changes() {
+    var ram = ram_fixture()
+    const bat_bytes: u32 = 128 * 1024
+    const virtual_entry: u32 = 0x20001000
+    loop(&ram, at: entry, first: 0x38630001) // addi r3,r3,1 in the first physical mapping.
+    loop(&ram, at: entry + bat_bytes, first: 0x38630007) // addi r3,r3,7 in the other mapping.
+    // Establish both watches first: a newly registered source correctly revokes
+    // older windows, which is separate from reuse of already-protected sources.
+    let _ = ram.watch_page(u64(entry), bytes: 8)
+    let _ = ram.watch_page(u64(entry + bat_bytes), bytes: 8)
+    assert(ram.page_watched(u64(entry)) && ram.page_watched(u64(entry + bat_bytes)))
+    var jit = cpu()
+    jit.machine.cpu.ibat[0].upper = 0x20000002 // Supervisor-valid minimum BAT block.
+    for _ in 0..<9 {
+        for index in 0..<2 {
+            jit.machine.cpu.ibat[0].lower = u32(index) * bat_bytes | 2 // PP10 permits instruction fetch.
+            enter(&jit, &ram, pc: virtual_entry, msr: powerpc.msr_ir)
+        }
+    }
+    assert(jit.machine.cpu.gpr[3] == 288 && jit.instruction_attempts() == 144)
+    // The persistent source dictionary shares the virtual key, but each bank
+    // must retain its own live native entry without repeated recompilation.
+    assert(jit.statistics.compilations == 2 && jit.statistics.context_resumes >= 14)
+    jit.machine.cpu.ibat[0].lower = 2
+    enter(&jit, &ram, pc: virtual_entry, msr: powerpc.msr_ir)
+    put(&ram, entry + bat_bytes, 0x38630009) // Change the inactive context's watched source to addi r3,r3,9.
+    jit.machine.cpu.gpr[3] = 0
+    jit.machine.cpu.ibat[0].lower = bat_bytes | 2
+    enter(&jit, &ram, pc: virtual_entry, msr: powerpc.msr_ir)
+    assert(jit.machine.cpu.gpr[3] == 36) // Never execute the retained +7 after a real source write.
+}
+
+@test func each_saved_context_keeps_store_guards_for_its_preexisting_writable_entries() {
+    var ram = ram_fixture()
+    loop(&ram, at: entry, first: 0x90a40000) // stw r5,0(r4).
+    loop(&ram, at: data, first: 0x38630001) // This future code page starts as writable ordinary data.
+    loop(&ram, at: data + 8, first: 0x38c60001) // Other context's code on the same physical page.
+    var jit = cpu()
+    jit.machine.cpu.gpr[4] = data
+    jit.machine.cpu.gpr[5] = 0x38630001
+    assert(jit.run(&ram, budget: 2).kind == .timeslice)
+    let native_stores = jit.statistics.native_memory
+    assert(native_stores == 1)
+    enter(&jit, &ram, pc: data, msr: 0, budget: 4) // Watch code and protect the older writable entry.
+    enter(&jit, &ram, pc: data + 8, msr: powerpc.msr_ee, budget: 4)
+    // Both contexts protect the same physical guard slot. A shared epoch-stamped
+    // guard array would overwrite the first context's protection here.
+    jit.machine.cpu.gpr[5] = 0x38630007 // Replacement: addi r3,r3,7.
+    let exits = jit.statistics.memory_exits
+    enter(&jit, &ram, pc: entry, msr: 0, budget: 2)
+    assert(jit.statistics.context_resumes == 1)
+    assert(jit.statistics.native_memory == native_stores && jit.statistics.memory_exits == exits + 1)
+    assert(test.expect_ok(powerpc.read_big(ram, physical: data, width: 4)) == 0x38630007)
+    jit.machine.cpu.gpr[3] = 0
+    enter(&jit, &ram, pc: data, msr: 0, budget: 2)
+    assert(jit.machine.cpu.gpr[3] == 7) // The protected canonical store retired the old compiled word.
+}
+
+enum SourceChange { case tracked; case raw_export; case replacement_owner }
+@test func inactive_contexts_observe_source_writes_raw_exports_and_replacement_owners() {
+    for change in [SourceChange.tracked, .raw_export, .replacement_owner] {
+        var ram = ram_fixture()
+        var replacement = ram_fixture()
+        loop(&ram, at: entry, first: 0x38630001)
+        loop(&ram, at: other, first: 0x38840001)
+        loop(&replacement, at: entry, first: 0x38630007)
+        loop(&replacement, at: other, first: 0x38840001)
+        var jit = cpu()
+        for _ in 0..<2 {
+            enter(&jit, &ram, pc: entry, msr: 0)
+            enter(&jit, &ram, pc: other, msr: powerpc.msr_ee)
+        }
+        let resumes = jit.statistics.context_resumes
+        assert(resumes >= 2)
+        jit.machine.cpu.gpr[3] = 0
+        switch change {
+        case .tracked:
+            put(&ram, entry, 0x38630007)
+            enter(&jit, &ram, pc: entry, msr: 0, budget: 2)
+        case .raw_export:
+            unsafe {
+                let pointer = ram.host_pointer(0)
+                pointer[Int(entry + 3)] = 7 // Change the immediate byte without a tracked RAM write.
+            }
+            enter(&jit, &ram, pc: entry, msr: 0, budget: 2)
+        case .replacement_owner:
+            assert(ram.mutation_revision() == replacement.mutation_revision())
+            enter(&jit, &replacement, pc: entry, msr: 0, budget: 2)
+        }
+        assert(jit.machine.cpu.gpr[3] == 7 && jit.statistics.context_resumes == resumes)
+    }
+}
+
+@test func inactive_hashed_fetch_contexts_observe_remapping_and_pending_reference_history() {
+    const table: u32 = 0x10000 // Minimum 64-KiB hashed page table.
+    const effective: u32 = 0x20003000
+    const vsid: u32 = 0x123
+    const group: u32 = table + ((vsid ^ 3) & 1023) * 64
+    const tag: u32 = 0x80000000 | (vsid << 7) // Valid primary PTE, API0.
+    for remap in [false, true] {
+        var ram = ram_fixture()
+        loop(&ram, at: entry, first: 0x38840001)
+        loop(&ram, at: data, first: 0x38630001)
+        loop(&ram, at: data + 4096, first: 0x38630007)
+        put(&ram, group, tag)
+        put(&ram, group + 4, data | 0x102) // R already set, PP10 RW.
+        var jit = cpu()
+        jit.machine.cpu.sdr1 = table
+        jit.machine.cpu.segment[2] = vsid
+        for _ in 0..<3 {
+            enter(&jit, &ram, pc: effective, msr: powerpc.msr_ir)
+            enter(&jit, &ram, pc: entry, msr: 0)
+        }
+        let resumes = jit.statistics.context_resumes
+        assert(resumes > 0)
+        let physical = if remap { data + 4096 } else { data }
+        put(&ram, group + 4, physical | 2) // Clear R; optionally replace the physical mapping too.
+        jit.machine.cpu.gpr[3] = 0
+        enter(&jit, &ram, pc: effective, msr: powerpc.msr_ir, budget: 2)
+        assert(jit.machine.cpu.gpr[3] == (if remap { u32(7) } else { u32(1) }))
+        assert(test.expect_ok(powerpc.read_big(ram, physical: group + 4, width: 4)) == u64(physical | 0x102))
+        assert(jit.statistics.context_resumes == resumes)
+    }
+}
+
+@test func tlbie_retires_saved_contexts_even_when_the_execution_controls_return_to_old_values() {
+    var ram = ram_fixture()
+    loop(&ram, at: entry, first: 0x38630001)
+    loop(&ram, at: other, first: 0x38840001)
+    put(&ram, other + 8, 0x7c002a64) // tlbie r5, primary31/XO306.
+    var jit = cpu()
+    for _ in 0..<2 {
+        enter(&jit, &ram, pc: entry, msr: 0)
+        enter(&jit, &ram, pc: other, msr: powerpc.msr_ee)
+    }
+    let resumes = jit.statistics.context_resumes
+    assert(resumes > 0)
+    enter(&jit, &ram, pc: other + 8, msr: powerpc.msr_ee, budget: 1)
+    enter(&jit, &ram, pc: entry, msr: 0, budget: 2)
+    assert(jit.statistics.context_resumes == resumes && jit.machine.cpu.gpr[3] == 9)
+}

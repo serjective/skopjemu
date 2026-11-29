@@ -1,0 +1,280 @@
+import core
+import base.memory
+import devices.dbdma
+import devices.dma_stream
+import test
+import dbdma_memory
+
+const ram_bytes: u64 = 1024 * 1024
+const payload: u64 = 4096
+const untouched: u64 = 0x55aa9876
+struct Endpoint: dma_stream.Endpoint {
+    var input_bytes: core.Array<u8>
+    var output_bytes: core.Buffer<u8>
+    var cursor: Int = 0
+    var limit: Int = 4096
+    var held: Bool = false
+    var hold_after_chunk: Bool = false
+    var failed: Bool = false
+    var early_end: Bool = false
+    var calls: Int = 0
+    var last_seen: Bool = false
+    func ready(_ direction: dma_stream.Direction) -> Bool { return !self.held }
+    mutating func input(maximum_bytes: Int, last: Bool) -> Result<dma_stream.Input, StaticString> {
+        self.calls += 1
+        if self.held { return .ok(.pending) }
+        if self.failed { return .ok(.failed) }
+        let count = core.min(self.input_bytes.count() - self.cursor, core.min(self.limit, maximum_bytes))
+        var output = core.buffer<u8>(capacity: count)
+        for index in 0..<count { output.append(self.input_bytes[self.cursor + index]) }
+        self.cursor += count
+        self.last_seen = last
+        if self.hold_after_chunk { self.held = true }
+        return .ok(.data(dma_stream.InputChunk(bytes: core.freeze(consume output),
+            record_ended: self.cursor == self.input_bytes.count())))
+    }
+    mutating func output(_ bytes: ReadSpan<u8>, last: Bool) -> Result<dma_stream.Output, StaticString> {
+        self.calls += 1
+        if self.held { return .ok(.pending) }
+        if self.failed { return .ok(.failed) }
+        let count = core.min(self.limit, bytes.count)
+        for index in 0..<count { self.output_bytes.append(bytes[index]) }
+        self.last_seen = last
+        if self.hold_after_chunk { self.held = true }
+        return .ok(.accepted(dma_stream.OutputProgress(bytes: count, record_ended: self.early_end)))
+    }
+}
+func endpoint(_ count: Int = 0) -> Endpoint {
+    var bytes = core.buffer<u8>(capacity: count)
+    for index in 0..<count { bytes.append(u8(truncating: index * 37 + index / 256)) }
+    return Endpoint(input_bytes: core.freeze(consume bytes), output_bytes: core.buffer<u8>(capacity: 0))
+}
+func ram() -> memory.Ram {
+    let regions = [memory.Range(base: 0, bytes: ram_bytes)]
+    return test.expect_ok(memory.allocate_ranges(regions[0..<1]))
+}
+func descriptor(_ ram: inout memory.Ram, at address: u64, command: u64, count: u64, data: u64, branch: u64 = 0) {
+    test.expect_ok(ram.write(address, 4, count | (command << 16)))
+    test.expect_ok(ram.write(address + 4, 4, data))
+    test.expect_ok(ram.write(address + 8, 4, branch))
+    test.expect_ok(ram.write(address + 12, 4, untouched))
+}
+func write(_ device: inout dbdma.Controller, _ offset: u64, _ value: u64) {
+    test.expect_ok(device.access(offset, width: 4, write: true, value: value))
+}
+func read(_ device: inout dbdma.Controller, _ offset: u64) -> u64 {
+    return test.expect_ok(device.access(offset, width: 4, write: false))
+}
+func start(_ device: inout dbdma.Controller) { write(&device, 0, 0x80008000) }
+func poll(_ device: inout dbdma.Controller, _ ram: inout memory.Ram, _ endpoint: inout Endpoint) {
+    // Exercise the same eligibility walk as a board with attached streams.
+    // Endpoint readiness can change between polls without a DMA register write.
+    var first = 0
+    while let channel = device.next_poll_channel(starting_at: first) {
+        test.expect_ok(device.poll_channel(channel, &memory.dma_mut(&ram).pointee, &dma_stream.port(&endpoint).pointee))
+        first = channel + 1
+    }
+}
+func completion(_ ram: borrowing memory.Ram, at address: u64 = 0) -> u64 {
+    return test.expect_ok(ram.read(address + 12, 4))
+}
+func stop(_ ram: inout memory.Ram, at address: u64) {
+    descriptor(&ram, at: address, command: 0x7000, count: 0, data: 0)
+}
+
+@test func input_scatter_lists_copy_binary_bytes_and_complete_before_the_separate_irq() {
+    var ram = ram()
+    var device = dbdma.controller(channels: 1)
+    var endpoint = endpoint(9000)
+    descriptor(&ram, at: 0, command: 0x2000, count: 4500, data: payload) // INPUT_MORE.
+    descriptor(&ram, at: 16, command: 0x3030, count: 4500, data: payload + 8192) // INPUT_LAST + IRQ.
+    stop(&ram, at: 32)
+    start(&device)
+    poll(&device, &ram, &endpoint)
+    assert(read(&device, 4) == 0x8000 && endpoint.cursor == 9000 && endpoint.last_seen)
+    assert(completion(ram) == 0x84000000 && completion(ram, at: 16) == 0x84000000 && device.take_interrupt(0))
+    for index in 0..<9000 {
+        let physical = if index < 4500 { payload + u64(index) } else { payload + 8192 + u64(index - 4500) }
+        assert(test.expect_ok(ram.read(physical, 1)) == u64(endpoint.input_bytes[index]))
+    }
+    assert(completion(ram, at: 32) == untouched)
+}
+
+@test func output_partial_acceptance_resumes_at_the_first_unconsumed_byte() {
+    var ram = ram()
+    var device = dbdma.controller(channels: 1)
+    var endpoint = endpoint()
+    endpoint.limit = 3
+    endpoint.hold_after_chunk = true
+    for index in 0..<8 { test.expect_ok(ram.write(payload + u64(index), 1, u64(index + 1))) }
+    descriptor(&ram, at: 0, command: 0x1030, count: 8, data: payload)
+    stop(&ram, at: 16)
+    start(&device)
+    poll(&device, &ram, &endpoint)
+    assert(endpoint.output_bytes.count() == 3 && !device.work_ready() && completion(ram) == untouched)
+    assert(!device.channel_ready(0, dma_stream.port(&endpoint).pointee))
+    test.expect_ok(ram.write(payload, 4, 0xaabbccdd)) // Only the still-unconsumed fourth byte changes.
+    endpoint.held = false
+    endpoint.hold_after_chunk = false
+    assert(device.channel_ready(0, dma_stream.port(&endpoint).pointee))
+    poll(&device, &ram, &endpoint)
+    let expected: [u8; 8] = [1, 2, 3, 0xaa, 5, 6, 7, 8]
+    assert(endpoint.output_bytes.count() == 8 && endpoint.last_seen)
+    for index in 0..<8 { assert(endpoint.output_bytes[index] == expected[index]) }
+    assert(completion(ram) == 0x84000000 && device.take_interrupt(0))
+}
+
+@test func early_end_publishes_the_residual_and_branch_for_both_directions() {
+    for input in [false, true] {
+        var ram = ram()
+        var device = dbdma.controller(channels: 1)
+        var endpoint = endpoint(3)
+        endpoint.limit = 3
+        endpoint.early_end = true
+        let command: u64 = if input { 0x303c } else { 0x103c } // LAST + always IRQ + branch.
+        descriptor(&ram, at: 0, command: command, count: 8, data: payload, branch: 32)
+        stop(&ram, at: 32)
+        start(&device)
+        poll(&device, &ram, &endpoint)
+        assert(completion(ram) == 0x85000005 && read(&device, 0x0c) == 32 && device.take_interrupt(0))
+    }
+}
+
+@test func partial_input_flush_pause_and_abort_preserve_exact_progress() {
+    var ram = ram()
+    var device = dbdma.controller(channels: 1)
+    var endpoint = endpoint(8)
+    endpoint.limit = 3
+    endpoint.hold_after_chunk = true
+    descriptor(&ram, at: 0, command: 0x3030, count: 8, data: payload)
+    stop(&ram, at: 16)
+    start(&device)
+    poll(&device, &ram, &endpoint)
+    assert(endpoint.cursor == 3 && completion(ram) == untouched && !device.take_interrupt(0))
+    write(&device, 0, 0x20002000) // FLUSH publishes partial status, no list advance/normal IRQ.
+    assert(read(&device, 4) == 0xa400 && device.work_ready())
+    poll(&device, &ram, &endpoint)
+    assert(completion(ram) == 0xa4000005 && read(&device, 4) == 0x8400 && read(&device, 12) == 0)
+    assert(endpoint.cursor == 3 && !device.take_interrupt(0))
+    write(&device, 0, 0x40004000) // PAUSE removes ordinary work from the polling set.
+    write(&device, 0, 0x20002000) // FLUSH must restore eligibility even with ACTIVE clear.
+    poll(&device, &ram, &endpoint)
+    assert(completion(ram) == 0xe4000005 && read(&device, 4) == 0xc000)
+    assert(endpoint.cursor == 3 && !device.take_interrupt(0))
+    endpoint.held = false
+    poll(&device, &ram, &endpoint)
+    assert(endpoint.cursor == 3) // PAUSE wins over endpoint readiness.
+    write(&device, 0, 0x40000000)
+    write(&device, 0, 0x80000000) // Abort returns residual; no more bytes may reach RAM.
+    assert(read(&device, 4) == 0x400) // ACTIVE stays visible until the abort status is published.
+    write(&device, 12, 64) // Software cannot replace the still-owned command pointer.
+    assert(read(&device, 12) == 0)
+    poll(&device, &ram, &endpoint)
+    assert(endpoint.cursor == 3 && completion(ram) == 0x84000005 && device.take_interrupt(0))
+    assert(read(&device, 4) == 0 && !device.work_ready())
+}
+
+@test func wait_after_input_does_not_consume_another_chunk_or_lose_the_completed_result() {
+    var ram = ram()
+    var device = dbdma.controller(channels: 1)
+    var endpoint = endpoint(8)
+    descriptor(&ram, at: 0, command: 0x3031, count: 8, data: payload) // WAIT while s0 matches zero.
+    stop(&ram, at: 16)
+    write(&device, 0x18, 0x00010000)
+    start(&device)
+    poll(&device, &ram, &endpoint)
+    assert(endpoint.calls == 1 && completion(ram) == untouched && !device.work_ready())
+    poll(&device, &ram, &endpoint)
+    assert(endpoint.calls == 1)
+    write(&device, 0, 0x00010001)
+    poll(&device, &ram, &endpoint)
+    assert(endpoint.calls == 1 && completion(ram) == 0x84010000 && device.take_interrupt(0))
+}
+
+@test func bad_entire_buffer_is_rejected_before_consuming_any_device_bytes() {
+    for input in [false, true] {
+        var ram = ram()
+        var device = dbdma.controller(channels: 1)
+        var endpoint = endpoint(8)
+        descriptor(&ram, at: 0, command: if input { 0x3000 } else { 0x1000 }, count: 8, data: ram_bytes - 4)
+        start(&device)
+        poll(&device, &ram, &endpoint)
+        assert(endpoint.calls == 0 && read(&device, 4) == 0x8800 && device.take_interrupt(0))
+        assert(completion(ram) == 0x8c000008)
+    }
+}
+
+@test func device_error_after_partial_output_retains_residual_and_never_retries_on_recovery() {
+    var ram = ram()
+    var device = dbdma.controller(channels: 1)
+    var endpoint = endpoint()
+    endpoint.limit = 3
+    endpoint.hold_after_chunk = true
+    descriptor(&ram, at: 0, command: 0x1000, count: 8, data: payload) // No normal IRQ; errors still interrupt.
+    start(&device)
+    poll(&device, &ram, &endpoint)
+    endpoint.held = false
+    endpoint.failed = true
+    poll(&device, &ram, &endpoint)
+    assert(endpoint.output_bytes.count() == 3 && completion(ram) == 0x8c000005 && read(&device, 4) == 0x8800)
+    assert(device.take_interrupt(0))
+    write(&device, 0, 0x80000000)
+    poll(&device, &ram, &endpoint)
+    assert(endpoint.calls == 2 && !device.work_ready())
+}
+
+@test func reset_discards_partial_transfer_and_zero_count_does_not_consult_an_endpoint() {
+    var ram = ram()
+    var device = dbdma.controller(channels: 1)
+    var endpoint = endpoint(8)
+    endpoint.limit = 3
+    endpoint.hold_after_chunk = true
+    descriptor(&ram, at: 0, command: 0x3030, count: 8, data: payload)
+    start(&device)
+    poll(&device, &ram, &endpoint)
+    write(&device, 0, 0x20002000)
+    device.reset()
+    endpoint.held = false
+    poll(&device, &ram, &endpoint)
+    assert(endpoint.calls == 1 && completion(ram) == untouched && !device.take_interrupt(0))
+    descriptor(&ram, at: 0, command: 0x3030, count: 0, data: 0xffffffff) // Empty transfer has no address access.
+    stop(&ram, at: 16)
+    start(&device)
+    poll(&device, &ram, &endpoint)
+    assert(endpoint.calls == 1 && completion(ram) == 0x84000000 && device.take_interrupt(0))
+}
+
+@test func payload_bus_failures_report_uncommitted_residual_without_advancing_the_list() {
+    for input in [false, true] {
+        var owned = ram()
+        var device = dbdma.controller(channels: 1)
+        var endpoint = endpoint(8)
+        descriptor(&owned, at: 0, command: if input { 0x3000 } else { 0x1000 }, count: 8, data: payload)
+        let shared = memory.into_concurrent(consume owned)
+        var faulty = dbdma_memory.InjectedFailure(port: shared.device_port(), reject_publication: false,
+            reject_copy: input, reject_snapshot_at: if input { .none } else { .some(payload) })
+        start(&device)
+        test.expect_ok(device.poll_channel(0, &memory.dma_mut(&faulty).pointee, &dma_stream.port(&endpoint).pointee))
+        assert(read(&device, 4) == 0x8800 && read(&device, 12) == 0 && device.take_interrupt(0))
+        assert(test.expect_ok(shared.read(12, 4)) == 0x8c000008)
+        assert(test.expect_ok(shared.read(payload, 8)) == 0 && endpoint.output_bytes.count() == 0)
+        assert(endpoint.calls == (if input { 1 } else { 0 })) // Input was consumed before the bus fault; output was never offered.
+    }
+}
+
+@test func partial_transfers_share_the_poll_budget_and_alternate_keys_fail_explicitly() {
+    var ram = ram()
+    var device = dbdma.controller(channels: 1)
+    var endpoint = endpoint(65535)
+    endpoint.limit = 1
+    descriptor(&ram, at: 0, command: 0x3000, count: 65535, data: payload)
+    start(&device)
+    poll(&device, &ram, &endpoint)
+    assert(endpoint.cursor == 32 && endpoint.calls == 32) // Policy bound, even when each call makes only one byte of progress.
+    assert(device.work_ready() && completion(ram) == untouched)
+    device.reset()
+    descriptor(&ram, at: 0, command: 0x3100, count: 8, data: payload) // STREAM1 is valid hardware but not attached in this profile.
+    start(&device)
+    test.expect_err(device.poll_channel(0, &memory.dma_mut(&ram).pointee, &dma_stream.port(&endpoint).pointee))
+    assert(endpoint.calls == 32 && read(&device, 4) == 0x8400 && !device.take_interrupt(0))
+}

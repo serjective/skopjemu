@@ -1,0 +1,158 @@
+import core
+import devices.dma_stream
+
+public struct Channel: dma_stream.Endpoint {
+    var drives: core.Buffer<Drive>
+    var selected: Int = 0
+    var device_control: u8 = 0
+    public mutating func enable_dma() {
+        // Construction-time adapter capability. Reset preserves the physical
+        // connection while clearing selected mode and in-flight command state.
+        for index in 0..<2 { self.drives[index].dma_supported = true }
+    }
+    public func ready(_ direction: dma_stream.Direction) -> Bool {
+        if self.device_control & control_reset != 0 { return false }
+        return dma_ready(self.drives[self.selected], direction)
+    }
+    // ATA command lengths determine record end. A descriptor LAST marker
+    // cannot shorten an ATA sector count or an ATAPI command's planned data.
+    public mutating func input(maximum_bytes: Int, last: Bool) -> Result<dma_stream.Input, StaticString> {
+        if maximum_bytes <= 0 { return .err("IDE DMA input requires a positive byte limit") }
+        if self.device_control & control_reset != 0 { return .ok(.pending) }
+        return dma_input(&self.drives[self.selected], maximum_bytes)
+    }
+    public mutating func output(_ bytes: ReadSpan<u8>, last: Bool) -> Result<dma_stream.Output, StaticString> {
+        if bytes.count == 0 { return .err("IDE DMA output requires data") }
+        if self.device_control & control_reset != 0 { return .ok(.pending) }
+        return dma_output(&self.drives[self.selected], bytes)
+    }
+    public func irq() -> Bool {
+        // Unselected drives release INTRQ but retain the cause for reselection.
+        return self.device_control & (control_nien | control_reset) == 0 &&
+            self.drives[self.selected].interrupt
+    }
+    public mutating func poll() {
+        if self.device_control & control_reset != 0 { return }
+        for index in 0..<2 { self.drives[index].poll() }
+    }
+    public mutating func poll_media() {
+        if self.device_control & control_reset != 0 { return }
+        for index in 0..<2 { self.drives[index].poll_media() }
+    }
+    public func needs_poll() -> Bool {
+        // Host I/O and packet completion can outlive the last DMA descriptor.
+        // Waiting for guest data/CDB bytes is not autonomous work. Scheduling
+        // and host wakeup policy belong to the adapter/session, not ATA.
+        if self.device_control & control_reset != 0 { return false }
+        for drive in borrow self.drives { if drive.pointee.needs_poll() { return true } }
+        return false
+    }
+    public mutating func reset() {
+        for index in 0..<2 { self.drives[index].reset(.hardware) }
+        self.selected = 0
+        self.device_control = 0
+    }
+    func empty() -> Bool { return self.drives[0].kind == .absent && self.drives[1].kind == .absent }
+    public mutating func control(width: Int, write: Bool, value: u64 = 0) -> Result<u64, StaticString> {
+        if width != 1 { return .err("IDE control requires a byte access") }
+        if !write {
+            // Alternate Status never acknowledges INTRQ.
+            return .ok(if self.drives[self.selected].kind == .absent { 0 } else { u64(self.drives[self.selected].task.status) })
+        }
+        let control = u8(truncating: value)
+        if control & ~(control_nien | control_reset | control_obsolete) != 0 {
+            return .err("unsupported IDE control bits (including LBA48 HOB)")
+        }
+        let was_reset = self.device_control & control_reset != 0
+        let resetting = control & control_reset != 0
+        if resetting && !was_reset {
+            for index in 0..<2 {
+                // Backend reset invalidates replies without reordering an
+                // already accepted write ahead of commands after this reset.
+                self.drives[index].reset(.software)
+                self.drives[index].task.status = status_busy
+            }
+        } else if was_reset && !resetting {
+            for index in 0..<2 {
+                self.drives[index].task.status = if self.drives[index].kind == .optical { 0 } else { ready_status }
+            }
+            // Keep the MacIO/PIIX channel selection latch across SRST.
+            // Each device resets its DEV signature bit, but the adapter still
+            // reads the previous unit until a Device/Head write selects another.
+        }
+        // Functional reset completes on deassertion. The host's mandatory
+        // reset/selection delays are not a calibrated emulated electrical bus.
+        self.device_control = control
+        return .ok(0)
+    }
+    public mutating func taskfile(_ register: Int, width: Int, write: Bool, value: u64 = 0) -> Result<u64, StaticString> {
+        if register < 0 || register > 7 { return .err("invalid IDE task-file register") }
+        if register == 0 {
+            if width != 2 && width != 4 { return .err("IDE data requires a word or doubleword access") }
+            if self.device_control & control_reset != 0 {
+                return .ok(if write { 0 } else if width == 2 { 0xffff } else { 0xffffffff })
+            }
+            if write { write_data(&self.drives[self.selected], width, value)?; return .ok(0) }
+            return read_data(&self.drives[self.selected], width)
+        }
+        if width != 1 { return .err("IDE task-file registers require byte accesses") }
+        if !write {
+            let absent = self.drives[self.selected].kind == .absent
+            if register == 7 && self.drives[self.selected].task.status & status_busy == 0 {
+                self.drives[self.selected].interrupt = false
+            }
+            if self.empty() || (absent && (register == 1 || register == 7)) { return .ok(0) }
+            let task = self.drives[self.selected].task
+            switch register {
+            case 1: return .ok(u64(task.error))
+            case 2: return .ok(u64(task.count))
+            case 3: return .ok(u64(task.sector))
+            case 4: return .ok(u64(task.cylinder_low))
+            case 5: return .ok(u64(task.cylinder_high))
+            case 6: return .ok(u64(task.device))
+            default: return .ok(u64(task.status))
+            }
+        }
+        if self.device_control & control_reset != 0 { return .ok(0) }
+        let byte = u8(truncating: value)
+        let packet_reset = register == 7 && byte == command_device_reset && self.drives[self.selected].kind == .optical
+        if self.drives[self.selected].task.status & (status_busy | status_drq) != 0 && !packet_reset {
+            // ATA command-block writes are ignored while BSY/DRQ is asserted.
+            // ATAPI DEVICE RESET is the exception which can cancel a packet.
+            return .ok(0)
+        }
+        if register == 7 {
+            if byte == command_diagnostic {
+                // Both drives run diagnostics, but only drive zero reports INTRQ; drive one uses PDIAG.
+                for index in 0..<2 {
+                    self.drives[index].reset(.diagnostic)
+                    self.drives[index].interrupt = index == 0 && self.drives[index].kind != .absent
+                }
+                self.selected = 0
+            } else { execute(&self.drives[self.selected], byte) }
+            return .ok(0)
+        }
+        // Both devices see task-file output. Each command snapshots its own
+        // address/count before progressing; selection is owned by the channel.
+        for index in 0..<2 {
+            switch register {
+            case 1: self.drives[index].task.feature = byte
+            case 2: self.drives[index].task.count = byte
+            case 3: self.drives[index].task.sector = byte
+            case 4: self.drives[index].task.cylinder_low = byte
+            case 5: self.drives[index].task.cylinder_high = byte
+            case 6: self.drives[index].task.device = byte | device_obsolete
+            default: break
+            }
+        }
+        if register == 6 { self.selected = if byte & device_slave != 0 { 1 } else { 0 } }
+        return .ok(0)
+    }
+}
+public func channel(_ master: Drive, _ slave: Drive) -> Channel {
+    var drives = core.buffer<Drive>(capacity: 2)
+    drives.append(consume master)
+    drives.append(consume slave)
+    return Channel(drives: consume drives)
+}
+public func empty_channel() -> Channel { return channel(absent_drive(), absent_drive()) }

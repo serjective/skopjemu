@@ -1,0 +1,213 @@
+import core
+import raw
+import base.memory
+import jit.memory as jit_memory
+
+// Native stores must avoid watched pages and report completion before the owner
+// reuses dependency witnesses; RAM backing stays stable throughout the invocation.
+public struct NativeSelection {
+    public let entry_offset: Int // First exact Entry of the bank (Frame.ram).
+    public let guard_offset: Int // First store-guard slot of the bank (Frame.store_guards).
+    public let fast_table: u64 // Host address of the bank's FastEntry table (Frame.ram_fast).
+    public let fast_tag: u64 // The bank's tag for the frame's epoch (Frame.ram_tag).
+}
+// A bank's live fast-path epoch tag (1...maximum_epoch_tag; no_fast_tag
+// before first use) and the validation epoch it represents.
+struct EpochTag: ZeroValid {
+    var tag: u64 = 0
+    var epoch: u64 = 0
+}
+// ~epoch distinguishes a write grant from protection in the same slot. Revoke grants
+// before protecting it; a stale marker matching a later epoch only causes extra exits.
+func write_grant_marker(_ epoch: u64) -> u64 { return ~epoch }
+public struct RamWindows {
+    public var entries: core.Buffer<jit_memory.Entry>
+    public var guards: core.Buffer<u64>
+    // RAM tag fast path (jit_memory.FastEntry): one record per exact entry,
+    // same slot. A window receives nonzero tags only when the exact checks
+    // reduce to page, epoch and permission (see install).
+    public var fast: core.Buffer<jit_memory.FastEntry>
+    // Saved tags of the banks not selected. The selected bank's tag and fast
+    // table address are plain fields: native entry reads them every time, and
+    // a buffer lookup there measurably cost PowerPC helper-heavy workloads.
+    private var bank_tags: core.Buffer<EpochTag>
+    private var selected_tag: EpochTag = EpochTag()
+    private let fast_base: u64 // Host address of bank 0's fast table; zero when disabled.
+    private var selected_fast: u64 = 0
+    public let layout: jit_memory.GuardLayout
+    public let banks: Int
+    // The bank native code uses next, selected with the matching execution
+    // context; native entry passes this bank's base addresses. Bases and the
+    // guard index mask are computed once per selection, not per lookup: these
+    // lookups sit on every runtime reentry and refill path.
+    private var selected: Int = 0
+    private var entry_base: Int = 0
+    private var guard_base: Int = 0
+    private let guard_mask: u64 // layout.slots() - 1; the layout is a power of two.
+    public func bank() -> Int { return self.selected }
+    public mutating func select(_ bank: Int) {
+        assert(bank >= 0 && bank < self.banks)
+        if self.enabled() {
+            self.bank_tags[self.selected] = self.selected_tag
+            self.selected_tag = self.bank_tags[bank]
+        }
+        self.selected = bank
+        self.entry_base = bank * jit_memory.slots
+        self.guard_base = bank * Int(self.guard_mask + 1)
+        if self.fast_base != 0 {
+            self.selected_fast = self.fast_base + u64(self.entry_base * jit_memory.fast_entry_bytes)
+        }
+    }
+    public func enabled() -> Bool { return self.entries.count() != 0 }
+    public func entry_offset() -> Int { return self.entry_base }
+    public func entry_slot(_ virtual_page: u64) -> Int { return self.entry_base + jit_memory.slot(virtual_page) }
+    public func guard_offset() -> Int { return self.guard_base }
+    // Same slot as layout.slot(): the low layout.index_bits page-number bits.
+    public func guard_slot(_ physical_page: u64) -> Int { return self.guard_base + Int(physical_page & self.guard_mask) }
+    // Whether native stores to this physical page exit in the given epoch.
+    // Hash collisions only make this conservative.
+    public func guarded(_ physical_page: u64, epoch: u64) -> Bool {
+        return self.guards[self.guard_slot(physical_page)] == epoch
+    }
+    // Guard a page in this bank for the epoch. The fast path has no store
+    // probe, so the first protection of a guard slot in an epoch also revokes
+    // every fast write tag hashing there (aliases included, conservatively).
+    // Later protections of the same slot in the epoch need no scan: install
+    // never grants a write tag to a page whose slot is already guarded.
+    public mutating func protect(_ physical_page: u64, epoch: u64) {
+        let slot = self.guard_slot(physical_page)
+        let state = self.guards[slot]
+        if state == epoch { return }
+        self.guards[slot] = epoch
+        if state == write_grant_marker(epoch) { self.revoke_write_tags(guard_slot: slot) }
+    }
+    // Out of line and cold: protection rarely meets a live fast write grant,
+    // and protect() runs for every fetch page and dependency of a new epoch.
+    @cold mutating func revoke_write_tags(guard_slot slot: Int) {
+        for index in self.entry_base..<(self.entry_base + jit_memory.slots) {
+            if self.fast[index].write_tag != jit_memory.no_fast_tag && self.guard_slot(self.fast[index].physical_page) == slot {
+                self.fast[index].write_tag = jit_memory.no_fast_tag
+            }
+        }
+    }
+    // The selected bank's live tag for a validation epoch. Each distinct
+    // epoch gets the next tag, so entries tagged under any other epoch can no
+    // longer match. When the 12-bit field would wrap, every fast tag in the
+    // bank is cleared first: a tag value is reused only after its sweep.
+    public mutating func epoch_tag(_ epoch: u64) -> u64 {
+        if self.selected_tag.epoch == epoch && self.selected_tag.tag != jit_memory.no_fast_tag { return self.selected_tag.tag }
+        return self.next_epoch_tag(epoch)
+    }
+    // A new epoch for the selected bank.
+    mutating func next_epoch_tag(_ epoch: u64) -> u64 {
+        if !self.enabled() { return jit_memory.no_fast_table_tag }
+        var tag = self.selected_tag.tag + 1
+        if tag > jit_memory.maximum_epoch_tag {
+            self.sweep_fast_tags()
+            tag = 1
+        }
+        self.selected_tag = EpochTag(tag: tag, epoch: epoch)
+        return tag
+    }
+    // Once per 4,094 epochs of a bank; out of line like revoke_write_tags.
+    @cold mutating func sweep_fast_tags() {
+        for index in self.entry_base..<(self.entry_base + jit_memory.slots) {
+            self.fast[index].read_tag = jit_memory.no_fast_tag
+            self.fast[index].write_tag = jit_memory.no_fast_tag
+        }
+    }
+    // Host address of the selected bank's fast table, for Frame.ram_fast.
+    // Zero when disabled, which native entry treats as "no fast table".
+    public func fast_address() -> u64 { return self.selected_fast }
+    // Every value a native entry's Frame needs from this bank, in one call.
+    // The epoch tag is assigned on first use of an epoch, so this mutates.
+    public mutating func native_selection(_ epoch: u64) -> NativeSelection {
+        let tag = self.epoch_tag(epoch)
+        return NativeSelection(entry_offset: self.entry_base, guard_offset: self.guard_base,
+            fast_table: self.selected_fast, fast_tag: tag)
+    }
+    // Epoch zero is never live, so clearing these tables revokes every window,
+    // fast tag and guard in every bank, including guest address zero.
+    public mutating func clear() {
+        for index in 0..<self.entries.count() { self.entries[index].epoch = 0 }
+        for index in 0..<self.fast.count() { self.fast[index] = jit_memory.FastEntry() }
+        for index in 0..<self.guards.count() { self.guards[index] = 0 }
+        for bank in 0..<self.bank_tags.count() { self.bank_tags[bank] = EpochTag() }
+        self.selected_tag = EpochTag()
+    }
+    // Install one window for a wholly backed physical page in the current
+    // bank. Returns false, installing nothing, when no single RAM region backs
+    // the complete page (MMIO, holes or partial backing): those accesses keep
+    // the frontend's canonical path. The caller has already decided
+    // permissions, the authorized byte window and alignment.
+    public mutating func install(_ ram: borrowing memory.Ram, virtual_page: u64, physical_page: u64,
+                                 permissions: u64, first_byte: u64 = 0, end_byte: u64 = jit_memory.page_bytes,
+                                 alignment: u64 = 0, epoch: u64) -> Bool {
+        assert(first_byte <= end_byte && end_byte <= jit_memory.page_bytes)
+        let physical_base = physical_page * jit_memory.page_bytes
+        for index in 0..<ram.region_count() {
+            let range = ram.region_range(index)
+            if !range.contains(physical_base, jit_memory.page_bytes) { continue }
+            let slot = self.entry_slot(virtual_page)
+            // Fast tags only where the exact checks reduce to page, epoch and
+            // permission: a whole-page window with no alignment requirement.
+            // Writes additionally need an unguarded, unwatched page. Anything
+            // else keeps tag zero and the exact cold path.
+            let whole_page = first_byte == 0 && end_byte == jit_memory.page_bytes && alignment == 0
+            let fast_read = whole_page && permissions & jit_memory.readable != 0
+            let fast_write = whole_page && permissions & jit_memory.writable != 0 &&
+                !self.guarded(physical_page, epoch: epoch) && !ram.page_watched(physical_base)
+            let tag = if fast_read || fast_write { self.epoch_tag(epoch) } else { jit_memory.no_fast_tag }
+            unsafe {
+                let pointer = raw.offset(ram.guarded_native_pointer(index), by: Int(physical_base - range.base))
+                self.entries[slot] = jit_memory.Entry(virtual_page: virtual_page, epoch: epoch,
+                    host_page: pointer, first_byte: first_byte, end_byte: end_byte,
+                    permissions: permissions, physical_page: physical_page, alignment: alignment)
+                // Wrapping: host address = VA + addend for every VA in the page.
+                let addend = u64(raw.address(raw.as_const(pointer))) &- (virtual_page << u64(jit_memory.page_shift))
+                self.fast[slot] = jit_memory.FastEntry(
+                    read_tag: if fast_read { jit_memory.fast_tag(virtual_page, epoch_tag: tag) } else { jit_memory.no_fast_tag },
+                    addend: addend,
+                    write_tag: if fast_write { jit_memory.fast_tag(virtual_page, epoch_tag: tag) } else { jit_memory.no_fast_tag },
+                    physical_page: physical_page)
+            }
+            if fast_write { self.guards[self.guard_slot(physical_page)] = write_grant_marker(epoch) }
+            return true
+        }
+        return false
+    }
+    // Revoke one window (an absolute entry index, as entry_slot returns) in
+    // place: epoch zero is never live and tag zero never matches, so neither
+    // the fast nor the exact path can use it. The bank's epoch, links and
+    // other windows are unaffected.
+    public mutating func revoke(slot: Int) {
+        self.entries[slot].epoch = 0
+        self.fast[slot].read_tag = jit_memory.no_fast_tag
+        self.fast[slot].write_tag = jit_memory.no_fast_tag
+    }
+    // The current bank's window for a virtual page, for permission merging
+    // and miss classification. Never authorizes access by itself.
+    public func window(_ virtual_page: u64) -> jit_memory.Entry {
+        return self.entries[self.entry_slot(virtual_page)]
+    }
+}
+public func ram_windows(banks: Int = 1, layout: jit_memory.GuardLayout = jit_memory.GuardLayout(),
+                        enabled: Bool = true) -> RamWindows {
+    assert(banks >= 1 && layout.valid())
+    let entry_count = if enabled { banks * jit_memory.slots } else { 0 }
+    let entries = core.buffer_zeroed<jit_memory.Entry>(count: entry_count)
+    let guard_count = if enabled { banks * layout.slots() } else { 0 }
+    let bank_count = if enabled { banks } else { 0 }
+    let fast = core.buffer_zeroed<jit_memory.FastEntry>(count: entry_count)
+    // The table never grows or moves, so its address is fixed at creation.
+    var fast_base: u64 = 0
+    if entry_count > 0 {
+        let table = fast.span()
+        unsafe { fast_base = u64(raw.address(&table[0])) }
+    }
+    return RamWindows(entries: consume entries, guards: core.buffer_zeroed<u64>(count: guard_count),
+        fast: consume fast,
+        bank_tags: core.buffer_zeroed<EpochTag>(count: bank_count),
+        fast_base: fast_base, selected_fast: fast_base,
+        layout: layout, banks: banks, guard_mask: u64(layout.slots() - 1))
+}

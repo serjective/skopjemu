@@ -1,0 +1,239 @@
+import core
+import cpu.x86
+import base.memory
+
+// A bounded instruction cache for runtime entry and typed helpers. Context
+// identities are issued by Jit's existing admission pool; they are never
+// reused while old entries can remain. Full PC/context checks reject collisions.
+const fetch_slots: Int = 4096
+struct CachedFetch {
+    var pc: u64 = 0
+    var context_id: u64 = 0
+    var generation: u64 = 0
+    var fetched: x86.FetchedInstruction = x86.FetchedInstruction()
+}
+// Intrusive per-page lists keep invalidation proportional to dependencies; every live entry must be indexed.
+const index_buckets: Int = 4096
+const index_bucket_bits: u64 = 12 // log2(index_buckets).
+// Two instruction pages and up to four table pages per translation
+// (x86.Translation.table_pages). Retained fetches are single-page, so most
+// entries use one to five.
+const links_per_entry: Int = 2 + 2 * 4
+const no_link: Int = -1
+// Fibonacci hashing of the page number onto a bucket (the product's top bits),
+// with the multiplier bank_pages.yugo uses for the same purpose.
+func index_bucket(_ page: u64) -> Int {
+    return Int(((page / memory.tracking_page_bytes) &* page_hash_multiplier) >> (64 - index_bucket_bits))
+}
+// The distinct page-aligned pages `fetched` depends on, as fetch_depends_on
+// tests them. Returns how many of `pages` it filled.
+func dependency_pages(_ fetched: borrowing x86.FetchedInstruction, _ pages: inout [u64; links_per_entry]) -> Int {
+    let page_mask = ~(memory.tracking_page_bytes - 1)
+    var count = 0
+    let first_tables = fetched.first.table_count
+    let last_tables = fetched.last.table_count
+    for candidate in 0..<(2 + first_tables + last_tables) {
+        var page: u64 = 0
+        if candidate == 0 { page = fetched.first.physical & page_mask }
+        else if candidate == 1 { page = fetched.last.physical & page_mask }
+        else if candidate < 2 + first_tables { page = fetched.first.table_pages[candidate - 2] & page_mask }
+        else { page = fetched.last.table_pages[candidate - 2 - first_tables] & page_mask }
+        var known = false
+        for index in 0..<count { if pages[index] == page { known = true } }
+        if !known {
+            pages[count] = page
+            count += 1
+        }
+    }
+    return count
+}
+// Whether a watched write invalidates a certified fetch: a write to either
+// instruction page, or to any page-table page of either translation unless
+// it only set Accessed/Dirty flags (which change no frame or permission).
+func fetch_depends_on(_ fetched: borrowing x86.FetchedInstruction, _ write: memory.WatchedWrite) -> Bool {
+    let page_mask = ~(memory.tracking_page_bytes - 1)
+    let page = write.page
+    if fetched.first.physical & page_mask == page || fetched.last.physical & page_mask == page { return true }
+    if write.translation_flags { return false }
+    for index in 0..<fetched.first.table_count { if fetched.first.table_pages[index] & page_mask == page { return true } }
+    for index in 0..<fetched.last.table_count { if fetched.last.table_pages[index] & page_mask == page { return true } }
+    return false
+}
+// Why `entry` failed valid_fetch (statistics only). Context ids start at one,
+// so an entry with context id zero was never filled.
+func miss_cause(_ entry: borrowing CachedFetch, pc: u64, context_id: u64) -> FetchMiss {
+    if entry.pc == pc && entry.context_id == context_id {
+        return if entry.generation == 0 { .dropped } else { .invalidated }
+    }
+    return if entry.context_id == 0 { .empty } else { .displaced }
+}
+func valid_fetch(_ entry: borrowing CachedFetch, pc: u64, context_id: u64, generation: u64) -> Bool {
+    // Validate the entry in place. Copying its full fetched instruction just
+    // to check the key was visible in the host profile. Dependencies were
+    // checked for the whole cache by FetchCache.synchronize.
+    return entry.pc == pc && entry.context_id == context_id && entry.generation == generation
+}
+// Watched code and table pages certify each fetch; writes invalidate dependent entries, registrations do not.
+struct FetchCache {
+    var entries: core.Buffer<CachedFetch>
+    var generation: u64 = 1
+    var witness: Optional<memory.DependencyWitness> = .none
+    var changed_writes: core.Buffer<memory.WatchedWrite> // Scratch for synchronize().
+    // Targeted invalidations: change-log scans and the entries they dropped.
+    // Jit.fetch_source mirrors them into Statistics after each lookup.
+    var scans: u64 = 0
+    var dropped: u64 = 0
+    var visits: u64 = 0 // Linked entries a targeted invalidation examined.
+    var last_miss: FetchMiss = .empty // Why the latest lookup missed; read by Jit.fetch_source.
+    // The page index. Link id = slot * links_per_entry + k; an entry's links
+    // are used from k = 0 up, so an unused link ends them.
+    var bucket_heads: core.Buffer<Int> // First link id in each bucket, or no_link.
+    var link_page: core.Buffer<u64>
+    var link_used: core.Buffer<Bool>
+    var link_previous: core.Buffer<Int> // no_link at a bucket's head.
+    var link_next: core.Buffer<Int>
+    var dropping: core.Buffer<Int> // Scratch: slots one written page invalidates.
+    mutating func invalidate() {
+        if self.generation == ~u64(0) {
+            for index in 0..<self.entries.count() { self.entries[index] = CachedFetch() }
+            self.generation = 1
+        } else { self.generation += 1 }
+        // No entry is live any more; unlink them all at once.
+        for bucket in 0..<index_buckets { self.bucket_heads[bucket] = no_link }
+        for link in 0..<self.link_used.count() { self.link_used[link] = false }
+    }
+    mutating func link(_ id: Int, page: u64) {
+        let bucket = index_bucket(page)
+        let head = self.bucket_heads[bucket]
+        self.link_page[id] = page
+        self.link_used[id] = true
+        self.link_previous[id] = no_link
+        self.link_next[id] = head
+        if head != no_link { self.link_previous[head] = id }
+        self.bucket_heads[bucket] = id
+    }
+    mutating func unlink_entry(_ slot: Int) {
+        for k in 0..<links_per_entry {
+            let id = slot * links_per_entry + k
+            if !self.link_used[id] { return }
+            let previous = self.link_previous[id]
+            let next = self.link_next[id]
+            if previous != no_link { self.link_next[previous] = next }
+            else { self.bucket_heads[index_bucket(self.link_page[id])] = next }
+            if next != no_link { self.link_previous[next] = previous }
+            self.link_used[id] = false
+        }
+    }
+    // Drop every live entry that depends on `write`'s page. Candidates are
+    // collected before any is unlinked: unlinking rewrites the list being read.
+    mutating func drop_dependents(_ write: memory.WatchedWrite) {
+        self.dropping.clear()
+        var id = self.bucket_heads[index_bucket(write.page)]
+        while id != no_link {
+            let slot = id / links_per_entry
+            self.visits &+= 1
+            if self.link_page[id] == write.page && fetch_depends_on(self.entries[slot].fetched, write) {
+                self.dropping.append(slot)
+            }
+            id = self.link_next[id]
+        }
+        for index in 0..<self.dropping.count() {
+            let slot = self.dropping[index]
+            // A slot appears once per link on this page; drop it once.
+            if self.entries[slot].generation != self.generation { continue }
+            self.entries[slot].generation = 0 // Never a live generation.
+            self.unlink_entry(slot)
+            self.dropped &+= 1
+        }
+    }
+    func slot(_ pc: u64, context_id: u64) -> Int {
+        // Fold page number and context identity into the byte-addressed key.
+        return Int((pc ^ (pc / memory.tracking_page_bytes) ^ context_id) & u64(fetch_slots - 1))
+    }
+    mutating func synchronize(_ ram: borrowing memory.Ram) {
+        if let current = borrow self.witness {
+            let change = current.pointee.change(ram)
+            if change == .unchanged || change == .registration { return }
+        }
+        self.changed_writes.clear()
+        var delta = memory.DependencyDelta.global
+        if let current = borrow self.witness { delta = ram.dependency_pages(since: current.pointee, into: &self.changed_writes) }
+        switch delta {
+        case .unchanged: {}
+        case .global: self.invalidate()
+        case .pages:
+            self.scans &+= 1
+            for write_index in 0..<self.changed_writes.count() { self.drop_dependents(self.changed_writes[write_index]) }
+        }
+        self.witness = .some(ram.observe_dependencies())
+    }
+    mutating func lookup(_ ram: borrowing memory.Ram, pc: u64, context_id: u64) -> Optional<Int> {
+        self.synchronize(ram)
+        let index = self.slot(pc, context_id: context_id)
+        if !valid_fetch(self.entries[index], pc: pc, context_id: context_id,
+                        generation: self.generation) {
+            self.last_miss = miss_cause(self.entries[index], pc: pc, context_id: context_id)
+            return .none
+        }
+        // The JIT consumes this slot immediately, before any cache/RAM mutation.
+        // Returning a slot avoids copying the large fetch through an Optional
+        // payload before copying it again into the architectural Result.
+        return .some(index)
+    }
+    mutating func insert(pc: u64, context_id: u64, fetched: borrowing x86.FetchedInstruction) {
+        // Synchronized by the preceding lookup. Changes between it and this
+        // insert (such as page-walk A-bit writes) are processed at the next
+        // lookup and conservatively drop this entry if it read a written page.
+        let slot = self.slot(pc, context_id: context_id)
+        self.unlink_entry(slot) // The replaced entry, live or dropped.
+        self.entries[slot] = CachedFetch(pc: pc, context_id: context_id, generation: self.generation, fetched: fetched)
+        var pages: [u64; links_per_entry] = [0; links_per_entry]
+        let count = dependency_pages(fetched, &pages)
+        for k in 0..<count { self.link(slot * links_per_entry + k, page: pages[k]) }
+    }
+}
+func fetch_cache() -> FetchCache {
+    let links = fetch_slots * links_per_entry
+    return FetchCache(entries: core.buffer_repeating<CachedFetch>(CachedFetch(), count: fetch_slots),
+        changed_writes: core.buffer<memory.WatchedWrite>(capacity: memory.dependency_log_slots),
+        bucket_heads: core.buffer_repeating<Int>(no_link, count: index_buckets),
+        link_page: core.buffer_zeroed<u64>(count: links),
+        link_used: core.buffer_zeroed<Bool>(count: links),
+        link_previous: core.buffer_repeating<Int>(no_link, count: links),
+        link_next: core.buffer_repeating<Int>(no_link, count: links),
+        dropping: core.buffer<Int>(capacity: fetch_slots))
+}
+func fetch_invalidation(_ instruction: x86.Instruction) -> Bool {
+    // Context keys and watched code/table writes already invalidate fetches across control,
+    // segment and descriptor changes. LMSW remains serializing even if its bits are unchanged;
+    // MSR writes conservatively invalidate.
+    return instruction.operation == .load_machine_status || instruction.operation == .msr_write
+}
+
+func watch_tables(_ ram: inout memory.Ram, _ mapping: x86.Translation) -> Bool {
+    var retained = true
+    for index in 0..<mapping.table_count {
+        if let _ = ram.watch_page(mapping.table_pages[index], bytes: Int(x86.page_bytes)) {}
+        else { retained = false }
+    }
+    return retained
+}
+
+func watch_fetch(_ ram: inout memory.Ram, _ fetched: borrowing x86.FetchedInstruction) -> Bool {
+    // Watch physical dependencies, including address zero. A new registration
+    // revokes older writable native windows through DependencyWitness.
+    let first_tables = watch_tables(&ram, fetched.first)
+    let last_tables = watch_tables(&ram, fetched.last)
+    let first_page = ram.watch_cpu_code(fetched.first.physical, bytes: 1)
+    let last_page = ram.watch_cpu_code(fetched.last.physical, bytes: 1)
+    guard let _ = first_page else { return false }
+    guard let _ = last_page else { return false }
+    if !first_tables || !last_tables || !fetched.single_page { return false }
+    // Page-walk A-bit writes may themselves alias code. Never certify an old
+    // decoded image with a witness for different, subsequently modified bytes.
+    for index in 0..<fetched.instruction.length {
+        guard case .ok(let byte) = ram.cpu_read(fetched.first.physical + u64(index), 1) else { return false }
+        if byte != u64(fetched.bytes[index]) { return false }
+    }
+    return true
+}

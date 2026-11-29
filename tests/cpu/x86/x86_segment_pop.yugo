@@ -1,0 +1,328 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import x86_page_fixture as paged
+import test
+
+const code: u64 = paged.code_physical
+const stack: u64 = 0x18013 // Unaligned slot, separate from code and descriptor pages.
+const gdt: u64 = 0x1a000
+const selected: u16 = 16 // GDT entry 2, TI=RPL=0.
+const present: u64 = 1 << 47 // Descriptor access byte P.
+const application: u64 = 1 << 44 // S=1 for code/data.
+const executable: u64 = 1 << 43 // Type bit 3.
+const writable: u64 = 1 << 41 // Writable data/readable code.
+const accessed: u64 = 1 << 40 // Type bit 0, set only after successful validation.
+const default32: u64 = 1 << 54 // Descriptor D/B: independent stack-address width.
+const granularity: u64 = 1 << 55 // G scales the limit by 4 KiB.
+const full_limit: u64 = (15 << 48) | 0xffff // Twenty-bit descriptor limit, before G expansion.
+const flat_data: u64 = present | application | writable | default32 | granularity | full_limit
+const noncanonical: u64 = 0x0000800000000000 // First address outside the low LA48 canonical half.
+const segments: [x86.Segment;5] = [.es,.ss,.ds,.fs,.gs]
+
+struct Encoding {
+    var bytes: [u8;5] = [0;5]
+    var length: Int = 0
+}
+func encoding(_ segment: x86.Segment, narrow: Bool = false, ignored: Bool = false) -> Encoding {
+    var result = Encoding()
+    if ignored {
+        result.bytes[0] = 0x67
+        result.bytes[1] = 0x65 // Neither address size nor GS redirects the implicit stack.
+        result.length = 2
+    }
+    if narrow {
+        result.bytes[result.length] = 0x66
+        result.length += 1
+    }
+    if segment == .fs || segment == .gs {
+        result.bytes[result.length] = 0x0f
+        result.bytes[result.length+1] = if segment == .fs { 0xa1 } else { 0xa9 }
+        result.length += 2
+    } else {
+        result.bytes[result.length] = if segment == .es { 0x07 } else { if segment == .ss { 0x17 } else { 0x1f } }
+        result.length += 1
+    }
+    return result
+}
+func unchanged_flags(_ actual: x86.Flags, _ previous: x86.Flags) {
+    assert(actual.read() == previous.read() && actual.stored == previous.stored && actual.operation == previous.operation)
+    assert(actual.left == previous.left && actual.right == previous.right && actual.result == previous.result)
+    assert(actual.width == previous.width && actual.carry == previous.carry && actual.changed == previous.changed)
+}
+func same_cache(_ actual: x86.SegmentCache, _ previous: x86.SegmentCache) {
+    assert(actual.selector == previous.selector && actual.base == previous.base && actual.limit == previous.limit)
+    assert(actual.usable == previous.usable && actual.readable == previous.readable && actual.writable == previous.writable)
+    assert(actual.executable == previous.executable && actual.conforming == previous.conforming && actual.expand_down == previous.expand_down)
+    assert(actual.default32 == previous.default32 && actual.long_code == previous.long_code && actual.privilege == previous.privilege)
+}
+@test func segment_pop_decode_keeps_code_slot_and_stack_widths_independent() {
+    for mode in [x86.Mode.real16,.protected32,.long64] {
+        for segment in segments {
+            for narrow in [false,true] {
+                let bytes = encoding(segment,narrow: narrow,ignored: true)
+                if mode == .long64 && segment != .fs && segment != .gs {
+                    assert(test.expect_err(x86.decode(bytes.bytes[0..<bytes.length],mode: mode)) == .invalid)
+                    continue
+                }
+                let decoded = test.expect_ok(x86.decode(bytes.bytes[0..<bytes.length],mode: mode))
+                let wide = if mode == .long64 { 8 } else { 4 }
+                let width = if mode == .real16 { if narrow { 4 } else { 2 } } else { if narrow { 2 } else { wide } }
+                assert(decoded.operation == .pop_segment && decoded.segment_register == segment && decoded.source.width == width)
+                assert(decoded.length == bytes.length)
+                let plain = encoding(segment)
+                var prefixed: [u8;3] = [0xf0,0,0]
+                for index in 0..<plain.length { prefixed[index+1] = plain.bytes[index] }
+                assert(test.expect_err(x86.decode(prefixed[0..<plain.length+1],mode: mode)) == .invalid)
+                prefixed[0] = 0xf3
+                assert(test.expect_err(x86.decode(prefixed[0..<plain.length+1],mode: mode)) == .unsupported)
+            }
+        }
+    }
+    let final_rex: [u8;4] = [0x66,0x4f,0x0f,0xa1] // Final REX.W wins over 66; other REX bits do not select a segment.
+    let canceled_rex: [u8;4] = [0x4f,0x66,0x0f,0xa9] // A later legacy prefix cancels REX.W.
+    assert(test.expect_ok(x86.decode(final_rex[0..<4])).source.width == 8)
+    assert(test.expect_ok(x86.decode(canceled_rex[0..<4])).source.width == 2)
+}
+@test func segment_pops_validate_low_selectors_then_commit_whole_slots_and_hidden_state() {
+    for mode in [x86.Mode.protected32,.long64] {
+        for segment in segments {
+            if mode == .long64 && segment != .fs && segment != .gs { continue }
+            for narrow in [false,true] {
+                for privilege in [u8(0),3] {
+                    for native in [false,true] {
+                        var ram = paged.ram()
+                        let bytes = encoding(segment,narrow: narrow,ignored: true)
+                        let width = if narrow { 2 } else { if mode == .long64 { 8 } else { 4 } }
+                        test.expect_ok(ram.copy(bytes.bytes[0..<bytes.length],at: code))
+                        let selector = selected | u16(privilege)
+                        // Base=1000H; upper slot bits are poison, not part of the selector.
+                        let descriptor = flat_data | (u64(privilege)<<45) | (u64(0x1000)<<16)
+                        test.expect_ok(ram.write(gdt+u64(selected),8,descriptor))
+                        test.expect_ok(ram.write(stack,8,~u64(65535) | u64(selector)))
+                        var engine = x86.interpreter(entry: code,mode: mode)
+                        engine.cpu.gdtr = x86.DescriptorTable(base: gdt,limit: 23)
+                        engine.cpu.gpr[4] = stack
+                        engine.cpu.privilege = privilege
+                        engine.cpu.flags.defer_arithmetic(x86.flags_subtract,width: 1,left: 0,right: 1,result: 255)
+                        let old = engine.cpu
+                        var jit = test.expect_ok(x86_jit.create(consume engine,fallback: .error))
+                        let event = if native { jit.run(&ram,budget: 1) } else { jit.machine.run(&ram,budget: 1) }
+                        assert(event.kind == .timeslice && jit.machine.cpu.gpr[4] == stack+u64(width))
+                        assert(jit.machine.cpu.rip == code+u64(bytes.length) && jit.machine.cpu.retired == 1)
+                        let cache = x86.segment_cache(jit.machine.cpu,segment)
+                        assert(cache.selector == selector && cache.base == 0x1000 && cache.limit == 0xffffffff)
+                        assert(cache.usable && cache.readable && cache.writable && cache.privilege == privilege)
+                        assert(test.expect_ok(ram.read(gdt+u64(selected),8)) == descriptor | accessed)
+                        assert(test.expect_ok(ram.read(stack,8)) == ~u64(65535) | u64(selector))
+                        unchanged_flags(jit.machine.cpu.flags,old.flags)
+                        assert(jit.machine.cpu.ss_inhibit == (segment == .ss))
+                        for register in 0..<16 { if register != 4 { assert(jit.machine.cpu.gpr[register] == old.gpr[register]) } }
+                        if native { assert(jit.statistics.system_helpers == 1 && jit.statistics.fallback_instructions == 0) }
+                    }
+                }
+            }
+        }
+    }
+}
+@test func null_long_mode_fs_gs_pop_skips_descriptors_clears_hidden_base_and_resumes_native_code() {
+    for segment in [x86.Segment.fs,.gs] {
+        for selector in [u16(0),1,2,3] {
+            var ram = paged.ram()
+            let bytes = encoding(segment,ignored: true)
+            test.expect_ok(ram.copy(bytes.bytes[0..<bytes.length],at: code))
+            test.expect_ok(ram.write(code+u64(bytes.length),1,0x90)) // Native NOP after the state transition.
+            test.expect_ok(ram.write(stack,8,0xdeadbeef12340000 | u64(selector)))
+            var engine = x86.interpreter(entry: code)
+            engine.cpu.gpr[4] = stack
+            engine.cpu.gdtr = x86.DescriptorTable(base: noncanonical,limit: 0)
+            engine.cpu.fs.base = noncanonical
+            engine.cpu.gs.base = noncanonical
+            var jit = test.expect_ok(x86_jit.create(consume engine,fallback: .error))
+            assert(jit.run(&ram,budget: 2).kind == .timeslice && jit.machine.cpu.gpr[4] == stack+8)
+            let cache = x86.segment_cache(jit.machine.cpu,segment)
+            assert(cache.selector == selector && !cache.usable && cache.base == 0 && cache.limit == 0)
+            assert(jit.statistics.system_helpers == 1 && jit.statistics.native_instructions == 1 && jit.statistics.fallback_instructions == 0)
+        }
+    }
+}
+@test func segment_pop_descriptor_faults_preserve_sp_cache_flags_and_descriptor_accessed_bit() {
+    for segment in [x86.Segment.ss,.fs] {
+        for kind in 0..<5 {
+            for native in [false,true] {
+                var ram = paged.ram()
+                let mode: x86.Mode = if segment == .ss { .protected32 } else { .long64 }
+                let bytes = encoding(segment)
+                test.expect_ok(ram.copy(bytes.bytes[0..<bytes.length],at: code))
+                var descriptor = flat_data
+                var selector = selected
+                var privilege: u8 = 0
+                var limit: u16 = 23
+                // Bounds, system type, unreadable code, privilege and presence failures.
+                if kind == 0 { limit = 15 }
+                else if kind == 1 { descriptor &= ~application }
+                else if kind == 2 { descriptor = (descriptor | executable) & ~writable }
+                else if kind == 3 {
+                    privilege = 3
+                    selector |= 3
+                }
+                else { descriptor &= ~present }
+                test.expect_ok(ram.write(gdt+u64(selected),8,descriptor))
+                test.expect_ok(ram.write(stack,8,u64(selector)))
+                var engine = x86.interpreter(entry: code,mode: mode)
+                engine.cpu.gdtr = x86.DescriptorTable(base: gdt,limit: limit)
+                engine.cpu.gpr[4] = stack
+                engine.cpu.privilege = privilege
+                engine.cpu.flags.defer_arithmetic(x86.flags_add,width: 1,left: 127,right: 1,result: 128)
+                let old = engine.cpu
+                var jit = test.expect_ok(x86_jit.create(consume engine,fallback: .error))
+                let event = if native { jit.run(&ram,budget: 1) } else { jit.machine.run(&ram,budget: 1) }
+                let vector: u64 = if kind == 4 { if segment == .ss { 12 } else { 11 } } else { 13 }
+                assert(event.kind == .guest_trap && event.value == vector && event.pc == code)
+                assert(jit.machine.cpu.gpr[4] == stack && jit.machine.cpu.retired == 0 && !jit.machine.cpu.ss_inhibit)
+                same_cache(x86.segment_cache(jit.machine.cpu,segment),x86.segment_cache(old,segment))
+                unchanged_flags(jit.machine.cpu.flags,old.flags)
+                assert(test.expect_ok(ram.read(gdt+u64(selected),8)) == descriptor)
+            }
+        }
+    }
+}
+@test func entire_segment_pop_slot_is_read_before_null_selector_or_descriptor_checks() {
+    for paging in [x86.PagingMode.legacy32,.pae32,.long64] {
+        let wide = if paging == .long64 { 8 } else { 4 }
+        for width in [2,wide] {
+            for first_bytes in 1..<width {
+                for native in [false,true] {
+                    var ram = paged.ram()
+                    var engine = paged.engine(&ram,paging)
+                    let bytes = encoding(.fs,narrow: width == 2)
+                    test.expect_ok(ram.copy(bytes.bytes[0..<bytes.length],at: code))
+                    let next_page = paged.data_linear+paged.page_bytes
+                    engine.cpu.gpr[4] = next_page-u64(first_bytes)
+                    engine.cpu.gdtr = x86.DescriptorTable(base: noncanonical,limit: 0)
+                    let old = engine.cpu
+                    paged.map(&ram,paging,linear: next_page,physical: paged.other_data,flags: 0)
+                    var jit = test.expect_ok(x86_jit.create(consume engine,fallback: .error))
+                    let event = if native { jit.run(&ram,budget: 1) } else { jit.machine.run(&ram,budget: 1) }
+                    assert(event.kind == .guest_trap && event.value == 14 && event.pc == paged.code_linear)
+                    assert(jit.machine.cpu.paging.cr2 == next_page && jit.machine.cpu.gpr[4] == old.gpr[4] && jit.machine.cpu.retired == 0)
+                    same_cache(jit.machine.cpu.fs,old.fs)
+                    paged.map(&ram,paging,linear: next_page,physical: paged.other_data)
+                    let retry = if native { jit.run(&ram,budget: 1) } else { jit.machine.run(&ram,budget: 1) }
+                    assert(retry.kind == .timeslice && jit.machine.cpu.gpr[4] == old.gpr[4]+u64(width))
+                    assert(jit.machine.cpu.fs.selector == 0 && !jit.machine.cpu.fs.usable && jit.machine.cpu.retired == 1)
+                    assert(jit.statistics.fallback_instructions == 0)
+                }
+            }
+        }
+    }
+}
+@test func descriptor_accessed_write_fault_preserves_pop_state_and_retries() {
+    for paging in [x86.PagingMode.legacy32,.pae32,.long64] {
+        for native in [false,true] {
+            var ram = paged.ram()
+            var engine = paged.engine(&ram,paging)
+            let bytes = encoding(.fs)
+            test.expect_ok(ram.copy(bytes.bytes[0..<bytes.length],at: code))
+            let descriptor_page = paged.data_linear+paged.page_bytes
+            paged.map(&ram,paging,linear: descriptor_page,physical: paged.other_data,flags: paged.present | paged.user)
+            test.expect_ok(ram.write(paged.other_data+u64(selected),8,flat_data)) // Accessed clear, PTE read-only.
+            test.expect_ok(ram.write(paged.data_physical+16,8,u64(selected)))
+            engine.cpu.gpr[4] = paged.data_linear+16
+            engine.cpu.gdtr = x86.DescriptorTable(base: descriptor_page,limit: 23)
+            let old = engine.cpu
+            var jit = test.expect_ok(x86_jit.create(consume engine,fallback: .error))
+            let event = if native { jit.run(&ram,budget: 1) } else { jit.machine.run(&ram,budget: 1) }
+            assert(event.kind == .guest_trap && event.value == 14 && event.pc == paged.code_linear)
+            assert(jit.machine.cpu.paging.cr2 == descriptor_page+u64(selected)+5) // Access-byte write, not stack read.
+            assert(jit.machine.cpu.retired == 0 && jit.machine.cpu.gpr[4] == old.gpr[4])
+            same_cache(jit.machine.cpu.fs,old.fs)
+            assert(test.expect_ok(ram.read(paged.other_data+u64(selected),8)) == flat_data)
+            paged.map(&ram,paging,linear: descriptor_page,physical: paged.other_data)
+            let retry = if native { jit.run(&ram,budget: 1) } else { jit.machine.run(&ram,budget: 1) }
+            let width: u64 = if paging == .long64 { 8 } else { 4 }
+            assert(retry.kind == .timeslice && jit.machine.cpu.gpr[4] == old.gpr[4]+width)
+            assert(jit.machine.cpu.fs.selector == selected && test.expect_ok(ram.read(paged.other_data+u64(selected),8)) == flat_data | accessed)
+            assert(jit.statistics.fallback_instructions == 0)
+        }
+    }
+}
+@test func pop_ss_reads_old_base_and_advances_at_old_stack_width_before_installing_new_cache() {
+    for old_narrow in [false,true] {
+        for narrow_operand in [false,true] {
+            for native in [false,true] {
+                var ram = paged.ram()
+                let bytes = encoding(.ss,narrow: narrow_operand)
+                test.expect_ok(ram.copy(bytes.bytes[0..<bytes.length],at: code))
+                let new_descriptor = (flat_data & ~default32) | (if old_narrow { default32 } else { 0 }) | (u64(0x2000)<<16)
+                test.expect_ok(ram.write(gdt+u64(selected),8,new_descriptor))
+                var engine = x86.interpreter(entry: code,mode: .protected32)
+                engine.cpu.gdtr = x86.DescriptorTable(base: gdt,limit: 23)
+                engine.cpu.ss.base = 0x1000
+                engine.cpu.ss.default32 = !old_narrow
+                engine.cpu.gpr[4] = if old_narrow { 0xabcdef001234fffe } else { 0xabcdef0000018010 }
+                let offset = engine.cpu.gpr[4] & (if old_narrow { 65535 } else { 0xffffffff })
+                let width: u64 = if narrow_operand { 2 } else { 4 }
+                test.expect_ok(ram.write(engine.cpu.ss.base+offset,Int(width),u64(selected)))
+                let advanced = offset+width
+                let expected = if old_narrow { (engine.cpu.gpr[4] & ~u64(65535)) | (advanced & 65535) } else { advanced }
+                // Non-flat legacy SS retains the existing checked interpreter path.
+                var jit = test.expect_ok(x86_jit.create(consume engine))
+                let event = if native { jit.run(&ram,budget: 1) } else { jit.machine.run(&ram,budget: 1) }
+                assert(event.kind == .timeslice && jit.machine.cpu.gpr[4] == expected && jit.machine.cpu.retired == 1)
+                assert(jit.machine.cpu.ss.base == 0x2000 && jit.machine.cpu.ss.default32 == old_narrow && jit.machine.cpu.ss_inhibit)
+            }
+        }
+    }
+}
+@test func pop_ss_shadow_does_not_extend_on_consecutive_loads_and_null_ss_preserves_state() {
+    var ram = paged.ram()
+    let bytes: [u8;3] = [0x17,0x17,0x90] // POP SS; POP SS; NOP.
+    test.expect_ok(ram.copy(bytes[0..<3],at: code))
+    test.expect_ok(ram.write(gdt+u64(selected),8,flat_data))
+    test.expect_ok(ram.write(stack,4,u64(selected)))
+    test.expect_ok(ram.write(stack+4,4,u64(selected)))
+    var engine = x86.interpreter(entry: code,mode: .protected32)
+    engine.cpu.gdtr = x86.DescriptorTable(base: gdt,limit: 23)
+    engine.cpu.gpr[4] = stack
+    var jit = test.expect_ok(x86_jit.create(consume engine))
+    assert(jit.run(&ram,budget: 1).kind == .timeslice && jit.machine.cpu.ss_inhibit)
+    assert(jit.run(&ram,budget: 1).kind == .timeslice && !jit.machine.cpu.ss_inhibit)
+    assert(jit.run(&ram,budget: 1).kind == .timeslice && jit.machine.cpu.retired == 3)
+    assert(jit.statistics.system_helpers == 1 && jit.statistics.shadow_helpers == 1 &&
+           jit.statistics.fallback_instructions == 0 && jit.statistics.native_instructions == 1)
+    // A failed load neither advances SP nor consumes an existing shadow;
+    // exception delivery, when installed, owns clearing the shadow.
+    jit.machine.cpu.rip = code
+    jit.machine.cpu.ss_inhibit = true
+    test.expect_ok(ram.write(stack+8,4,0))
+    let old = jit.machine.cpu
+    let instruction = test.expect_ok(x86.decode(bytes[0..<1],mode: .protected32))
+    switch test.expect_err(x86.execute(&jit.machine.cpu,&ram,instruction)) {
+    case .guest(let fault): assert(fault.vector == 13 && fault.error_code == .some(0))
+    default: assert(false)
+    }
+    assert(jit.machine.cpu.gpr[4] == old.gpr[4] && jit.machine.cpu.ss_inhibit && jit.machine.cpu.retired == old.retired)
+    same_cache(jit.machine.cpu.ss,old.ss)
+}
+@test func segment_pop_descriptor_accessed_write_invalidates_a_previously_cached_opcode() {
+    var ram = paged.ram()
+    // Descriptor starts three bytes before POP FS. Its base fields contain
+    // 0F A1; its access byte at the following PC starts as B0H (present,
+    // DPL1 read-only data, valid at CPL0). Setting A changes cached MOV AL,CFH
+    // into MOV CL,CFH. Byte 6 is both the immediate and G/D/limit fields.
+    let descriptor: [u8;8] = [0xff,0xff,0,0x0f,0xa1,0xb0,0xcf,0]
+    test.expect_ok(ram.copy(descriptor[0..<8],at: code-3))
+    test.expect_ok(ram.write(stack,8,u64(selected)))
+    var engine = x86.interpreter(entry: code+2)
+    engine.cpu.gdtr = x86.DescriptorTable(base: code-3-u64(selected),limit: 23)
+    engine.cpu.gpr[4] = stack
+    var jit = test.expect_ok(x86_jit.create(consume engine,fallback: .error))
+    assert(jit.run(&ram,budget: 1).kind == .timeslice) // Cache the original MOV AL.
+    jit.machine.cpu.rip = code
+    jit.machine.cpu.gpr[0] = 1
+    jit.machine.cpu.gpr[1] = 2
+    assert(jit.run(&ram,budget: 2).kind == .timeslice)
+    assert(test.expect_ok(ram.read(code+2,1)) == 0xb1 && jit.machine.cpu.gpr[0] == 1 && jit.machine.cpu.gpr[1] == 0xcf)
+    assert(jit.machine.cpu.fs.selector == selected && jit.machine.cpu.fs.base == 0xa10f00)
+    assert(jit.statistics.system_helpers == 1 && jit.statistics.native_instructions == 2 && jit.statistics.fallback_instructions == 0)
+}

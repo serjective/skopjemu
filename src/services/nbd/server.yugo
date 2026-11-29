@@ -1,0 +1,308 @@
+// Keep accepting sequential connections: Apple's NBD client reconnects after
+// timeouts and restarts.
+import core
+import net
+import sync
+import system
+import base.wake_signal
+import devices.storage
+
+public const maximum_payload_bytes: u32 = 32 * 1024 * 1024
+// Bounded waits so the thread notices a stop request promptly.
+const poll_nanoseconds: Int = 100 * 1000 * 1000
+// A client that stops reading for this long while a reply is pending is cut off.
+const write_timeout_nanoseconds: Int = 30 * 1000 * 1000 * 1000
+
+// Observable connection state for monitor status.
+public struct Status {
+    public var connected: Bool = false
+    public var connections: u64 = 0
+    public var requests: u64 = 0
+    public var failures: u64 = 0
+    public var message: StaticString = "waiting for the NBD client"
+}
+struct Control {
+    var stop: Bool = false
+    var status: Status = Status()
+}
+struct Job {
+    var listener: net.Listener
+    var port: storage.Port
+    let control: sync.Shared<Mutex<Control>>
+    let wakeup: wake_signal.Signal
+    let name: sync.Array<u8>
+    let size: u64
+    let read_only: Bool
+    let preferred_block_bytes: u32
+}
+enum Io: core.Equatable { case ok; case closed; case stopped; case failed }
+
+func stopping(_ control: borrowing sync.Shared<Mutex<Control>>) -> Bool { return core.lock_mutex(control.pointee).pointee.stop }
+func update(_ control: borrowing sync.Shared<Mutex<Control>>, connected: Bool, message: StaticString) {
+    let state = core.lock_mutex(control.pointee)
+    if connected && !state.pointee.status.connected { state.pointee.status.connections += 1 }
+    state.pointee.status.connected = connected
+    state.pointee.status.message = message
+}
+func count_request(_ control: borrowing sync.Shared<Mutex<Control>>, failed: Bool) {
+    let state = core.lock_mutex(control.pointee)
+    state.pointee.status.requests += 1
+    if failed { state.pointee.status.failures += 1 }
+}
+
+func read_exact(_ stream: inout net.Stream, _ destination: WriteSpan<u8>, _ control: borrowing sync.Shared<Mutex<Control>>) -> Io uses system.Clock {
+    var done = 0
+    while done < destination.count {
+        if stopping(control) { return .stopped }
+        switch stream.read(inout destination[done..<destination.count], timeout_nanoseconds: poll_nanoseconds) {
+        case .ok(let count):
+            if count == 0 { return .closed }
+            done += count
+        case .err(let error):
+            if error.kind == .timed_out || error.kind == .interrupted { continue }
+            if error.kind == .connection_reset || error.kind == .broken_pipe { return .closed }
+            return .failed
+        }
+    }
+    return .ok
+}
+func send(_ stream: inout net.Stream, _ bytes: ReadSpan<u8>) -> Io uses system.Clock {
+    switch stream.write_all(bytes, timeout_nanoseconds: write_timeout_nanoseconds) {
+    case .ok(_): return .ok
+    case .err(let error):
+        if error.kind == .connection_reset || error.kind == .broken_pipe { return .closed }
+        return .failed
+    }
+}
+
+// One storage request through the worker's bounded slot.
+func storage_request(_ job: inout Job, _ request: storage.Request) -> Optional<storage.Completion> {
+    while !job.port.submit(request) {
+        // Busy only while an earlier request (possibly from a previous
+        // connection) finishes; wait for its completion signal.
+        let observed = job.wakeup.observe()
+        if stopping(job.control) { return .none }
+        let _ = job.port.poll()
+        let _ = job.wakeup.wait(observed, nanoseconds: poll_nanoseconds)
+    }
+    while true {
+        let observed = job.wakeup.observe()
+        if let completion = job.port.poll() { return .some(completion) }
+        if stopping(job.control) { return .none }
+        let _ = job.wakeup.wait(observed, nanoseconds: poll_nanoseconds)
+    }
+}
+func flush(_ job: inout Job) -> Bool {
+    guard let completion = storage_request(&job, storage.Request(operation: .flush, bytes: storage.empty_payload())) else { return false }
+    return completion.success
+}
+// Read everything before replying: a simple reply cannot report an error after payload transmission starts.
+func read_range(_ job: inout Job, offset: u64, length: Int) -> Optional<core.Array<u8>> {
+    var bytes = core.buffer<u8>(capacity: length)
+    var done = 0
+    while done < length {
+        let count = core.min(length - done, storage.maximum_request_bytes)
+        let request = storage.Request(operation: .read, offset: offset + u64(done), count: count, bytes: storage.empty_payload())
+        guard let completion = storage_request(&job, request) else { return .none }
+        if !completion.success || completion.bytes.count() != count { return .none }
+        for byte in completion.bytes.span() { bytes.append(byte) }
+        done += count
+    }
+    return .some(core.freeze(consume bytes))
+}
+// FUA: the last chunk is written through (storage.Request.stable syncs the
+// image), which also makes the earlier chunks of this request durable.
+func write_range(_ job: inout Job, offset: u64, payload: ReadSpan<u8>, durable: Bool) -> Bool {
+    var done = 0
+    while done < payload.count {
+        let count = core.min(payload.count - done, storage.maximum_request_bytes)
+        var chunk = core.buffer<u8>(capacity: count)
+        for index in done..<(done + count) { chunk.append(payload[index]) }
+        let last = done + count == payload.count
+        let request = storage.Request(operation: .write, offset: offset + u64(done), count: count,
+            bytes: sync.freeze(consume chunk), stable: durable && last)
+        guard let completion = storage_request(&job, request) else { return false }
+        if !completion.success { return false }
+        done += count
+    }
+    return true
+}
+
+enum Negotiated: core.Equatable { case transmission; case closed }
+func send_info(_ stream: inout net.Stream, _ job: borrowing Job, _ option: u32, block_size: Bool) -> Io uses system.Clock {
+    let export = info_export_payload(size: job.size, flags: transmission_flags(read_only: job.read_only))
+    let io = send(&stream, option_reply(option, reply_info, export.span()).span())
+    if io != .ok { return io }
+    if block_size {
+        // Minimum: the 512-byte logical sector the storage geometry exposes.
+        let sizes = info_block_size_payload(minimum: 512, preferred: job.preferred_block_bytes, maximum: maximum_payload_bytes)
+        let sized = send(&stream, option_reply(option, reply_info, sizes.span()).span())
+        if sized != .ok { return sized }
+    }
+    return send(&stream, option_reply(option, reply_ack, storage.empty_bytes().span()).span())
+}
+func same_name(_ left: ReadSpan<u8>, _ right: ReadSpan<u8>) -> Bool {
+    if left.count != right.count { return false }
+    for index in 0..<left.count { if left[index] != right[index] { return false } }
+    return true
+}
+func negotiate(_ stream: inout net.Stream, _ job: inout Job) -> Negotiated uses system.Clock {
+    if send(&stream, greeting().span()) != .ok { return .closed }
+    var flags: [u8; 4] = [0; 4]
+    if read_exact(&stream, inout flags[0..<4], job.control) != .ok { return .closed }
+    let client_flags = read_u32(flags[0..<4], 0)
+    // Fixed newstyle is required; unknown client flags end the session.
+    if client_flags & client_fixed_newstyle == 0 || client_flags & ~known_client_flags != 0 { return .closed }
+    let no_zeroes = client_flags & client_no_zeroes != 0
+    var header_bytes: [u8; 16] = [0; 16]
+    while true {
+        if read_exact(&stream, inout header_bytes[0..<option_header_bytes], job.control) != .ok { return .closed }
+        guard case .ok(let header) = option_header(header_bytes[0..<option_header_bytes]) else { return .closed }
+        if header.length > maximum_option_bytes { return .closed }
+        var data = core.buffer_repeating<u8>(0, count: Int(header.length))
+        if header.length != 0 && read_exact(&stream, data.mutable_span(), job.control) != .ok { return .closed }
+        let none = storage.empty_bytes()
+        switch option(header.option) {
+        case .export_name:
+            if !same_name(data.span(), job.name.span()) { return .closed }
+            let reply = export_name_reply(size: job.size, flags: transmission_flags(read_only: job.read_only), no_zeroes: no_zeroes)
+            return if send(&stream, reply.span()) == .ok { .transmission } else { .closed }
+        case .abort:
+            let _ = send(&stream, option_reply(header.option, reply_ack, none.span()).span())
+            return .closed
+        case .list:
+            var entry = core.buffer<u8>(capacity: 4 + job.name.count())
+            append_u32(&entry, u32(job.name.count()))
+            for byte in job.name.span() { entry.append(byte) }
+            if send(&stream, option_reply(header.option, reply_server, entry.span()).span()) != .ok { return .closed }
+            if send(&stream, option_reply(header.option, reply_ack, none.span()).span()) != .ok { return .closed }
+        case .info, .go:
+            switch info_request(data.span()) {
+            case .err(_):
+                if send(&stream, option_reply(header.option, reply_error_invalid, none.span()).span()) != .ok { return .closed }
+            case .ok(let info):
+                if !same_name(info.name.span(), job.name.span()) {
+                    if send(&stream, option_reply(header.option, reply_error_unknown, none.span()).span()) != .ok { return .closed }
+                    continue
+                }
+                if send_info(&stream, job, header.option, block_size: info.wants_block_size) != .ok { return .closed }
+                if option(header.option) == .go { return .transmission }
+            }
+        case .other(_):
+            if send(&stream, option_reply(header.option, reply_error_unsupported, none.span()).span()) != .ok { return .closed }
+        }
+    }
+}
+func transmission(_ stream: inout net.Stream, _ job: inout Job) uses system.Clock {
+    var header: [u8; 28] = [0; 28]
+    while true {
+        if read_exact(&stream, inout header[0..<request_bytes], job.control) != .ok { return }
+        guard case .ok(let request) = request(header[0..<request_bytes]) else { return }
+        var error: u32 = 0
+        var data: Optional<core.Array<u8>> = .none
+        switch request.command {
+        case .disconnect:
+            // No reply. Writes are already complete; make them durable too.
+            let _ = flush(&job)
+            return
+        case .flush:
+            if !flush(&job) { error = error_io }
+        case .read:
+            if let range = range_error(request, size: job.size, maximum_payload: maximum_payload_bytes) { error = range }
+            else {
+                data = read_range(&job, offset: request.offset, length: Int(request.length))
+                if data == .none { error = error_io }
+            }
+        case .write:
+            // The payload follows the header and must be consumed to stay in
+            // sync, even when the write is refused; an oversized payload
+            // cannot be consumed safely, so the connection ends instead.
+            if request.length > maximum_payload_bytes { return }
+            var payload = core.buffer_repeating<u8>(0, count: Int(request.length))
+            if request.length != 0 && read_exact(&stream, payload.mutable_span(), job.control) != .ok { return }
+            if job.read_only { error = error_permission }
+            else if let range = range_error(request, size: job.size, maximum_payload: maximum_payload_bytes) { error = range }
+            else if !write_range(&job, offset: request.offset, payload: payload.span(), durable: request.flags & command_flag_fua != 0) {
+                error = error_io
+            }
+        case .other(_):
+            // Not advertised (TRIM, WRITE_ZEROES, ...). These carry no
+            // payload, so the stream stays in sync after the refusal.
+            error = error_not_supported
+        }
+        count_request(job.control, failed: error != 0)
+        if stopping(job.control) { return }
+        if send(&stream, simple_reply(error: error, cookie: request.cookie).span()) != .ok { return }
+        if let bytes = data {
+            if error == 0 && send(&stream, bytes.span()) != .ok { return }
+        }
+    }
+}
+func run(_ job: inout Job) -> Int uses system.Clock {
+    job.port.set_wakeup(.some(job.wakeup))
+    while !stopping(job.control) {
+        switch job.listener.accept(timeout_nanoseconds: poll_nanoseconds, allocator: core.allocator()) {
+        case .err(_): continue
+        case .ok(let accepted):
+            let net.AcceptedStream(stream: connection, peer: _) = consume accepted
+            var stream = consume connection
+            update(job.control, connected: true, message: "NBD client connected")
+            if negotiate(&stream, &job) == .transmission { transmission(&stream, &job) }
+            let _ = stream.close()
+            update(job.control, connected: false, message: "NBD client disconnected; waiting for a reconnect")
+        }
+    }
+    job.port.set_wakeup(.none)
+    return 0
+}
+func serve(_ input: Job) -> Int {
+    var job = consume input
+    unsafe {
+        provide system.Clock = system.os_clock() { return run(&job) }
+    }
+}
+
+// Owner on the launcher thread. Dropping it stops and joins the export
+// thread first; the storage worker (and its file lock) is released after.
+public struct Server {
+    private let control: sync.Shared<Mutex<Control>>
+    private var thread: core.Buffer<Thread<Int>>
+    private let disk: storage.Disk
+    public func status() -> Status { return core.lock_mutex(self.control.pointee).pointee.status }
+    deinit {
+        {
+            let state = core.lock_mutex(self.control.pointee)
+            state.pointee.stop = true
+        }
+        while let thread = self.thread.pop() { let _ = core.join(consume thread) }
+    }
+}
+// Serve `disk` as export `name` on an already-listening socket.
+public func start(_ listener: net.Listener, disk: storage.Disk, name: core.Array<u8>) -> Result<Server, StaticString> {
+    guard let port = disk.port() else { return .err("NBD export requires an open disk") }
+    let geometry = port.geometry()
+    let control = sync.shared(core.mutex(Control()))
+    let job = Job(listener: consume listener, port: port, control: control, wakeup: wake_signal.signal(), name: sync.share_array(name),
+        size: port.capacity_bytes(), read_only: port.read_only(), preferred_block_bytes: geometry.physical_bytes)
+    var threads = core.buffer<Thread<Int>>(capacity: 1)
+    switch core.try_spawn(serve, consume job) {
+    case .err(_): return .err("could not start the NBD export thread")
+    case .ok(let thread): threads.append(consume thread)
+    }
+    return .ok(Server(control: control, thread: consume threads, disk: consume disk))
+}
+// Listen on a new Unix-domain socket. The caller places it in a private
+// directory (mode 0700), which is its only access boundary; the path must fit
+// sockaddr_un's 103 usable bytes on Darwin.
+public func listen(_ path: ReadSpan<u8>) -> Result<net.Listener, StaticString> {
+    guard case .ok(let address) = net.unix_address(path) else { return .err("NBD socket path must fit 103 bytes") }
+    unsafe {
+        provide net.Network = net.os_network() {
+            // Backlog 2: one client plus a racing reconnect.
+            guard case .ok(let listener) = net.listen(.unix(address), backlog: 2, allocator: core.allocator()) else {
+                return .err("could not listen on the NBD socket")
+            }
+            return .ok(consume listener)
+        }
+    }
+}

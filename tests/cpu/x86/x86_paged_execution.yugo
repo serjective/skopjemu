@@ -1,0 +1,163 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import base.memory
+import test
+
+// Independent page-table layout. Code/data virtual addresses share one page
+// table but map far apart from the physical descriptors and from each other.
+const code_linear: u64 = 0x00400000
+const data_linear: u64 = 0x00500000
+const code_physical: u64 = 0x8000
+const data_physical: u64 = 0x9000
+const second_physical: u64 = 0xb000
+const present: u64 = 1 << 0
+const writable: u64 = 1 << 1
+const user: u64 = 1 << 2
+const execute_disable: u64 = u64(1) << 63
+const user_rw: u64 = present | writable | user
+func fixture() -> memory.Ram {
+    let ranges = [memory.Range(base: 0, bytes: 65536)]
+    return test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+}
+func leaf_table(_ mode: x86.PagingMode) -> u64 {
+    return if mode == .legacy32 { 0x2000 } else { if mode == .pae32 { 0x3000 } else { 0x4000 } }
+}
+func entry_bytes(_ mode: x86.PagingMode) -> Int { return if mode == .legacy32 { 4 } else { 8 } }
+func context(_ ram: inout memory.Ram, _ mode: x86.PagingMode) -> x86.Paging {
+    var context = x86.paging(mode: mode, root: 0x1000, write_protect: true, execute_disable: mode != .legacy32)
+    if mode == .legacy32 {
+        test.expect_ok(ram.write(0x1004, 4, 0x2000 | user_rw)) // PDE[1] for code/data.
+    } else if mode == .pae32 {
+        test.expect_ok(ram.write(0x1000, 8, 0x2000 | present)) // Saved PDPTE[0].
+        test.expect_ok(ram.write(0x2010, 8, 0x3000 | user_rw)) // PDE[2].
+        test.expect_ok(context.load_pae_root(ram, cr3: 0x1000))
+    } else {
+        test.expect_ok(ram.write(0x1000, 8, 0x2000 | user_rw)) // PML4[0].
+        test.expect_ok(ram.write(0x2000, 8, 0x3000 | user_rw)) // PDPTE[0].
+        test.expect_ok(ram.write(0x3010, 8, 0x4000 | user_rw)) // PDE[2].
+    }
+    let table = leaf_table(mode)
+    let width = entry_bytes(mode)
+    test.expect_ok(ram.write(table, width, code_physical | user_rw))
+    test.expect_ok(ram.write(table + u64(256 * width), width, data_physical | user_rw))
+    return context
+}
+func engine(_ ram: inout memory.Ram, _ mode: x86.PagingMode) -> x86.Interpreter {
+    var cpu = x86.interpreter(entry: code_linear, mode: if mode == .long64 { .long64 } else { .protected32 })
+    cpu.cpu.paging = context(&ram, mode)
+    cpu.cpu.gpr[3] = data_linear
+    return consume cpu
+}
+@test func nonidentity_fetch_and_scalar_accesses_work_in_each_paging_regime() {
+    // MOV EAX,7; MOV [RBX/EBX],EAX; MOV ECX,[RBX/EBX]; HLT.
+    let bytes: [u8; 10] = [0xb8, 7, 0, 0, 0, 0x89, 0x03, 0x8b, 0x0b, 0xf4]
+    for mode in [x86.PagingMode.legacy32, .pae32, .long64] {
+        var ram = fixture()
+        test.expect_ok(ram.copy(bytes[0..<10], at: code_physical))
+        var cpu = engine(&ram, mode)
+        assert(cpu.run(&ram, budget: 4).kind == .idle)
+        assert(cpu.cpu.gpr[0] == 7 && cpu.cpu.gpr[1] == 7 && cpu.cpu.retired == 4)
+        assert(cpu.pc() == code_linear + 10)
+        assert(test.expect_ok(ram.read(data_physical, 4)) == 7)
+    }
+}
+@test func cross_page_store_fault_preserves_data_and_state_and_can_be_retried() {
+    let bytes: [u8; 3] = [0x89, 0x03, 0xf4] // MOV [RBX/EBX],EAX; HLT.
+    for mode in [x86.PagingMode.legacy32, .pae32, .long64] {
+        var ram = fixture()
+        test.expect_ok(ram.copy(bytes[0..<3], at: code_physical))
+        test.expect_ok(ram.write(data_physical + 4095, 1, 0xaa))
+        var cpu = engine(&ram, mode)
+        cpu.cpu.gpr[0] = 0x12345678
+        cpu.cpu.gpr[3] = data_linear + 4095
+        cpu.cpu.flags.set(x86.reserved_flag | x86.carry_flag)
+        let fault = cpu.run(&ram, budget: 2)
+        assert(fault.kind == .guest_trap && fault.value == 14 && fault.argument2 == 2) // #PF, W/R only.
+        assert(cpu.cpu.paging.cr2 == data_linear + 4096 && fault.virtual_address == .some(data_linear + 4096))
+        assert(cpu.pc() == code_linear && cpu.cpu.retired == 0 && cpu.counter() == 1)
+        assert(cpu.cpu.gpr[0] == 0x12345678 && cpu.cpu.flags.read() == 3)
+        assert(test.expect_ok(ram.read(data_physical + 4095, 1)) == 0xaa)
+        let width = entry_bytes(mode)
+        test.expect_ok(ram.write(leaf_table(mode) + u64(257 * width), width, second_physical | user_rw))
+        assert(cpu.run(&ram, budget: 2).kind == .idle)
+        assert(cpu.cpu.retired == 2 && cpu.counter() == 3)
+        assert(test.expect_ok(ram.read(data_physical + 4095, 1)) == 0x78)
+        assert(test.expect_ok(ram.read(second_physical, 2)) == 0x3456)
+        assert(test.expect_ok(ram.read(second_physical + 2, 1)) == 0x12)
+    }
+}
+@test func paged_fetch_observes_permissions_and_remapping_before_cached_decode() {
+    let first: [u8; 5] = [0xb8, 11, 0, 0, 0] // MOV EAX,11.
+    let second: [u8; 5] = [0xb8, 22, 0, 0, 0] // MOV EAX,22.
+    var ram = fixture()
+    test.expect_ok(ram.copy(first[0..<5], at: code_physical))
+    test.expect_ok(ram.copy(second[0..<5], at: second_physical))
+    var cpu = engine(&ram, .long64)
+    cpu.cpu.privilege = 3
+    assert(cpu.run(&ram, budget: 1).kind == .timeslice && cpu.cpu.gpr[0] == 11)
+    test.expect_ok(ram.write(leaf_table(.long64), 8, second_physical | user_rw))
+    cpu.cpu.rip = code_linear
+    assert(cpu.run(&ram, budget: 1).kind == .timeslice && cpu.cpu.gpr[0] == 22)
+    test.expect_ok(ram.write(leaf_table(.long64), 8, second_physical | user_rw | execute_disable))
+    cpu.cpu.rip = code_linear
+    let fault = cpu.run(&ram, budget: 1)
+    assert(fault.kind == .guest_trap && fault.value == 14 && fault.argument2 == 21) // P, U/S, I/D.
+    assert(cpu.cpu.paging.cr2 == code_linear && cpu.cpu.retired == 2 && cpu.pc() == code_linear)
+}
+@test func paged_jit_completes_pending_accessed_bits_through_a_strict_memory_helper() {
+    let bytes: [u8; 3] = [0x8b, 0x03, 0xf4] // MOV EAX,[RBX]; HLT.
+    var ram = fixture()
+    test.expect_ok(ram.copy(bytes[0..<3], at: code_physical))
+    test.expect_ok(ram.write(data_physical, 4, 73))
+    var jit = test.expect_ok(x86_jit.create(engine(&ram, .long64)))
+    assert(jit.run(&ram, budget: 2).kind == .idle && jit.machine.cpu.gpr[0] == 73)
+    assert(jit.statistics.memory_helpers == 1 && jit.statistics.fallback_instructions == 1)
+    var strict = test.expect_ok(x86_jit.create(engine(&ram, .long64), fallback: .error))
+    assert(strict.run(&ram, budget: 0).kind == .timeslice)
+    assert(strict.run(&ram, budget: 1).kind == .timeslice && strict.machine.counter() == 1)
+    assert(strict.machine.cpu.gpr[0] == 73 && strict.statistics.memory_helpers == 1 && strict.statistics.fallback_instructions == 0)
+}
+@test func denied_rmw_and_user_halt_do_not_retire_or_commit_flags() {
+    let bytes: [u8; 4] = [0x83, 0x03, 1, 0xf4] // ADD dword [RBX],1; HLT.
+    var ram = fixture()
+    test.expect_ok(ram.copy(bytes[0..<4], at: code_physical))
+    test.expect_ok(ram.write(data_physical, 4, 0x7fffffff))
+    var cpu = engine(&ram, .long64)
+    test.expect_ok(ram.write(leaf_table(.long64) + 256 * 8, 8, data_physical | present | user))
+    cpu.cpu.privilege = 3
+    cpu.cpu.flags.set(3) // Mandatory bit 1 and CF.
+    let fault = cpu.run(&ram, budget: 1)
+    assert(fault.kind == .guest_trap && fault.value == 14 && fault.argument2 == 7) // P, W/R, U/S.
+    assert(cpu.cpu.flags.read() == 3 && cpu.pc() == code_linear && cpu.cpu.retired == 0)
+    assert(test.expect_ok(ram.read(data_physical, 4)) == 0x7fffffff)
+    cpu.cpu.rip = code_linear + 3
+    let halt = cpu.run(&ram, budget: 1)
+    assert(halt.kind == .guest_trap && halt.value == 13 && !cpu.cpu.halted && cpu.cpu.retired == 0)
+}
+@test func false_cmov_reads_both_pages_and_setcc_checks_write_permission() {
+    // CMOVE AX,word [EBX/RBX]; SETE byte [EBX/RBX]. ZF stays clear:
+    // false CMOV still reads its source; false SETcc still writes a zero.
+    let bytes: [u8; 7] = [0x66, 0x0f, 0x44, 0x03, 0x0f, 0x94, 0x03]
+    for mode in [x86.PagingMode.legacy32, .pae32, .long64] {
+        var ram = fixture()
+        test.expect_ok(ram.copy(bytes[0..<7], at: code_physical))
+        var cpu = engine(&ram, mode)
+        cpu.cpu.gpr[0] = 0x12345678
+        cpu.cpu.gpr[3] = data_linear + 4095
+        cpu.cpu.flags.set(3) // CF and reserved bit 1, no ZF.
+        let fault = cpu.run(&ram, budget: 1)
+        assert(fault.kind == .guest_trap && fault.value == 14 && fault.argument2 == 0) // Read, not-present, supervisor.
+        assert(cpu.cpu.paging.cr2 == data_linear + 4096)
+        assert(cpu.cpu.gpr[0] == 0x12345678 && cpu.pc() == code_linear && cpu.cpu.retired == 0)
+        let width = entry_bytes(mode)
+        // Read-only mappings permit CMOV, but CR0.WP forbids the later SETcc.
+        test.expect_ok(ram.write(leaf_table(mode) + u64(256 * width), width, data_physical | present))
+        test.expect_ok(ram.write(leaf_table(mode) + u64(257 * width), width, second_physical | present))
+        var jit = test.expect_ok(x86_jit.create(consume cpu))
+        assert(jit.run(&ram, budget: 1).kind == .timeslice && jit.machine.cpu.gpr[0] == 0x12345678)
+        let denied = jit.run(&ram, budget: 1)
+        assert(denied.kind == .guest_trap && denied.value == 14 && denied.argument2 == 3) // Present, write, supervisor.
+        assert(jit.machine.cpu.paging.cr2 == data_linear + 4095)
+        assert(jit.pc() == code_linear + 4 && jit.machine.cpu.retired == 1 && jit.machine.cpu.flags.read() == 3)
+    }
+}

@@ -1,0 +1,143 @@
+import core
+import devices.storage
+import sync
+
+func begin_sectors(_ drive: inout Drive, write: Bool) {
+    guard let sector = drive.addressed_sector() else { drive.fail(error_id_not_found); return }
+    let count = if drive.task.count == 0 { 256 } else { Int(drive.task.count) }
+    // Preflight the complete command. A range error must not write its valid
+    // prefix; an asynchronous media error may occur after earlier sectors finish.
+    if sector >= drive.sectors || u64(count) > drive.sectors - sector { drive.fail(error_id_not_found); return }
+    guard let backend = borrow drive.backend else { drive.fail(error_aborted); return }
+    if write && backend.pointee.pointee.read_only() { drive.fail(error_aborted); return }
+    drive.lba = sector
+    drive.sectors_left = count
+    drive.submitted = false
+    if write { drive.request_write_sector() }
+    else { drive.phase = .read_wait; drive.task.status = status_busy | status_ready }
+}
+func set_features(_ drive: inout Drive) {
+    if drive.task.feature == feature_disable_write_cache && drive.kind == .disk {
+        // There is no volatile device cache: every accepted write requests
+        // stable backend completion. Disabling an already-disabled cache is valid.
+        drive.done()
+        return
+    }
+    if drive.task.feature == feature_transfer_mode {
+        let mode = drive.task.count
+        if mode == transfer_pio_default || mode == transfer_pio_flow_default ||
+            (mode >= transfer_pio_first && mode <= transfer_pio_last) {
+            // Timing is functional; accepting a supported PIO mode changes no
+            // data ordering or storage lifetime. It deselects the DMA mode.
+            drive.dma_mode = .none
+            drive.done()
+            return
+        }
+        if drive.dma_supported && mode >= transfer_multiword_first && mode <= transfer_multiword_last {
+            drive.dma_mode = .some(mode - transfer_multiword_first)
+            drive.done()
+            return
+        }
+    }
+    drive.fail(error_aborted)
+}
+func execute(_ drive: inout Drive, _ command: u8) {
+    if drive.kind == .absent { return }
+    drive.interrupt = false
+    drive.task.error = 0
+    drive.dma_command = .none
+    drive.dma_result_delivered = false
+    switch command {
+    case command_device_reset:
+        if drive.kind != .optical { drive.fail(error_aborted); return }
+        drive.reset(.software) // DEVICE RESET affects just the selected ATAPI device; no completion IRQ.
+    case command_identify, command_identify_packet:
+        let wants_packet = command == command_identify_packet
+        if wants_packet != (drive.kind == .optical) {
+            if drive.kind == .optical { drive.signature() }
+            drive.fail(error_aborted)
+            return
+        }
+        // The identify block has no other handle; it changes family in place.
+        drive.present_data(sync.share_array(identify(drive)), phase: .identify)
+    case command_packet:
+        if drive.kind != .optical || drive.task.feature & ~packet_dma != 0 ||
+            (drive.task.feature & packet_dma != 0 && !drive.dma_supported) {
+            drive.fail(error_aborted)
+            return
+        }
+        if drive.task.feature & packet_dma != 0 { drive.dma_command = .some(.device_to_memory) }
+        drive.packet_limit = Int(drive.task.cylinder_low) | (Int(drive.task.cylinder_high) << 8)
+        if drive.packet_limit == 65535 { drive.packet_limit = maximum_packet_phase }
+        drive.task.count = reason_command
+        drive.output = core.buffer<u8>(capacity: packet_bytes)
+        drive.phase = .packet_command
+        drive.task.status = ready_status | status_drq
+        // IDENTIFY advertises polled packet readiness. IRQ starts with data
+        // or completion, not the initial twelve-byte command request.
+    case command_read, command_read_retry, command_write, command_write_retry:
+        if drive.kind != .disk { drive.fail(error_aborted); return }
+        begin_sectors(&drive, write: command == command_write || command == command_write_retry)
+    case command_read_dma, command_read_dma_no_retry, command_write_dma, command_write_dma_no_retry:
+        if drive.kind != .disk || !drive.dma_supported { drive.fail(error_aborted); return }
+        let writing = command == command_write_dma || command == command_write_dma_no_retry
+        drive.dma_command = .some(if writing { .memory_to_device } else { .device_to_memory })
+        begin_sectors(&drive, write: writing)
+        if drive.phase != .idle {
+            // DMA command readiness is DRDY|DSC|DRQ. Actual DMARQ is
+            // represented by endpoint readiness while host storage is pending.
+            drive.task.status = ready_status | status_drq
+        }
+    case command_flush:
+        if drive.kind != .disk { drive.fail(error_aborted); return }
+        drive.phase = .flush_wait
+        drive.submitted = false
+        drive.task.status = status_ready | status_busy
+    case command_features: set_features(&drive)
+    case command_check_power:
+        if drive.kind != .disk { drive.fail(error_aborted); return }
+        drive.task.count = 0xff // Always active/idle; standby/sleep commands are not supported.
+        drive.done()
+    case command_parameters:
+        if drive.kind != .disk || drive.task.count == 0 || drive.task.count > default_sectors {
+            drive.fail(error_aborted)
+            return
+        }
+        drive.heads = (drive.task.device & device_head_mask) + 1
+        drive.sectors_per_track = drive.task.count
+        drive.done()
+    default:
+        // Unsupported ATA commands are device ABRT completions, not successful
+        // stubs. This includes LBA48, MULTIPLE and unmodeled power states.
+        drive.fail(error_aborted)
+    }
+}
+func poll_disk(_ drive: inout Drive) {
+    guard let backend = inout drive.backend else { drive.fail(error_aborted); return }
+    if !drive.submitted {
+        let operation: storage.Operation = if drive.phase == .read_wait { .read }
+            else if drive.phase == .write_wait { .write } else { .flush }
+        let count = if operation == .flush { 0 } else { sector_bytes }
+        // A write shares the sector with the request; the drive keeps its
+        // handle so a busy backend can be offered the same sector again.
+        let payload = if operation == .write { drive.data } else { storage.empty_payload() }
+        let request = storage.Request(operation: operation, offset: drive.lba * u64(sector_bytes),
+            count: count, bytes: payload, stable: operation == .write)
+        drive.submitted = backend.pointee.pointee.submit(request)
+        return
+    }
+    guard let completion = backend.pointee.pointee.poll() else { return }
+    drive.submitted = false
+    if !completion.success || (drive.phase == .read_wait && completion.bytes.count() != sector_bytes) {
+        drive.fail(if drive.phase == .flush_wait { error_aborted } else { error_uncorrectable })
+        return
+    }
+    if drive.phase == .read_wait { drive.present_data(completion.bytes, phase: .read_data) }
+    else if drive.phase == .write_wait {
+        drive.advance_sector()
+        if drive.dma_command == .none { drive.interrupt = true }
+        drive.data = storage.empty_payload()
+        if drive.sectors_left != 0 { drive.request_write_sector() }
+        else { drive.done() }
+    } else { drive.done() }
+}

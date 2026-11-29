@@ -1,0 +1,234 @@
+import core
+import net
+import time
+
+func arm_options(_ root: borrowing Fields, _ paths: borrowing Paths, _ options: borrowing Options,
+                 _ plan: inout LaunchPlan) -> Result<(), Bytes> {
+    let v2 = plan.machine == .arm_v2
+    let cpu = root.object("cpu")?
+    cpu.check("cpu", ["count", "pmu"])?
+    let cpus = int_value(options.get("--cpus") ?? cpu.require("count")?, "cpu.count", 1, 4)?
+    if cpus != 1 && (!v2 || (cpus != 2 && cpus != 4)) {
+        return .err(literal("the Arm profile supports 1 CPU on v1 and 1, 2 or 4 on v2"))
+    }
+    // UEFI firmware apertures bound configured RAM independently of the host.
+    let maximum_ram_mib = if v2 { 8192 } else { 1024 }
+    let ram = int_value(options.get("--ram-mib") ?? root.require("memory_mib")?, "memory_mib", 128, maximum_ram_mib)?
+    let pmu = choice(cpu.required_text("pmu")?, "cpu.pmu", ["none", "cycles"])?
+    let firmware = root.object("firmware")?
+    firmware.check("firmware", ["code", "variables"])?
+    let _ = firmware.require("code")?
+    let code = paths.with_override(firmware, "code", options.get("--firmware"))?
+    let variables = paths.saved(firmware.required_text("variables")?)?
+    let disk = main_disk(root, paths, plan.machine)?
+    let usb_disk = usb_attachment(root, paths, options)?
+    let media = selected_media(root, paths, options)?
+    let display = display_settings(root, options, plan.machine)?
+    let usb = boolean_value(root.get("usb"), "usb")?
+    let integration = integrations(root, options, plan.machine)?
+    let balloon = switch_setting(root, options, "balloon", "--balloon", "--no-balloon")?
+    let audio = choice(options.get("--audio") ?? root.text("audio", fallback: "none")?, "audio", ["none", "host"])?
+    let audio_compat = choice(options.get("--audio-compat") ?? root.text("audio_compat", fallback: "standard")?,
+                              "audio_compat", ["standard", "windows"])?
+    let network = network_settings(root, paths, options, plan.machine)?
+    let entropy = choice(root.text("entropy", fallback: "none")?, "entropy", ["none", "host"])?
+    let tpm = tpm_settings(root, paths)?
+    if !v2 {
+        if usb || media.attached() || core.is_some(usb_disk) || core.is_some(tpm) {
+            return .err(literal("USB storage/input and TPM require virt-aarch64-v2"))
+        }
+        if balloon || equal(audio, "host") { return .err(literal("balloon and USB audio require virt-aarch64-v2")) }
+    }
+    if plan.screenshot && equal(display.backend, "none") {
+        return .err(literal("runtime.screenshot requires a display"))
+    }
+
+    plan.option("--backend", literal("hvf"))
+    plan.option("--machine", literal(plan.machine.name()))
+    plan.option("--cpus", decimal(cpus))
+    plan.option("--ram-mib", decimal(ram))
+    plan.option("--pmu", pmu)
+    plan.file_option("--firmware", code)
+    plan.file_option("--uefi-vars", variables, .write_locked)
+    share_options(root, paths, options, &plan)?
+    if let attachment = disk { attachment.emit(&plan) }
+    display.emit(&plan)
+    if usb { plan.flag("--usb") }
+    integration.emit(&plan)
+    if balloon { plan.flag("--balloon") }
+    if equal(audio, "host") {
+        plan.option("--audio", audio)
+        if !equal(audio_compat, "standard") { plan.option("--audio-compat", audio_compat) }
+    }
+    network.emit(&plan)
+    if equal(entropy, "host") { plan.option("--rng", entropy) }
+    media.emit(&plan)
+    if let attachment = usb_disk {
+        check_usb_size(attachment)?
+        attachment.emit(&plan)
+    }
+    if let child = tpm {
+        plan.input(child.executable, .executable)
+        plan.input(child.state, .directory)
+        plan.option("--tpm-swtpm", child.data())
+        plan.option("--tpm-control", child.control())
+        plan.tpm = .some(child)
+    }
+    return .ok(())
+}
+func tpm_settings(_ root: borrowing Fields, _ paths: borrowing Paths) -> Result<Optional<Tpm>, Bytes> {
+    let raw = root.require("tpm")?
+    if equal(raw, "null") { return .ok(.none) }
+    let fields = object_fields(raw, "tpm")?
+    fields.check("tpm", ["backend", "binary", "state"])?
+    let _ = choice(fields.required_text("backend")?, "tpm.backend", ["swtpm"])?
+    let tpm = Tpm(executable: paths.saved(fields.required_text("binary")?)?, state: paths.saved(fields.required_text("state")?)?)
+    for byte in tpm.state.span() {
+        if byte == b',' { return .err(literal("TPM state path cannot contain commas in swtpm's option grammar")) }
+    }
+    if case .err(_) = net.unix_address(tpm.data().span()) { return .err(literal("TPM socket paths must fit 103 bytes")) }
+    if case .err(_) = net.unix_address(tpm.control().span()) { return .err(literal("TPM socket paths must fit 103 bytes")) }
+    return .ok(.some(tpm))
+}
+
+enum BootSource {
+    case efi(Bytes)
+    case macos(Bytes)
+    case bios(BiosBoot)
+    case linux(LinuxBoot)
+
+    func emit(_ plan: inout LaunchPlan) {
+        switch self {
+        case .efi(let variables):
+            plan.file_option("--efi-vars", variables, .write_locked)
+        case .macos(let bundle):
+            plan.file_option("--macos-bundle", bundle, .directory)
+        case .bios(let boot):
+            plan.file_option("--bios", boot.rom)
+            if let vga = boot.vga { plan.file_option("--vga-bios", vga) }
+        case .linux(let boot):
+            plan.file_option("--kernel", boot.kernel)
+            if let initrd = boot.initrd { plan.file_option("--initrd", initrd) }
+            plan.option_if("--append", boot.append)
+        }
+    }
+}
+struct BiosBoot { let rom: Bytes; let vga: Optional<Bytes> }
+struct LinuxBoot { let kernel: Bytes; let initrd: Optional<Bytes>; let append: Optional<Bytes> }
+
+func selected_boot(_ root: borrowing Fields, _ paths: borrowing Paths, _ machine: Machine) -> Result<BootSource, Bytes> {
+    let boot = root.object("boot")?
+    if machine == .apple {
+        boot.check("boot", ["efi_variables", "macos_bundle", "kernel", "initrd", "append"])?
+    } else {
+        boot.check("boot", ["bios", "vga_bios", "kernel", "initrd", "append"])?
+    }
+    var sources = 0
+    for key in ["efi_variables", "macos_bundle", "bios", "kernel"] {
+        if boot.has(key) { sources += 1 }
+    }
+    if sources != 1 { return .err(literal("boot must select exactly one boot source for this machine")) }
+    if boot.has("kernel") {
+        if boot.has("vga_bios") { return .err(literal("boot.vga_bios requires boot.bios")) }
+        return .ok(.linux(LinuxBoot(kernel: paths.saved(boot.required_text("kernel")?)?,
+                                   initrd: paths.optional(boot, "initrd")?, append: boot.optional_text("append")?)))
+    }
+    if boot.has("initrd") || boot.has("append") { return .err(literal("boot.initrd and boot.append require boot.kernel")) }
+    if machine == .pc {
+        return .ok(.bios(BiosBoot(rom: paths.saved(boot.required_text("bios")?)?, vga: paths.optional(boot, "vga_bios")?)))
+    }
+    if boot.has("macos_bundle") { return .ok(.macos(paths.saved(boot.required_text("macos_bundle")?)?)) }
+    return .ok(.efi(paths.saved(boot.required_text("efi_variables")?)?))
+}
+func apple_options(_ root: borrowing Fields, _ paths: borrowing Paths, _ options: borrowing Options,
+                   _ plan: inout LaunchPlan) -> Result<(), Bytes> {
+    let boot = selected_boot(root, paths, .apple)?
+    boot.emit(&plan)
+    if let identifier = paths.optional(root, "machine_id")? {
+        if case .macos(_) = boot { return .err(literal("machine_id is unavailable for macOS bundles")) }
+        plan.file_option("--machine-id", identifier)
+    }
+    let cpu = root.object("cpu")?
+    cpu.check("cpu", ["count"])?
+    // Match the launcher parser bounds. VZ checks this host's smaller maxima.
+    let selected_count: Optional<Bytes> = if let count = options.get("--cpus") { .some(count) } else { cpu.get("count") }
+    if let count = selected_count {
+        plan.option("--cpus", decimal(int_value(count, "cpu.count", 1, 64)?))
+    }
+    let selected_ram: Optional<Bytes> = if let ram = options.get("--ram-mib") { .some(ram) } else { root.get("memory_mib") }
+    if let ram = selected_ram {
+        plan.option("--ram-mib", decimal(int_value(ram, "memory_mib", 1, 1024 * 1024)?))
+    }
+    if let disk = main_disk(root, paths, .apple)? { disk.emit(&plan) }
+    let media = selected_media(root, paths, options)?
+    media.emit(&plan)
+    let network = network_settings(root, paths, options, .apple)?
+    network.emit(&plan)
+    share_options(root, paths, options, &plan)?
+    let entropy = choice(root.text("entropy", fallback: "none")?, "entropy", ["none", "host"])?
+    if equal(entropy, "host") { plan.option("--rng", entropy) }
+    let integration = integrations(root, options, .apple)?
+    integration.emit(&plan)
+    let display = display_settings(root, options, .apple)?
+    display.emit(&plan)
+    return .ok(())
+}
+func validate_rtc(_ value: borrowing Bytes) -> Result<(), Bytes> {
+    if contains(value, ["localtime", "utc"]) { return .ok(()) }
+    // The PC CLI accepts an exact local civil timestamp up to the CMOS
+    // calendar implementation's year limit, with no timezone conversion.
+    let bytes = value.span()
+    if bytes.count != 19 || bytes[10] != b'T' {
+        return .err(literal("rtc_base must be utc, localtime or YYYY-MM-DDTHH:MM:SS"))
+    }
+    guard case .ok(let date) = time.parse_date(bytes[0..<10]),
+          case .ok(_) = time.parse_time(bytes[11..<19]) else {
+        return .err(literal("rtc_base contains an invalid date or time"))
+    }
+    if date.year() < 1970 || date.year() > 2399 { return .err(literal("rtc_base year must be within 1970–2399")) }
+    return .ok(())
+}
+func pc_options(_ root: borrowing Fields, _ paths: borrowing Paths, _ options: borrowing Options,
+                _ plan: inout LaunchPlan) -> Result<(), Bytes> {
+    let boot = selected_boot(root, paths, .pc)?
+    let backend = choice(root.text("backend", fallback: "interp")?, "backend", ["interp", "jit"])?
+    // Supported PC RAM aperture and boot minimum, in MiB.
+    let ram = int_value(if let ram = options.get("--ram-mib") { .some(ram) } else { root.get("memory_mib") } ?? literal("512"), "memory_mib", 16, 2048)?
+    let rtc = root.text("rtc_base", fallback: "utc")?
+    validate_rtc(rtc)?
+    plan.option("--machine", literal("pc-x86-v1"))
+    plan.option("--cpus", literal("1"))
+    plan.option("--backend", backend)
+    plan.option("--ram-mib", decimal(ram))
+    plan.option("--rtc-base", rtc)
+    boot.emit(&plan)
+    if options.action == .install {
+        if case .bios(_) = boot { plan.option("--boot", literal("cdrom")) }
+        else { return .err(literal("PC installer boot requires boot.bios")) }
+    }
+    if let disk = main_disk(root, paths, .pc)? { disk.emit(&plan) }
+    let media = selected_media(root, paths, options)?
+    media.emit(&plan)
+    let network = network_settings(root, paths, options, .pc)?
+    network.emit(&plan)
+    let display = display_settings(root, options, .pc)?
+    if plan.screenshot && equal(display.backend, "none") {
+        return .err(literal("runtime.screenshot requires a display"))
+    }
+    display.emit(&plan)
+    if let raw = root.get("folder_drive") {
+        let folder = object_fields(raw, "folder_drive")?
+        folder.check("folder_drive", ["path", "media"])?
+        let path = paths.saved(folder.required_text("path")?)?
+        let kind = choice(folder.text("media", fallback: "hdd")?, "folder_drive.media", ["hdd", "cdrom"])?
+        if equal(kind, "cdrom") {
+            let selected = selected_media(root, paths, options)?
+            if selected.attached() { return .err(literal("folder CD conflicts with selected ISO or empty drive")) }
+        }
+        plan.input(path, .directory)
+        plan.option("--folder-drive", path)
+        plan.option("--folder-media", kind)
+    }
+
+    return .ok(())
+}

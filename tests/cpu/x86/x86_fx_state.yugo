@@ -1,0 +1,402 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import x86_page_fixture as paged
+import base.memory
+import test
+
+const image_address: u64 = 0x3000 // 512-byte image, aligned to 16 and separate from code.
+const image_bytes: Int = 512
+const padding: u64 = 0xa5a5a5a5a5a5a5a5 // Detect writes to untouched/reserved/software-owned areas.
+func ram() -> memory.Ram {
+    let regions = [memory.Range(base: 0, bytes: 16384)]
+    return test.expect_ok(memory.allocate_ranges(regions[0..<1]))
+}
+func fixture(_ top: Int, occupied: u64 = 255) -> x86.FpuState {
+    // Independent extended-format encodings: +/-zero, +1, denormal, QNaN,
+    // unnormal, pseudo-denormal, infinity. Their full physical tags are fixed.
+    let significands: [u64; 8] = [0,0,0x8000000000000000,1,0xc000000000000035,1,0x8000000000000000,0x8000000000000000]
+    let exponents: [u64; 8] = [0,0x8000,0x3fff,0,0x7fff,0x3fff,0,0x7fff]
+    let tags: [u64; 8] = [1,1,0,2,2,2,2,2]
+    var result = x86.FpuState(control: 0x027f, status: (u64(top) << 11) | 0x4500, tags: 0, opcode: 0x765,
+        instruction_pointer: 0xffff800087654321, data_pointer: 0x1234567801234567,
+        instruction_selector: 0x1234, data_selector: 0x5678)
+    for index in 0..<8 {
+        result.registers[index] = x86.FpuRegister(significand: significands[index], sign_exponent: exponents[index])
+        result.tags |= (if occupied & (u64(1) << u64(index)) != 0 { tags[index] } else { 3 }) << u64(index * 2)
+    }
+    return result
+}
+func state_equal(_ actual: x86.FpuState, _ expected: x86.FpuState) {
+    assert(actual.control == expected.control && actual.status == expected.status && actual.tags == expected.tags && actual.opcode == expected.opcode)
+    assert(actual.instruction_pointer == expected.instruction_pointer && actual.data_pointer == expected.data_pointer)
+    assert(actual.instruction_selector == expected.instruction_selector && actual.data_selector == expected.data_selector)
+    for index in 0..<8 {
+        assert(actual.registers[index].significand == expected.registers[index].significand && actual.registers[index].sign_exponent == expected.registers[index].sign_exponent)
+    }
+}
+func xmm(_ index: Int) -> x86.Xmm { return x86.Xmm(low: 0x0123456789abcdef ^ u64(index), high: 0xfedcba9876543210 ^ u64(index * 17)) }
+func image_word(_ state: x86.FpuState, offset: Int, long_mode: Bool, wide: Bool, sse: Bool) -> u64 {
+    // Preserve unnamed reserved qwords and software-owned bytes 464..511.
+    if offset == 0 {
+        var abridged: u64 = 0
+        for physical in 0..<8 { if (state.tags >> u64(physical * 2)) & 3 != 3 { abridged |= u64(1) << u64(physical) } }
+        return state.control | (state.status << 16) | (abridged << 32) | (state.opcode << 48)
+    }
+    if offset == 8 { return if wide { state.instruction_pointer } else { (state.instruction_pointer & 0xffffffff) | (state.instruction_selector << 32) } }
+    if offset == 16 { return if wide { state.data_pointer } else { (state.data_pointer & 0xffffffff) | (state.data_selector << 32) } }
+    if offset == 24 { return if sse { 0x0000ffff0000003f } else { padding } } // MXCSR all old unmasked status; fixed MASK=FFFF.
+    if offset >= 32 && offset < 160 {
+        let logical = (offset - 32) / 16
+        let physical = (Int((state.status >> 11) & 7) + logical) % 8
+        return if offset % 16 == 0 { state.registers[physical].significand } else { state.registers[physical].sign_exponent }
+    }
+    let xmm_end = if long_mode { 416 } else { 288 }
+    if sse && offset >= 160 && offset < xmm_end {
+        let value = xmm((offset - 160) / 16)
+        return if offset % 16 == 0 { value.low } else { value.high }
+    }
+    return padding
+}
+func put_instruction(_ memory: inout memory.Ram, restore: Bool, wide: Bool) -> u64 {
+    var pc: u64 = 0
+    if wide {
+        test.expect_ok(memory.write(pc,1,0x48))
+        pc += 1
+    }
+    let code: [u8; 3] = [0x0f,0xae,if restore { 0x0b } else { 0x03 }] // FXSAVE /0 or FXRSTOR /1, [RBX].
+    test.expect_ok(memory.copy(code[0..<3],at: pc))
+    return pc + 3
+}
+@test func fx_save_layout_all_stack_tops_pointer_forms_and_sse_gating() {
+    for mode in [x86.Mode.protected32,.long64] {
+        for wide in [false,true] {
+            if wide && mode != .long64 { continue }
+            for sse in [false,true] {
+                for top in 0..<8 {
+                    for native in [false,true] {
+                        var memory = ram()
+                        for offset in 0..<(image_bytes / 8) { test.expect_ok(memory.write(image_address + u64(offset * 8),8,padding)) }
+                        let length = put_instruction(&memory,restore: false,wide: wide)
+                        var cpu = x86.interpreter(mode: mode)
+                        cpu.cpu.controls = .some(x86.ControlRegisters(cr4: if sse { x86.cr4_osfxsr } else { 0 }))
+                        cpu.cpu.gpr[3] = image_address
+                        cpu.cpu.fpu = fixture(top,occupied: if top % 2 == 0 { 255 } else { 0x55 })
+                        cpu.cpu.mxcsr = 63
+                        for index in 0..<16 { cpu.cpu.xmm[index] = xmm(index) }
+                        let previous = cpu.cpu
+                        var jit = test.expect_ok(x86_jit.create(x86.interpreter(mode: mode),fallback: .error))
+                        jit.machine.cpu = previous
+                        let event = if native { jit.run(&memory,budget: 1) } else { cpu.run(&memory,budget: 1) }
+                        let actual = if native { jit.machine.cpu } else { cpu.cpu }
+                        assert(event.kind == .timeslice && actual.rip == length && actual.retired == 1 && actual.mxcsr == 63)
+                        state_equal(actual.fpu,previous.fpu)
+                        for offset in 0..<(image_bytes / 8) {
+                            let expected = image_word(previous.fpu,offset: offset * 8,long_mode: mode == .long64,wide: wide,sse: sse)
+                            assert(test.expect_ok(memory.read(image_address + u64(offset * 8),8)) == expected)
+                        }
+                        if native { assert(jit.statistics.native_instructions == 1 && jit.statistics.fallback_instructions == 0 && jit.statistics.memory_helpers == 0 && jit.statistics.predicate_helpers == 0) }
+                    }
+                }
+            }
+        }
+    }
+}
+@test func fx_restore_reconstructs_physical_tags_and_preserves_unavailable_xmm() {
+    for mode in [x86.Mode.protected32,.long64] {
+        for wide in [false,true] {
+            if wide && mode != .long64 { continue }
+            for sse in [false,true] {
+                for top in 0..<8 {
+                    for native in [false,true] {
+                        var memory = ram()
+                        let source = fixture(top,occupied: if top % 2 == 0 { 255 } else { 0xaa })
+                        for offset in 0..<(image_bytes / 8) {
+                            let value = image_word(source,offset: offset * 8,long_mode: mode == .long64,wide: wide,sse: sse)
+                            test.expect_ok(memory.write(image_address + u64(offset * 8),8,value))
+                        }
+                        let length = put_instruction(&memory,restore: true,wide: wide)
+                        var cpu = x86.interpreter(mode: mode)
+                        cpu.cpu.controls = .some(x86.ControlRegisters(cr4: if sse { x86.cr4_osfxsr } else { 0 }))
+                        cpu.cpu.gpr[3] = image_address
+                        let previous = cpu.cpu
+                        var jit = test.expect_ok(x86_jit.create(x86.interpreter(mode: mode),fallback: .error))
+                        jit.machine.cpu = previous
+                        let event = if native { jit.run(&memory,budget: 1) } else { cpu.run(&memory,budget: 1) }
+                        let actual = if native { jit.machine.cpu } else { cpu.cpu }
+                        assert(event.kind == .timeslice && actual.rip == length && actual.retired == 1)
+                        var expected = source
+                        if wide {
+                            expected.instruction_selector = 0
+                            expected.data_selector = 0
+                        } else {
+                            expected.instruction_pointer &= 0xffffffff
+                            expected.data_pointer &= 0xffffffff
+                        }
+                        state_equal(actual.fpu,expected)
+                        assert(actual.mxcsr == (if sse { 63 } else { x86.mxcsr_reset }))
+                        for index in 0..<16 {
+                            let value = if sse && (mode == .long64 || index < 8) { xmm(index) } else { previous.xmm[index] }
+                            assert(actual.xmm[index].low == value.low && actual.xmm[index].high == value.high)
+                        }
+                        if native { assert(jit.statistics.native_instructions == 1 && jit.statistics.fallback_instructions == 0 && jit.statistics.memory_helpers == 0 && jit.statistics.predicate_helpers == 0) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+func flags_equal(_ actual: x86.Flags, _ expected: x86.Flags) -> Bool {
+    return actual.stored == expected.stored && actual.operation == expected.operation && actual.width == expected.width &&
+        actual.left == expected.left && actual.right == expected.right && actual.result == expected.result &&
+        actual.carry == expected.carry && actual.changed == expected.changed
+}
+func fill_image(_ ram: inout memory.Ram, _ state: x86.FpuState, wide: Bool = true) {
+    for offset in 0..<(image_bytes / 8) {
+        test.expect_ok(ram.write(image_address + u64(offset * 8),8,
+            image_word(state,offset: offset * 8,long_mode: true,wide: wide,sse: true)))
+    }
+}
+@test func fx_decode_rex_address_forms_complete_length_and_invalid_refinements() {
+    for restore in [false,true] {
+        for wide in [false,true] {
+            for base in 0..<16 {
+                // REX.R is ignored for the group selector; B extends the SIB base.
+                // FS, 67 and disp8 retain independent segment/address-size meaning.
+                let rex: u8 = 0x44 | (if wide { 8 } else { 0 }) | (if base >= 8 { 1 } else { 0 })
+                let code: [u8; 7] = [0x64,0x67,rex,0x0f,0xae,if restore { 0x4c } else { 0x44 },0x20 | u8(base & 7)]
+                var bytes: [u8; 8] = [0;8]
+                for index in 0..<7 { bytes[index] = code[index] }
+                bytes[7] = 16 // SIB scale 1, no index, signed disp8 +16.
+                let decoded = test.expect_ok(x86.decode(bytes[0..<8]))
+                let operand = if restore { decoded.source } else { decoded.destination }
+                assert(decoded.operation == (if restore { .restore_fx_state } else { .save_fx_state }))
+                assert(operand.kind == .memory && operand.width == 512 && operand.address.base == base)
+                assert(operand.address.width == 4 && operand.address.segment == .fs && operand.address.displacement == 16)
+                assert(decoded.memory_alignment == 16 && decoded.wide_state_pointers == wide && decoded.length == 8)
+                for length in 0..<8 { assert(test.expect_err(x86.decode(bytes[0..<length])) == .need_byte) }
+            }
+        }
+        let locked: [u8; 4] = [0xf0,0x0f,0xae,if restore { 0x0b } else { 0x03 }]
+        assert(test.expect_err(x86.decode(locked[0..<4])) == .invalid)
+        let register: [u8; 3] = [0x0f,0xae,if restore { 0xcb } else { 0xc3 }]
+        assert(test.expect_err(x86.decode(register[0..<3])) == .invalid)
+        for prefix in [u8(0x66),0xf2,0xf3] {
+            let code: [u8; 4] = [prefix,0x0f,0xae,locked[3]]
+            test.expect_err(x86.decode(code[0..<4])) // Unsupported refinements must never silently save/restore.
+        }
+    }
+}
+@test func fx_enable_faults_precede_address_checks_and_alignment_precedes_memory() {
+    for restore in [false,true] {
+        for disabled in [u64(0),x86.cr0_em,x86.cr0_ts,x86.cr0_em | x86.cr0_ts] {
+            for native in [false,true] {
+                var memory = ram()
+                let _ = put_instruction(&memory,restore: restore,wide: true)
+                var cpu = x86.interpreter()
+                cpu.cpu.controls = .some(x86.ControlRegisters(cr0: x86.cr0_pe | x86.cr0_et | disabled,cr4: x86.cr4_osfxsr))
+                cpu.cpu.gpr[3] = 0x8001 // Both misaligned and outside RAM.
+                cpu.cpu.fpu = fixture(3)
+                cpu.cpu.paging.cr2 = 0x87654321
+                cpu.cpu.flags.defer_arithmetic(x86.flags_subtract,width: 1,left: 0,right: 1,result: 255)
+                let old = cpu.cpu
+                var jit = test.expect_ok(x86_jit.create(x86.interpreter(),fallback: .error))
+                jit.machine.cpu = old
+                let event = if native { jit.run(&memory,budget: 1) } else { cpu.run(&memory,budget: 1) }
+                let actual = if native { jit.machine.cpu } else { cpu.cpu }
+                assert(event.kind == .guest_trap && event.value == (if disabled == 0 { 13 } else { 7 }))
+                assert(actual.rip == 0 && actual.retired == 0 && actual.paging.cr2 == old.paging.cr2)
+                state_equal(actual.fpu,old.fpu)
+                assert(flags_equal(actual.flags,old.flags) && actual.mxcsr == old.mxcsr)
+                if native { assert(jit.statistics.fallback_instructions == 0) }
+            }
+        }
+    }
+}
+@test func fx_reserved_mxcsr_rejects_whole_restore_and_ignores_source_mask_when_disabled() {
+    for bad_bit in [u64(1) << 16,u64(1) << 31] {
+        for sse in [false,true] {
+            for native in [false,true] {
+                var memory = ram()
+                let source = fixture(6)
+                fill_image(&memory,source)
+                // The source mask cannot authorize reserved MXCSR bits.
+                test.expect_ok(memory.write(image_address + 24,8,0xffffffff00000000 | bad_bit))
+                let length = put_instruction(&memory,restore: true,wide: true)
+                var cpu = x86.interpreter()
+                cpu.cpu.controls = .some(x86.ControlRegisters(cr4: if sse { x86.cr4_osfxsr } else { 0 }))
+                cpu.cpu.gpr[3] = image_address
+                cpu.cpu.fpu = fixture(1,occupied: 1)
+                cpu.cpu.mxcsr = 0x9fc0 // DAZ and FZ survive an ignored or failed restore.
+                for index in 0..<16 { cpu.cpu.xmm[index] = x86.Xmm(low: u64(index + 35),high: padding) }
+                let old = cpu.cpu
+                var jit = test.expect_ok(x86_jit.create(x86.interpreter(),fallback: .error))
+                jit.machine.cpu = old
+                let event = if native { jit.run(&memory,budget: 1) } else { cpu.run(&memory,budget: 1) }
+                let actual = if native { jit.machine.cpu } else { cpu.cpu }
+                if sse {
+                    assert(event.kind == .guest_trap && event.value == 13 && actual.retired == 0)
+                    state_equal(actual.fpu,old.fpu)
+                } else {
+                    assert(event.kind == .timeslice && actual.rip == length && actual.retired == 1)
+                    var expected = source
+                    expected.instruction_selector = 0
+                    expected.data_selector = 0
+                    state_equal(actual.fpu,expected)
+                }
+                assert(actual.mxcsr == old.mxcsr)
+                for index in 0..<16 { assert(actual.xmm[index].low == old.xmm[index].low && actual.xmm[index].high == old.xmm[index].high) }
+                if sse {
+                    // Repair the control word, with MASK=0: it is ignored on restore.
+                    test.expect_ok(memory.write(image_address + 24,8,63))
+                    let retry = if native { jit.run(&memory,budget: 1) } else { cpu.run(&memory,budget: 1) }
+                    let repaired = if native { jit.machine.cpu } else { cpu.cpu }
+                    assert(retry.kind == .timeslice && repaired.retired == 1 && repaired.mxcsr == 63)
+                }
+            }
+        }
+    }
+}
+@test func fx_every_aligned_page_split_preflights_full_image_before_commit_and_retries() {
+    for paging in [x86.PagingMode.legacy32,.pae32,.long64] {
+        for restore in [false,true] {
+            for split_units in 1..<32 { // Every 16-byte-aligned split of the 512-byte area.
+                for native in [false,true] {
+                    let split = split_units * 16
+                    var memory = paged.ram()
+                    var cpu = paged.engine(&memory,paging)
+                    cpu.cpu.controls = .some(x86.ControlRegisters(cr4: x86.cr4_osfxsr))
+                    cpu.cpu.privilege = 3
+                    cpu.cpu.fpu = fixture(3)
+                    cpu.cpu.gpr[3] = paged.data_linear + paged.page_bytes - u64(split)
+                    let first = paged.data_physical + paged.page_bytes - u64(split)
+                    let source = fixture(7,occupied: 0xaa)
+                    for offset in 0..<(image_bytes / 8) {
+                        let byte_offset = offset * 8
+                        let physical = if byte_offset < split { first + u64(byte_offset) } else { paged.other_data + u64(byte_offset - split) }
+                        let value = if restore { image_word(source,offset: byte_offset,long_mode: paging == .long64,wide: false,sse: true) } else { padding }
+                        test.expect_ok(memory.write(physical,8,value))
+                    }
+                    let code: [u8; 3] = [0x0f,0xae,if restore { 0x0b } else { 0x03 }]
+                    test.expect_ok(memory.copy(code[0..<3],at: paged.code_physical))
+                    let second = paged.data_linear + paged.page_bytes
+                    // Absent on load; present but read-only on store.
+                    paged.map(&memory,paging,linear: second,physical: paged.other_data,flags: if restore { 0 } else { paged.present | paged.user })
+                    let old = cpu.cpu
+                    var jit = test.expect_ok(x86_jit.create(x86.interpreter(),fallback: .error))
+                    jit.machine.cpu = old
+                    let event = if native { jit.run(&memory,budget: 1) } else { cpu.run(&memory,budget: 1) }
+                    let stopped = if native { jit.machine.cpu } else { cpu.cpu }
+                    assert(event.kind == .guest_trap && event.value == 14 && event.argument2 == (if restore { 4 } else { 7 }))
+                    assert(stopped.retired == 0 && stopped.rip == old.rip && stopped.paging.cr2 == second)
+                    state_equal(stopped.fpu,old.fpu)
+                    assert(stopped.mxcsr == old.mxcsr)
+                    if !restore {
+                        for offset in 0..<(split / 8) { assert(test.expect_ok(memory.read(first + u64(offset * 8),8)) == padding) }
+                    }
+                    paged.map(&memory,paging,linear: second,physical: paged.other_data)
+                    let retry = if native { jit.run(&memory,budget: 1) } else { cpu.run(&memory,budget: 1) }
+                    let actual = if native { jit.machine.cpu } else { cpu.cpu }
+                    assert(retry.kind == .timeslice && actual.retired == 1 && actual.rip == old.rip + 3)
+                    if restore {
+                        var expected = source
+                        expected.instruction_pointer &= 0xffffffff
+                        expected.data_pointer &= 0xffffffff
+                        state_equal(actual.fpu,expected)
+                    }
+                    if native { assert(jit.statistics.fallback_instructions == 0) }
+                }
+            }
+        }
+    }
+}
+@test func fx_warm_blocks_use_live_top_tags_and_canonicalize_fip_without_changing_fdp() {
+    var memory = ram()
+    // FXRSTOR64 FS:[R11+R9*2+16], FXSAVE64 FS:[R10+R9*2+16].
+    // Eight pairs force block-capacity splitting and reuse of every state field.
+    let pair: [u8; 12] = [0x64,0x4b,0x0f,0xae,0x4c,0x4b,0x10,0x64,0x4b,0x0f,0xae,0x44]
+    let tail: [u8; 2] = [0x4a,0x10]
+    for index in 0..<8 {
+        test.expect_ok(memory.copy(pair[0..<12],at: u64(index * 14)))
+        test.expect_ok(memory.copy(tail[0..<2],at: u64(index * 14 + 12)))
+    }
+    var jit = test.expect_ok(x86_jit.create(x86.interpreter(),fallback: .error))
+    let pointers: [u64; 4] = [0x1234800087654321,0xffff000087654321,0,~u64(0)]
+    for top in 0..<8 {
+        var source = fixture(top,occupied: u64(top * 35))
+        source.instruction_pointer = pointers[top % 4]
+        fill_image(&memory,source)
+        for offset in 0..<(image_bytes / 8) { test.expect_ok(memory.write(0x2000 + u64(offset * 8),8,padding)) }
+        jit.machine.cpu = x86.Cpu(mode: .long64)
+        jit.machine.cpu.fs.base = 0x1000
+        jit.machine.cpu.gpr[9] = 8
+        jit.machine.cpu.gpr[11] = image_address - 0x1000 - 32
+        jit.machine.cpu.gpr[10] = 0x2000 - 0x1000 - 32
+        jit.machine.cpu.flags.defer_arithmetic(x86.flags_subtract,width: 4,left: 0,right: 1,result: 0xffffffff)
+        let old_flags = jit.machine.cpu.flags
+        let before = jit.statistics.native_instructions
+        assert(jit.run(&memory,budget: 16).kind == .timeslice && jit.machine.cpu.retired == 16 && jit.machine.cpu.rip == 112)
+        var expected = source
+        expected.instruction_pointer = if top % 4 == 0 { 0xffff800087654321 } else { if top % 4 == 1 { 0x87654321 } else { pointers[top % 4] } }
+        expected.instruction_selector = 0
+        expected.data_selector = 0
+        state_equal(jit.machine.cpu.fpu,expected)
+        assert(flags_equal(jit.machine.cpu.flags,old_flags))
+        for offset in 0..<(image_bytes / 8) {
+            assert(test.expect_ok(memory.read(0x2000 + u64(offset * 8),8)) == image_word(expected,offset: offset * 8,long_mode: true,wide: true,sse: true))
+        }
+        assert(jit.statistics.native_instructions - before == 16)
+    }
+    assert(jit.statistics.fallback_instructions == 0 && jit.statistics.memory_helpers == 0 && jit.statistics.predicate_helpers == 0)
+    assert(jit.statistics.cache_hits > 0 && jit.statistics.linked_blocks > 0 && jit.statistics.native_float == 0)
+}
+@test func fx_save_to_code_invalidates_cached_bytes_and_does_not_replay_prefix() {
+    var memory = ram()
+    // INC dword [RCX]; FXSAVE [RBX]. Save overwrites its own code page.
+    let code: [u8; 5] = [0xff,0x01,0x0f,0xae,0x03]
+    test.expect_ok(memory.copy(code[0..<5],at: 0x1000))
+    var cpu = x86.interpreter(entry: 0x1000)
+    cpu.cpu.gpr[1] = 0x2800
+    cpu.cpu.gpr[3] = 0x1000
+    cpu.cpu.fpu.control = 0x9090 // The resulting first two bytes encode NOP; NOP.
+    var jit = test.expect_ok(x86_jit.create(consume cpu,fallback: .error))
+    assert(jit.run(&memory,budget: 2).kind == .timeslice && jit.machine.cpu.retired == 2)
+    assert(test.expect_ok(memory.read(0x2800,4)) == 1 && test.expect_ok(memory.read(0x1000,2)) == 0x9090)
+    jit.machine.cpu.rip = 0x1000
+    let event = jit.run(&memory,budget: 2)
+    assert(event.kind == .timeslice && jit.machine.cpu.retired == 4)
+    assert(test.expect_ok(memory.read(0x2800,4)) == 1 && jit.statistics.fallback_instructions == 0)
+    assert(jit.statistics.memory_helpers == 1)
+}
+
+@test func fx_unbacked_software_tail_and_segment_extent_fail_without_partial_commit() {
+    for restore in [false,true] {
+        for native in [false,true] {
+            for segment_fault in [false,true] {
+                // The final 16 software-owned bytes lack backing. This
+                // profile validates the entire operand even though it never
+                // consumes or overwrites the software bytes themselves.
+                let address: u64 = 16384 - 496 // Last aligned image start with only its tail outside RAM.
+                var memory = ram()
+                let _ = put_instruction(&memory,restore: restore,wide: false)
+                for offset in 0..<(496 / 8) { test.expect_ok(memory.write(address + u64(offset * 8),8,padding)) }
+                var cpu = x86.interpreter(mode: .protected32)
+                cpu.cpu.controls = .some(x86.ControlRegisters(cr4: x86.cr4_osfxsr))
+                cpu.cpu.gpr[3] = address
+                cpu.cpu.fpu = fixture(2)
+                if segment_fault { cpu.cpu.ds.limit = address + u64(image_bytes - 2) }
+                let old = cpu.cpu
+                // Non-flat protected segments use the existing canonical path.
+                var jit = test.expect_ok(x86_jit.create(x86.interpreter(),fallback: if segment_fault { .allow } else { .error }))
+                jit.machine.cpu = old
+                let event = if native { jit.run(&memory,budget: 1) } else { cpu.run(&memory,budget: 1) }
+                let actual = if native { jit.machine.cpu } else { cpu.cpu }
+                if segment_fault { assert(event.kind == .guest_trap && event.value == 13) }
+                else { assert(event.kind == .fault) }
+                assert(actual.retired == 0 && actual.rip == 0 && actual.mxcsr == old.mxcsr)
+                state_equal(actual.fpu,old.fpu)
+                for offset in 0..<(496 / 8) { assert(test.expect_ok(memory.read(address + u64(offset * 8),8)) == padding) }
+            }
+        }
+    }
+}

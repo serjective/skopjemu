@@ -1,0 +1,195 @@
+import core
+import raw
+import dylib
+import nativecodec
+import codec_config
+
+// Keep symbols loaded for the image lifetime to avoid per-cluster load/unload.
+// Guest data must never select library paths or symbol names.
+unsafe func address(_ symbol: borrowing dylib.Symbol) -> *mut Void { return symbol.address() }
+enum Symbols {
+    case deflate(initialize: dylib.Symbol, inflate: dylib.Symbol, finish: dylib.Symbol)
+    case zstandard(size: dylib.Symbol, decompress: dylib.Symbol)
+}
+public struct Decoder {
+    let symbols: Symbols
+    public func decode(_ source: ReadSpan<u8>, _ destination: WriteSpan<u8>) -> Bool {
+        // QCOW2 permits clusters through 2 MiB and compressed sector extents up
+        // to twice that size. Bound narrowing conversions at the ABI too.
+        if source.count <= 0 || source.count > 4 * 1024 * 1024 || destination.count <= 0 || destination.count > 2 * 1024 * 1024 { return false }
+        switch self.symbols {
+        case .deflate(let initialize, let inflate, let finish):
+            return deflate(initialize, inflate, finish, source, consume destination)
+        case .zstandard(let size, let decompress):
+            return zstandard(size, decompress, source, consume destination)
+        }
+    }
+}
+// Library symbols are immutable owners of process-wide code. They may move to
+// the disk worker and be released there. Every call creates its own codec
+// state; no z_stream or mutable zstd context crosses threads.
+//
+// dylib.Symbol counts its library atomically (sync.Shared in the standard
+// library), so the handles may be released on any thread. The
+// symbols hold a raw pointer, which is why Send must be asserted here.
+unsafe extension Decoder: Send {}
+
+public func decoder(_ codec: u8) -> Optional<Decoder> {
+    unsafe {
+        if codec == 0 {
+            guard case .ok(let library) = dylib.open(core.string_bytes("/usr/lib/libz.dylib"), allocator: core.allocator()) else { return .none }
+            guard case .ok(let initialize) = library.symbol(core.string_bytes("inflateInit2_")) else { return .none }
+            guard case .ok(let inflate) = library.symbol(core.string_bytes("inflate")) else { return .none }
+            guard case .ok(let finish) = library.symbol(core.string_bytes("inflateEnd")) else { return .none }
+            return .some(Decoder(symbols: .deflate(initialize: initialize, inflate: inflate, finish: finish)))
+        }
+        if codec == 1 {
+            guard case .ok(let library) = dylib.open(core.string_bytes(codec_config.zstd_library), allocator: core.allocator()) else { return .none }
+            guard case .ok(let size) = library.symbol(core.string_bytes("ZSTD_findFrameCompressedSize")) else { return .none }
+            guard case .ok(let decompress) = library.symbol(core.string_bytes("ZSTD_decompress")) else { return .none }
+            return .some(Decoder(symbols: .zstandard(size: size, decompress: decompress)))
+        }
+    }
+    return .none
+}
+func deflate(_ initialize_symbol: borrowing dylib.Symbol, _ inflate_symbol: borrowing dylib.Symbol,
+             _ finish_symbol: borrowing dylib.Symbol, _ source: ReadSpan<u8>, _ destination: WriteSpan<u8>) -> Bool {
+    unsafe {
+        let initialize_address = address(initialize_symbol)
+        let inflate_address = address(inflate_symbol)
+        let finish_address = address(finish_symbol)
+        if initialize_address == nil || inflate_address == nil || finish_address == nil { return false }
+        let initialize = raw.read_copy<unsafe (*mut nativecodec.z_stream, i32, *u8, i32) -> i32>(raw.cast_const<*mut Void, unsafe (*mut nativecodec.z_stream, i32, *u8, i32) -> i32>(&initialize_address))
+        let inflate = raw.read_copy<unsafe (*mut nativecodec.z_stream, i32) -> i32>(raw.cast_const<*mut Void, unsafe (*mut nativecodec.z_stream, i32) -> i32>(&inflate_address))
+        let finish = raw.read_copy<unsafe (*mut nativecodec.z_stream) -> i32>(raw.cast_const<*mut Void, unsafe (*mut nativecodec.z_stream) -> i32>(&finish_address))
+        // zlib explicitly requires zero/null allocator fields before init.
+        var stream = raw.assume_init<nativecodec.z_stream>(raw.zeroed<nativecodec.z_stream>())
+        // z_stream predates const-correct next_in; inflate never modifies it.
+        let input_pointer = &source[0]
+        stream.next_in = raw.read_copy<*mut u8>(raw.cast_const<*u8, *mut u8>(&input_pointer))
+        stream.avail_in = u32(source.count)
+        stream.next_out = &destination[0]
+        stream.avail_out = u32(destination.count)
+        // Raw DEFLATE, 4 KiB window: QCOW2's zlib encoding has no zlib wrapper.
+        if initialize(&stream, -12, raw.c_string(nativecodec.ZLIB_VERSION), i32(raw.size_of<nativecodec.z_stream>())) != nativecodec.Z_OK { return false }
+        let status = inflate(&stream, nativecodec.Z_FINISH)
+        let complete = stream.avail_out == 0 && (status == nativecodec.Z_STREAM_END || status == nativecodec.Z_BUF_ERROR)
+        let _ = finish(&stream)
+        return complete
+    }
+}
+func zstandard(_ size_symbol: borrowing dylib.Symbol, _ decode_symbol: borrowing dylib.Symbol,
+               _ source: ReadSpan<u8>, _ destination: WriteSpan<u8>) -> Bool {
+    unsafe {
+        let size_address = address(size_symbol)
+        let decode_address = address(decode_symbol)
+        if size_address == nil || decode_address == nil { return false }
+        let frame_size = raw.read_copy<unsafe (*u8, UInt) -> UInt>(raw.cast_const<*mut Void, unsafe (*u8, UInt) -> UInt>(&size_address))
+        let decompress = raw.read_copy<unsafe (*mut u8, UInt, *u8, UInt) -> UInt>(raw.cast_const<*mut Void, unsafe (*mut u8, UInt, *u8, UInt) -> UInt>(&decode_address))
+        let count = frame_size(&source[0], UInt(source.count))
+        // Zstd errors encode large unsigned values, also excluded by this bound.
+        if count == 0 || count > UInt(source.count) { return false }
+        return decompress(&destination[0], UInt(destination.count), &source[0], count) == UInt(destination.count)
+    }
+}
+
+// Compression parameters for skopjemu-img convert -c and QCOW2 clusters.
+enum EncoderSymbols {
+    case deflate(initialize: dylib.Symbol, deflate: dylib.Symbol, finish: dylib.Symbol)
+    case zstandard(create: dylib.Symbol, compress: dylib.Symbol, is_error: dylib.Symbol, release: dylib.Symbol)
+}
+const deflate_window_bits: i32 = -12 // raw DEFLATE (no zlib wrapper), 4 KiB window: QCOW2's zlib encoding
+const deflate_memory_level: i32 = 9 // zlib memLevel for compressed QCOW2 clusters.
+public struct Encoder {
+    let symbols: EncoderSymbols
+    // Compresses `source` into `destination` and returns the compressed size,
+    // or .none when it does not fit so the caller can store the cluster uncompressed.
+    public func encode(_ source: ReadSpan<u8>, _ destination: WriteSpan<u8>) -> Optional<Int> {
+        if source.count <= 0 || source.count > 2 * 1024 * 1024 || destination.count <= 0 || destination.count > 2 * 1024 * 1024 { return .none }
+        switch self.symbols {
+        case .deflate(let initialize, let deflate, let finish):
+            return deflate_encode(initialize, deflate, finish, source, consume destination)
+        case .zstandard(let create, let compress, let is_error, let release):
+            return zstandard_encode(create, compress, is_error, release, source, consume destination)
+        }
+    }
+}
+// As for Decoder: immutable library symbols with an atomic library count, and
+// every call has its own state.
+unsafe extension Encoder: Send {}
+
+public func encoder(_ codec: u8) -> Optional<Encoder> {
+    unsafe {
+        if codec == 0 {
+            guard case .ok(let library) = dylib.open(core.string_bytes("/usr/lib/libz.dylib"), allocator: core.allocator()) else { return .none }
+            guard case .ok(let initialize) = library.symbol(core.string_bytes("deflateInit2_")) else { return .none }
+            guard case .ok(let deflate) = library.symbol(core.string_bytes("deflate")) else { return .none }
+            guard case .ok(let finish) = library.symbol(core.string_bytes("deflateEnd")) else { return .none }
+            return .some(Encoder(symbols: .deflate(initialize: initialize, deflate: deflate, finish: finish)))
+        }
+        if codec == 1 {
+            guard case .ok(let library) = dylib.open(core.string_bytes(codec_config.zstd_library), allocator: core.allocator()) else { return .none }
+            guard case .ok(let create) = library.symbol(core.string_bytes("ZSTD_createCCtx")) else { return .none }
+            guard case .ok(let compress) = library.symbol(core.string_bytes("ZSTD_compress2")) else { return .none }
+            guard case .ok(let is_error) = library.symbol(core.string_bytes("ZSTD_isError")) else { return .none }
+            guard case .ok(let release) = library.symbol(core.string_bytes("ZSTD_freeCCtx")) else { return .none }
+            return .some(Encoder(symbols: .zstandard(create: create, compress: compress, is_error: is_error, release: release)))
+        }
+    }
+    return .none
+}
+func deflate_encode(_ initialize_symbol: borrowing dylib.Symbol, _ deflate_symbol: borrowing dylib.Symbol,
+                    _ finish_symbol: borrowing dylib.Symbol, _ source: ReadSpan<u8>, _ destination: WriteSpan<u8>) -> Optional<Int> {
+    unsafe {
+        let initialize_address = address(initialize_symbol)
+        let deflate_address = address(deflate_symbol)
+        let finish_address = address(finish_symbol)
+        if initialize_address == nil || deflate_address == nil || finish_address == nil { return .none }
+        // deflateInit2_(strm, level, method, windowBits, memLevel, strategy, version, stream_size)
+        let initialize = raw.read_copy<unsafe (*mut nativecodec.z_stream, i32, i32, i32, i32, i32, *u8, i32) -> i32>(
+            raw.cast_const<*mut Void, unsafe (*mut nativecodec.z_stream, i32, i32, i32, i32, i32, *u8, i32) -> i32>(&initialize_address))
+        let deflate = raw.read_copy<unsafe (*mut nativecodec.z_stream, i32) -> i32>(raw.cast_const<*mut Void, unsafe (*mut nativecodec.z_stream, i32) -> i32>(&deflate_address))
+        let finish = raw.read_copy<unsafe (*mut nativecodec.z_stream) -> i32>(raw.cast_const<*mut Void, unsafe (*mut nativecodec.z_stream) -> i32>(&finish_address))
+        var stream = raw.assume_init<nativecodec.z_stream>(raw.zeroed<nativecodec.z_stream>())
+        if initialize(&stream, nativecodec.Z_DEFAULT_COMPRESSION, nativecodec.Z_DEFLATED, deflate_window_bits, deflate_memory_level,
+                      nativecodec.Z_DEFAULT_STRATEGY, raw.c_string(nativecodec.ZLIB_VERSION), i32(raw.size_of<nativecodec.z_stream>())) != nativecodec.Z_OK {
+            return .none
+        }
+        // deflate never modifies the input; z_stream predates const next_in.
+        let input_pointer = &source[0]
+        stream.next_in = raw.read_copy<*mut u8>(raw.cast_const<*u8, *mut u8>(&input_pointer))
+        stream.avail_in = u32(source.count)
+        stream.next_out = &destination[0]
+        stream.avail_out = u32(destination.count)
+        let status = deflate(&stream, nativecodec.Z_FINISH)
+        let produced = destination.count - Int(stream.avail_out)
+        let _ = finish(&stream)
+        // Z_OK here means the output buffer filled up before the end.
+        if status != nativecodec.Z_STREAM_END { return .none }
+        return .some(produced)
+    }
+}
+func zstandard_encode(_ create_symbol: borrowing dylib.Symbol, _ compress_symbol: borrowing dylib.Symbol,
+                      _ is_error_symbol: borrowing dylib.Symbol, _ release_symbol: borrowing dylib.Symbol,
+                      _ source: ReadSpan<u8>, _ destination: WriteSpan<u8>) -> Optional<Int> {
+    unsafe {
+        let create_address = address(create_symbol)
+        let compress_address = address(compress_symbol)
+        let is_error_address = address(is_error_symbol)
+        let release_address = address(release_symbol)
+        if create_address == nil || compress_address == nil || is_error_address == nil || release_address == nil { return .none }
+        let create = raw.read_copy<unsafe () -> *mut Void>(raw.cast_const<*mut Void, unsafe () -> *mut Void>(&create_address))
+        // ZSTD_compress2 is ZSTD_compressStream2(..., ZSTD_e_end) in one call.
+        let compress = raw.read_copy<unsafe (*mut Void, *mut u8, UInt, *u8, UInt) -> UInt>(
+            raw.cast_const<*mut Void, unsafe (*mut Void, *mut u8, UInt, *u8, UInt) -> UInt>(&compress_address))
+        let is_error = raw.read_copy<unsafe (UInt) -> u32>(raw.cast_const<*mut Void, unsafe (UInt) -> u32>(&is_error_address))
+        let release = raw.read_copy<unsafe (*mut Void) -> UInt>(raw.cast_const<*mut Void, unsafe (*mut Void) -> UInt>(&release_address))
+        let context = create()
+        if context == nil { return .none }
+        let produced = compress(context, &destination[0], UInt(destination.count), &source[0], UInt(source.count))
+        let _ = release(context)
+        // A too small destination is a zstd error: the cluster is stored as is.
+        if is_error(produced) != 0 || produced > UInt(destination.count) { return .none }
+        return .some(Int(produced))
+    }
+}

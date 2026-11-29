@@ -1,0 +1,149 @@
+import cpu.aarch64
+import raw
+import jit.ir as jit_ir
+import jit.memory as jit_memory
+
+// The address calculation is shared; the register bank is always explicit.
+// Reuse the normalized scalar address fields without sending FP registers to
+// the integer interpreter helper. Structure/lane/replicate transfers stay helpers.
+struct BlockMemory {
+    let transfer: aarch64.DecodedMemory
+    let floating: Bool
+}
+func decode_block_memory(_ word: u32) -> Optional<BlockMemory> {
+    // A64 load/store op0[27:25] is 100 or 110 for these scalar forms. Bit 26
+    // selects the SIMD/FP bank; the architectural decoders reject other forms.
+    if (word >> 25) & 5 != 4 { return .none }
+    if word & (1 << 26) == 0 {
+        guard let decoded = aarch64.decode_memory(word) else { return .none }
+        return .some(BlockMemory(transfer: decoded, floating: false))
+    }
+    guard let decoded = aarch64.decode_vector_memory(word) else { return .none }
+    if decoded.kind != .registers || decoded.structure || decoded.registers != (if decoded.pair { 2 } else { 1 }) ||
+       (decoded.register_bytes != 4 && decoded.register_bytes != 8 && decoded.register_bytes != 16) { return .none }
+    var addressing = aarch64.MemoryAddress.offset
+    if decoded.literal { addressing = .literal }
+    else if decoded.preindex { addressing = .preindex }
+    else if decoded.postindex { addressing = .postindex }
+    else if decoded.register_offset { addressing = .register_offset }
+    let transfer = aarch64.DecodedMemory(access: aarch64.Access(width: decoded.register_bytes,
+        bits: decoded.register_bytes * 8, load: decoded.load, signed: false),
+        addressing: addressing, rt: decoded.rt, rn: decoded.rn,
+        rt2: decoded.offset_register, pair: decoded.pair, displacement: decoded.displacement,
+        index: decoded.offset_register, extend: decoded.offset_extension, scaled: decoded.scaled)
+    return .some(BlockMemory(transfer: transfer, floating: true))
+}
+func block_candidate(_ word: u32) -> Bool {
+    if integer_candidate(word) { return true }
+    if floating_candidate(word) { return true }
+    if vector_candidate(word) { return true }
+    if let _ = decode_block_memory(word) { return true }
+    return false
+}
+func lower_register_span(_ program: inout jit_ir.Program, _ memory: BlockMemory,
+                         address: Int, base: Int, prefix: Int) {
+    let decoded = memory.transfer
+    let registers = if decoded.pair { 2 } else { 1 }
+    let wide = decoded.access.width == 16 // Q contains two 64-bit context halves
+    let transfer_bytes = if wide { 8 } else { decoded.access.width }
+    // One guard covers all registers in a single page. On a miss the existing
+    // typed helper preflights the whole architectural transfer, including
+    // cross-page cases. No native piece can fail after this guard. Q keeps its
+    // architectural 16-byte alignment even though its bits use 64-bit pieces.
+    let descriptor = jit_memory.range_descriptor(transfer_bytes, bytes: decoded.access.width * registers,
+        stack: decoded.addressing != .literal && decoded.rn == 31, prefix: prefix, alignment: decoded.access.width)
+    let guard_operation = if decoded.access.load { jit_ir.Operation.ram_check_read } else { jit_ir.Operation.ram_check_write }
+    let checked = program.emit(guard_operation, address, base, value: descriptor)
+    for element in 0..<registers {
+        let register = if element == 0 { decoded.rt } else { decoded.rt2 }
+        let offset = u64(element * decoded.access.width)
+        if !memory.floating {
+            if decoded.access.load {
+                var value = program.emit(.checked_load, checked, value: offset)
+                // LDPSW reads each four-byte element before extending to X;
+                // the guarded span and alignment still use memory width.
+                if decoded.access.signed { value = sign_extend(&program, value, decoded.access.width * 8) }
+                write_reg(&program, register, decoded.access.bits, value)
+            } else {
+                let value = read_reg(&program, register, 64)
+                let _ = program.emit(.checked_store, checked, value, value: offset)
+            }
+            continue
+        }
+        let vector = raw.offset_of<aarch64.Cpu>("v") + register * 16
+        for piece in 0..<(if wide { 2 } else { 1 }) {
+            let context = vector + piece * transfer_bytes
+            let position = offset + u64(piece * transfer_bytes)
+            if decoded.access.load {
+                let value = program.emit(.checked_fp_load, checked, value: position)
+                let bits = program.emit(.fp_to_bits, value)
+                program.store(context, bits)
+            } else {
+                let bits = program.load(context)
+                let value = program.emit(.fp_from_bits, bits)
+                let _ = program.emit(.checked_fp_store, checked, value, value: position)
+            }
+        }
+        if decoded.access.load && !wide {
+            let zero = program.constant(0)
+            program.store(vector + 8, zero) // only S/D destinations clear remaining V bits
+        }
+    }
+}
+func lower_block_instruction(_ word: u32, stack_el1: Bool, prefix: Int) -> Optional<jit_ir.Program> {
+    if integer_candidate(word) { return lower(word, stack_el1: stack_el1) }
+    if floating_candidate(word) { return lower_floating(word, prefix: prefix) }
+    if vector_candidate(word) { return lower_vector_block(word, prefix: prefix) }
+    guard let memory = decode_block_memory(word) else { return .none }
+    let decoded = memory.transfer
+    var program = jit_ir.program()
+    // Architectural FP access checks precede even SP alignment and address
+    // translation. A denied access cannot consume or modify any memory bytes.
+    if memory.floating { let _ = program.emit(.fp_guard, value: u64(prefix)) }
+    let literal = decoded.addressing == .literal
+    let stack = if stack_el1 { raw.offset_of<aarch64.Cpu>("sp") } else { raw.offset_of<aarch64.Cpu>("sp0") }
+    let base = if literal { program.load(pc_offset()) } else { read_reg(&program, decoded.rn, 64, stack) }
+    var offset = program.constant(decoded.displacement)
+    if decoded.addressing == .register_offset {
+        offset = read_reg(&program, decoded.index, 64)
+        if decoded.extend == 2 { offset = narrow(&program, offset, 32) } // UXTW
+        if decoded.extend == 6 { offset = sign_extend(&program, offset, 32) } // SXTW
+        if decoded.scaled { offset = immediate(&program, .multiply, offset, u64(decoded.access.width)) }
+    }
+    let adjusted = program.emit(.add, base, offset)
+    let address = if decoded.addressing == .postindex { base } else { adjusted }
+    if decoded.pair || decoded.access.width == 16 {
+        // Capture the address once. Without writeback, an integer LDP may
+        // overwrite Rn in either destination; the other load still uses the
+        // original base. Decoder rejection handles writeback overlap cases.
+        lower_register_span(&program, memory, address: address, base: base, prefix: prefix)
+    } else {
+        let descriptor = jit_memory.descriptor(decoded.access.width, stack: !literal && decoded.rn == 31, prefix: prefix)
+        if memory.floating {
+            let vector = raw.offset_of<aarch64.Cpu>("v") + decoded.rt * 16
+            if decoded.access.load {
+                let value = program.emit(.ram_fp_load, address, base, value: descriptor)
+                let bits = program.emit(.fp_to_bits, value)
+                program.store(vector, bits)
+                let zero = program.constant(0)
+                program.store(vector + 8, zero) // S/D loads clear the rest of Vt
+            } else {
+                let bits = program.load(vector)
+                let value = program.emit(.fp_from_bits, bits)
+                let _ = program.emit(.ram_fp_store, address, value, third: base, value: descriptor)
+            }
+        } else if decoded.access.load {
+            var value = program.emit(.ram_load, address, base, value: descriptor)
+            if decoded.access.signed { value = sign_extend(&program, value, decoded.access.width * 8) }
+            write_reg(&program, decoded.rt, decoded.access.bits, value)
+        } else {
+            let value = read_reg(&program, decoded.rt, 64)
+            let _ = program.emit(.ram_store, address, value, third: base, value: descriptor)
+        }
+    }
+    if decoded.addressing == .preindex || decoded.addressing == .postindex {
+        write_reg(&program, decoded.rn, 64, adjusted, stack)
+    }
+    finish(&program)
+    return .some(consume program)
+}

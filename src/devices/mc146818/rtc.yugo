@@ -1,0 +1,246 @@
+import core
+
+// Motorola MC146818A, time/calendar and registers A–D. The board supplies
+// monotonic nanoseconds and the initial calendar epoch. Local civil time may
+// be encoded on that same seconds-since-1970 axis. Guest writes never reach a
+// host clock. CMOS byte32h supplies the PC profile's explicit century register.
+const ns_per_second: u64 = 1000000000
+const seconds_per_day: u64 = 86400
+const oscillator_hz: u64 = 32768
+const update_window_ns: u64 = 244000 // UIP window preceding the next one-second update.
+const register_a: Int = 0x0a
+const register_b: Int = 0x0b
+const register_c: Int = 0x0c
+const register_d: Int = 0x0d
+const century_register: Int = 0x32
+const set_calendar: u8 = 1 << 7 // Register B.SET inhibits calendar updates, not periodic interrupts.
+const periodic_flag: u8 = 1 << 6
+const alarm_flag: u8 = 1 << 5
+const update_flag: u8 = 1 << 4
+const interrupt_flags: u8 = periodic_flag | alarm_flag | update_flag
+const binary_mode: u8 = 1 << 2
+const hours_24: u8 = 1 << 1
+public const maximum_epoch: u64 = 13569465599 // 2399-12-31 23:59:59, bounded supported calendar.
+struct Date {
+    var year: Int
+    var month: Int
+    var day: Int
+}
+func leap(_ year: Int) -> Bool { return year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) }
+func days(_ year: Int, _ month: Int) -> Int {
+    let counts: [Int; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    return counts[month - 1] + (if month == 2 && leap(year) { 1 } else { 0 })
+}
+func date(_ epoch: u64) -> Date {
+    var remaining = Int(epoch / seconds_per_day)
+    var year = 1970
+    while remaining >= (if leap(year) { 366 } else { 365 }) {
+        remaining -= if leap(year) { 366 } else { 365 }
+        year += 1
+    }
+    var month = 1
+    while remaining >= days(year, month) {
+        remaining -= days(year, month)
+        month += 1
+    }
+    return Date(year: year, month: month, day: remaining + 1)
+}
+public struct Rtc {
+    private var cells: [u8; 128] = [0; 128]
+    private var selector: Int = 0
+    private var nmi_mask: Bool = false
+    private var seconds: u64
+    private var now: u64 = 0
+    private var phase: u64 = 0
+    private var flags: u8 = 0
+    func encode(_ value: Int) -> u8 {
+        if self.cells[register_b] & binary_mode != 0 { return u8(value) }
+        return u8((value / 10) * 16 + value % 10)
+    }
+    func decode(_ value: u8) -> Optional<Int> {
+        if self.cells[register_b] & binary_mode != 0 { return .some(Int(value)) }
+        if value & 15 > 9 || value >> 4 > 9 { return .none }
+        return .some(Int(value >> 4) * 10 + Int(value & 15))
+    }
+    func decode_hour(_ value: u8) -> Optional<Int> {
+        if self.cells[register_b] & hours_24 != 0 {
+            guard let hour = self.decode(value), hour < 24 else { return .none }
+            return .some(hour)
+        }
+        guard let hour = self.decode(value & 0x7f), hour >= 1 && hour <= 12 else { return .none }
+        return .some(hour % 12 + (if value & 0x80 != 0 { 12 } else { 0 }))
+    }
+    mutating func calendar() {
+        let date = date(self.seconds)
+        self.cells[0] = self.encode(Int(self.seconds % 60))
+        self.cells[2] = self.encode(Int(self.seconds / 60 % 60))
+        let hour = Int(self.seconds / 3600 % 24)
+        if self.cells[register_b] & hours_24 != 0 { self.cells[4] = self.encode(hour) }
+        else { self.cells[4] = self.encode(if hour % 12 == 0 { 12 } else { hour % 12 }) | (if hour >= 12 { 0x80 } else { 0 }) }
+        self.cells[6] = self.encode(Int((self.seconds / seconds_per_day + 4) % 7 + 1)) // 1970-01-01 was Thursday, Sunday=1.
+        self.cells[7] = self.encode(date.day)
+        self.cells[8] = self.encode(date.month)
+        self.cells[9] = self.encode(date.year % 100)
+        self.cells[century_register] = self.encode(date.year / 100)
+    }
+    func proposed_epoch() -> Result<u64, StaticString> {
+        guard let second = self.decode(self.cells[0]), second < 60,
+              let minute = self.decode(self.cells[2]), minute < 60,
+              let hour = self.decode_hour(self.cells[4]),
+              let day = self.decode(self.cells[7]), day >= 1,
+              let month = self.decode(self.cells[8]), month >= 1 && month <= 12,
+              let low_year = self.decode(self.cells[9]), low_year < 100,
+              let century = self.decode(self.cells[century_register]) else { return .err("invalid RTC calendar encoding") }
+        let year = century * 100 + low_year
+        if year < 1970 || year > 2399 || day > days(year, month) { return .err("RTC calendar is outside 1970–2399") }
+        var total_days: u64 = 0
+        for previous in 1970..<year { total_days += if leap(previous) { 366 } else { 365 } }
+        for previous in 1..<month { total_days += u64(days(year, previous)) }
+        total_days += u64(day - 1)
+        return .ok(total_days * seconds_per_day + u64(hour * 3600 + minute * 60 + second))
+    }
+    func period_ticks() -> Optional<u64> {
+        let rate = self.cells[register_a] & 15
+        if rate == 0 { return .none }
+        let exponent = if rate <= 2 { rate + 6 } else { rate - 1 }
+        return .some(u64(1) << u64(exponent))
+    }
+    func oscillator_running() -> Bool { return self.cells[register_a] & 0x70 == 0x20 }
+    func oscillator_ticks(_ ns: u64) -> u64 {
+        return (ns / ns_per_second) * oscillator_hz + (ns % ns_per_second) * oscillator_hz / ns_per_second
+    }
+    func alarm_after() -> Optional<u64> {
+        // A pair of top bits set means "don't care". Examine at most 24*60
+        // minute candidates; seconds wildcard is resolved arithmetically.
+        let hour_any = self.cells[5] & 0xc0 == 0xc0
+        let minute_any = self.cells[3] & 0xc0 == 0xc0
+        let second_any = self.cells[1] & 0xc0 == 0xc0
+        let hour_value = self.decode_hour(self.cells[5])
+        let minute_value = self.decode(self.cells[3])
+        let second_value = self.decode(self.cells[1])
+        let current = self.seconds % seconds_per_day
+        var earliest: Optional<u64> = .none
+        for hour in 0..<24 {
+            if !hour_any && hour_value != .some(hour) { continue }
+            for minute in 0..<60 {
+                if !minute_any && minute_value != .some(minute) { continue }
+                let base = u64(hour * 3600 + minute * 60)
+                var target = base
+                if second_any {
+                    if current >= base && current < base + 59 { target = current + 1 }
+                } else {
+                    guard let second = second_value, second < 60 else { continue }
+                    target += u64(second)
+                }
+                let delta = if target > current { target - current } else { seconds_per_day + target - current }
+                if let previous = earliest { earliest = .some(core.min(previous, delta)) }
+                else { earliest = .some(delta) }
+            }
+        }
+        return earliest
+    }
+    public func irq() -> Bool { return self.flags & self.cells[register_b] & interrupt_flags != 0 }
+    public func nmi_disabled() -> Bool { return self.nmi_mask }
+    public mutating func tick(_ nanoseconds: u64) -> Result<(), StaticString> {
+        if nanoseconds < self.now { return .err("RTC clock moved backwards") }
+        let delta = nanoseconds - self.now
+        if self.oscillator_running() {
+            if let period = self.period_ticks() {
+                if self.oscillator_ticks(nanoseconds) / period > self.oscillator_ticks(self.now) / period { self.flags |= periodic_flag }
+            }
+            if self.cells[register_b] & set_calendar == 0 {
+                let seconds = delta / ns_per_second + (self.phase + delta % ns_per_second) / ns_per_second
+                if seconds > maximum_epoch - self.seconds { return .err("RTC calendar exhausted") }
+                self.phase = (self.phase + delta % ns_per_second) % ns_per_second
+                if seconds != 0 {
+                    if let alarm = self.alarm_after(), seconds >= alarm { self.flags |= alarm_flag }
+                    self.seconds += seconds
+                    self.flags |= update_flag
+                    self.calendar()
+                }
+            }
+        }
+        self.now = nanoseconds
+        return .ok(())
+    }
+    public func deadline() -> Optional<u64> {
+        if !self.oscillator_running() { return .none }
+        var interval: Optional<u64> = .none
+        let enabled = self.cells[register_b]
+        if enabled & set_calendar == 0 && enabled & ~self.flags & (alarm_flag | update_flag) != 0 {
+            interval = .some(ns_per_second - self.phase)
+        }
+        if enabled & ~self.flags & periodic_flag != 0, let period = self.period_ticks() {
+            let ticks = self.oscillator_ticks(self.now)
+            let next = ticks + period - ticks % period
+            let target = (next / oscillator_hz) * ns_per_second +
+                ((next % oscillator_hz) * ns_per_second + oscillator_hz - 1) / oscillator_hz
+            let remaining = target - self.now
+            if let previous = interval { interval = .some(core.min(previous, remaining)) }
+            else { interval = .some(remaining) }
+        }
+        if let remaining = interval, remaining <= ~u64(0) - self.now { return .some(self.now + remaining) }
+        return .none
+    }
+    public mutating func access(_ data: Bool, write: Bool, value: u8 = 0) -> Result<u8, StaticString> {
+        if !data {
+            if write {
+                self.selector = Int(value & 0x7f)
+                self.nmi_mask = value & 0x80 != 0
+            }
+            return .ok(if write { 0 } else { 0xff }) // PC CMOS selector is write-only.
+        }
+        let index = self.selector
+        if !write {
+            if index == register_a {
+                let updating = self.oscillator_running() && self.cells[register_b] & set_calendar == 0 && self.phase >= ns_per_second - update_window_ns
+                return .ok(self.cells[index] | (if updating { 0x80 } else { 0 }))
+            }
+            if index == register_c {
+                let result = self.flags | (if self.irq() { u8(0x80) } else { 0 })
+                self.flags = 0
+                return .ok(result)
+            }
+            if index == register_d { return .ok(0x80) } // Valid RAM/time; no simulated battery failure.
+            return .ok(self.cells[index])
+        }
+        if index == register_c || index == register_d { return .ok(0) } // Read-only.
+        if index == register_a {
+            let divider = value & 0x70
+            if divider != 0x20 && divider != 0x60 && divider != 0x70 { return .err("unsupported RTC oscillator divider") }
+            self.cells[index] = value & 0x7f // UIP is read-only.
+            if divider != 0x20 { self.phase = 0 }
+            return .ok(0)
+        }
+        let previous = self.cells[index]
+        // SET forces UIE low; periodic and alarm enables retain their values.
+        self.cells[index] = if index == register_b && value & set_calendar != 0 { value & ~update_flag } else { value }
+        let calendar_field = index == 0 || index == 2 || index == 4 || (index >= 7 && index <= 9) || index == century_register
+        let leaving_set = index == register_b && previous & set_calendar != 0 && value & set_calendar == 0
+        if leaving_set || (calendar_field && self.cells[register_b] & set_calendar == 0) {
+            switch self.proposed_epoch() {
+            case .err(let message):
+                self.cells[index] = previous
+                return .err(message)
+            case .ok(let epoch): self.seconds = epoch
+            }
+        }
+        if index == register_b && value & set_calendar == 0 { self.calendar() }
+        return .ok(0)
+    }
+}
+public func rtc(unix_seconds: u64 = 0) -> Result<Rtc, StaticString> {
+    if unix_seconds > maximum_epoch { return .err("RTC initial date is outside 1970–2399") }
+    var result = Rtc(seconds: unix_seconds)
+    result.cells[register_a] = 0x26 // 32.768-kHz oscillator, rate6 -> 1024 Hz.
+    result.cells[register_b] = hours_24 // BCD/24-hour, all interrupts disabled.
+    result.calendar()
+    return .ok(result)
+}
+public func reset_rtc() -> Rtc {
+    var result = Rtc(seconds: 0)
+    result.cells[register_a] = 0x26
+    result.cells[register_b] = hours_24
+    result.calendar()
+    return result
+}

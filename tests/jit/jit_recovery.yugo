@@ -1,0 +1,421 @@
+import core
+import raw
+import jit.ir as jit_ir
+import jit.ir.optimize as jit_ir_optimize
+import jit.aarch64 as jit_aarch64
+import jit.dispatch as jit_dispatch
+import jit.memory as jit_memory
+import jit.float as jit_float
+import jit.host as host_jit
+import test
+
+// Shared host context, independent of either guest CPU layout. Reserve distinct
+// slots for PC and FPSR so recovery tests cannot accidentally alias accounting.
+const context_slots: Int = 96
+const pc_offset: Int = 88 * 8
+const status_offset: Int = 89 * 8
+struct Outcome {
+    let executed: u64
+    let accesses: u64
+    let stores: u64
+    let missed: u64
+    let address: u64
+    let bytes: u64
+    let store: u64
+    let predicate: u64
+}
+func run(_ program: borrowing jit_ir.Program, _ state: inout [u64; context_slots], _ ram: inout [u64; 8],
+         end: u64, instructions: Int = 4, remaining: u64 = 4, self_key: Optional<u64> = .none) -> Outcome {
+    let words = test.expect_ok(jit_aarch64.emit(program, state_bytes: context_slots * 8,
+        link: .some(jit_dispatch.Block(instructions: instructions, key_offset: pc_offset, self_key: self_key))))
+    var code = test.expect_ok(host_jit.allocate())
+    let entry = test.expect_ok(code.publish(words.span()))
+    var links = core.buffer_repeating<jit_dispatch.Entry>(jit_dispatch.Entry(host_entry: nil), count: jit_dispatch.slots)
+    var mappings = core.buffer_repeating<jit_memory.Entry>(jit_memory.Entry(host_page: nil), count: jit_memory.slots)
+    var guards = core.buffer_repeating<u64>(0, count: jit_memory.guard_slots)
+    unsafe {
+        let link_span = links.mutable_span()
+        let mapping_span = mappings.mutable_span()
+        let guard_span = guards.mutable_span()
+        mapping_span[0] = jit_memory.Entry(virtual_page: 0, epoch: 1, host_page: raw.cast<u64, u8>(&ram[0]),
+            first_byte: 0, end_byte: end, permissions: jit_memory.readable | jit_memory.writable)
+        var frame = jit_dispatch.Frame(entries: raw.as_const(&link_span[0]), ram: raw.as_const(&mapping_span[0]),
+            store_guards: raw.as_const(&guard_span[0]), epoch: 1, remaining: remaining,
+            fp_allowed: 1, fp_status_offset: u64(status_offset))
+        code.execute_linked(entry, state: raw.erase(&state), frame: &frame)
+        assert(frame.fp_active == 0 && frame.fp_exit == 0)
+        return Outcome(executed: frame.executed, accesses: frame.native_memory, stores: frame.native_stores,
+            missed: frame.memory_exit, address: frame.memory_address, bytes: frame.memory_bytes,
+            store: frame.memory_store, predicate: frame.predicate_exit)
+    }
+}
+func optimize(_ program: borrowing jit_ir.Program, snapshots: Bool) -> jit_ir.Program {
+    return test.expect_ok(jit_ir_optimize.optimize(program, state_bytes: context_slots * 8,
+        cache_state: true, recover_state: snapshots))
+}
+func pc(_ program: inout jit_ir.Program, _ value: u64) {
+    let next = program.constant(value)
+    program.store(pc_offset, next)
+}
+
+@test func immediate_results_and_constants_recover_across_spills_and_budget_exits() {
+    var program = jit_ir.program()
+    let addend = program.constant(4096) // ADD #1,LSL #12
+    let count = program.constant(63) // EXTR uses the same source twice, even after a spill reload.
+    let mask = program.constant(65535) // retained register-form mask alongside immediate arithmetic
+    for index in 0..<24 {
+        let original = program.load(index * 8)
+        let changed = program.emit(.add, original, addend)
+        let rotated = program.emit(.rotate_right, changed, count)
+        let narrowed = program.emit(.bit_and, rotated, mask)
+        program.store(index * 8, narrowed)
+    }
+    program.store(24 * 8, addend) // same constant is immediate-only plus cold recovery
+    pc(&program, 4)
+    let condition = program.load(25 * 8)
+    let _ = program.emit(.predicate_guard, condition, value: 1)
+    let zero = program.constant(0)
+    for index in 0..<25 { program.store(index * 8, zero) }
+    pc(&program, 8)
+    for snapshots in [false, true] {
+        let optimized = optimize(program, snapshots: snapshots)
+        for succeeds in [false, true] {
+            var state: [u64; context_slots] = [0; context_slots]
+            for index in 0..<24 { state[index] = 0xfedcba9876543210 &+ u64(index) }
+            state[25] = if succeeds { 1 } else { 0 }
+            var ram: [u64; 8] = [0; 8]
+            let outcome = run(optimized, &state, &ram, end: 64, instructions: 2, remaining: 2)
+            for index in 0..<24 {
+                let added: u64 = 0xfedcba9876544210 &+ u64(index)
+                let expected = ((added << 1) | (added >> 63)) & 65535
+                assert(state[index] == (if succeeds { 0 } else { expected }))
+            }
+            assert(state[24] == (if succeeds { 0 } else { 4096 }))
+            assert(state[pc_offset / 8] == (if succeeds { 8 } else { 4 }))
+            assert(outcome.executed == (if succeeds { 2 } else { 1 }))
+            assert(outcome.predicate == (if succeeds { 0 } else { 1 }))
+            assert(outcome.accesses == 0 && outcome.missed == 0)
+        }
+        var untouched: [u64; context_slots] = [0; context_slots]
+        untouched[0] = 99
+        var ram: [u64; 8] = [0; 8]
+        let budget = run(optimized, &untouched, &ram, end: 64, instructions: 2, remaining: 1)
+        assert(budget.executed == 0 && budget.predicate == 0 && untouched[0] == 99)
+        assert(untouched[24] == 0 && untouched[pc_offset / 8] == 0)
+    }
+}
+
+@test func every_guard_recovers_its_prefix_and_keeps_completed_memory_effects() {
+    var program = jit_ir.program()
+    let zero = program.constant(0)
+    let initial = program.load(0)
+    let seven = program.constant(7)
+    let changed = program.emit(.add, initial, seven)
+    program.store(0, changed)
+    pc(&program, 4)
+    let loaded = program.emit(.ram_load, zero, zero, value: jit_memory.descriptor(8, stack: false, prefix: 1))
+    program.store(0, loaded)
+    program.store(8, changed) // live after the first guard as well as in its snapshot
+    pc(&program, 8)
+    let eight = program.constant(8)
+    let _ = program.emit(.ram_store, eight, loaded, third: zero, value: jit_memory.descriptor(8, stack: false, prefix: 2))
+    let incremented = program.emit(.add, loaded, seven)
+    program.store(0, incremented)
+    pc(&program, 12)
+    let sixteen = program.constant(16)
+    let last = program.emit(.ram_load, sixteen, zero, value: jit_memory.descriptor(8, stack: false, prefix: 3))
+    program.store(0, last)
+    pc(&program, 16)
+    for snapshots in [false, true] {
+        let optimized = optimize(program, snapshots: snapshots)
+        // Repeat the value pass to cover snapshot remapping, CSE and DCE.
+        let repeated = optimize(optimized, snapshots: snapshots)
+        for boundary in 0..<4 {
+            var state: [u64; context_slots] = [0; context_slots]
+            state[0] = 5
+            var ram: [u64; 8] = [17, 29, 43, 0, 0, 0, 0, 0]
+            let outcome = run(repeated, &state, &ram, end: u64(boundary * 8))
+            let values: [u64; 4] = [12, 17, 24, 43]
+            assert(state[0] == values[boundary] && state[1] == (if boundary == 0 { 0 } else { 12 }))
+            assert(state[pc_offset / 8] == u64((boundary + 1) * 4))
+            assert(outcome.executed == u64(boundary + 1) && outcome.accesses == u64(boundary))
+            assert(outcome.stores == (if boundary >= 2 { 1 } else { 0 }))
+            assert(ram[0] == 17 && ram[1] == (if boundary >= 2 { 17 } else { 29 }) && ram[2] == 43)
+            assert(outcome.missed == (if boundary == 3 { 0 } else { 1 }))
+            if boundary != 3 {
+                assert(outcome.address == u64(boundary * 8) && outcome.bytes == 8)
+                assert(outcome.store == (if boundary == 1 { 1 } else { 0 }))
+            }
+        }
+        var untouched: [u64; context_slots] = [0; context_slots]
+        untouched[0] = 5
+        var ram: [u64; 8] = [0; 8]
+        let budget = run(repeated, &untouched, &ram, end: 64, remaining: 3)
+        assert(budget.executed == 0 && budget.accesses == 0 && untouched[0] == 5 && untouched[pc_offset / 8] == 0)
+    }
+}
+
+@test func recovery_only_values_survive_spills_and_truncate_word_fields() {
+    var program = jit_ir.program()
+    let addend = program.constant(0x100000007) // word fields must discard the high 32 bits
+    for index in 0..<24 {
+        let original = program.load32(index * 8)
+        let value = program.emit(.add, original, addend)
+        program.store32(index * 8, value)
+    }
+    pc(&program, 4)
+    let address = program.constant(24)
+    let zero = program.constant(0)
+    let _ = program.emit(.ram_load, address, zero, value: jit_memory.descriptor(8, stack: false, prefix: 1))
+    // All pre-guard values are dead on success, but needed for recovery. Keep
+    // the same width so eager alias handling cannot accidentally retain them.
+    for index in 0..<24 { program.store32(index * 8, zero) }
+    pc(&program, 8)
+    for snapshots in [false, true] {
+        let optimized = optimize(program, snapshots: snapshots)
+        for succeeds in [false, true] {
+            var state: [u64; context_slots] = [0; context_slots]
+            for index in 0..<24 { state[index] = 0xaabbccdd00000000 + u64(index) }
+            var ram: [u64; 8] = [0; 8]
+            let outcome = run(optimized, &state, &ram, end: if succeeds { 64 } else { 0 })
+            for index in 0..<24 {
+                assert(state[index] == (if succeeds { 0xaabbccdd00000000 } else { 0xaabbccdd00000007 + u64(index) }))
+            }
+            assert(outcome.missed == (if succeeds { 0 } else { 1 }))
+            if !succeeds { assert(outcome.address == 24 && outcome.executed == 1) }
+        }
+    }
+}
+
+@test func recovery_never_reloads_overwritten_guest_memory_and_preserves_fp_status() {
+    var program = jit_ir.program()
+    let _ = program.emit(.fp_guard)
+    let zero = program.constant(0)
+    let loaded = program.emit(.ram_fp_load, zero, zero, value: jit_memory.descriptor(8, stack: false, prefix: 0))
+    let bits = program.emit(.fp_to_bits, loaded)
+    program.store(0, bits)
+    pc(&program, 4)
+    let _ = program.emit(.ram_store, zero, zero, third: zero, value: jit_memory.descriptor(8, stack: false, prefix: 1))
+    let fp_zero = program.emit(.fp_from_bits, zero)
+    let divide = test.expect_some(jit_float.descriptor(.divide, precision: .double))
+    let infinite = program.emit(.fp_binary, loaded, fp_zero, value: divide)
+    let infinite_bits = program.emit(.fp_to_bits, infinite)
+    program.store(8, infinite_bits)
+    pc(&program, 8)
+    let address = program.constant(16)
+    let _ = program.emit(.ram_load, address, zero, value: jit_memory.descriptor(8, stack: false, prefix: 2))
+    program.store(0, zero)
+    program.store(8, zero)
+    pc(&program, 12)
+    for snapshots in [false, true] {
+        let optimized = optimize(program, snapshots: snapshots)
+        var state: [u64; context_slots] = [0; context_slots]
+        var ram: [u64; 8] = [0; 8]
+        ram[0] = 0x3ff0000000000000 // IEEE binary64 1.0, destroyed by the completed store
+        let outcome = run(optimized, &state, &ram, end: 8)
+        assert(outcome.missed == 1 && outcome.address == 16 && outcome.executed == 2)
+        assert(outcome.accesses == 2 && outcome.stores == 1 && ram[0] == 0)
+        assert(state[0] == 0x3ff0000000000000 && state[1] == 0x7ff0000000000000) // original 1.0, positive infinity
+        assert(state[pc_offset / 8] == 8 && state[status_offset / 8] == 2) // FPSR.DZC[1]
+    }
+}
+
+@test func cold_constants_reconstruct_all_bits_without_live_host_registers() {
+    var program = jit_ir.program()
+    let pattern: u64 = 0xfedcba9876543210 // four distinct MOVZ/MOVK lanes, including the sign bit
+    let value = program.constant(pattern)
+    program.store(0, value)
+    program.store32(8, value)
+    pc(&program, 4)
+    let zero = program.constant(0)
+    let address = program.constant(24)
+    let _ = program.emit(.ram_load, address, zero, value: jit_memory.descriptor(8, stack: false, prefix: 1))
+    program.store(0, zero)
+    program.store32(8, zero)
+    pc(&program, 8)
+    let optimized = optimize(program, snapshots: true)
+    for succeeds in [false, true] {
+        var state: [u64; context_slots] = [0; context_slots]
+        state[1] = 0xaabbccdd00000000 // neighboring word must survive both outcomes
+        var ram: [u64; 8] = [0; 8]
+        let outcome = run(optimized, &state, &ram, end: if succeeds { 64 } else { 0 }, instructions: 2, remaining: 2)
+        assert(state[0] == (if succeeds { 0 } else { pattern }))
+        assert(state[1] == (if succeeds { 0xaabbccdd00000000 } else { 0xaabbccdd76543210 }))
+        assert(outcome.executed == (if succeeds { 2 } else { 1 }))
+        assert(outcome.missed == (if succeeds { 0 } else { 1 }))
+        if !succeeds { assert(outcome.address == 24 && state[pc_offset / 8] == 4) }
+    }
+}
+
+@test func recovery_metadata_budget_falls_back_to_eager_state_commits() {
+    var program = jit_ir.program()
+    let one = program.constant(1)
+    for slot in 0..<80 { program.store(slot * 8, one) }
+    let zero = program.constant(0)
+    for prefix in 0..<60 {
+        pc(&program, u64(prefix * 4))
+        let _ = program.emit(.ram_load, zero, zero, value: jit_memory.descriptor(8, stack: false, prefix: prefix))
+    }
+    pc(&program, 240)
+    let optimized = optimize(program, snapshots: true)
+    assert(optimized.recovery.count() > 4000 && optimized.recovery.count() <= jit_ir.maximum_recovery_values)
+    var state: [u64; context_slots] = [0; context_slots]
+    var ram: [u64; 8] = [0; 8]
+    let outcome = run(optimized, &state, &ram, end: 64, instructions: 60, remaining: 60)
+    assert(outcome.executed == 60 && outcome.accesses == 60 && state[pc_offset / 8] == 240)
+    for slot in 0..<80 { assert(state[slot] == 1) }
+}
+
+@test func malformed_snapshots_never_reach_executable_publication() {
+    for scenario in 0..<8 {
+        var program = jit_ir.program()
+        let zero = program.constant(0)
+        let checked = program.emit(.ram_check_read, zero, zero, value: jit_memory.range_descriptor(8, bytes: 16, stack: false, prefix: 0))
+        let access = program.emit(.ram_load, zero, zero, value: jit_memory.descriptor(8, stack: false, prefix: 1))
+        program.recovery.append(jit_ir.RecoveryValue(guard_node: if scenario == 0 { zero } else { access },
+            offset: if scenario == 1 { 2 } else { if scenario == 2 { context_slots * 8 } else { if scenario == 7 { 32768 } else { 0 } } },
+            bytes: if scenario == 3 { 3 } else { 8 }, source: if scenario == 4 { access } else { if scenario == 5 { checked } else { zero } }))
+        if scenario == 6 {
+            program.recovery.append(jit_ir.RecoveryValue(guard_node: access, offset: 4, bytes: 4, source: zero)) // overlaps prior field
+        }
+        test.expect_err(jit_aarch64.emit(program, state_bytes: if scenario == 7 { 65536 } else { context_slots * 8 },
+            link: .some(jit_dispatch.Block(instructions: 4, key_offset: pc_offset))))
+    }
+}
+
+@test func predicate_exit_recovers_spills_constants_fp_and_completed_memory_only() {
+    var program = jit_ir.program()
+    let _ = program.emit(.fp_guard)
+    let zero = program.constant(0)
+    let seven = program.constant(0x100000007)
+    for slot in 0..<24 {
+        let old = program.load32(slot * 8)
+        let changed = program.emit(.add, old, seven)
+        program.store32(slot * 8, changed)
+    }
+    let pattern = program.constant(0xfedcba9876543210)
+    program.store(24 * 8, pattern)
+    pc(&program, 4)
+    let loaded = program.emit(.ram_fp_load, zero, zero, value: jit_memory.descriptor(8, stack: false, prefix: 1))
+    let fp_zero = program.emit(.fp_from_bits, zero)
+    let divide = test.expect_some(jit_float.descriptor(.divide, precision: .double))
+    let infinite = program.emit(.fp_binary, loaded, fp_zero, value: divide)
+    let infinite_bits = program.emit(.fp_to_bits, infinite)
+    program.store(25 * 8, infinite_bits)
+    let _ = program.emit(.ram_store, zero, zero, third: zero, value: jit_memory.descriptor(8, stack: false, prefix: 2))
+    pc(&program, 12)
+    let predicate = program.load(26 * 8)
+    let _ = program.emit(.predicate_guard, predicate, value: 3)
+    for slot in 0..<24 { program.store32(slot * 8, zero) }
+    program.store(24 * 8, zero)
+    program.store(25 * 8, zero)
+    let eight = program.constant(8)
+    let _ = program.emit(.ram_store, eight, zero, third: zero, value: jit_memory.descriptor(8, stack: false, prefix: 3))
+    pc(&program, 16)
+    for snapshots in [false, true] {
+        let optimized = optimize(program, snapshots: snapshots)
+        let repeated = optimize(optimized, snapshots: snapshots)
+        for predicate_value in [u64(0), 1, 0x8000000000000000] {
+            var state: [u64; context_slots] = [0; context_slots]
+            for slot in 0..<24 { state[slot] = 0xaabbccdd00000000 + u64(slot) }
+            state[26] = predicate_value
+            var ram: [u64; 8] = [0x3ff0000000000000, 29, 0, 0, 0, 0, 0, 0] // binary64 1.0
+            let outcome = run(repeated, &state, &ram, end: 64)
+            let failed = predicate_value == 0
+            assert(outcome.predicate == (if failed { 1 } else { 0 }) && outcome.missed == 0)
+            assert(outcome.executed == (if failed { 3 } else { 4 }))
+            assert(outcome.accesses == (if failed { 2 } else { 3 }) && outcome.stores == (if failed { 1 } else { 2 }))
+            assert(ram[0] == 0 && ram[1] == (if failed { 29 } else { 0 }))
+            for slot in 0..<24 { assert(state[slot] == 0xaabbccdd00000000 + (if failed { u64(slot + 7) } else { 0 })) }
+            assert(state[24] == (if failed { 0xfedcba9876543210 } else { 0 }))
+            assert(state[25] == (if failed { 0x7ff0000000000000 } else { 0 })) // positive infinity
+            assert(state[pc_offset / 8] == (if failed { 12 } else { 16 }) && state[status_offset / 8] == 2) // FPSR.DZC
+        }
+    }
+}
+
+@test func predicate_exit_charges_linked_prefix_and_respects_entry_budget() {
+    var program = jit_ir.program()
+    let old = program.load(0)
+    let one = program.constant(1)
+    let three = program.constant(3)
+    let changed = program.emit(.add, old, one)
+    program.store(0, changed)
+    pc(&program, 4)
+    let valid = program.emit(.less_unsigned, changed, three)
+    let _ = program.emit(.predicate_guard, valid, value: 1)
+    pc(&program, 0) // self-link to the full block, which repeats the budget guard
+    let optimized = optimize(program, snapshots: true)
+    for budget in [u64(1), 3, 10] {
+        var state: [u64; context_slots] = [0; context_slots]
+        var ram: [u64; 8] = [0; 8]
+        let outcome = run(optimized, &state, &ram, end: 64, instructions: 2, remaining: budget, self_key: .some(0))
+        assert(outcome.executed == (if budget == 10 { 5 } else { budget - 1 }))
+        assert(state[0] == (if budget == 10 { 3 } else { budget / 2 }))
+        assert(outcome.predicate == (if budget == 10 { 1 } else { 0 }) && outcome.missed == 0)
+        assert(state[pc_offset / 8] == (if budget == 10 { 4 } else { 0 }))
+    }
+}
+
+@test func absorbing_values_preserve_memory_faults_fp_effects_and_guard_snapshots() {
+    var program = jit_ir.program()
+    let _ = program.emit(.fp_guard)
+    let input = program.load(0)
+    let zero = program.emit(.bit_xor, input, input)
+    pc(&program, 4)
+    let loaded = program.emit(.ram_load, zero, zero, value: jit_memory.descriptor(8, stack: false, prefix: 1))
+    let canceled = program.emit(.subtract, loaded, loaded)
+    program.store(0, canceled)
+    let one_bits = program.constant(0x3ff0000000000000) // IEEE binary64 1.0
+    let one = program.emit(.fp_from_bits, one_bits)
+    let fp_zero = program.emit(.fp_from_bits, zero)
+    let divide = test.expect_some(jit_float.descriptor(.divide, precision: .double))
+    let infinite = program.emit(.fp_binary, one, fp_zero, value: divide)
+    let bits = program.emit(.fp_to_bits, infinite)
+    let discarded = program.emit(.bit_and, bits, zero)
+    program.store(8, discarded)
+    pc(&program, 8)
+    let same = program.emit(.equal, input, input)
+    let _ = program.emit(.predicate_guard, same, value: 2)
+    pc(&program, 12)
+    let never = program.emit(.less_unsigned, input, input)
+    let _ = program.emit(.predicate_guard, never, value: 3)
+    let replacement = program.constant(99)
+    program.store(0, replacement)
+    pc(&program, 16)
+    for snapshots in [false, true] {
+        let optimized = optimize(program, snapshots: snapshots)
+        let repeated = optimize(optimized, snapshots: snapshots)
+        for readable in [false, true] {
+            var state: [u64; context_slots] = [0; context_slots]
+            state[0] = 17
+            state[1] = 29
+            var ram: [u64; 8] = [43; 8]
+            let outcome = run(repeated, &state, &ram, end: if readable { 64 } else { 0 })
+            assert(outcome.executed == (if readable { 3 } else { 1 }) && outcome.stores == 0)
+            assert(outcome.missed == (if readable { 0 } else { 1 }) && outcome.predicate == (if readable { 1 } else { 0 }))
+            assert(outcome.accesses == (if readable { 1 } else { 0 }))
+            assert(state[0] == (if readable { 0 } else { 17 }) && state[1] == (if readable { 0 } else { 29 }))
+            assert(state[pc_offset / 8] == (if readable { 12 } else { 4 }))
+            assert(state[status_offset / 8] == (if readable { 2 } else { 0 })) // FPSR.DZC survives a dead numerical result
+        }
+    }
+}
+
+@test func memory_exit_reports_complete_guard_span_before_any_pair_transfer() {
+    for store in [false, true] {
+        var program = jit_ir.program()
+        let zero = program.constant(0)
+        pc(&program, 4)
+        let _ = program.emit(if store { .ram_check_write } else { .ram_check_read }, zero, zero,
+            value: jit_memory.range_descriptor(8, bytes: 16, stack: false, prefix: 1))
+        pc(&program, 8)
+        let optimized = optimize(program, snapshots: true)
+        var state: [u64; context_slots] = [0; context_slots]
+        var ram: [u64; 8] = [73; 8]
+        let outcome = run(optimized, &state, &ram, end: 8, instructions: 2, remaining: 2)
+        assert(outcome.missed == 1 && outcome.bytes == 16 && outcome.store == (if store { 1 } else { 0 }))
+        assert(outcome.executed == 1 && outcome.address == 0 && outcome.accesses == 0 && ram[0] == 73)
+        assert(state[pc_offset / 8] == 4)
+    }
+}

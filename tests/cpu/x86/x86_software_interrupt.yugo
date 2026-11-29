@@ -1,0 +1,156 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import base.memory
+import x86_exception_fixture as fixture
+import x86_task_fixture as task
+import test
+
+const syscall_vector: u64 = 128 // Conventional INT 80h gate; no host syscall ABI is provided.
+const resume: u64 = 1 << 16 // Saved RF distinguishes a replacement fault from a software event.
+
+func machine(_ ram: inout memory.Ram, mode: x86.Mode, vector: u8) -> x86.Interpreter {
+    var result = x86.interpreter(exceptions: .deliver)
+    result.cpu = task.user(&ram, mode: mode)
+    let instruction = [u8(0xcd), vector] // INT imm8, independently encoded.
+    test.expect_ok(ram.copy(instruction[0..<2], at: fixture.entry))
+    return consume result
+}
+func step(_ machine: x86.Interpreter, _ ram: inout memory.Ram, native: Bool) -> x86.Cpu {
+    if native {
+        var jit = test.expect_ok(x86_jit.create(consume machine, fallback: .error))
+        assert(jit.run(&ram, budget: 1).kind == .timeslice)
+        assert(jit.machine.counter() == 1 && jit.machine.exception_entries == 1)
+        assert(jit.statistics.fallback_instructions == 0 && jit.statistics.exception_helpers == 1)
+        return jit.machine.cpu
+    }
+    var reference = consume machine
+    assert(reference.run(&ram, budget: 1).kind == .timeslice)
+    assert(reference.counter() == 1 && reference.exception_entries == 1)
+    return reference.cpu
+}
+@test func decoder_consumes_exactly_one_vector_byte_and_ignores_operand_size() {
+    for mode in [x86.Mode.protected32, .long64] {
+        for vector in 0..<256 {
+            let bytes = [u8(0x66), 0xcd, u8(vector)] // 66 does not change the immediate or gate frame width.
+            let decoded = test.expect_ok(x86.decode(bytes[0..<3], mode: mode))
+            assert(decoded.operation == .software_interrupt && decoded.length == 3)
+            assert(decoded.source.immediate == u64(vector) && decoded.source.width == 1)
+            assert(test.expect_err(x86.decode(bytes[0..<2], mode: mode)) == .need_byte)
+        }
+        let locked = [u8(0xf0), 0xcd, 0x80] // LOCK INT is architecturally #UD.
+        assert(test.expect_err(x86.decode(locked[0..<3], mode: mode)) == .invalid)
+    }
+}
+@test func software_vectors_save_next_pc_without_exception_error_codes_or_fault_rf() {
+    for mode in [x86.Mode.protected32, .long64] {
+        for native in [false, true] {
+            for vector in [u8(0), u8(3), u8(8), u8(13), u8(14), u8(128), u8(255)] {
+                var ram = fixture.ram()
+                let cpu = machine(&ram, mode: mode, vector: vector)
+                fixture.gate(&ram, mode: mode, vector: u64(vector), privilege: 3)
+                let retired = cpu.cpu.retired
+                let actual = step(consume cpu, &ram, native: native)
+                let width = if mode == .long64 { 8 } else { 4 }
+                let frame = task.kernel_stack - u64(5 * width)
+                assert(actual.privilege == 0 && actual.rip == fixture.handler && actual.gpr[4] == frame)
+                assert(actual.retired == retired + 1 && !actual.shutdown)
+                assert(test.expect_ok(ram.read(frame, width)) == fixture.entry + 2)
+                assert(test.expect_ok(ram.read(frame + u64(2 * width), width)) == 2)
+                assert(test.expect_ok(ram.read(frame + u64(3 * width), width)) == task.user_stack)
+            }
+        }
+    }
+}
+@test func denied_software_vectors_are_benign_before_replacement_gp_even_for_int8_and_int14() {
+    for mode in [x86.Mode.protected32, .long64] {
+        for native in [false, true] {
+            for vector in [u8(0), u8(8), u8(10), u8(11), u8(12), u8(13), u8(14), u8(128)] {
+                var ram = fixture.ram()
+                let cpu = machine(&ram, mode: mode, vector: vector)
+                fixture.gate(&ram, mode: mode, vector: u64(vector)) // DPL0 denies software entry from CPL3.
+                fixture.gate(&ram, mode: mode, vector: 13) // The resulting CPU #GP ignores this DPL.
+                let retired = cpu.cpu.retired
+                let actual = step(consume cpu, &ram, native: native)
+                let width = if mode == .long64 { 8 } else { 4 }
+                assert(actual.rip == fixture.handler && actual.privilege == 0 && !actual.shutdown)
+                assert(actual.retired == retired)
+                assert(test.expect_ok(ram.read(actual.gpr[4], width)) == u64(vector) * 8 + 2) // IDT=1, EXT=0.
+                assert(test.expect_ok(ram.read(actual.gpr[4] + u64(width), width)) == fixture.entry)
+                assert(test.expect_ok(ram.read(actual.gpr[4] + u64(3 * width), width)) == 2 | resume)
+            }
+        }
+    }
+}
+@test func absent_int8_gate_causes_np_instead_of_cpu_shutdown() {
+    for mode in [x86.Mode.protected32, .long64] {
+        for native in [false, true] {
+            var ram = fixture.ram()
+            let cpu = machine(&ram, mode: mode, vector: 8)
+            fixture.gate(&ram, mode: mode, vector: 8, available: false, privilege: 3)
+            fixture.gate(&ram, mode: mode, vector: 11)
+            let actual = step(consume cpu, &ram, native: native)
+            assert(actual.rip == fixture.handler && !actual.shutdown)
+            assert(test.expect_ok(ram.read(actual.gpr[4], if mode == .long64 { 8 } else { 4 })) == 8 * 8 + 2)
+        }
+    }
+}
+@test func observation_policy_reports_software_vector_and_retires_without_an_idt() {
+    for mode in [x86.Mode.protected32, .long64] {
+        var ram = fixture.ram()
+        var cpu = machine(&ram, mode: mode, vector: u8(syscall_vector))
+        cpu.exception_policy = .exit
+        cpu.cpu.idtr.limit = 0
+        let retired = cpu.cpu.retired
+        let event = cpu.run(&ram, budget: 1)
+        assert(event.kind == .guest_trap && event.value == syscall_vector && event.pc == fixture.entry)
+        assert(cpu.cpu.rip == fixture.entry + 2 && cpu.cpu.retired == retired + 1)
+        assert(cpu.exception_entries == 0 && cpu.cpu.privilege == 3)
+    }
+}
+@test func software_entry_saves_rf_cleared_even_when_iret_restored_it() {
+    for mode in [x86.Mode.protected32, .long64] {
+        for breakpoint in [false, true] {
+            var ram = fixture.ram()
+            var cpu = machine(&ram, mode: mode, vector: u8(syscall_vector))
+            fixture.gate(&ram, mode: mode, vector: if breakpoint { 3 } else { syscall_vector }, privilege: 3)
+            if breakpoint { test.expect_ok(ram.write(fixture.entry, 1, 0xcc)) }
+            cpu.cpu.flags.set(2 | resume)
+            var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+            assert(jit.run(&ram, budget: 1).kind == .timeslice)
+            let width = if mode == .long64 { 8 } else { 4 }
+            assert(test.expect_ok(ram.read(jit.machine.cpu.gpr[4] + u64(2 * width), width)) == 2)
+            assert(jit.statistics.resume_helpers == 1 && jit.statistics.fallback_instructions == 0)
+        }
+    }
+}
+@test func strict_jit_int80_roundtrip_matches_exact_budgets_and_resumes_user_arithmetic() {
+    // User: INT 80h; ADD EAX,2; JMP self. Kernel: ADD EAX,1; IRETD/Q.
+    let user = [u8(0xcd), 0x80, 0x83, 0xc0, 2, 0xeb, 0xfe]
+    for mode in [x86.Mode.protected32, .long64] {
+        for budget in 0..<12 {
+            var reference_ram = fixture.ram()
+            var native_ram = fixture.ram()
+            var reference = machine(&reference_ram, mode: mode, vector: u8(syscall_vector))
+            let native = machine(&native_ram, mode: mode, vector: u8(syscall_vector))
+            let handler = [u8(0x83), 0xc0, 1, if mode == .long64 { u8(0x48) } else { u8(0xcf) }, 0xcf]
+            fixture.gate(&reference_ram, mode: mode, vector: syscall_vector, privilege: 3)
+            fixture.gate(&native_ram, mode: mode, vector: syscall_vector, privilege: 3)
+            test.expect_ok(reference_ram.copy(user[0..<7], at: fixture.entry))
+            test.expect_ok(native_ram.copy(user[0..<7], at: fixture.entry))
+            test.expect_ok(reference_ram.copy(handler[0..<5], at: fixture.handler))
+            test.expect_ok(native_ram.copy(handler[0..<5], at: fixture.handler))
+            var jit = test.expect_ok(x86_jit.create(consume native, fallback: .error))
+            assert(reference.run(&reference_ram, budget: budget).kind == .timeslice)
+            assert(jit.run(&native_ram, budget: budget).kind == .timeslice)
+            assert(jit.machine.counter() == u64(budget) && jit.machine.cpu.retired == reference.cpu.retired)
+            assert(jit.machine.cpu.rip == reference.cpu.rip && jit.machine.cpu.privilege == reference.cpu.privilege)
+            assert(jit.machine.cpu.flags.read() == reference.cpu.flags.read())
+            for index in 0..<16 { assert(jit.machine.cpu.gpr[index] == reference.cpu.gpr[index]) }
+            assert(jit.statistics.fallback_instructions == 0 && jit.statistics.resume_helpers == 0)
+            if budget >= 4 {
+                assert(jit.machine.cpu.privilege == 3 && jit.machine.cpu.gpr[0] == 3)
+                assert(jit.machine.cpu.gpr[4] == task.user_stack && jit.statistics.exception_helpers == 2)
+            }
+        }
+    }
+}

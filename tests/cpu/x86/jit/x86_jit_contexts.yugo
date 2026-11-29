@@ -1,0 +1,276 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import base.memory
+import x86_page_fixture as pages
+import x86_exception_fixture as exceptions
+import x86_syscall_fixture as syscall
+import test
+
+@test func repeated_syscalls_reuse_both_contexts_and_revalidate_inactive_kernel_code() {
+    var ram = exceptions.ram()
+    var machine = x86.interpreter(exceptions: .deliver)
+    machine.cpu = syscall.user(&ram)
+    // User: ADD EAX,2; SYSCALL; JMP back. Kernel: ADD EAX,1; SYSRETQ.
+    let user = [u8(0x83), 0xc0, 2, 0x0f, 0x05, 0xeb, 0xf9]
+    let kernel = [u8(0x83), 0xc0, 1, 0x48, 0x0f, 0x07]
+    test.expect_ok(ram.copy(user[0..<7], at: exceptions.entry))
+    test.expect_ok(ram.copy(kernel[0..<6], at: exceptions.handler))
+    var jit = test.expect_ok(x86_jit.create(consume machine, fallback: .error))
+    assert(jit.run(&ram, budget: 10).kind == .timeslice)
+    let compiled = jit.statistics.compilations
+    let fetched = jit.statistics.fetch_misses
+    let fetch_hits = jit.statistics.fetch_hits
+    let direct_entries = jit.statistics.direct_entries
+    for _ in 0..<20 { assert(jit.run(&ram, budget: 5).kind == .timeslice) }
+    assert(jit.machine.cpu.gpr[0] == 66 && jit.machine.cpu.privilege == 3)
+    assert(jit.statistics.compilations == compiled && jit.statistics.context_reuses >= 40)
+    assert(jit.statistics.system_helpers == 44 && jit.statistics.fallback_instructions == 0)
+    // The steady loop crosses privilege levels twice per iteration. Its typed
+    // SYSCALL/SYSRET helpers must reuse fetches. Each helper resumes at a
+    // native block (user JMP, kernel ADD) published in that context's bank,
+    // which the run loop enters directly through its link without fetching.
+    assert(jit.statistics.fetch_misses == fetched && jit.statistics.fetch_hits >= fetch_hits + 40)
+    assert(jit.statistics.direct_entries >= direct_entries + 40)
+    // Modify a dormant context's physical code page while the user is active.
+    test.expect_ok(ram.write(exceptions.handler + 2, 1, 10))
+    assert(jit.run(&ram, budget: 5).kind == .timeslice && jit.machine.cpu.gpr[0] == 78)
+    assert(jit.statistics.compilations == compiled + 1 && jit.statistics.invalidations >= 1)
+}
+
+@test func returning_address_spaces_recheck_code_mapping_permissions_and_ram_identity() {
+    let first = [u8(0xb8), 11, 0, 0, 0] // MOV EAX,11.
+    let second = [u8(0xb8), 22, 0, 0, 0] // MOV EAX,22 at a different physical frame.
+    for mode in [x86.PagingMode.legacy32, .pae32, .long64] {
+        var ram = pages.ram()
+        var machine = pages.engine(&ram, mode)
+        machine.cpu.privilege = 3
+        let original = machine.cpu.paging
+        let other = pages.install(&ram, mode, root: pages.alternate_root, code: pages.other_code)
+        test.expect_ok(ram.copy(first[0..<5], at: pages.code_physical))
+        test.expect_ok(ram.copy(second[0..<5], at: pages.other_code))
+        var jit = test.expect_ok(x86_jit.create(consume machine, fallback: .error))
+        for index in 0..<6 {
+            jit.machine.cpu.paging = if index % 2 == 0 { original } else { other }
+            jit.machine.cpu.rip = pages.code_linear
+            assert(jit.run(&ram, budget: 1).kind == .timeslice)
+            assert(jit.machine.cpu.gpr[0] == (if index % 2 == 0 { 11 } else { 22 }))
+        }
+        // One compilation identity: each frame keeps its own block.
+        assert(jit.statistics.compilations == 2 && jit.statistics.context_reuses == 4)
+        assert(jit.statistics.compilation_identities == 1)
+        pages.map(&ram, mode, linear: pages.code_linear, physical: pages.other_code)
+        jit.machine.cpu.paging = original
+        jit.machine.cpu.rip = pages.code_linear
+        assert(jit.run(&ram, budget: 1).kind == .timeslice && jit.machine.cpu.gpr[0] == 22)
+        // The remapped page now holds the frame the other address space
+        // compiled: its block is shared, not recompiled.
+        assert(jit.statistics.compilations == 2)
+        jit.machine.cpu.paging = other
+        jit.machine.cpu.rip = pages.code_linear
+        assert(jit.run(&ram, budget: 1).kind == .timeslice)
+        // Retained compilation cannot bypass a revoked user execute permission.
+        pages.map(&ram, mode, linear: pages.code_linear, physical: pages.other_code, flags: pages.present)
+        jit.machine.cpu.paging = original
+        jit.machine.cpu.rip = pages.code_linear
+        let fault = jit.run(&ram, budget: 1)
+        let expected: u64 = if mode == .legacy32 { 5 } else { 21 } // P|U, plus I/D with NXE.
+        assert(fault.kind == .guest_trap && fault.value == 14 && fault.argument2 == expected)
+        assert(jit.statistics.compilations == 2 && jit.machine.cpu.gpr[0] == 22)
+        // A different RAM owner may have the same GPA and context values.
+        var replacement = pages.ram()
+        let replacement_paging = pages.install(&replacement, mode, root: pages.alternate_root, code: pages.other_code)
+        test.expect_ok(replacement.copy(first[0..<5], at: pages.other_code))
+        jit.machine.cpu.paging = replacement_paging
+        jit.machine.cpu.rip = pages.code_linear
+        assert(jit.run(&replacement, budget: 1).kind == .timeslice && jit.machine.cpu.gpr[0] == 11)
+        assert(jit.statistics.compilations == 3)
+        assert(jit.machine.counter() == 10 && jit.machine.cpu.retired == 9)
+    }
+}
+
+@test func adaptive_admission_finds_each_address_spaces_own_frame_for_one_pc() {
+    // Adaptive admission's check before the fetch accepts a block for this
+    // PC from either frame. compile() must still select this frame's block.
+    let first = [u8(0xb8), 11, 0, 0, 0] // MOV EAX,11.
+    let second = [u8(0xb8), 22, 0, 0, 0] // MOV EAX,22 at a different physical frame.
+    for mode in [x86.PagingMode.legacy32, .pae32, .long64] {
+        var ram = pages.ram()
+        var machine = pages.engine(&ram, mode)
+        machine.cpu.privilege = 3
+        let original = machine.cpu.paging
+        let other = pages.install(&ram, mode, root: pages.alternate_root, code: pages.other_code)
+        test.expect_ok(ram.copy(first[0..<5], at: pages.code_physical))
+        test.expect_ok(ram.copy(second[0..<5], at: pages.other_code))
+        var jit = test.expect_ok(x86_jit.create(consume machine, policy: .adaptive))
+        for index in 0..<12 {
+            jit.machine.cpu.paging = if index % 2 == 0 { original } else { other }
+            jit.machine.cpu.rip = pages.code_linear
+            assert(jit.run(&ram, budget: 1).kind == .timeslice)
+            assert(jit.machine.cpu.gpr[0] == (if index % 2 == 0 { 11 } else { 22 }))
+        }
+        // One compilation identity: each frame keeps its own block.
+        assert(jit.statistics.compilations == 2 && jit.statistics.compilation_identities == 1)
+        assert(jit.statistics.cache_evictions == 0)
+    }
+}
+
+@test func address_spaces_mapping_one_code_frame_share_its_block_but_not_their_data_translations() {
+    // Kernel code mapped at the same linear address in every process: one
+    // block serves both address spaces, while each address space's bank keeps
+    // its own data translation.
+    let load = [u8(0x8b), 0x03] // MOV EAX,[EBX] (RBX in long mode).
+    let load_count = [u8(0x8b), 0x0b] // MOV ECX,[EBX]: ModRM reg field 1 selects ECX.
+    for mode in [x86.PagingMode.legacy32, .pae32, .long64] {
+        var ram = pages.ram()
+        let machine = pages.engine(&ram, mode)
+        let original = machine.cpu.paging
+        let other = pages.install(&ram, mode, root: pages.alternate_root, code: pages.code_physical)
+        pages.map(&ram, mode, linear: pages.data_linear, physical: pages.other_data, root: pages.alternate_root)
+        test.expect_ok(ram.copy(load[0..<2], at: pages.code_physical))
+        test.expect_ok(ram.write(pages.data_physical, 4, 73))
+        test.expect_ok(ram.write(pages.other_data, 4, 99))
+        var jit = test.expect_ok(x86_jit.create(consume machine, fallback: .error))
+        for index in 0..<6 {
+            jit.machine.cpu.paging = if index % 2 == 0 { original } else { other }
+            jit.machine.cpu.rip = pages.code_linear
+            assert(jit.run(&ram, budget: 1).kind == .timeslice)
+            assert(jit.machine.cpu.gpr[0] == (if index % 2 == 0 { 73 } else { 99 }))
+        }
+        assert(jit.statistics.compilations == 1 && jit.statistics.context_reuses == 4)
+        assert(jit.statistics.compilation_identities == 1 && jit.statistics.compilation_shares == 1)
+        // A write to the shared frame recompiles once, for both.
+        test.expect_ok(ram.copy(load_count[0..<2], at: pages.code_physical))
+        for index in 0..<2 {
+            jit.machine.cpu.paging = if index == 0 { original } else { other }
+            jit.machine.cpu.rip = pages.code_linear
+            assert(jit.run(&ram, budget: 1).kind == .timeslice)
+            assert(jit.machine.cpu.gpr[1] == (if index == 0 { 73 } else { 99 }))
+        }
+        assert(jit.statistics.compilations == 2 && jit.statistics.fallback_instructions == 0)
+    }
+}
+
+@test func returning_user_context_gets_fresh_ram_permissions_after_kernel_mapping_changes() {
+    let code = [u8(0x8b), 0x03] // MOV EAX,[RBX].
+    for mode in [x86.PagingMode.legacy32, .pae32, .long64] {
+        var ram = pages.ram()
+        let machine = pages.engine(&ram, mode)
+        test.expect_ok(ram.copy(code[0..<2], at: pages.code_physical))
+        test.expect_ok(ram.write(pages.data_physical, 4, 73))
+        test.expect_ok(ram.write(pages.other_data, 4, 99))
+        var jit = test.expect_ok(x86_jit.create(consume machine, fallback: .error))
+        for index in 0..<8 {
+            jit.machine.cpu.privilege = if index % 2 == 0 { 0 } else { 3 }
+            jit.machine.cpu.rip = pages.code_linear
+            assert(jit.run(&ram, budget: 1).kind == .timeslice && jit.machine.cpu.gpr[0] == 73)
+        }
+        assert(jit.statistics.compilations == 2 && jit.statistics.context_reuses == 6)
+        let memory_exits = jit.statistics.memory_exits
+        pages.map(&ram, mode, linear: pages.data_linear, physical: pages.data_physical,
+            flags: pages.present | pages.writable | pages.accessed | pages.dirty)
+        jit.machine.cpu.privilege = 0
+        jit.machine.cpu.rip = pages.code_linear
+        assert(jit.run(&ram, budget: 1).kind == .timeslice)
+        jit.machine.cpu.privilege = 3
+        jit.machine.cpu.rip = pages.code_linear
+        let fault = jit.run(&ram, budget: 1)
+        assert(fault.kind == .guest_trap && fault.value == 14 && fault.argument2 == 5)
+        assert(jit.machine.cpu.gpr[0] == 73 && jit.machine.cpu.retired == 9)
+        pages.map(&ram, mode, linear: pages.data_linear, physical: pages.other_data,
+            flags: pages.user_rw | pages.accessed | pages.dirty)
+        assert(jit.run(&ram, budget: 1).kind == .timeslice && jit.machine.cpu.gpr[0] == 99)
+        assert(jit.statistics.compilations == 2 && jit.statistics.memory_exits >= memory_exits + 3)
+        assert(jit.statistics.fallback_instructions == 0)
+    }
+}
+
+@test func retained_stack_widths_do_not_share_specialized_push_pop_code() {
+    var ram = exceptions.ram()
+    var machine = x86.interpreter(entry: exceptions.entry, mode: .protected32)
+    let code = [u8(0x50), 0x5a] // PUSH EAX; POP EDX, dword operands for either SS.B value.
+    test.expect_ok(ram.copy(code[0..<2], at: exceptions.entry))
+    const stack_top: u64 = 0x12020 // SP selects 0x2020; ESP selects 0x12020.
+    const narrow_slot: u64 = 0x201c
+    const wide_slot: u64 = stack_top - 4
+    machine.cpu.gpr[4] = stack_top
+    var jit = test.expect_ok(x86_jit.create(consume machine, fallback: .error))
+    var compiled: u64 = 0
+    for index in 0..<12 {
+        let wide = index % 2 == 0
+        jit.machine.cpu.ss.default32 = wide
+        jit.machine.cpu.rip = exceptions.entry
+        jit.machine.cpu.gpr[0] = u64(index + 1)
+        test.expect_ok(ram.write(narrow_slot, 4, 0))
+        test.expect_ok(ram.write(wide_slot, 4, 0))
+        assert(jit.run(&ram, budget: 2).kind == .timeslice)
+        assert(jit.machine.cpu.gpr[2] == u64(index + 1) && jit.machine.cpu.gpr[4] == stack_top)
+        assert(test.expect_ok(ram.read(if wide { wide_slot } else { narrow_slot }, 4)) == u64(index + 1))
+        assert(test.expect_ok(ram.read(if wide { narrow_slot } else { wide_slot }, 4)) == 0)
+        if index == 3 { compiled = jit.statistics.compilations }
+        if index > 3 { assert(jit.statistics.compilations == compiled) }
+    }
+    assert(jit.statistics.context_reuses == 10 && jit.statistics.fallback_instructions == 0)
+}
+
+func select_context(_ jit: inout x86_jit.Jit, index: Int) {
+    // Vary independent CPL/SS.B/WP attributes and the inclusive code limit.
+    // Every limit still covers the four-byte fixture at linear zero; distinct
+    // limits provide enough valid contexts to exceed the bounded admission pool.
+    jit.machine.cpu.privilege = u8(index % 4)
+    jit.machine.cpu.ss.default32 = (index / 4) % 2 == 0
+    jit.machine.cpu.paging.write_protect = index / 8 != 0
+    jit.machine.cpu.cs.limit = 0xffff - u64(index)
+    jit.machine.cpu.rip = 0 // Linear/physical zero is valid, including in a retained context.
+}
+@test func bounded_admission_evicts_least_recent_contexts_without_reviving_displaced_block_identities() {
+    var ram = exceptions.ram()
+    let code = [u8(0xff), 0xc0, 0xeb, 0xfc] // INC EAX; JMP back.
+    test.expect_ok(ram.copy(code[0..<4], at: 0))
+    var jit = test.expect_ok(x86_jit.create(x86.interpreter(mode: .protected32), fallback: .error))
+    let capacity = x86_jit.retained_context_slots
+    assert(capacity < 0xffff - 4) // Keep every fixture limit above its instruction extent.
+    for index in 0..<capacity {
+        select_context(&jit, index: index)
+        assert(jit.run(&ram, budget: 2).kind == .timeslice)
+    }
+    assert(jit.statistics.compilations == u64(capacity) && jit.statistics.context_evictions == 0)
+    select_context(&jit, index: 0)
+    assert(jit.run(&ram, budget: 2).kind == .timeslice && jit.statistics.context_reuses == 1)
+    // Least-recently-used admission keeps context zero, just reused, and
+    // replaces context one, now the least recently selected (with its
+    // identity, every other identity being newer).
+    select_context(&jit, index: capacity)
+    assert(jit.run(&ram, budget: 2).kind == .timeslice && jit.statistics.context_evictions == 1)
+    select_context(&jit, index: 0)
+    assert(jit.run(&ram, budget: 2).kind == .timeslice && jit.statistics.context_reuses == 2)
+    assert(jit.statistics.context_evictions == 1 && jit.statistics.compilations == u64(capacity + 1))
+    // Returning to context one must allocate a fresh identity, not match its
+    // abandoned metadata, and so compiles again.
+    select_context(&jit, index: 1)
+    assert(jit.run(&ram, budget: 2).kind == .timeslice && jit.statistics.context_evictions == 2)
+    assert(jit.statistics.compilations == u64(capacity + 2) && jit.statistics.context_reuses == 2)
+    assert(jit.statistics.compilation_identities == u64(capacity + 2))
+    assert(jit.machine.cpu.gpr[0] == u64(capacity + 4))
+}
+
+@test func recurring_real_mode_code_segments_keep_their_compiled_blocks() {
+    const segments: Int = 32 // Exceeds the former eight-context pool.
+    const segment_bytes: u64 = 4096 // Independent tracking page per paragraph-based code segment.
+    let ranges = [memory.Range(base: 0, bytes: u64(segments) * segment_bytes)]
+    var ram = test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+    let code: [u8; 3] = [0x40, 0xeb, 0xfd] // INC AX; JMP short back to offset zero.
+    for index in 0..<segments { test.expect_ok(ram.copy(code[0..<3], at: u64(index) * segment_bytes)) }
+    var jit = test.expect_ok(x86_jit.create(x86.interpreter(mode: .real16), fallback: .error))
+    for pass in 0..<3 {
+        for index in 0..<segments {
+            jit.machine.cpu.cs.base = u64(index) * segment_bytes
+            jit.machine.cpu.cs.selector = u16(jit.machine.cpu.cs.base >> 4) // Real selectors name 16-byte paragraphs.
+            jit.machine.cpu.rip = 0
+            assert(jit.run(&ram, budget: 2).kind == .timeslice)
+            assert(jit.machine.cpu.gpr[0] == u64(pass * segments + index + 1) && jit.pc() == 0)
+        }
+        assert(jit.statistics.compilations == u64(segments) && jit.statistics.context_evictions == 0)
+    }
+    assert(jit.statistics.context_reuses == u64(segments * 2) && jit.statistics.fallback_instructions == 0)
+    test.expect_ok(jit.close())
+}

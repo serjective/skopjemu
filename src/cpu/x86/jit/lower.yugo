@@ -1,0 +1,459 @@
+import cpu.x86
+import raw
+import jit.ir as jit_ir
+import jit.memory as jit_memory
+
+func rip_offset() -> Int { return raw.offset_of<x86.Cpu>("rip") }
+func register_offset(_ index: Int) -> Int { return raw.offset_of<x86.Cpu>("gpr") + index * 8 }
+func immediate(_ program: inout jit_ir.Program, _ operation: jit_ir.Operation, _ left: Int, _ right: u64) -> Int {
+    let constant = program.constant(right)
+    return program.emit(operation, left, constant)
+}
+func mask(_ program: inout jit_ir.Program, _ value: Int, width: Int) -> Int {
+    return if width == 8 { value } else { immediate(&program, .bit_and, value, x86.width_mask(width)) }
+}
+func address(_ program: inout jit_ir.Program, _ operand: x86.Address, next: u64, segment: Bool = true, bytes: Int = 1, adjustment: Int = -1,
+             access: x86.Access = .read, segments: SegmentLowering = SegmentLowering()) -> Int {
+    var value = program.constant(operand.displacement)
+    if operand.rip_relative { value = immediate(&program, .add, value, next) }
+    else if operand.base >= 0 {
+        let base = program.load(register_offset(operand.base))
+        value = program.emit(.add, value, base)
+    }
+    if operand.index >= 0 {
+        let index = program.load(register_offset(operand.index))
+        let scaled = immediate(&program, .shift_left, index, operand.scale)
+        value = program.emit(.add, value, scaled)
+    }
+    // Bit-string instructions and XLAT supply a dynamic byte displacement.
+    // It belongs to the effective offset, before truncation and segment base.
+    if adjustment >= 0 { value = program.emit(.add, value, adjustment) }
+    value = mask(&program, value, width: operand.width)
+    if segment && segments.enabled {
+        return segment_address(&program, value, segment: x86.selected_segment(operand), bytes: bytes, access: access, segments: segments)
+    }
+    let segment_offset = value
+    if segment && (operand.segment == .fs || operand.segment == .gs) {
+        let offset = segment_base_offset(operand.segment)
+        let base = program.load(offset)
+        value = program.emit(.add, value, base)
+    }
+    if segment && operand.legacy_segments { value = mask(&program, value, width: 4) }
+    if segment && operand.legacy_segments && bytes > 1 && (operand.segment == .fs || operand.segment == .gs) {
+        // A nonzero base can move an out-of-limit offset into a fully backed
+        // native page. Check the extent before adding the base. An invalid
+        // extent selects an uncacheable, noncanonical address and recovers
+        // through the ordinary precise memory helper, which reports #GP.
+        let limit_exclusive = u64(0x100000000) - u64(bytes - 1)
+        let valid = immediate(&program, .less_unsigned, segment_offset, limit_exclusive)
+        let invalid_address = program.constant(0x0000800000000000)
+        value = program.emit(.select, valid, value, third: invalid_address)
+    }
+    return value
+}
+func read(_ program: inout jit_ir.Program, _ operand: x86.Operand, next: u64, prefix: Int,
+          access: x86.Access = .read, segments: SegmentLowering = SegmentLowering()) -> Int {
+    if operand.kind == .immediate { return program.constant(operand.immediate & x86.width_mask(operand.width)) }
+    if operand.kind == .memory {
+        let linear = address(&program, operand.address, next: next, bytes: operand.width, access: access, segments: segments)
+        let unused_stack = program.constant(0)
+        return program.emit(.ram_load, linear, unused_stack, value: jit_memory.descriptor(operand.width, stack: false, prefix: prefix))
+    }
+    var value = program.load(register_offset(operand.register))
+    if operand.high { value = immediate(&program, .shift_right, value, 8) }
+    return mask(&program, value, width: operand.width)
+}
+func write(_ program: inout jit_ir.Program, _ operand: x86.Operand, _ source: Int, next: u64, prefix: Int,
+           segments: SegmentLowering = SegmentLowering()) {
+    var value = mask(&program, source, width: operand.width)
+    if operand.kind == .memory {
+        let linear = address(&program, operand.address, next: next, bytes: operand.width, access: .write, segments: segments)
+        let unused_stack = program.constant(0)
+        let _ = program.emit(.ram_store, linear, value, third: unused_stack,
+                             value: jit_memory.descriptor(operand.width, stack: false, prefix: prefix))
+        return
+    }
+    if operand.width < 4 {
+        let shift: u64 = if operand.high { 8 } else { 0 }
+        let replaced = x86.width_mask(operand.width) << shift
+        let old = program.load(register_offset(operand.register))
+        let kept = immediate(&program, .bit_and, old, ~replaced)
+        if operand.high { value = immediate(&program, .shift_left, value, shift) }
+        value = program.emit(.bit_or, kept, value)
+    }
+    program.store(register_offset(operand.register), value)
+}
+func lower_arithmetic(_ program: inout jit_ir.Program, _ flags: inout LoweringFlags, _ instruction: x86.Instruction, next: u64, prefix: Int, segments: SegmentLowering = SegmentLowering()) {
+    let operation = instruction.operation
+    let destination_access: x86.Access = if operation == .compare || operation == .test { .read } else { .write }
+    var left = read(&program, instruction.destination, next: next, prefix: prefix, access: destination_access, segments: segments)
+    var right = if instruction.source.kind == .none { program.constant(1) } else { read(&program, instruction.source, next: next, prefix: prefix, segments: segments) }
+    if operation == .negate {
+        right = left
+        left = program.constant(0)
+    }
+    var carry = program.constant(0)
+    if operation == .adc || operation == .sbb { carry = flags.carry }
+    var result = left
+    switch operation {
+    case .add, .adc, .increment:
+        result = program.emit(.add, left, right)
+        if operation == .adc { result = program.emit(.add, result, carry) }
+    case .subtract, .sbb, .compare, .decrement, .negate:
+        result = program.emit(.subtract, left, right)
+        if operation == .sbb { result = program.emit(.subtract, result, carry) }
+    case .bit_and, .test: result = program.emit(.bit_and, left, right)
+    case .bit_or: result = program.emit(.bit_or, left, right)
+    case .bit_xor: result = program.emit(.bit_xor, left, right)
+    case .complement: result = immediate(&program, .bit_xor, left, ~u64(0))
+    default: {}
+    }
+    result = mask(&program, result, width: instruction.destination.width)
+    if operation != .compare && operation != .test { write(&program, instruction.destination, result, next: next, prefix: prefix, segments: segments) }
+    if operation != .complement { lower_flags(&program, &flags, instruction, left: left, right: right, result: result, carry: carry) }
+}
+func lower_shift(_ program: inout jit_ir.Program, _ flags: inout LoweringFlags, _ instruction: x86.Instruction, next: u64, prefix: Int, segments: SegmentLowering = SegmentLowering()) {
+    let operation = instruction.operation
+    let width = instruction.destination.width
+    let bits = u64(width * 8)
+    let left = read(&program, instruction.destination, next: next, prefix: prefix, access: .write, segments: segments)
+    let source = read(&program, instruction.source, next: next, prefix: prefix, segments: segments)
+    let count = immediate(&program, .bit_and, source, x86.shift_count_mask(width))
+    let zero = program.constant(0)
+    let active = program.emit(.less_unsigned, zero, count)
+    let old_sign = flag_value(&program, left, bits - 1)
+    var input = left
+    if operation == .shift_signed && width != 8 {
+        let aligned = immediate(&program, .shift_left, left, 64 - bits)
+        input = immediate(&program, .shift_signed, aligned, 64 - bits)
+    }
+    let shift: jit_ir.Operation = if operation == .shift_left { .shift_left } else { if operation == .shift_right { .shift_right } else { .shift_signed } }
+    let shifted = program.emit(shift, input, count)
+    let result = mask(&program, shifted, width: width)
+    write(&program, instruction.destination, result, next: next, prefix: prefix, segments: segments)
+
+    // IR shifts mask their counts to six bits. Out-of-range intermediate
+    // shifts below are harmless: selects retain CF for undefined logical
+    // counts, and use the original sign for saturated arithmetic shifts.
+    let width_constant = program.constant(bits)
+    let within_width = program.emit(.less_unsigned, count, width_constant)
+    let carry_shift = if operation == .shift_left { program.emit(.subtract, width_constant, count) } else { immediate(&program, .subtract, count, 1) }
+    let shifted_carry = program.emit(.shift_right, left, carry_shift)
+    var carry = immediate(&program, .bit_and, shifted_carry, 1)
+    var carry_defined = active
+    if operation == .shift_signed { carry = program.emit(.select, within_width, carry, third: old_sign) }
+    else { carry_defined = program.emit(.bit_and, active, within_width) }
+    flags.carry = program.emit(.select, carry_defined, carry, third: flags.carry)
+    let sign = flag_value(&program, result, bits - 1)
+    let is_zero = immediate(&program, .equal, result, 0)
+    let parity = even_parity(&program, result)
+    flags.sign = program.emit(.select, active, sign, third: flags.sign)
+    flags.zero = program.emit(.select, active, is_zero, third: flags.zero)
+    flags.parity = program.emit(.select, active, parity, third: flags.parity)
+    var overflow = zero
+    if operation == .shift_left { overflow = program.emit(.bit_xor, sign, flags.carry) }
+    else if operation == .shift_right { overflow = old_sign }
+    let single_bit = immediate(&program, .equal, count, 1)
+    flags.overflow = program.emit(.select, single_bit, overflow, third: flags.overflow)
+    // AF and undefined OF/CF retain their old values, matching the reference
+    // policy without keeping overwritten defined flags alive in the block.
+    store_flags(&program, flags)
+}
+public func candidate(_ instruction: x86.Instruction, pc: u64, mode: x86.Mode) -> Bool {
+    // Single-owner execution and stopped-owner DMA make RAM RMW indivisible.
+    // Device accesses and page-spanning transfers retain canonical completion.
+    let operation = instruction.operation
+    // Hints do not access their nominal operand, including a legacy CS
+    // override. The ordinary data-access exclusions below do not apply.
+    if x86.cache_hint_operation(operation) { return true }
+    if operation == .read_timestamp || operation == .read_timestamp_aux { return true }
+    if operation == .identify_cpu { return true }
+    if x86.extended_control_operation(operation) { return true }
+    if operation == .interrupt_overflow { return mode != .long64 }
+    if operation == .push_all || operation == .pop_all { return mode != .long64 }
+    if operation == .control_write { return instruction.control_register == 2 }
+    if x86.byte_adjust_operation(operation) { return mode != .long64 }
+    if x86.decimal_adjust_operation(operation) { return mode != .long64 }
+    if mode != .long64 {
+        // CS overrides need its hidden read permission and limit. The ordinary
+        // flat data path has neither check, so retain canonical execution.
+        if instruction.source.kind == .memory && instruction.source.address.segment == .cs { return false }
+        if instruction.second_source.kind == .memory && instruction.second_source.address.segment == .cs { return false }
+        if instruction.destination.kind == .memory && instruction.destination.address.segment == .cs { return false }
+    }
+    if operation == .jump || operation == .branch || operation == .call || operation == .ret || x86.count_branch_operation(operation) { return true }
+    return x86.arithmetic(operation) || x86.string_operation(operation) || x86.vector_operation(operation) ||
+           x86.status_operation(operation) || x86.interrupt_flag_operation(operation) || x86.verify_segment_operation(operation) || x86.descriptor_query_operation(operation) || operation == .adjust_rpl || operation == .direction ||
+           operation == .crc32 || operation == .and_not || x86.bmi1_bit_operation(operation) || x86.bmi2_shift_operation(operation) || x86.carry_chain_operation(operation) ||
+           operation == .zero_high_bits || operation == .multiply_no_flags ||
+           x86.parallel_bits_operation(operation) || x86.segment_base_operation(operation) || x86.system_read_operation(operation) ||
+           x86.fx_state_operation(operation) || x86.extended_state_operation(operation) || x86.fpu_environment_operation(operation) || x86.fpu_control_operation(operation) ||
+           x86.fpu_stack_operation(operation) || x86.fpu_compare_operation(operation) || x86.fpu_arithmetic_operation(operation) || operation == .round_fpu || operation == .square_root_fpu || x86.fpu_remainder_operation(operation) ||
+           operation == .extract_fpu || operation == .scale_fpu || operation == .load_integer_fpu || operation == .load_real_fpu || operation == .load_bcd_fpu || operation == .pop_bcd_fpu || operation == .store_real_fpu || operation == .pop_real_fpu || x86.fpu_integer_store_operation(operation) || x86.mmx_operation(operation) ||
+           x86.bit_scan_operation(operation) || x86.bit_count_operation(operation) || x86.bit_test_operation(operation) || operation == .byte_swap ||
+           x86.shift_operation(operation) || x86.double_shift_operation(operation) || x86.rotate_operation(operation) ||
+           x86.multiply_operation(operation) || operation == .divide_unsigned || operation == .divide_signed || operation == .nop || operation == .serialize || x86.memory_fence_operation(operation) || x86.cache_control_operation(operation) ||
+           operation == .move || operation == .move_zero_extend || operation == .move_sign_extend || operation == .segment_read || operation == .control_read || x86.debug_register_operation(operation) || operation == .clear_task_switched || operation == .msr_read || operation == .msr_write || operation == .read_processor_id || x86.cache_line_operation(operation) ||
+           operation == .move_condition || operation == .set_condition || operation == .sign_fill ||
+           operation == .exchange || x86.exchange_arithmetic(operation) || operation == .compare_exchange_pair ||
+           operation == .lea || operation == .table_lookup || operation == .check_bounds || operation == .push || operation == .push_segment || operation == .push_flags || operation == .pop_flags || operation == .enter_frame || operation == .leave_frame ||
+           operation == .pop
+}
+func native_explicit_segments(_ instruction: x86.Instruction, fs_native: Bool, gs_native: Bool) -> Bool {
+    // LEA and cache hints name an address without accessing its segment.
+    if instruction.operation == .lea || x86.cache_hint_operation(instruction.operation) { return true }
+    for operand in [instruction.source,instruction.second_source,instruction.destination] {
+        if operand.kind != .memory { continue }
+        if operand.address.segment == .fs && !fs_native { return false }
+        if operand.address.segment == .gs && !gs_native { return false }
+    }
+    return true
+}
+// Defaults retain standalone IR fixtures: code_bytes=0 selects the mode's
+// default width, and code_limit=FFFFFFFFh is the full inclusive legacy CS range.
+func lower(_ program: inout jit_ir.Program, _ flags: inout LoweringFlags, _ instruction: x86.Instruction,
+           pc: u64, mode: x86.Mode, pointer_bytes: Int, privilege: u8, prefix: Int,
+           vector_enabled: Bool, segment_base_enabled: Bool, controls: Optional<x86.ControlRegisters>, known_msr: Optional<u32> = .none,
+           fs_native: Bool = true, gs_native: Bool = true, code_bytes: Int = 0, code_limit: u64 = 0xffffffff,
+           segments: SegmentLowering = SegmentLowering(), profile: x86.Profile = .x64) {
+    assert(candidate(instruction, pc: pc, mode: mode) || (segments.enabled && segmented_candidate(instruction)))
+    if !segments.enabled && mode != .long64 && !native_explicit_segments(instruction,fs_native: fs_native,gs_native: gs_native) {
+        // Recover before any source read, register write or flag update.
+        // Canonical execution retains SIMD/segment/page-fault priority and
+        // no-access cases such as a zero-count REP. This guard reports no
+        // guest fault itself. Context certification also protects linked entry.
+        let recover = program.constant(0)
+        let _ = program.emit(.predicate_guard,recover,value: u64(prefix))
+        return
+    }
+    // Standalone IR-size fixtures omit CS state and retain the mode default.
+    // Executable blocks always supply the context's actual cached CS width.
+    let next = if code_bytes == 0 { x86.instruction_pointer(pc &+ u64(instruction.length), mode: mode) }
+               else { (pc &+ u64(instruction.length)) & x86.width_mask(code_bytes) }
+    var following = program.constant(next)
+    let operation = instruction.operation
+    if x86.cache_hint_operation(operation) {
+        // Untimed RAM ignores the architectural hint. Emit no address
+        // calculation, memory guard, host prefetch or flag publication.
+    }
+    else if x86.cache_control_operation(operation) {
+        lower_cache_control(&program,prefix: prefix,privilege: privilege)
+    }
+    else if operation == .msr_read {
+        lower_msr_read(&program,next: next,prefix: prefix,privilege: privilege,controls: controls,profile: profile)
+    }
+    else if operation == .msr_write {
+        lower_msr_write(&program,next: next,prefix: prefix,privilege: privilege,controls: controls,known_selector: known_msr,profile: profile)
+    }
+    else if operation == .read_processor_id {
+        lower_processor_id(&program,instruction,next: next,prefix: prefix)
+    }
+    else if operation == .identify_cpu {
+        lower_cpuid(&program,next: next,prefix: prefix,controls: controls,profile: profile)
+    }
+    else if x86.extended_control_operation(operation) {
+        lower_extended_control(&program,writing: operation == .write_extended_control,next: next,
+            prefix: prefix,privilege: privilege,controls: controls)
+    }
+    else if operation == .read_timestamp || operation == .read_timestamp_aux {
+        lower_timestamp(&program,auxiliary: operation == .read_timestamp_aux,next: next,prefix: prefix,
+            privilege: privilege,controls: controls)
+    }
+    else if x86.cache_line_operation(operation) {
+        lower_cache_line(&program,instruction,next: next,prefix: prefix)
+    }
+    else if operation == .interrupt_overflow {
+        // Keep OF=0 in the current native block. Taken software entry must
+        // recover the latest deferred flags and exact prefix before delivery;
+        // no IDT, TSS or stack access is speculated on the untaken path.
+        let no_overflow = immediate(&program, .bit_xor, flags.overflow, 1)
+        let _ = program.emit(.predicate_guard, no_overflow, value: u64(prefix))
+    }
+    else if x86.vector_operation(operation) {
+        lower_vector(&program, &flags, instruction, next: next, prefix: prefix, enabled: vector_enabled)
+    }
+    else if operation == .serialize {
+        // Guest architectural state is in order in this single-owner model.
+        // Watched code/table stores leave native execution before committing;
+        // later fetches cannot reuse their old translations. Other stores
+        // complete synchronously, including stopped-owner device/DMA writes.
+        // No host fence or forced JIT exit is needed. Revisit this boundary
+        // before adding concurrent guest observers or buffered stores.
+    }
+    else if x86.memory_fence_operation(operation) {
+        // Private single-owner RAM and stopped-owner DMA make guest ordering
+        // synchronous. IR memory/guard effects preserve fault order; no host
+        // fence or SIMD-enable guard is needed in this profile. Concurrent
+        // guest observers or WC buffers would require a real IR boundary here.
+    }
+    else if x86.string_operation(operation) {
+        following = lower_string_element(&program, &flags, instruction, pc: pc, next: next, prefix: prefix, segments: segments)
+    }
+    else if operation == .table_lookup { lower_table_lookup(&program, instruction, next: next, prefix: prefix, segments: segments) }
+    else if operation == .direction {
+        let cleared = immediate(&program, .bit_and, flags.unchanged, ~x86.direction_flag)
+        flags.unchanged = immediate(&program, .bit_or, cleared, instruction.source.immediate)
+        store_flags(&program, flags)
+    }
+    else if x86.interrupt_flag_operation(operation) { lower_interrupt_flag(&program, &flags, operation, privilege: privilege, prefix: prefix) }
+    else if x86.status_operation(operation) { lower_status(&program, &flags, instruction, next: next, prefix: prefix) }
+    else if x86.bit_scan_operation(operation) { lower_bit_scan(&program, &flags, instruction, next: next, prefix: prefix, segments: segments) }
+    else if operation == .crc32 { lower_crc32(&program, instruction, next: next, prefix: prefix) }
+    else if x86.carry_chain_operation(operation) { lower_carry_chain(&program, &flags, instruction, next: next, prefix: prefix) }
+    else if operation == .and_not { lower_and_not(&program, &flags, instruction, next: next, prefix: prefix) }
+    else if x86.bmi1_bit_operation(operation) { lower_bmi1_bits(&program, &flags, instruction, next: next, prefix: prefix) }
+    else if x86.bmi2_shift_operation(operation) { lower_bmi2_shift(&program, flags, instruction, next: next, prefix: prefix) }
+    else if operation == .zero_high_bits { lower_zero_high_bits(&program, &flags, instruction, next: next, prefix: prefix) }
+    else if operation == .multiply_no_flags { lower_multiply_no_flags(&program, flags, instruction, next: next, prefix: prefix) }
+    else if x86.parallel_bits_operation(operation) { lower_parallel_bits(&program, flags, instruction, next: next, prefix: prefix) }
+    else if x86.segment_base_operation(operation) { lower_segment_base(&program, instruction, next: next, prefix: prefix, enabled: segment_base_enabled) }
+    else if x86.system_read_operation(operation) {
+        lower_system_read(&program, instruction, next: next, prefix: prefix, mode: mode, privilege: privilege, controls: controls)
+    }
+    else if x86.verify_segment_operation(operation) {
+        lower_verify_segment(&program, &flags, instruction, next: next, prefix: prefix, mode: mode, privilege: privilege)
+    }
+    else if operation == .adjust_rpl {
+        lower_adjust_rpl(&program,&flags,instruction,next: next,prefix: prefix)
+    }
+    else if x86.descriptor_query_operation(operation) {
+        lower_descriptor_query(&program,&flags,instruction,next: next,prefix: prefix,mode: mode,
+            privilege: privilege,controls: controls)
+    }
+    else if x86.fpu_control_operation(operation) {
+        lower_fpu_control(&program, instruction, next: next, prefix: prefix, controls: controls)
+    }
+    else if x86.fpu_environment_operation(operation) {
+        lower_fpu_environment(&program,flags,instruction,next: next,prefix: prefix,mode: mode,controls: controls)
+    }
+    else if x86.fpu_compare_operation(operation) {
+        lower_fpu_compare(&program,&flags,instruction,pc: pc,next: next,prefix: prefix,controls: controls)
+    }
+    else if x86.fpu_arithmetic_operation(operation) {
+        lower_fpu_arithmetic(&program,instruction,pc: pc,next: next,prefix: prefix,controls: controls)
+    }
+    else if operation == .square_root_fpu {
+        lower_fpu_square_root(&program,pc: pc,prefix: prefix,controls: controls)
+    }
+    else if x86.fpu_remainder_operation(operation) {
+        lower_fpu_remainder(&program,nearest: operation == .remainder_nearest_fpu,pc: pc,prefix: prefix,controls: controls)
+    }
+    else if operation == .round_fpu {
+        lower_fpu_round(&program,instruction,pc: pc,prefix: prefix,controls: controls)
+    }
+    else if operation == .extract_fpu {
+        lower_fpu_extract(&program,pc: pc,prefix: prefix,controls: controls)
+    }
+    else if operation == .load_integer_fpu || operation == .load_real_fpu || operation == .load_bcd_fpu {
+        lower_fpu_memory_load(&program,instruction,pc: pc,next: next,prefix: prefix,controls: controls)
+    }
+    else if operation == .scale_fpu {
+        lower_fpu_scale(&program,pc: pc,prefix: prefix,controls: controls)
+    }
+    else if operation == .store_real_fpu || operation == .pop_real_fpu {
+        if instruction.destination.width == x86.fpu_register_image_stride {
+            lower_fpu_extended_store(&program,instruction,pc: pc,next: next,prefix: prefix,controls: controls)
+        } else {
+            lower_fpu_real_store(&program,instruction,pc: pc,next: next,prefix: prefix,controls: controls)
+        }
+    }
+    else if x86.fpu_integer_store_operation(operation) || operation == .pop_bcd_fpu {
+        lower_fpu_integer_store(&program,instruction,pc: pc,next: next,prefix: prefix,controls: controls)
+    }
+    else if x86.fpu_stack_operation(operation) {
+        lower_fpu_stack(&program, flags, instruction, pc: pc, prefix: prefix, controls: controls)
+    }
+    else if x86.mmx_operation(operation) {
+        lower_mmx(&program,instruction,next: next,prefix: prefix,controls: controls)
+    }
+    else if x86.fx_state_operation(operation) {
+        lower_fx_state(&program, instruction, next: next, prefix: prefix, mode: mode, controls: controls)
+    }
+    else if x86.extended_state_operation(operation) {
+        lower_extended_state(&program,instruction,next: next,prefix: prefix,mode: mode,controls: controls)
+    }
+    else if x86.bit_count_operation(operation) { lower_bit_count(&program, &flags, instruction, next: next, prefix: prefix) }
+    else if x86.byte_adjust_operation(operation) { lower_byte_adjust(&program, &flags, instruction, next: next, prefix: prefix) }
+    else if x86.decimal_adjust_operation(operation) { lower_decimal_adjust(&program, &flags, instruction, next: next, prefix: prefix) }
+    else if x86.bit_test_operation(operation) { lower_bit_test(&program, &flags, instruction, next: next, prefix: prefix, segments: segments) }
+    else if operation == .byte_swap {
+        let value = read(&program, instruction.source, next: next, prefix: prefix, segments: segments)
+        var reversed = program.emit(.reverse_bytes, value)
+        if instruction.destination.width < 8 {
+            // IR REV reverses all eight bytes; align MOVBE's word or the
+            // MOVBE/BSWAP dword before the ordinary guarded write/merge.
+            let alignment = u64((8 - instruction.destination.width) * 8)
+            reversed = immediate(&program, .shift_right, reversed, alignment)
+        }
+        write(&program, instruction.destination, reversed, next: next, prefix: prefix, segments: segments)
+    }
+    else if operation == .pop_flags {
+        lower_pop_flags(&program, &flags, bytes: instruction.source.width,
+            pointer_bytes: pointer_bytes, privilege: privilege, prefix: prefix, controls: controls, segments: segments)
+    }
+    else if operation == .enter_frame { lower_enter_frame(&program,instruction,pointer_bytes: pointer_bytes,prefix: prefix,segments: segments) }
+    else if operation == .check_bounds { lower_check_bounds(&program,instruction,next: next,prefix: prefix) }
+    else if operation == .push_all || operation == .pop_all { lower_all_register_stack(&program,instruction,pointer_bytes: pointer_bytes,prefix: prefix,segments: segments) }
+    else if operation == .push_segment { lower_segment_push(&program,instruction,pointer_bytes: pointer_bytes,prefix: prefix, segments: segments) }
+    else if operation == .segment_read { lower_segment_read(&program,instruction,next: next,prefix: prefix, segments: segments) }
+    else if operation == .control_read {
+        lower_control_read(&program,instruction,next: next,prefix: prefix,privilege: privilege,controls: controls)
+    }
+    else if operation == .control_write {
+        lower_cr2_write(&program,instruction,next: next,prefix: prefix,privilege: privilege,controls: controls)
+    }
+    else if x86.debug_register_operation(operation) {
+        lower_debug_register(&program,instruction,next: next,prefix: prefix,privilege: privilege,controls: controls)
+    }
+    else if operation == .clear_task_switched {
+        lower_clear_task_switched(&program,prefix: prefix,privilege: privilege,controls: controls)
+    }
+    else if operation == .push || operation == .push_flags || operation == .pop || operation == .leave_frame {
+        lower_stack(&program, flags, instruction, next: next, pointer_bytes: pointer_bytes, prefix: prefix, segments: segments)
+    }
+    else if operation == .divide_unsigned || operation == .divide_signed { lower_divide(&program, instruction, next: next, prefix: prefix, segments: segments) }
+    else if x86.multiply_operation(operation) { lower_multiply(&program, &flags, instruction, next: next, prefix: prefix, segments: segments) }
+    else if x86.rotate_operation(operation) { lower_rotate(&program, &flags, instruction, next: next, prefix: prefix, segments: segments) }
+    else if x86.double_shift_operation(operation) { lower_double_shift(&program, &flags, instruction, next: next, prefix: prefix, segments: segments) }
+    else if x86.shift_operation(operation) { lower_shift(&program, &flags, instruction, next: next, prefix: prefix, segments: segments) }
+    else if x86.arithmetic(operation) { lower_arithmetic(&program, &flags, instruction, next: next, prefix: prefix, segments: segments) }
+    else if x86.exchange_arithmetic(operation) { lower_exchange_arithmetic(&program, &flags, instruction, next: next, prefix: prefix, segments: segments) }
+    else if operation == .compare_exchange_pair { lower_compare_exchange_pair(&program, &flags, instruction, next: next, prefix: prefix) }
+    else if operation == .move || operation == .move_zero_extend || operation == .move_sign_extend {
+        var value = read(&program, instruction.source, next: next, prefix: prefix, segments: segments)
+        if operation == .move_sign_extend {
+            let alignment = u64(64 - instruction.source.width * 8)
+            let aligned = immediate(&program, .shift_left, value, alignment)
+            value = immediate(&program, .shift_signed, aligned, alignment)
+        }
+        write(&program, instruction.destination, value, next: next, prefix: prefix, segments: segments)
+    } else if operation == .sign_fill {
+        let source = read(&program, instruction.source, next: next, prefix: prefix, segments: segments)
+        let signed = signed_factor(&program, source, width: instruction.source.width)
+        let value = immediate(&program, .shift_signed, signed, 63)
+        write(&program, instruction.destination, value, next: next, prefix: prefix, segments: segments)
+    } else if operation == .move_condition {
+        // Keep the guarded read unconditional. Its recovery snapshot precedes
+        // any destination write, including a false dword CMOV's zero extension.
+        let source = read(&program, instruction.source, next: next, prefix: prefix, segments: segments)
+        let old = read(&program, instruction.destination, next: next, prefix: prefix, segments: segments)
+        let predicate = lower_condition(&program, flags, instruction.condition)
+        let value = program.emit(.select, predicate, source, third: old)
+        write(&program, instruction.destination, value, next: next, prefix: prefix, segments: segments)
+    } else if operation == .set_condition {
+        let value = lower_condition(&program, flags, instruction.condition)
+        write(&program, instruction.destination, value, next: next, prefix: prefix, segments: segments)
+    } else if operation == .lea {
+        let value = address(&program, instruction.source.address, next: next, segment: false)
+        write(&program, instruction.destination, value, next: next, prefix: prefix, segments: segments)
+    } else if operation == .exchange {
+        let left = read(&program, instruction.destination, next: next, prefix: prefix, access: .write, segments: segments)
+        let right = read(&program, instruction.source, next: next, prefix: prefix, segments: segments)
+        write(&program, instruction.destination, right, next: next, prefix: prefix, segments: segments)
+        write(&program, instruction.source, left, next: next, prefix: prefix, segments: segments)
+    } else if ends_block(operation) {
+        following = lower_transfer(&program, flags, instruction, next: next,
+            mode: mode, pointer_bytes: pointer_bytes, prefix: prefix, code_limit: code_limit, segments: segments)
+    }
+    program.store(rip_offset(), following)
+}

@@ -1,0 +1,544 @@
+import core
+import devices.ide
+import ide_fixture
+import machines.powermac
+import base.memory
+import test
+
+// Independent ATA/ATAPI register, command and CDB fixtures. Tests never use
+// production constants to construct task files, data words or expected replies.
+func write(_ channel: inout ide.Channel, _ register: Int, _ value: u64, width: Int = 1) {
+    test.expect_ok(channel.taskfile(register, width: width, write: true, value: value))
+}
+func read(_ channel: inout ide.Channel, _ register: Int, width: Int = 1) -> u64 {
+    return test.expect_ok(channel.taskfile(register, width: width, write: false))
+}
+func alternate(_ channel: inout ide.Channel) -> u64 { return test.expect_ok(channel.control(width: 1, write: false)) }
+func control(_ channel: inout ide.Channel, _ value: u64) { test.expect_ok(channel.control(width: 1, write: true, value: value)) }
+func ready(_ channel: inout ide.Channel) -> u64 {
+    for _ in 0..<32 {
+        channel.poll()
+        let status = alternate(&channel)
+        if status & 0x80 == 0 { return status }
+    }
+    test.fail("IDE remained busy after bounded fixture polling")
+}
+func lba(_ channel: inout ide.Channel, _ sector: u64, _ count: u64, slave: Bool = false) {
+    write(&channel, 6, 0xe0 | (if slave { 0x10 } else { 0 }) | ((sector >> 24) & 15))
+    write(&channel, 2, count)
+    write(&channel, 3, sector & 255)
+    write(&channel, 4, (sector >> 8) & 255)
+    write(&channel, 5, (sector >> 16) & 255)
+}
+func input(_ channel: inout ide.Channel, _ bytes: Int) -> core.Array<u8> {
+    var result = core.buffer<u8>(capacity: bytes)
+    for word in 0..<((bytes + 1) / 2) {
+        let value = read(&channel, 0, width: 2)
+        result.append(u8(truncating: value))
+        if word * 2 + 1 < bytes { result.append(u8(value >> 8)) }
+        else { assert(value >> 8 == 0) } // Deterministic padding never leaks a following byte.
+    }
+    return core.freeze(consume result)
+}
+func output(_ channel: inout ide.Channel, _ bytes: ReadSpan<u8>) {
+    assert(bytes.count % 2 == 0)
+    for offset in 0..<(bytes.count / 2) {
+        write(&channel, 0, u64(bytes[offset * 2]) | (u64(bytes[offset * 2 + 1]) << 8), width: 2)
+    }
+}
+func word(_ bytes: borrowing core.Array<u8>, _ index: Int) -> u16 {
+    return u16(bytes[index * 2]) | (u16(bytes[index * 2 + 1]) << 8)
+}
+func packet(_ channel: inout ide.Channel, _ cdb: ReadSpan<u8>, limit: u64 = 2048) {
+    assert(cdb.count <= 12)
+    write(&channel, 1, 0) // PIO, no overlap.
+    write(&channel, 4, limit & 255)
+    write(&channel, 5, limit >> 8)
+    write(&channel, 7, 0xa0)
+    assert(alternate(&channel) == 0x58 && read(&channel, 2) == 1)
+    assert(!channel.irq()) // Polled command DRQ, as advertised by IDENTIFY.
+    var padded: [u8; 12] = [0; 12]
+    for index in 0..<cdb.count { padded[index] = cdb[index] }
+    output(&channel, padded[0..<12])
+}
+func packet_input(_ channel: inout ide.Channel) -> core.Array<u8> {
+    var bytes = core.buffer<u8>(capacity: 4096)
+    for _ in 0..<128 {
+        let status = ready(&channel)
+        assert(status & 1 == 0 && channel.irq())
+        let reason = read(&channel, 2)
+        if status & 8 == 0 {
+            assert(reason == 3)
+            let _ = read(&channel, 7)
+            return core.freeze(consume bytes)
+        }
+        assert(reason == 2)
+        let count = Int(read(&channel, 4) | (read(&channel, 5) << 8))
+        assert(count > 0 && count <= 65534)
+        let _ = read(&channel, 7)
+        let part = input(&channel, count)
+        for byte in part.span() { bytes.append(byte) }
+    }
+    test.fail("ATAPI command exceeded bounded fixture phases")
+}
+const inquiry: [u8; 6] = [0x12, 0, 0, 0, 36, 0]
+const sense: [u8; 6] = [3, 0, 0, 0, 18, 0]
+const read_cd: [u8; 10] = [0x28, 0, 0, 0, 0, 1, 0, 0, 2, 0] // READ(10), two blocks from LBA1.
+const prevent_removal: [u8; 6] = [0x1e, 0, 0, 0, 1, 0] // SPC PREVENT ALLOW MEDIUM REMOVAL.
+const eject_tray: [u8; 6] = [0x1b, 0, 0, 0, 2, 0] // START STOP UNIT: LOEJ, START clear.
+const test_ready: [u8; 6] = [0; 6] // TEST UNIT READY.
+const media_event: [u8; 10] = [0x4a, 1, 0, 0, 0x10, 0, 0, 0, 8, 0] // GESN, immediate media-class event.
+func no_data_packet(_ channel: inout ide.Channel, _ cdb: ReadSpan<u8>) -> u64 {
+    packet(&channel, cdb)
+    let result = ready(&channel)
+    assert(result & 8 == 0) // No DRQ remains after a command with no data phase.
+    let _ = read(&channel, 7)
+    return result
+}
+
+@test func full_atapi_resets_close_unlock_and_clear_media_notifications_without_dropping_image() {
+    let eject_tray_cdb = eject_tray
+    let test_ready_cdb = test_ready
+    let media_event_cdb = media_event
+
+    let hardware_reset = 0
+    let software_reset = 1
+    let device_reset = 2
+    for method in hardware_reset...device_reset {
+        for initially_open in [false, true] {
+            let state = ide_fixture.state(2 * 2048)
+            var channel = ide.channel(test.expect_ok(ide.optical(ide_fixture.backend(state, writable: false))), ide.absent_drive())
+            let cdb = if initially_open { eject_tray } else { prevent_removal }
+            assert(no_data_packet(&channel, cdb[0..<6]) == 0x50)
+            if method == hardware_reset { channel.reset() }
+            else if method == software_reset { control(&channel, 4); control(&channel, 0) } // SRST assert/deassert.
+            else { write(&channel, 7, 8) } // ATAPI DEVICE RESET.
+            assert(!channel.irq())
+            assert(no_data_packet(&channel, test_ready_cdb[0..<6]) == 0x50) // Medium restored, no stale UNIT ATTENTION.
+            packet(&channel, media_event_cdb[0..<10])
+            let event = packet_input(&channel)
+            assert(event.count() == 8 && event[4] == 0 && event[5] == 2) // No media event, present/closed.
+            packet(&channel, core.static_bytes(b"\x25\0\0\0\0\0\0\0\0\0")) // READ CAPACITY(10).
+            let capacity = packet_input(&channel)
+            assert(capacity.count() == 8 && capacity[3] == 1 && capacity[6] == 8) // Two 2048-byte blocks retained.
+            assert(no_data_packet(&channel, eject_tray_cdb[0..<6]) == 0x50) // Removal lock was cleared.
+        }
+    }
+}
+
+@test func device_diagnostic_preserves_tray_removal_lock_and_unobserved_events() {
+    let eject_tray_cdb = eject_tray
+    let test_ready_cdb = test_ready
+    let media_event_cdb = media_event
+    let sense_cdb = sense
+
+    for initially_open in [false, true] {
+        let state = ide_fixture.state(2048)
+        var channel = ide.channel(test.expect_ok(ide.optical(ide_fixture.backend(state, writable: false))), ide.absent_drive())
+        let cdb = if initially_open { eject_tray } else { prevent_removal }
+        assert(no_data_packet(&channel, cdb[0..<6]) == 0x50)
+        write(&channel, 7, 0x90) // EXECUTE DEVICE DIAGNOSTIC is not a physical tray reset.
+        let _ = read(&channel, 7)
+        if initially_open {
+            packet(&channel, media_event_cdb[0..<10])
+            let event = packet_input(&channel)
+            assert(event[4] == 3 && event[5] == 1) // Removal event, tray open/medium absent.
+            assert(no_data_packet(&channel, test_ready_cdb[0..<6]) == 0x41) // UNIT ATTENTION remains unconsumed.
+            packet(&channel, sense_cdb[0..<6])
+            let attention = packet_input(&channel)
+            assert(attention[2] == 6 && attention[12] == 0x3a) // Media removed.
+            assert(no_data_packet(&channel, test_ready_cdb[0..<6]) == 0x41)
+            packet(&channel, sense_cdb[0..<6])
+            let absent = packet_input(&channel)
+            assert(absent[2] == 2 && absent[12] == 0x3a) // NOT READY, medium absent.
+        } else {
+            assert(no_data_packet(&channel, eject_tray_cdb[0..<6]) == 0x41)
+            packet(&channel, sense_cdb[0..<6])
+            let locked = packet_input(&channel)
+            assert(locked[2] == 5 && locked[12] == 0x53 && locked[13] == 2) // Removal prevented.
+        }
+    }
+}
+
+@test func atapi_device_reset_does_not_unlock_the_other_selected_unit() {
+    let prevent_removal_cdb = prevent_removal
+    let eject_tray_cdb = eject_tray
+    let sense_cdb = sense
+
+    let first = ide_fixture.state(2048)
+    let second = ide_fixture.state(2048)
+    var channel = ide.channel(test.expect_ok(ide.optical(ide_fixture.backend(first, writable: false))),
+        test.expect_ok(ide.optical(ide_fixture.backend(second, writable: false))))
+    for selection in [u64(0xa0), u64(0xb0)] { // ATA obsolete-one bits; DEV distinguishes master/slave.
+        write(&channel, 6, selection)
+        assert(no_data_packet(&channel, prevent_removal_cdb[0..<6]) == 0x50)
+    }
+    write(&channel, 7, 8) // DEVICE RESET on selected slave only.
+    assert(no_data_packet(&channel, eject_tray_cdb[0..<6]) == 0x50)
+    write(&channel, 6, 0xa0)
+    assert(no_data_packet(&channel, eject_tray_cdb[0..<6]) == 0x41)
+    packet(&channel, sense_cdb[0..<6])
+    let locked = packet_input(&channel)
+    assert(locked[2] == 5 && locked[12] == 0x53 && locked[13] == 2)
+}
+
+@test func ide_identify_signatures_and_interrupt_acknowledgment() {
+    let state = ide_fixture.state(16 * 63 * 512)
+    var channel = ide.channel(test.expect_ok(ide.disk(ide_fixture.backend(state))), ide.empty_optical_drive())
+    assert(read(&channel, 2) == 1 && read(&channel, 3) == 1 && read(&channel, 4) == 0)
+    write(&channel, 7, 0xec)
+    assert(channel.irq() && alternate(&channel) == 0x58 && channel.irq())
+    control(&channel, 2) // nIEN gates the line, retaining the pending cause.
+    assert(!channel.irq())
+    control(&channel, 0)
+    assert(channel.irq())
+    assert(read(&channel, 7) == 0x58 && !channel.irq())
+    test.expect_err(channel.taskfile(0, width: 1, write: false))
+    let disk = input(&channel, 512)
+    assert(word(disk, 0) == 0x40 && word(disk, 49) & 0x100 == 0) // ATA, no DMA.
+    assert(word(disk, 60) == 1008 && word(disk, 61) == 0)
+    assert(word(disk, 83) & 0x400 == 0 && word(disk, 88) == 0) // No LBA48 or UDMA.
+    assert(word(disk, 82) & 0x20 == 0 && word(disk, 83) & 0x1000 != 0) // No write cache; FLUSH supported.
+    assert(disk[54] == b'K' && disk[55] == b'S') // ATA model string's word-swapped ASCII.
+    assert(alternate(&channel) == 0x50 && !channel.irq())
+    write(&channel, 6, 0xb0)
+    write(&channel, 7, 0xec) // IDENTIFY DEVICE on ATAPI aborts and restores signature.
+    assert(read(&channel, 1) == 4 && read(&channel, 4) == 0x14 && read(&channel, 5) == 0xeb)
+    write(&channel, 7, 0xa1)
+    let optical = input(&channel, 512)
+    assert(word(optical, 0) == 0x8580 && word(optical, 49) & 0x100 == 0)
+    assert(word(optical, 82) == 0x210 && word(optical, 126) == 0)
+    assert(channel.irq()) // IDENTIFY's pending IRQ was deliberately not acknowledged.
+    write(&channel, 6, 0xa0)
+    assert(!channel.irq()) // Unselected devices release INTRQ.
+    write(&channel, 6, 0xb0)
+    assert(channel.irq()) // Selection changes must not discard a pending cause.
+    let _ = read(&channel, 7)
+    assert(!channel.irq())
+}
+
+@test func ide_pio_sector_order_range_preflight_and_durable_writes() {
+    let state = ide_fixture.state(8 * 512)
+    var channel = ide.channel(test.expect_ok(ide.disk(ide_fixture.backend(state))), ide.absent_drive())
+    lba(&channel, 2, 2)
+    write(&channel, 7, 0x20)
+    assert(alternate(&channel) & 0x80 != 0 && !channel.irq())
+    for sector in 2..<4 {
+        assert(ready(&channel) == 0x58 && channel.irq())
+        let _ = read(&channel, 7)
+        let bytes = input(&channel, 512)
+        for index in 0..<512 { assert(bytes[index] == u8(truncating: (sector * 512 + index) * 37 + sector)) }
+    }
+    assert(read(&channel, 2) == 0 && read(&channel, 3) == 4 && alternate(&channel) == 0x50)
+    lba(&channel, 7, 2) // Command range fails before even its first valid sector is submitted.
+    write(&channel, 7, 0x30)
+    assert(alternate(&channel) == 0x41 && read(&channel, 1) == 0x10)
+    assert(core.lock_mutex(state.pointee).pointee.submissions == 2)
+    lba(&channel, 1, 1)
+    write(&channel, 7, 0x30)
+    assert(alternate(&channel) == 0x58 && !channel.irq())
+    for index in 0..<256 { write(&channel, 0, u64(index) | (u64(255 - index) << 8), width: 2) }
+    core.lock_mutex(state.pointee).pointee.hold = true
+    channel.poll()
+    for _ in 0..<3 { channel.poll() }
+    assert(alternate(&channel) & 0x80 != 0 && !channel.irq())
+    core.lock_mutex(state.pointee).pointee.hold = false
+    assert(ready(&channel) == 0x50 && channel.irq())
+    assert(core.lock_mutex(state.pointee).pointee.stable_writes == 1)
+    lba(&channel, 1, 1)
+    write(&channel, 7, 0x20)
+    assert(ready(&channel) == 0x58)
+    for index in 0..<256 { assert(read(&channel, 0, width: 2) == u64(index) | (u64(255 - index) << 8)) }
+    write(&channel, 7, 0xe7)
+    assert(ready(&channel) == 0x50 && core.lock_mutex(state.pointee).pointee.flushes == 1)
+}
+
+@test func ide_reset_keeps_accepted_write_order_and_discards_partial_output() {
+    let state = ide_fixture.state(4 * 512)
+    var channel = ide.channel(test.expect_ok(ide.disk(ide_fixture.backend(state))), ide.absent_drive())
+    lba(&channel, 0, 1)
+    write(&channel, 7, 0x30)
+    write(&channel, 0, 0xdead, width: 2)
+    control(&channel, 4)
+    assert(alternate(&channel) == 0x80)
+    control(&channel, 0)
+    assert(core.lock_mutex(state.pointee).pointee.submissions == 0)
+    assert(read(&channel, 2) == 1 && read(&channel, 3) == 1 && read(&channel, 1) == 1)
+    lba(&channel, 0, 1)
+    write(&channel, 7, 0x30)
+    for _ in 0..<256 { write(&channel, 0, 0xa55a, width: 2) }
+    core.lock_mutex(state.pointee).pointee.hold = true
+    channel.poll() // Write accepted, still in flight when reset arrives.
+    control(&channel, 4)
+    control(&channel, 0)
+    lba(&channel, 0, 1)
+    write(&channel, 7, 0x20)
+    channel.poll()
+    assert(core.lock_mutex(state.pointee).pointee.submissions == 1)
+    core.lock_mutex(state.pointee).pointee.hold = false
+    assert(ready(&channel) == 0x58)
+    for _ in 0..<256 { assert(read(&channel, 0, width: 2) == 0xa55a) }
+    assert(core.lock_mutex(state.pointee).pointee.stable_writes == 1)
+}
+
+@test func ide_backend_failures_write_protection_and_unsupported_features() {
+    let state = ide_fixture.state(4 * 512)
+    var channel = ide.channel(test.expect_ok(ide.disk(ide_fixture.backend(state, writable: false))), ide.absent_drive())
+    lba(&channel, 0, 1)
+    write(&channel, 7, 0x30)
+    assert(read(&channel, 1) == 4 && core.lock_mutex(state.pointee).pointee.submissions == 0)
+    core.lock_mutex(state.pointee).pointee.fail = true
+    write(&channel, 7, 0x20)
+    assert(ready(&channel) == 0x41 && read(&channel, 1) == 0x40)
+    core.lock_mutex(state.pointee).pointee.fail = false
+    core.lock_mutex(state.pointee).pointee.short = true
+    write(&channel, 7, 0x20)
+    assert(ready(&channel) == 0x41 && read(&channel, 1) == 0x40)
+    write(&channel, 1, 3)
+    write(&channel, 2, 0x20) // SET FEATURES requests a DMA transfer mode, unadvertised.
+    write(&channel, 7, 0xef)
+    assert(read(&channel, 1) == 4 && alternate(&channel) == 0x41)
+    write(&channel, 7, 0xc8) // READ DMA rejected as an ATA ABRT completion.
+    assert(read(&channel, 1) == 4)
+    let before = alternate(&channel)
+    test.expect_err(channel.control(width: 1, write: true, value: 0x80)) // HOB/LBA48 unsupported.
+    assert(alternate(&channel) == before)
+    var empty = ide.empty_channel()
+    assert(read(&empty, 7) == 0 && read(&empty, 0, width: 2) == 0xffff)
+    write(&empty, 6, 0xb0)
+    write(&empty, 2, 0x55)
+    assert(read(&empty, 2) == 0 && !empty.irq())
+}
+
+@test func atapi_reuses_scsi_capacity_reads_and_packet_phase_limits() {
+    let state = ide_fixture.state(8 * 2048)
+    var channel = ide.channel(test.expect_ok(ide.optical(ide_fixture.backend(state))), ide.absent_drive())
+    let capacity: [u8; 10] = [0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    packet(&channel, capacity[0..<10])
+    let geometry = packet_input(&channel)
+    assert(geometry.count() == 8 && geometry[3] == 7 && geometry[6] == 8 && geometry[7] == 0)
+    let cdb = read_cd
+    packet(&channel, cdb[0..<10], limit: 512)
+    let bytes = packet_input(&channel)
+    assert(bytes.count() == 4096)
+    for index in 0..<4096 {
+        let offset = 2048 + index
+        assert(bytes[index] == u8(truncating: offset * 37 + offset / 512))
+    }
+    let odd_inquiry: [u8; 6] = [0x12, 0, 0, 0, 35, 0]
+    packet(&channel, odd_inquiry[0..<6], limit: 35)
+    assert(ready(&channel) == 0x58)
+    let _ = read(&channel, 7)
+    let first = input(&channel, 34)
+    assert(first.count() == 34)
+    test.expect_err(channel.taskfile(0, width: 4, write: false)) // Cannot consume the next phase.
+    assert(read(&channel, 0, width: 2) >> 8 == 0) // Only last byte plus zero pad remains.
+    assert(ready(&channel) == 0x50 && read(&channel, 2) == 3)
+}
+
+@test func atapi_session_toc_accepts_legacy_format_and_completes_the_advertised_length() {
+    let state = ide_fixture.state(8 * 2048)
+    var channel = ide.channel(test.expect_ok(ide.optical(ide_fixture.backend(state, writable: false))), ide.absent_drive())
+    // SFF-8020i READ TOC: older DOS drivers put format 1 in byte9[7:6].
+    // MMC uses byte2[3:0]. Both request one last-session track descriptor,
+    // not the full track/lead-out TOC. The header excludes its own two bytes.
+    for legacy in [true, false] {
+        for msf in [false, true] {
+            var cdb: [u8; 12] = [0; 12]
+            cdb[0] = 0x43 // READ TOC.
+            cdb[1] = if msf { 2 } else { 0 } // MSF addressing in byte1 bit1.
+            cdb[2] = if legacy { 0 } else { 1 }
+            cdb[8] = 12 // Allocation length: header + one eight-byte descriptor.
+            cdb[9] = if legacy { 0x40 } else { 0xc0 }
+            // A nonzero MMC format takes priority over the obsolete byte9
+            // field, even if that field would otherwise select reserved format3.
+            packet(&channel, cdb[0..<12], limit: 5)
+            let bytes = packet_input(&channel)
+            // ADR=1 / CONTROL=4 identifies a data track. Track1 starts at
+            // LBA0, equivalently MSF 00:02:00 after the two-second lead-in.
+            let expected: [u8; 12] = [0, 10, 1, 1, 0, 0x14, 1, 0, 0, 0, if msf { 2 } else { 0 }, 0]
+            assert(bytes.count() == 12)
+            for index in 0..<12 { assert(bytes[index] == expected[index]) }
+            // Header-only allocation still reports the complete session size.
+            cdb[8] = 2
+            packet(&channel, cdb[0..<12])
+            let header = packet_input(&channel)
+            assert(header.count() == 2 && header[0] == 0 && header[1] == 10)
+        }
+    }
+    assert(core.lock_mutex(state.pointee).pointee.submissions == 0) // TOC comes from geometry, not image reads.
+}
+
+@test func atapi_unsupported_legacy_toc_formats_report_sense_and_allow_recovery() {
+    let state = ide_fixture.state(8 * 2048)
+    var channel = ide.channel(test.expect_ok(ide.optical(ide_fixture.backend(state, writable: false))), ide.absent_drive())
+    for format in [u8(0x80), u8(0xc0)] { // Legacy raw TOC (unimplemented) and reserved format3.
+        var cdb: [u8; 12] = [0x43, 0, 0, 0, 0, 0, 0, 0, 20, 0, 0, 0]
+        cdb[9] = format
+        packet(&channel, cdb[0..<12])
+        assert(ready(&channel) == 0x41 && read(&channel, 1) == 0x50) // CHK, ILLEGAL REQUEST.
+        let _ = read(&channel, 7)
+        let sense_command = sense
+        packet(&channel, sense_command[0..<6])
+        let error = packet_input(&channel)
+        assert(error[2] == 5 && error[12] == 0x24 && error[13] == 0) // Invalid field in CDB.
+        cdb[9] = 0 // Ordinary format0 still includes track1 and lead-out.
+        packet(&channel, cdb[0..<12])
+        let toc = packet_input(&channel)
+        assert(toc.count() == 20 && toc[1] == 18 && toc[6] == 1 && toc[14] == 0xaa)
+        assert(toc[19] == 8) // Lead-out is immediately after the eighth block.
+    }
+}
+
+@test func atapi_sense_empty_media_and_reset_during_command() {
+    var channel = ide.channel(ide.empty_optical_drive(), ide.absent_drive())
+    let cdb = read_cd
+    packet(&channel, cdb[0..<10])
+    assert(ready(&channel) == 0x41 && read(&channel, 1) == 0x20 && read(&channel, 2) == 3)
+    let sense_command = sense
+    packet(&channel, sense_command[0..<6])
+    let reply = packet_input(&channel)
+    assert(reply[2] == 2 && reply[12] == 0x3a) // NOT READY / medium not present.
+    let inquiry_command = inquiry
+    packet(&channel, inquiry_command[0..<6], limit: 0)
+    assert(ready(&channel) == 0x41 && read(&channel, 1) == 0x50)
+    packet(&channel, sense_command[0..<6])
+    let invalid = packet_input(&channel)
+    assert(invalid[2] == 5 && invalid[12] == 0x24)
+    write(&channel, 4, 36)
+    write(&channel, 5, 0)
+    write(&channel, 7, 0xa0)
+    write(&channel, 0, 0x12, width: 2) // Partial packet, then DEVICE RESET.
+    write(&channel, 7, 8)
+    assert(alternate(&channel) == 0 && !channel.irq())
+    assert(read(&channel, 4) == 0x14 && read(&channel, 5) == 0xeb)
+    packet(&channel, inquiry_command[0..<6])
+    assert(packet_input(&channel).count() == 36)
+    packet(&channel, cdb[0..<10])
+    assert(ready(&channel) == 0x41 && read(&channel, 1) == 0x20) // Reset cannot create media in an empty drive.
+}
+
+@test func ide_pc_ports_and_powermac_mmio_have_identical_data_lanes() {
+    let left = ide_fixture.state(4 * 512)
+    let right = ide_fixture.state(4 * 512)
+    var pc = ide.legacy_ports(ide.channel(test.expect_ok(ide.disk(ide_fixture.backend(left))), ide.absent_drive()), ide.empty_channel())
+    var mac = powermac.ide_controller(ide.channel(test.expect_ok(ide.disk(ide_fixture.backend(right))), ide.absent_drive()))
+    for register in 0..<8 {
+        if register == 0 { continue }
+        let value: u64 = if register == 6 { 0xe0 } else if register == 2 || register == 3 { 1 }
+            else if register == 7 { 0x20 } else { 0 }
+        test.expect_ok(pc.access(0x1f0 + u16(register), width: 1, write: true, value: value))
+        test.expect_ok(mac.access(u64(register * 16), width: 1, write: true, value: value))
+    }
+    pc.poll()
+    pc.poll()
+    mac.channel.poll()
+    mac.channel.poll()
+    assert(test.expect_ok(mac.access(0x300, width: 4, write: false)) == 0x40000000)
+    for _ in 0..<128 {
+        let word = test.expect_ok(pc.access(0x1f0, width: 4, write: false))
+        assert(test.expect_ok(mac.access(0, width: 4, write: false)) == word)
+    }
+    assert(test.expect_ok(pc.access(0x376, width: 1, write: false)) == 0)
+    assert(test.expect_ok(mac.access(0x160, width: 1, write: false)) == 0x50)
+    test.expect_err(mac.access(1, width: 2, write: false))
+    test.expect_err(pc.access(0x3f7, width: 1, write: false))
+}
+
+@test func ide_zero_count_is_256_sectors_and_current_chs_is_separate() {
+    let state = ide_fixture.state(16 * 63 * 512)
+    var channel = ide.channel(test.expect_ok(ide.disk(ide_fixture.backend(state))), ide.absent_drive())
+    lba(&channel, 0, 0) // ATA's eight-bit count zero means 256, never an empty read.
+    write(&channel, 7, 0x20)
+    for sector in 0..<256 {
+        assert(ready(&channel) == 0x58)
+        let bytes = input(&channel, 512)
+        assert(bytes[0] == u8(sector) && bytes[1] == u8(truncating: sector + 37))
+        if sector < 255 {
+            // Reading BSY status must not acknowledge the preceding sector's
+            // pending interrupt. The host has deliberately left it unread.
+            assert(read(&channel, 7) & 0x80 != 0 && channel.irq())
+        }
+    }
+    assert(read(&channel, 2) == 0 && read(&channel, 3) == 0 && read(&channel, 4) == 1)
+    assert(core.lock_mutex(state.pointee).pointee.submissions == 256)
+    write(&channel, 6, 0xa7) // INITIALIZE DEVICE PARAMETERS: eight heads, 31 sectors/track.
+    write(&channel, 2, 31)
+    write(&channel, 7, 0x91)
+    write(&channel, 7, 0xec)
+    let identity = input(&channel, 512)
+    assert(word(identity, 1) == 1 && word(identity, 3) == 16 && word(identity, 6) == 63)
+    assert(word(identity, 54) == 4 && word(identity, 55) == 8 && word(identity, 56) == 31)
+    write(&channel, 6, 0xa0)
+    write(&channel, 2, 2)
+    write(&channel, 3, 31)
+    write(&channel, 4, 0)
+    write(&channel, 5, 0)
+    write(&channel, 7, 0x20)
+    for sector in 30..<32 {
+        assert(ready(&channel) == 0x58)
+        assert(input(&channel, 512)[0] == u8(sector))
+    }
+    assert(read(&channel, 6) == 0xa1 && read(&channel, 3) == 2) // Crossed from head0 to head1.
+}
+
+@test func ide_diagnostic_resets_both_devices_and_only_master_interrupts() {
+    let state = ide_fixture.state(4 * 512)
+    var channel = ide.channel(ide.empty_optical_drive(), test.expect_ok(ide.disk(ide_fixture.backend(state))))
+    write(&channel, 6, 0xb0)
+    write(&channel, 4, 0x55)
+    write(&channel, 5, 0xaa)
+    write(&channel, 7, 0x90) // EXECUTE DEVICE DIAGNOSTIC ignores DEV, selects device 0.
+    assert(channel.irq() && alternate(&channel) == 0)
+    assert(read(&channel, 1) == 1 && read(&channel, 4) == 0x14 && read(&channel, 5) == 0xeb)
+    let _ = read(&channel, 7)
+    assert(!channel.irq()) // Device 1 must not leave a second pending interrupt.
+    write(&channel, 6, 0xb0)
+    assert(read(&channel, 1) == 1 && read(&channel, 4) == 0 && read(&channel, 5) == 0)
+    assert(alternate(&channel) == 0x50 && !channel.irq())
+    assert(core.lock_mutex(state.pointee).pointee.resets == 1)
+}
+
+@test func ide_write_and_flush_failures_and_reset_of_selected_atapi() {
+    let state = ide_fixture.state(4 * 512)
+    var channel = ide.channel(test.expect_ok(ide.disk(ide_fixture.backend(state))), ide.empty_optical_drive())
+    lba(&channel, 1, 1)
+    write(&channel, 7, 0x30)
+    for _ in 0..<256 { write(&channel, 0, 0xbeef, width: 2) }
+    core.lock_mutex(state.pointee).pointee.fail = true
+    assert(ready(&channel) == 0x41 && read(&channel, 1) == 0x40)
+    assert(read(&channel, 2) == 1 && read(&channel, 3) == 1) // Failed sector was not advanced.
+    assert(core.lock_mutex(state.pointee).pointee.stable_writes == 0)
+    write(&channel, 7, 0xe7)
+    assert(ready(&channel) == 0x41 && read(&channel, 1) == 4)
+    write(&channel, 6, 0xb0)
+    write(&channel, 7, 0xa1)
+    assert(channel.irq())
+    control(&channel, 4)
+    control(&channel, 0)
+    assert(!channel.irq() && alternate(&channel) == 0)
+    assert(read(&channel, 4) == 0x14 && read(&channel, 5) == 0xeb) // Slave selection survives SRST.
+    write(&channel, 6, 0xa0)
+    assert(alternate(&channel) == 0x50 && read(&channel, 4) == 0)
+}
+
+@test func macio_ide_pio_completes_without_pci_bus_mastering() {
+    let ram = test.expect_ok(memory.allocate(1024 * 1024))
+    let state = ide_fixture.state(4 * 512)
+    let primary = ide.channel(test.expect_ok(ide.disk(ide_fixture.backend(state))), ide.absent_drive())
+    var host = powermac.uninorth()
+    host.bus.attach(powermac.macio_with_ide(powermac.serial_console(), consume primary,
+        ide.channel(ide.empty_optical_drive(), ide.absent_drive())))
+    test.expect_ok(host.bus.config_function(0x60, 0x10, 4, true, 0x80000000, memory.dma(ram).pointee))
+    test.expect_ok(host.bus.config_function(0x60, 4, 2, true, 2, memory.dma(ram).pointee)) // Memory enabled, BME clear.
+    test.expect_ok(host.bus.access(0x80020060, 1, true, 0xe0, memory.dma(ram).pointee))
+    test.expect_ok(host.bus.access(0x80020020, 1, true, 1, memory.dma(ram).pointee))
+    test.expect_ok(host.bus.access(0x80020030, 1, true, 0, memory.dma(ram).pointee))
+    test.expect_ok(host.bus.access(0x80020070, 1, true, 0x20, memory.dma(ram).pointee))
+    host.bus.tick(1)
+    host.bus.tick(2)
+    assert(test.expect_ok(host.bus.access(0x80020160, 1, false, 0, memory.dma(ram).pointee)) == 0x58)
+    assert(test.expect_ok(host.bus.access(0x80020000, 4, false, 0, memory.dma(ram).pointee)) == 0x6f4a2500)
+    assert(test.expect_ok(host.bus.access(0x80021040, 1, false, 0, memory.dma(ram).pointee)) == 0x14)
+    assert(!host.bus.irq(0)) // MacIO disk IRQs belong to OpenPIC, not PCI INTx.
+}

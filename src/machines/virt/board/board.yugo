@@ -1,0 +1,428 @@
+import base.lifecycle
+import base.diagnostics
+import devices.arm as devices
+import base.execution
+import core
+import services.shared_fs
+import base.memory
+import devices.virtio
+import services.balloon_control
+import services.guest_agent
+import services.clipboard
+import devices.serial_port
+import devices.storage
+import devices.network
+import system
+import devices.gpu
+import frontend.display
+import frontend.input
+import devices.pci
+import machines.virt.machine
+import machines.virt.pci as aarch64_pci
+import devices.usb_media
+import devices.optical_media
+import devices.usb
+import devices.xhci
+import devices.nvme
+import devices.peripheral
+import devices.audio
+import devices.power_button
+import base.checkpoint
+struct PeripheralSlot {
+    let physical_base: u64
+    let bytes: u64
+    var device: Unique<any peripheral.Device>
+}
+struct VirtioSlot {
+    let physical_base: u64
+    let intid: Int
+    var transport: virtio.Mmio
+}
+public struct Board: lifecycle.Retirable {
+    public mutating func checkpoint(_ archive: inout checkpoint.Archive) -> Result<(), StaticString> {
+        let cpus = self.gic.cpu_count()
+        archive.expect(self.kind)?
+        archive.expect(cpus)?
+        archive.expect(self.power_button_enabled)?
+        archive.field(&self.uart)?
+        archive.field(&self.gic)?
+        if self.gic.cpu_count() != cpus { return .err("checkpoint GIC topology mismatch") }
+        archive.field(&self.virtual_timers)?
+        archive.field(&self.physical_timers)?
+        archive.field(&self.rtc)?
+        archive.field(&self.power_button)?
+        self.its.checkpoint(&archive)?
+        archive.expect(self.slots.count())?
+        for index in 0..<self.slots.count() {
+            archive.expect(self.slots[index].physical_base)?
+            archive.expect(self.slots[index].intid)?
+            self.slots[index].transport.checkpoint(&archive)?
+        }
+        self.pci_bus.checkpoint(&archive)?
+        archive.expect(self.peripherals.count())?
+        for index in 0..<self.peripherals.count() {
+            archive.expect(self.peripherals[index].physical_base)?
+            archive.expect(self.peripherals[index].bytes)?
+            self.peripherals[index].device.pointee.checkpoint(&archive)?
+        }
+        return .ok(())
+    }
+    public var uart: devices.Uart
+    public var gic: devices.Gic
+    private var virtual_timers: [devices.Timer; devices.gic_max_cpus] = [devices.Timer(); devices.gic_max_cpus]
+    private var physical_timers: [devices.Timer; devices.gic_max_cpus] = [devices.Timer(); devices.gic_max_cpus]
+    public var rtc: devices.Rtc
+    private let power_button_enabled: Bool
+    private var power_button: power_button.Device
+    private var slots: core.Buffer<VirtioSlot>
+    private let kind: machine.Kind
+    private var pci_bus: pci.Bus
+    private var its: devices.Its
+    private var peripherals: core.Buffer<PeripheralSlot>
+    public func capture_state(_ report: inout diagnostics.Report) {
+        report.group("board.power_button", 0)
+        report.value("enabled", if self.power_button_enabled { 1 } else { 0 })
+        report.value("pending", if self.power_button.irq() { 1 } else { 0 })
+        self.gic.capture_state(&report)
+        self.its.capture_state(&report)
+        for cpu in 0..<self.gic.cpu_count() {
+            report.group("board.timers", u64(cpu))
+            report.value("CNTP_CTL", self.physical_timers[cpu].control)
+            report.value("CNTP_CVAL", self.physical_timers[cpu].compare)
+            report.value("emulated_CNTV_CTL", self.virtual_timers[cpu].control)
+            report.value("emulated_CNTV_CVAL", self.virtual_timers[cpu].compare)
+        }
+        self.pci_bus.capture_state(&report)
+        for slot in borrow self.peripherals {
+            slot.pointee.device.pointee.capture_state(&report, at: slot.pointee.physical_base)
+        }
+    }
+
+    public mutating func attach_peripheral(_ base: u64, _ bytes: u64, _ device: Unique<any peripheral.Device>) {
+        // Placement comes from the board's static memory map, never the guest.
+        assert(bytes > 0 && base <= 0xffffffffffffffff - bytes)
+        for slot in borrow self.peripherals {
+            assert(base >= slot.pointee.physical_base + slot.pointee.bytes || slot.pointee.physical_base >= base + bytes)
+        }
+        self.peripherals.append(PeripheralSlot(physical_base: base, bytes: bytes, device: consume device))
+    }
+    mutating func attach(_ device: Unique<any virtio.Device>, slot: Int, function: Int = 0, multi_function: Bool = false) {
+        if machine.has_pci(self.kind) {
+            // Slots stay fixed when devices are absent; every function advertises INTA,
+            // with root routing swizzled by slot.
+            let transport = virtio.pci_transport(consume device, msix: true)
+            self.pci_bus.attach(pci.endpoint(pci.bdf(device: slot, function: function), pin: aarch64_pci.route(slot, 0),
+                Unique<any pci.Device>(core.unique(consume transport)), multi_function: multi_function))
+        } else {
+            assert(function == 0 && !multi_function) // one virtio-mmio window per slot
+            let transport = virtio.mmio(consume device)
+            self.slots.append(VirtioSlot(physical_base: devices.virtio_base + u64(slot - 1) * devices.virtio_size,
+                intid: devices.virtio_intid + slot - 1, transport: consume transport))
+        }
+    }
+    public mutating func attach_shared_folders(_ attachments: shared_fs.Attachments) {
+        assert(machine.has_pci(self.kind))
+        for index in 0..<shared_fs.export_limit {
+            if let item = attachments.at(index) {
+                item.port.reset()
+                let device = virtio.fs(item.tag, Unique<any shared_fs.Connection>(core.unique(item.port)))
+                self.attach(Unique<any virtio.Device>(core.unique(consume device)), slot: shared_fs.first_pci_slot + index)
+            }
+        }
+    }
+    // `slot` comes from a validated machine.DiskAttachment: slot 1 on either
+    // machine, or 15..31 on the v2 PCI bus (machine.disk_slot_available).
+    public mutating func attach_disk(_ port: storage.Port, interface: storage.Interface = .virtio, slot: Int = machine.disk_slot) {
+        assert(machine.disk_slot_available(self.kind, slot))
+        if interface == .nvme {
+            // Arm interrupt routing belongs here, never in the NVMe controller.
+            let disk = nvme.controller(Unique<any storage.Backend>(core.unique(port)), identifier: port.identifier())
+            self.pci_bus.attach(pci.endpoint(u16(slot << 3), pin: aarch64_pci.route(slot, 0),
+                Unique<any pci.Device>(core.unique(consume disk))))
+            return
+        }
+        let disk = virtio.block(Unique<any storage.Backend>(core.unique(port)))
+        self.attach(Unique<any virtio.Device>(core.unique(consume disk)), slot: slot)
+    }
+    // `function` and `multi_function` come from validated
+    // machine.NetworkAttachments: function 0 alone, or 0..7 with the
+    // multi-function bit on every function when there are several adapters.
+    public mutating func attach_network(_ backend: Unique<any network.Backend>, mac: network.MacAddress = network.default_user_mac,
+                                        function: Int = 0, multi_function: Bool = false) {
+        assert(function >= 0 && function < machine.maximum_network_adapters(self.kind))
+        // The session polls devices before an idle CPU waits, so the driver
+        // need not notify for receive buffers.
+        let net = virtio.net(consume backend, mac: mac, receive_notifications: false)
+        self.attach(Unique<any virtio.Device>(core.unique(consume net)), slot: machine.network_slot,
+            function: function, multi_function: multi_function)
+    }
+    public mutating func attach_balloon(_ channel: balloon_control.Channel) {
+        let device = virtio.balloon(channel)
+        // PCI slot 8 follows USB slot 7; the initial balloon profile is v2 only.
+        self.attach(Unique<any virtio.Device>(core.unique(consume device)), slot: 8)
+    }
+    public mutating func attach_guest_agent(_ channel: guest_agent.Channel) {
+        let backend = guest_agent.agent(channel)
+        let device = virtio.serial(guest_agent.port_name(), Unique<any serial_port.Backend>(core.unique(consume backend)))
+        // Slot 9 remains stable when balloon/USB or another device is absent.
+        self.attach(Unique<any virtio.Device>(core.unique(consume device)), slot: 9)
+    }
+    public mutating func attach_clipboard(_ channel: clipboard.Channel) {
+        let backend = clipboard.agent(channel)
+        let device = virtio.serial(clipboard.port_name(), Unique<any serial_port.Backend>(core.unique(consume backend)))
+        self.attach(Unique<any virtio.Device>(core.unique(consume device)), slot: 14)
+    }
+    public mutating func attach_rng(_ entropy: Unique<any system.Entropy & Send>) {
+        let rng = virtio.rng(consume entropy)
+        self.attach(Unique<any virtio.Device>(core.unique(consume rng)), slot: 3)
+    }
+    public mutating func attach_gpu(_ output: display.Port) {
+        let renderer = gpu.software(output)
+        let device = virtio.graphics(Unique<any gpu.Renderer>(core.unique(consume renderer)))
+        self.attach(Unique<any virtio.Device>(core.unique(consume device)), slot: 4)
+    }
+    public mutating func attach_input(_ keyboard: input.Port, _ pointer: input.Port, mode: input.PointerMode = .absolute) {
+        let keys = virtio.input_device(.keyboard, keyboard)
+        self.attach(Unique<any virtio.Device>(core.unique(consume keys)), slot: 5)
+        let pointer_device = virtio.input_device(.pointer, pointer, pointer_mode: mode)
+        self.attach(Unique<any virtio.Device>(core.unique(consume pointer_device)), slot: 6)
+    }
+    public mutating func attach_usb(_ keyboard: input.Port, _ pointer: input.Port, mode: input.PointerMode, media: Optional<storage.Port>, disk: Optional<storage.Port>, hotplug: Optional<usb_media.Channel>, input_enabled: Bool = true, sound: Optional<Unique<any audio.Backend>>, audio_compatibility: usb.AudioCompatibility = .standard, optical: Optional<optical_media.Channel> = .none, ethernet: Optional<Unique<any network.Backend>> = .none, mac: network.MacAddress = network.default_user_mac) -> Result<(), StaticString> {
+        var controller = xhci.controller()
+        if input_enabled {
+            let keys = usb.hid(.keyboard, keyboard)
+            controller.attach_at(1, usb.peripheral(Unique<any usb.Device>(core.unique(consume keys))))
+            let mouse = usb.hid(.pointer, pointer, pointer_mode: mode)
+            controller.attach_at(2, usb.peripheral(Unique<any usb.Device>(core.unique(consume mouse))))
+        }
+        if let channel = optical {
+            let drive = usb.optical_drive(channel)
+            controller.attach_at(3, usb.peripheral(Unique<any usb.Device>(core.unique(consume drive))))
+        } else if var disk = media {
+            let optical_block_bytes: u64 = 2048 // MMC DVD-ROM logical block size
+            if disk.capacity_bytes() < optical_block_bytes || disk.capacity_bytes() % optical_block_bytes != 0 {
+                return .err("CD-ROM image must contain complete 2048-byte logical blocks")
+            }
+            disk.reset()
+            let drive = usb.mass_storage(Unique<any storage.Backend>(core.unique(disk)), serial: "000000000001")
+            controller.attach_at(3, usb.peripheral(Unique<any usb.Device>(core.unique(consume drive))))
+        }
+        if case .some(let backend) = consume sound {
+            let device = usb.audio_device(consume backend, compatibility: audio_compatibility)
+            controller.attach_at(4, usb.peripheral(Unique<any usb.Device>(core.unique(consume device))))
+        }
+        if var image = disk {
+            // storage.open validates complete 512-byte sectors for raw disks.
+            image.reset()
+            let drive = usb.mass_storage(Unique<any storage.Backend>(core.unique(image)),
+                serial: "000000000002", medium: .disk)
+            controller.attach_at(5, usb.peripheral(Unique<any usb.Device>(core.unique(consume drive))))
+        }
+        if case .some(let backend) = consume ethernet {
+            let device = usb.ncm(consume backend, mac: mac)
+            controller.attach_at(machine.usb_network_port, usb.peripheral(Unique<any usb.Device>(core.unique(consume device))))
+        }
+        if let channel = hotplug {
+            controller.manage_disk(channel)
+            // The media opener can finish after epoch() captured an empty
+            // port. Acknowledge only a peripheral actually installed above;
+            // otherwise poll_media must perform the pending attachment.
+            if let _ = disk { channel.attached() }
+        }
+        let usb_slot = 7 // stable after virtio slots1..6, independent of attachment presence
+        self.pci_bus.attach(pci.endpoint(u16(usb_slot << 3), pin: aarch64_pci.route(usb_slot, 0),
+            Unique<any pci.Device>(core.unique(consume controller))))
+        return .ok(())
+    }
+    public mutating func pause(_ paused: Bool) {
+        for index in 0..<self.slots.count() { self.slots[index].transport.pause(paused) }
+        self.pci_bus.pause(paused)
+    }
+    // Host descriptors an idle worker may wait on instead of sleeping: one per
+    // virtio device waiting for host work, such as a network adapter with a
+    // posted receive buffer (devices.network Backend.idle_descriptor).
+    public mutating func idle_descriptors(_ descriptors: inout core.Buffer<i32>, limit: Int) {
+        for index in 0..<self.slots.count() {
+            if descriptors.count() == limit { return }
+            if let descriptor = self.slots[index].transport.idle_descriptor() { descriptors.append(descriptor) }
+        }
+        self.pci_bus.idle_descriptors(&descriptors, limit: limit)
+    }
+    public func next_device_poll_microseconds() -> Optional<u64> { return self.pci_bus.next_poll_microseconds() }
+    public mutating func begin_retirement() {
+        for i in 0..<self.slots.count() { self.slots[i].transport.begin_retirement() }
+        self.pci_bus.begin_retirement()
+    }
+    public mutating func poll_retirement() -> Result<lifecycle.Retirement, StaticString> {
+        var state = self.pci_bus.poll_retirement()?
+        for i in 0..<self.slots.count() {
+            if self.slots[i].transport.poll_retirement()? == .pending { state = .pending }
+        }
+        return .ok(state)
+    }
+    public mutating func poll_devices(_ ram: inout any memory.Dma) -> Result<(), StaticString> {
+        // No RAM access: this also progresses cancelled PCI work while bus
+        // mastering/DRIVER_OK is off. Live queue completion remains gated.
+        let _ = self.poll_retirement()?
+        for index in 0..<self.peripherals.count() { self.peripherals[index].device.pointee.poll()? }
+        if machine.has_pci(self.kind) {
+            self.its.poll(&self.gic, &ram)
+            self.pci_bus.poll(&ram)
+            let background = self.pci_bus.poll_background()
+            // Sample any earlier device effects even when later background
+            // work reports a failure; never lose a pending interrupt edge.
+            self.refresh_pci_interrupts()
+            background?
+            let messages_per_poll = 64 // bound MSI traffic between control checkpoints
+            for _ in 0..<messages_per_poll {
+                if let request = self.pci_bus.next_message() {
+                    if request.message.address != devices.gic_its_base + devices.its_translater {
+                        return .err("PCI MSI destination is outside the ITS translator")
+                    }
+                    self.its.translate(request.requester, request.message.data, &self.gic, &ram)?
+                } else { break }
+            }
+            self.refresh_pci_interrupts()
+        }
+        for i in 0..<self.slots.count() {
+            self.slots[i].transport.poll(&ram)
+            self.gic.line(self.slots[i].intid, self.slots[i].transport.irq())
+        }
+        return .ok(())
+    }
+    mutating func refresh_pci_interrupts() {
+        for pin in 0..<aarch64_pci.pin_count {
+            self.gic.line(aarch64_pci.first_intid + pin, self.pci_bus.irq(pin))
+        }
+    }
+    public func irq(cpu: Int = 0) -> Bool { return self.gic.next(cpu: cpu) != devices.gic_spurious_intid }
+    public func power_button_pending() -> Bool { return self.power_button.irq() }
+    public mutating func press_power_button() -> Bool {
+        if !self.power_button_enabled { return false }
+        let accepted = self.power_button.press()
+        self.gic.line(devices.power_button_intid, self.power_button.irq())
+        return accepted
+    }
+    public mutating func update(_ now: u64, software_timer: Bool, frequency: u64 = 24000000) {
+        self.update_pci_clock(now, frequency)
+        self.uart.tick(now, frequency)
+        self.rtc.tick(now)
+        self.gic.line(devices.rtc_intid, self.rtc.irq())
+        self.gic.line(devices.uart_intid, self.uart.irq())
+        for cpu in 0..<self.gic.cpu_count() {
+            if software_timer { self.gic.line(devices.virtual_timer_intid, self.virtual_timers[cpu].asserted(now), cpu: cpu) }
+            self.gic.line(devices.physical_timer_intid, self.physical_timers[cpu].asserted(now), cpu: cpu)
+        }
+    }
+    public mutating func access(_ event: execution.Exit, _ now: u64, _ frequency: u64, _ ram: inout any memory.Dma) -> Result<u64, StaticString> {
+        // MMIO exits happen after backend execution, possibly well after the
+        // preceding poll. Observe elapsed RTC time before a load/match/clear.
+        self.rtc.tick(now)
+        self.update_pci_clock(now, frequency)
+        switch event.kind {
+        case .read:
+            let value = self.mmio(event.address, event.width, false, 0, ram)?
+            return .ok(if event.width == 8 { value } else { value & ((u64(1) << u64(event.width * 8)) - 1) })
+        case .write: return self.mmio(event.address, event.width, true, event.value, ram)
+        case .sys_read:
+            // CNT* selectors occupy the timer range; the device rejects unknowns.
+            if devices.physical_timer_register(event.address) { return self.physical_timers[event.cpu].read(event.address, now, frequency) }
+            if event.address >= devices.timer_frequency_register { return self.virtual_timers[event.cpu].read(event.address, now, frequency) }
+            return self.gic.sys_read_with_ram(event.address, &ram, cpu: event.cpu)
+        case .sys_write:
+            if devices.physical_timer_register(event.address) { self.physical_timers[event.cpu].write(event.address, event.value, now)? }
+            else if event.address >= devices.timer_frequency_register { self.virtual_timers[event.cpu].write(event.address, event.value, now)? }
+            else { self.gic.sys_write(event.address, event.value, cpu: event.cpu)? }
+            return .ok(0)
+        default: return .err("exit is not a board access")
+        }
+    }
+    mutating func update_pci_clock(_ ticks: u64, _ frequency: u64) {
+        if !machine.has_pci(self.kind) { return }
+        let microseconds_per_second: u64 = 1000000
+        // Divide first to avoid multiplying a long-running counter by1e6.
+        let seconds = ticks / frequency
+        let fractional = ticks % frequency
+        self.pci_bus.tick(seconds * microseconds_per_second + fractional * microseconds_per_second / frequency)
+    }
+    mutating func mmio(_ address: u64, _ width: Int, _ write: Bool, _ value: u64, _ ram: borrowing any memory.Dma) -> Result<u64, StaticString> {
+        if width != 1 && width != 2 && width != 4 && width != 8 { return .err("invalid bus access width") }
+        for index in 0..<self.peripherals.count() {
+            let base = self.peripherals[index].physical_base
+            if address >= base && address - base < self.peripherals[index].bytes {
+                if u64(width) > self.peripherals[index].bytes - (address - base) { return .err("access crosses peripheral boundary") }
+                return self.peripherals[index].device.pointee.access(address - base, width, write, value)
+            }
+        }
+        if machine.has_pci(self.kind) {
+            if address >= devices.gic_its_base && address - devices.gic_its_base < devices.gic_its_size {
+                return self.its.access(address - devices.gic_its_base, width, write, value)
+            }
+            if address >= aarch64_pci.ecam_base && address - aarch64_pci.ecam_base < aarch64_pci.ecam_bytes {
+                let result = self.pci_bus.config(address - aarch64_pci.ecam_base, width, write, value, ram)
+                self.refresh_pci_interrupts()
+                return result
+            }
+            if address >= aarch64_pci.memory_base && address - aarch64_pci.memory_base < aarch64_pci.memory_bytes {
+                let result = self.pci_bus.access(address, width, write, value, ram)
+                self.refresh_pci_interrupts()
+                return result
+            }
+        }
+        for i in 0..<self.slots.count() {
+            let base = self.slots[i].physical_base
+            if address >= base && address - base < devices.virtio_size {
+                return self.slots[i].transport.access(address - base, width, write, value, ram)
+            }
+        }
+        if address >= devices.uart_base && address < devices.uart_base + devices.uart_size { return self.uart.access(address - devices.uart_base, width, write, value) }
+        if address >= devices.rtc_base && address < devices.rtc_base + devices.rtc_size {
+            let result = self.rtc.access(address - devices.rtc_base, width, write, value)
+            self.gic.line(devices.rtc_intid, self.rtc.irq())
+            return result
+        }
+        if self.power_button_enabled && address >= devices.power_button_base && address - devices.power_button_base < power_button.register_bytes {
+            let result = self.power_button.access(address - devices.power_button_base, width, write)
+            self.gic.line(devices.power_button_intid, self.power_button.irq())
+            return result
+        }
+        if (address >= devices.gic_distributor_base && address < devices.gic_distributor_base + devices.gic_distributor_size) ||
+           (address >= devices.gic_redistributor_base && address < devices.gic_redistributor_base + u64(self.gic.cpu_count()) * devices.gic_redistributor_size) { return self.gic.access(address, width, write, value, ram) }
+        return .err("unmapped MMIO address")
+    }
+    public mutating func reset_cpu_timers(_ cpu: Int) {
+        self.virtual_timers[cpu] = devices.Timer()
+        self.physical_timers[cpu] = devices.Timer()
+        self.gic.line(devices.virtual_timer_intid, false, cpu: cpu)
+        self.gic.line(devices.physical_timer_intid, false, cpu: cpu)
+    }
+    public func idle_deadline(cpu: Int = 0) -> Optional<u64> {
+        var next = self.rtc.deadline()
+        if self.physical_timers[cpu].armed() {
+            if let rtc_ticks = next {
+                if self.physical_timers[cpu].compare < rtc_ticks { next = .some(self.physical_timers[cpu].compare) }
+            } else { next = .some(self.physical_timers[cpu].compare) }
+        }
+        if self.virtual_timers[cpu].armed() {
+            if let rtc_ticks = next {
+                if self.virtual_timers[cpu].compare < rtc_ticks { next = .some(self.virtual_timers[cpu].compare) }
+            } else { next = .some(self.virtual_timers[cpu].compare) }
+        }
+        return next
+    }
+}
+public func create(linux: Bool = false, kind: machine.Kind = .virt_aarch64_v1, cpus: Int = 1, power_button enabled: Bool = false) -> Board {
+    var board = Board(uart: devices.uart(), gic: devices.gic(cpu_count: cpus, lpi: machine.has_pci(kind)), rtc: devices.reset_rtc(),
+        power_button_enabled: enabled, power_button: power_button.device(), slots: core.buffer<VirtioSlot>(capacity: 6),
+        kind: kind, pci_bus: pci.bus(pci.Window(base: aarch64_pci.memory_base, bytes: aarch64_pci.memory_bytes)), its: devices.its(),
+        peripherals: core.buffer<PeripheralSlot>(capacity: 1))
+    if linux {
+        // Linux earlycon inherits UARTEN from firmware. Bare guests retain
+        // reset state and explicitly enable the UART themselves.
+        let uart_enable: u64 = 1
+        board.uart.control |= uart_enable
+        // Eight priority bits make Linux access ICC_AP0R3, which faults on this HVF host; five use AP0R0/AP1R0 only.
+        board.gic.priority_bits = 5
+    }
+    return consume board
+}

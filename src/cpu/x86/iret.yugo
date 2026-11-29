@@ -1,0 +1,113 @@
+import base.memory
+
+func frame_read(_ cpu: inout Cpu, _ ram: inout memory.Ram, pointer: u64, index: Int, width: Int) -> Result<u64, CpuError> {
+    let offset = (pointer &+ u64(index * width)) & width_mask(stack_width(cpu))
+    let linear = segment_linear(cpu, segment: .ss, offset: offset, bytes: width, access: .read)?
+    return read_data(&cpu, &ram, linear: linear, width: width)
+}
+func iret_flags(_ current: u64, image: u64, privilege: u8) -> u64 {
+    var writable = arithmetic_flags | trap_flag | direction_flag | nested_task_flag |
+        resume_flag | alignment_flag | identification_flag
+    if u64(privilege) <= ((current & iopl_flags) >> 12) { writable |= interrupt_flag }
+    if privilege == 0 { writable |= iopl_flags | virtual_interrupt_flag | virtual_pending_flag }
+    // VM is ignored here; the legacy nine-dword return installs it separately.
+    // Reserved bits read zero, except fixed-one bit 1.
+    let retained = interrupt_flag | iopl_flags | virtual_interrupt_flag | virtual_pending_flag
+    return (image & writable) | (current & retained & ~writable) | reserved_flag
+}
+func outer_return_segment(_ cache: SegmentCache, segment: Segment, privilege: u8) -> SegmentCache {
+    // Outer returns invalidate selectors without reloading segments; null FS/GS may retain live MSR-installed TLS bases.
+    if (segment == .fs || segment == .gs) && cache.selector & ~selector_rpl == 0 { return cache }
+    // Remove data/nonconforming-code segments that the outer CPL cannot load.
+    if cache.selector & ~selector_rpl == 0 || (!cache.conforming && cache.privilege < privilege) {
+        return SegmentCache(selector: 0, limit: 0, usable: false, default32: false)
+    }
+    return cache
+}
+public func return_from_exception(_ cpu: inout Cpu, _ ram: inout memory.Ram, width: Int) -> Result<u64, CpuError> {
+    // IRET releases NMI blocking even if stack or selector validation subsequently faults.
+    cpu.nmi_blocked = false
+    if cpu.mode == .real16 { return return_from_real_exception(&cpu, &ram, width: width) }
+    if virtual_8086(cpu) { return return_within_virtual_mode(&cpu, &ram, width: width) }
+    let active = ia32e_active(cpu)
+    let long_mode = cpu.mode == .long64
+    if cpu.flags.read() & nested_task_flag != 0 {
+        if active { return .err(protection_fault()) }
+        return .err(.unsupported("x86 nested-task IRET is not implemented"))
+    }
+    if (long_mode && width != 8) || (!long_mode && width != 4 && (active || width != 2)) {
+        return .err(.unsupported("x86 supports legacy IRET/IRETD, compatibility IRETD and 64-bit IRETQ"))
+    }
+    if active && !long_mode && !cpu.ss.default32 { return .err(.unsupported("x86 compatibility IRET with a 16-bit stack is not implemented")) }
+    let pointer = cpu.gpr[stack_pointer] & width_mask(stack_width(cpu))
+    let target = frame_read(&cpu, &ram, pointer: pointer, index: 0, width: width)?
+    let selector = u16(truncating: frame_read(&cpu, &ram, pointer: pointer, index: 1, width: width)?)
+    let flags = frame_read(&cpu, &ram, pointer: pointer, index: 2, width: width)?
+    if !active && flags & virtual_mode_flag != 0 && cpu.privilege == 0 {
+        return return_to_virtual_mode(&cpu, &ram, pointer: pointer, target: target, selector: selector, flags: flags)
+    }
+    let loaded = exception_code(&cpu, &ram, selector: selector, returning: true)?
+    let code = decoded_segment(loaded.bits, selector: selector)
+    let privilege = u8(selector & selector_rpl)
+    let outer_return = privilege != cpu.privilege
+    if active && code.long_code && code.default32 { return .err(selector_fault(selector)) }
+    let returning_long = active && code.long_code
+    if active && !returning_long && !code.default32 { return .err(.unsupported("x86 IRET to 16-bit compatibility code is not implemented")) }
+    var new_pointer = (pointer &+ u64(3 * width)) & width_mask(stack_width(cpu))
+    var stack = cpu.ss
+    var stack_descriptor: Optional<SegmentDescriptor> = .none
+    if long_mode || outer_return {
+        // IRETQ always pops RSP/SS; IRETD does so only for an outer return.
+        // The restored pointer is not accessed until a later stack operation.
+        new_pointer = frame_read(&cpu, &ram, pointer: pointer, index: 3, width: width)?
+        let stack_selector = u16(truncating: frame_read(&cpu, &ram, pointer: pointer, index: 4, width: width)?)
+        if stack_selector & ~selector_rpl == 0 {
+            if !returning_long || privilege == 3 || u8(stack_selector & selector_rpl) != privilege { return .err(protection_fault()) }
+            stack = SegmentCache(selector: stack_selector, limit: 0, privilege: privilege, usable: false, default32: false)
+        } else {
+            if u8(stack_selector & selector_rpl) != privilege { return .err(selector_fault(stack_selector)) }
+            let descriptor = read_descriptor(&cpu, &ram, selector: stack_selector,
+                address_error_code: u32(stack_selector & ~selector_rpl))?
+            stack = decoded_segment(descriptor.bits, selector: stack_selector)
+            if descriptor.bits & descriptor_application == 0 || stack.executable || !stack.writable || stack.privilege != privilege {
+                return .err(selector_fault(stack_selector))
+            }
+            // A nonpresent return stack reports #SS with its selector, unlike a current-stack limit fault.
+            if descriptor.bits & descriptor_present == 0 { return .err(stack_selector_fault(stack_selector)) }
+            if active && !returning_long && !stack.default32 { return .err(.unsupported("x86 IRET to a 16-bit compatibility stack is not implemented")) }
+            stack_descriptor = .some(descriptor)
+        }
+    }
+    if long_mode && !returning_long && target > full_legacy_limit {
+        // Intel's IRET pseudocode names EIP for the compatibility limit
+        // check; AMD names the full popped temporary. Keep nonzero upper
+        // RIP images explicit until that boundary has a hardware probe.
+        return .err(.unsupported("x86 IRETQ to compatibility code requires a zero-extended 32-bit target"))
+    }
+    if (returning_long && !canonical(target)) || (!returning_long && target > code.limit) { return .err(protection_fault()) }
+    access_descriptor(&cpu, &ram, loaded)?
+    if let descriptor = stack_descriptor { access_descriptor(&cpu, &ram, descriptor)? }
+    let current_flags = cpu.flags.read()
+    var restored_flags = iret_flags(current_flags, image: flags, privilege: cpu.privilege)
+    // A word IRET restores FLAGS only; AC/ID/RF and other upper EFLAGS bits
+    // remain live. Frame width is independent of both CS.D and SS.B.
+    if width == 2 { restored_flags = (current_flags & ~width_mask(2)) | (restored_flags & width_mask(2)) }
+    let pointer_bytes = if long_mode { 8 } else if outer_return {
+        if returning_long { 8 } else { if stack.default32 { 4 } else { 2 } }
+    } else { stack_width(cpu) }
+    // Frame reads use the old SS and code mode throughout. Commit the
+    // decode mode only after every descriptor check and accessed-bit write.
+    cpu.cs = code
+    cpu.mode = if returning_long { .long64 } else { .protected32 }
+    cpu.write_register(stack_pointer, width: pointer_bytes, value: new_pointer)
+    cpu.ss = stack
+    cpu.privilege = privilege
+    cpu.flags.set(restored_flags)
+    if outer_return {
+        cpu.ds = outer_return_segment(cpu.ds, segment: .ds, privilege: privilege)
+        cpu.es = outer_return_segment(cpu.es, segment: .es, privilege: privilege)
+        cpu.fs = outer_return_segment(cpu.fs, segment: .fs, privilege: privilege)
+        cpu.gs = outer_return_segment(cpu.gs, segment: .gs, privilege: privilege)
+    }
+    return .ok(target)
+}

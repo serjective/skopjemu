@@ -1,0 +1,154 @@
+import core
+import base.memory
+
+const descriptor_bytes: u64 = 16 // General ED/TD: four dwords, 16-byte aligned.
+const iso_descriptor_bytes: u64 = 32 // Four dwords plus eight 16-bit packet offsets.
+const endpoint_skip: u32 = 1 << 14 // ED.K, software temporarily owns the endpoint.
+const endpoint_isochronous: u32 = 1 << 15 // ED.F selects the isochronous TD format.
+const endpoint_halted: u32 = 1 << 0 // ED.HeadP.H.
+const endpoint_direction_shift: u32 = 11 // ED.D[12:11]; 0/3 defer to general TD.DP.
+const endpoint_packet_shift: u32 = 16 // ED.MPS[26:16], maximum packet size in bytes.
+const endpoint_packet_mask: u32 = 0x7ff
+const transfer_direction_shift: u32 = 19 // General TD.DP[20:19]: SETUP/OUT/IN/reserved.
+const direction_out: u32 = 1
+const direction_in: u32 = 2
+const direction_reserved: u32 = 3
+const transfer_delay_shift: u32 = 21 // TD.DI[23:21], done interrupt delay in frames.
+const transfer_condition_shift: u32 = 28 // TD.CC[31:28], completion condition.
+const transfer_condition_mask: u32 = 15 << transfer_condition_shift
+const condition_data_overrun: u32 = 8 // OpenHCI CC=1000 (data overrun), also used here for expired ISO TDs.
+const iso_frame_count_shift: u32 = 24 // ITD.FC[26:24], packet count minus one.
+const iso_offset_page: u32 = 1 << 12 // Offset/PSW.PS selects BP0 or BE's 4-KiB page.
+const iso_not_accessed_mask: u32 = 0xe000 // Offset/PSW bits 15:13 identify a packet the controller has yet to access.
+const dma_page_bytes: u32 = 4096 // OHCI buffer pages are always 4 KiB, independent of the host.
+const dma_page_offset: u32 = dma_page_bytes - 1
+const dma_page_mask: u32 = ~dma_page_offset
+const maximum_endpoint_links: Int = 32 // Caps endpoint-descriptor traversal to bound cyclic guest lists.
+const maximum_transfer_steps: Int = 32 // Packet/retirement bound per ED/frame, including cyclic TDs.
+const no_done_interrupt: u32 = 7 // DI=7 suppresses an interrupt until another TD requests one.
+
+struct EndpointDescriptor {
+    let flags: u32
+    let tail: u32
+    var head: u32
+    let next: u32
+}
+struct TransferDescriptor {
+    let flags: u32
+    let buffer: u32
+    let next: u32
+    let end: u32
+}
+func read_endpoint(_ physical: u32, _ ram: borrowing any memory.Dma) -> Result<EndpointDescriptor, StaticString> {
+    let address = u64(physical)
+    if !ram.contains(address, descriptor_bytes) { return .err("OHCI endpoint descriptor outside guest RAM") }
+    return .ok(EndpointDescriptor(flags: u32(ram.read(address, 4)?),
+        tail: u32(ram.read(address + 4, 4)?), head: u32(ram.read(address + 8, 4)?),
+        next: u32(ram.read(address + 12, 4)?)))
+}
+func read_transfer(_ physical: u32, _ ram: borrowing any memory.Dma) -> Result<TransferDescriptor, StaticString> {
+    let address = u64(physical)
+    if !ram.contains(address, descriptor_bytes) { return .err("OHCI transfer descriptor outside guest RAM") }
+    return .ok(TransferDescriptor(flags: u32(ram.read(address, 4)?),
+        buffer: u32(ram.read(address + 4, 4)?), next: u32(ram.read(address + 8, 4)?),
+        end: u32(ram.read(address + 12, 4)?)))
+}
+struct DoneQueue {
+    var head: u32 = 0
+    var delay: u32 = no_done_interrupt
+}
+func read_payload(_ start: u32, _ end: u32, count: u32, _ ram: borrowing any memory.Dma) -> Result<(), StaticString> {
+    // The second buffer page comes from BE, not necessarily the next physical
+    // page. Read in small chunks so failed DMA remains observable without
+    // allocating a USB packet for a device that is known to be absent.
+    var scratch: [u8; 64] = [0; 64]
+    var physical = u64(start)
+    var remaining = count
+    let first_bytes = core.min(count, dma_page_bytes - (start & dma_page_offset))
+    var page_remaining = first_bytes
+    while remaining > 0 {
+        if page_remaining == 0 {
+            physical = u64(end & dma_page_mask)
+            page_remaining = remaining
+        }
+        let bytes = core.min(page_remaining, u32(64))
+        ram.read_into(physical, inout scratch[0..<Int(bytes)])?
+        physical += u64(bytes)
+        remaining -= bytes
+        page_remaining -= bytes
+    }
+    return .ok(())
+}
+func visit_iso_transfer(_ endpoint: inout EndpointDescriptor, at endpoint_physical: u32, frame: u32,
+                        done: inout DoneQueue, ports: borrowing core.Buffer<Port>, _ ram: inout any memory.Dma) -> Result<Bool, StaticString> {
+    let physical = endpoint.head & endpoint_pointer_mask
+    if physical == 0 { return .err("OHCI active endpoint has a null isochronous descriptor") }
+    if !ram.contains(u64(physical), iso_descriptor_bytes) { return .err("OHCI isochronous descriptor outside guest RAM") }
+    let transfer = read_transfer(physical, ram)?
+    var offsets: [u32; 8] = [0; 8]
+    for index in 0..<8 { offsets[index] = u32(ram.read(u64(physical) + 16 + u64(index * 2), 2)?) }
+    let starting_frame = transfer.flags & frame_number_mask
+    var relative = Int((frame + frame_number_modulus - starting_frame) & frame_number_mask)
+    if relative >= Int(frame_number_high_bit) { relative -= Int(frame_number_modulus) } // Signed modular 16-bit frame subtraction.
+    let last_packet = Int((transfer.flags >> iso_frame_count_shift) & 7)
+    if relative < 0 { return .ok(false) }
+    if relative > last_packet {
+        if transfer.flags >> transfer_condition_shift == condition_data_overrun { return .ok(false) }
+        let flags = (transfer.flags & ~transfer_condition_mask) | (condition_data_overrun << transfer_condition_shift)
+        let next_head = (endpoint.head & ~endpoint_pointer_mask) | (transfer.next & endpoint_pointer_mask)
+        // Publish retirement only after the TD's condition and done link exist.
+        // Guest-owned BP0/BE/packet offsets and ED tail/next remain untouched.
+        ram.write(u64(physical), 4, u64(flags))?
+        ram.write(u64(physical) + 8, 4, u64(done.head))?
+        ram.write(u64(endpoint_physical) + 8, 4, u64(next_head))?
+        endpoint.head = next_head
+        done.head = physical
+        done.delay = core.min(done.delay, (transfer.flags >> transfer_delay_shift) & 7)
+        return .ok(true)
+    }
+    let direction = (endpoint.flags >> endpoint_direction_shift) & 3
+    if direction == direction_reserved || transfer.buffer == 0 || transfer.end == 0 { return .ok(false) }
+    let start_offset = offsets[relative]
+    let next_offset = if relative < last_packet { offsets[relative + 1] } else { transfer.end }
+    if start_offset & iso_not_accessed_mask == 0 { return .ok(false) }
+    if relative < last_packet && (next_offset & iso_not_accessed_mask == 0 || start_offset > next_offset) { return .ok(false) }
+    let first_page = transfer.buffer & dma_page_mask
+    let second_page = transfer.end & dma_page_mask
+    let start_page = if start_offset & iso_offset_page == 0 { first_page } else { second_page }
+    let start = start_page | (start_offset & dma_page_offset)
+    var end = next_offset
+    if relative < last_packet {
+        let end_offset = next_offset - 1
+        let end_page = if end_offset & iso_offset_page == 0 { first_page } else { second_page }
+        end = end_page | (end_offset & dma_page_offset)
+    }
+    if start > end { return .ok(false) }
+    let bytes = if start & dma_page_mask == end & dma_page_mask { end - start + 1 }
+                else { (end & dma_page_offset) + dma_page_bytes + 1 - (start & dma_page_offset) }
+    if direction != direction_in { read_payload(start, end, count: bytes, ram)? }
+    if let _ = addressed_port(ports, u8(endpoint.flags & endpoint_address_mask)) {
+        return .err("OHCI live isochronous device transfers are unsupported")
+    }
+    return .ok(false) // Absent device: no response, no packet-status mutation.
+}
+func visit_endpoint_list(_ head: u32, frame: u32, done: inout DoneQueue, ports: inout core.Buffer<Port>,
+                         _ ram: inout any memory.Dma) -> Result<Bool, StaticString> {
+    var physical = head & endpoint_pointer_mask
+    var active = false
+    for _ in 0..<maximum_endpoint_links {
+        if physical == 0 { break } // ED link zero terminates the list, unlike HCCA/buffer GPA zero.
+        var endpoint = read_endpoint(physical, ram)?
+        let next = endpoint.next & endpoint_pointer_mask
+        if endpoint.flags & endpoint_skip == 0 && endpoint.head & endpoint_halted == 0 {
+            for _ in 0..<maximum_transfer_steps {
+                if endpoint.head & endpoint_halted != 0 || endpoint.head & endpoint_pointer_mask == endpoint.tail & endpoint_pointer_mask { break }
+                active = true
+                if endpoint.flags & endpoint_isochronous == 0 {
+                    if !visit_general_transfer(&endpoint, at: physical, done: &done, ports: &ports, &ram)? { break }
+                } else if !visit_iso_transfer(&endpoint, at: physical, frame: frame, done: &done, ports: ports, &ram)? { break }
+            }
+        }
+        physical = next
+    }
+    return .ok(active)
+}

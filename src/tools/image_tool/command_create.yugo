@@ -1,0 +1,393 @@
+import core
+import devices.storage
+import host.filelock as host_filelock
+import sync
+
+enum CreateOption: core.Equatable {
+    case help
+    case format
+    case backing
+    case backing_format
+    case options
+    case quiet
+    case skip_backing_check // -u: the backing file is not opened
+    case object // recognized only to reject it
+}
+
+func create_option_table() -> [OptionSpec<CreateOption>; 8] {
+    return [
+        OptionSpec<CreateOption>(short: b'h', long: "help", takes_value: false, id: .help),
+        OptionSpec<CreateOption>(short: b'f', long: "", takes_value: true, id: .format),
+        OptionSpec<CreateOption>(short: b'b', long: "", takes_value: true, id: .backing),
+        OptionSpec<CreateOption>(short: b'F', long: "", takes_value: true, id: .backing_format),
+        OptionSpec<CreateOption>(short: b'o', long: "", takes_value: true, id: .options),
+        OptionSpec<CreateOption>(short: b'q', long: "", takes_value: false, id: .quiet),
+        OptionSpec<CreateOption>(short: b'u', long: "", takes_value: false, id: .skip_backing_check),
+        OptionSpec<CreateOption>(short: 0, long: "object", takes_value: true, id: .object),
+    ]
+}
+
+struct CreateRequest {
+    var filename: Int = -1
+    var size_argument: Int = -1
+    var format_name: Optional<OptionValue> = .none
+    var backing: Optional<OptionValue> = .none
+    var backing_format: Optional<OptionValue> = .none
+    var quiet: Bool = false
+    var unsafe_backing: Bool = false // -u: do not open the backing file
+    var options: OptionList
+}
+
+func parse_create(_ args: borrowing core.Array<core.Array<u8>>, _ first: Int) -> Result<Optional<CreateRequest>, Failure> {
+    let table = create_option_table()
+    var scanner = scanner(first: first)
+    var request = CreateRequest(options: option_list())
+    while let token = scanner.next(args, table[0..<8])? {
+        switch token {
+        case .positional(let index):
+            if request.filename < 0 { request.filename = index }
+            else if request.size_argument < 0 { request.size_argument = index }
+            else {
+                var message = text_of("Unexpected argument: ")
+                message.raw(args[index].span())
+                return .err(usage_failure(consume message))
+            }
+        case .option(let option, let value):
+            switch option {
+            case .help: return .ok(.none)
+            case .format: request.format_name = value
+            case .backing: request.backing = value
+            case .backing_format: request.backing_format = value
+            case .options: if let found = value { request.options.append(value_bytes(args, found)) }
+            case .quiet: request.quiet = true
+            case .skip_backing_check: request.unsafe_backing = true
+            case .object: return .err(unsupported_message("option '--object' (QEMU user-creatable objects)"))
+            }
+        }
+    }
+    if request.filename < 0 && !request.options.help_requested { return .err(usage_message("Expecting image file name")) }
+    return .ok(.some(consume request))
+}
+
+// Parse -f for a new image. Known unsupported formats get a separate
+// diagnostic from unknown names. Format errors identify the image.
+func new_image_format(_ args: borrowing core.Array<core.Array<u8>>, _ name: Optional<OptionValue>,
+                   _ image: ReadSpan<u8>) -> Result<storage.Format, Failure> {
+    guard let found = name else { return .ok(.raw) } // Create defaults to raw when no format is specified.
+    let bytes = value_bytes(args, found)
+    for format in [storage.Format.raw, .qcow2, .vhdx] {
+        if same_bytes(bytes, core.string_bytes(storage.format_name(format))) { return .ok(format) }
+    }
+    if qemu_driver_known(bytes) {
+        var message = text_of("image format ")
+        message.quoted(bytes)
+        message.literal(" (skopjemu-img supports raw, qcow2 and vhdx)")
+        return .err(unsupported_failure(consume message))
+    }
+    var message = prefixed(image, "Unknown file format ")
+    message.quoted(bytes)
+    return .err(operation_failure(consume message))
+}
+
+// A backing format named on the command line or in -o backing_fmt.
+func backing_format_value(_ name: ReadSpan<u8>, _ image: ReadSpan<u8>) -> Result<storage.Format, Failure> {
+    for format in [storage.Format.raw, .qcow2, .vhdx] {
+        if same_bytes(name, core.string_bytes(storage.format_name(format))) { return .ok(format) }
+    }
+    if qemu_driver_known(name) {
+        var message = text_of("backing format ")
+        message.quoted(name)
+        message.literal(" (skopjemu-img supports raw, qcow2 and vhdx)")
+        return .err(unsupported_failure(consume message))
+    }
+    var message = prefixed(image, "Parameter 'backing-fmt' does not accept value ")
+    message.quoted(name)
+    return .err(operation_failure(consume message))
+}
+
+// Opens the backing file as the runtime would (relative to the new image's
+// directory) and returns its virtual size. Failures report the
+// reason followed by "Could not open backing image." on its own line.
+func backing_capacity(_ image: core.Array<u8>, _ name: borrowing core.Array<u8>, _ format: storage.Format) -> Result<u64, Failure> {
+    let resolved: core.Array<u8>
+    switch storage.backing_path(child: .some(image), name: name.span()) {
+    case .err(let reason): return .err(operation_failure(prefixed(image.span(), reason)))
+    case .ok(let path): resolved = path
+    }
+    let reason: StaticString
+    switch host_filelock.open_inspected(resolved.span(), writable: false) {
+    case .err(let failed): reason = failed
+    case .ok(var opened):
+        switch storage.describe_image(&opened.file, format: format) {
+        case .ok(let description): return .ok(description.virtual_bytes)
+        case .err(let failed): reason = failed
+        }
+    }
+    var message = prefixed(image.span(), "Could not open ")
+    message.quoted(resolved.span())
+    message.literal(": ")
+    message.literal(reason)
+    message.literal("\nCould not open backing image.")
+    return .err(operation_failure(consume message))
+}
+
+// The "Formatting" line includes the defaults in format-specific order.
+// Sizes print as byte counts. Other values print as supplied.
+func append_text_option(_ output: inout Text, _ name: StaticString, _ value: borrowing Optional<core.Array<u8>>, _ default_value: StaticString) {
+    if let given = value {
+        output.byte(b' ')
+        output.literal(name)
+        output.byte(b'=')
+        output.raw(given.span())
+    } else if core.string_bytes(default_value).count > 0 {
+        output.byte(b' ')
+        output.literal(name)
+        output.byte(b'=')
+        output.literal(default_value)
+    }
+}
+func append_boolean_option(_ output: inout Text, _ name: StaticString, _ value: borrowing Optional<BooleanValue>, _ default_value: StaticString) {
+    output.byte(b' ')
+    output.literal(name)
+    output.byte(b'=')
+    if let given = value { output.raw(given.text.span()) } else { output.literal(default_value) }
+}
+func append_number_option(_ output: inout Text, _ name: StaticString, _ value: u64) {
+    output.byte(b' ')
+    output.literal(name)
+    output.byte(b'=')
+    output.decimal(value)
+}
+
+func formatting_line(_ image: ReadSpan<u8>, _ format: storage.Format, _ values: borrowing CreateValues, _ size: u64) -> Text {
+    var output = text_of("Formatting ")
+    output.quoted(image)
+    output.literal(", fmt=")
+    output.literal(storage.format_name(format))
+    switch format {
+    case .qcow2:
+        append_number_option(&output, "cluster_size", values.cluster_size ?? qcow_default_cluster_bytes)
+        append_boolean_option(&output, "extended_l2", values.extended_l2, "off")
+        append_text_option(&output, "preallocation", values.preallocation, "")
+        append_text_option(&output, "compression_type", values.compression_type, "zlib")
+        append_number_option(&output, "size", size)
+        append_text_option(&output, "compat", values.compat, "")
+        append_text_option(&output, "backing_file", values.backing_file, "")
+        append_text_option(&output, "backing_fmt", values.backing_fmt, "")
+        append_boolean_option(&output, "lazy_refcounts", values.lazy_refcounts, "off")
+        append_number_option(&output, "refcount_bits", values.refcount_bits ?? qcow_default_refcount_bits)
+    case .vhdx:
+        append_number_option(&output, "size", size)
+        append_number_option(&output, "log_size", values.log_size ?? vhdx_default_log_bytes)
+        append_number_option(&output, "block_size", values.block_size ?? 0)
+        append_text_option(&output, "subformat", values.subformat, "")
+        if let _ = values.block_state_zero { append_boolean_option(&output, "block_state_zero", values.block_state_zero, "") }
+    case .raw, .auto:
+        append_number_option(&output, "size", size)
+        append_text_option(&output, "preallocation", values.preallocation, "")
+    }
+    output.newline()
+    return consume output
+}
+
+const qcow_default_cluster_bytes: u64 = 65536 // Default QCOW2 cluster size in bytes.
+const qcow_default_refcount_bits: u64 = 16
+const vhdx_default_log_bytes: u64 = 1024 * 1024 // Default VHDX log size in bytes.
+
+func preallocation_value(_ name: borrowing Optional<core.Array<u8>>, _ image: ReadSpan<u8>,
+                         _ format: storage.Format) -> Result<storage.Preallocation, Failure> {
+    guard let given = name else { return .ok(.off) }
+    let text = given.span()
+    if same_bytes(text, core.string_bytes("off")) { return .ok(.off) }
+    if same_bytes(text, core.string_bytes("full")) { return .ok(.full) }
+    if same_bytes(text, core.string_bytes("metadata")) && format == .qcow2 { return .ok(.metadata) }
+    // The mode name may be valid for another host or format.
+    for unsupported in ["falloc", "metadata"] {
+        if same_bytes(text, core.string_bytes(unsupported)) {
+            var message = prefixed(image, "Unsupported preallocation mode: ")
+            message.raw(text)
+            return .err(operation_failure(consume message))
+        }
+    }
+    var message = prefixed(image, "Parameter 'preallocation' does not accept value ")
+    message.quoted(text)
+    return .err(operation_failure(consume message))
+}
+
+func qcow_compat_value(_ name: borrowing Optional<core.Array<u8>>, _ image: ReadSpan<u8>) -> Result<storage.QcowCompat, Failure> {
+    guard let given = name else { return .ok(.v1_1) }
+    let text = given.span()
+    if same_bytes(text, core.string_bytes("0.10")) || same_bytes(text, core.string_bytes("v2")) { return .ok(.v0_10) }
+    if same_bytes(text, core.string_bytes("1.1")) || same_bytes(text, core.string_bytes("v3")) { return .ok(.v1_1) }
+    var message = prefixed(image, "Parameter 'version' does not accept value ")
+    message.quoted(text)
+    return .err(operation_failure(consume message))
+}
+
+func qcow_compression_value(_ name: borrowing Optional<core.Array<u8>>, _ image: ReadSpan<u8>) -> Result<storage.CompressionType, Failure> {
+    guard let given = name else { return .ok(.zlib) }
+    let text = given.span()
+    if same_bytes(text, core.string_bytes("zlib")) { return .ok(.zlib) }
+    if same_bytes(text, core.string_bytes("zstd")) { return .ok(.zstd) }
+    var message = prefixed(image, "Parameter 'compression-type' does not accept value ")
+    message.quoted(text)
+    return .err(operation_failure(consume message))
+}
+
+const largest_refcount_bits: u64 = 64
+
+func qcow_spec(_ values: borrowing CreateValues, _ image: ReadSpan<u8>,
+               _ backing: Optional<storage.BackingReference>) -> Result<storage.CreateSpec, Failure> {
+    let compat = qcow_compat_value(values.compat, image)?
+    let compression = qcow_compression_value(values.compression_type, image)?
+    let preallocation = preallocation_value(values.preallocation, image, .qcow2)?
+    if let bits = values.refcount_bits {
+        if bits == 0 || bits > largest_refcount_bits || bits & (bits - 1) != 0 {
+            return .err(operation_failure(prefixed(image, "Refcount width must be a power of two and may not exceed 64 bits")))
+        }
+        if bits != qcow_default_refcount_bits {
+            return .err(unsupported_message("refcount_bits other than 16 (the Skopjemu runtime decodes only 16-bit QCOW2 reference counts)"))
+        }
+    }
+    if let extended = values.extended_l2 {
+        if extended.value { return .err(unsupported_message("extended_l2=on (the Skopjemu runtime does not decode extended L2 entries)")) }
+    }
+    let lazy = if let given = values.lazy_refcounts { given.value } else { false }
+    return .ok(.qcow2(storage.QcowCreateOptions(compat: compat, cluster_bytes: values.cluster_size ?? qcow_default_cluster_bytes,
+        preallocation: preallocation, compression: compression, lazy_refcounts: lazy, backing: backing)))
+}
+
+func vhdx_spec(_ values: borrowing CreateValues, _ image: ReadSpan<u8>) -> Result<storage.CreateSpec, Failure> {
+    var fixed = false
+    if let given = values.subformat {
+        let text = given.span()
+        if same_bytes(text, core.string_bytes("fixed")) { fixed = true }
+        else if !same_bytes(text, core.string_bytes("dynamic")) {
+            var message = prefixed(image, "Parameter 'subformat' does not accept value ")
+            message.quoted(text)
+            return .err(operation_failure(consume message))
+        }
+    }
+    let zero_blocks = if let given = values.block_state_zero { given.value } else { true }
+    return .ok(.vhdx(storage.VhdxCreateOptions(fixed: fixed, block_bytes: values.block_size ?? 0,
+        log_bytes: values.log_size ?? vhdx_default_log_bytes, zero_blocks: zero_blocks)))
+}
+
+public func create_spec(_ format: storage.Format, _ values: borrowing CreateValues, _ image: ReadSpan<u8>,
+                        _ backing: Optional<storage.BackingReference>) -> Result<storage.CreateSpec, Failure> {
+    switch format {
+    case .qcow2: return qcow_spec(values, image, backing)
+    case .vhdx: return vhdx_spec(values, image)
+    case .raw, .auto: return .ok(.raw(preallocation_value(values.preallocation, image, .raw)?))
+    }
+}
+
+// Writes the image beside its final name and publishes it. A failure removes
+// the temporary file and leaves any previous image untouched.
+func write_new_image(_ image: ReadSpan<u8>, _ spec: borrowing storage.CreateSpec, _ size: u64) -> Result<(), Failure> {
+    var replacement: host_filelock.Replacement
+    switch host_filelock.prepare_replacement(image) {
+    case .err(let reason): return .err(operation_failure(prefixed(image, reason)))
+    case .ok(let prepared): replacement = consume prepared
+    }
+    if case .err(let reason) = storage.create_image(&replacement.file, spec, virtual_bytes: size) {
+        var message = prefixed(image, reason)
+        if case .err(let cleanup) = host_filelock.abandon_replacement(&replacement) {
+            message.literal("\n")
+            message.literal(cleanup)
+            message.literal(": ")
+            message.raw(host_filelock.temporary_name(replacement))
+        }
+        return .err(operation_failure(consume message))
+    }
+    if case .err(let reason) = host_filelock.publish_replacement(&replacement) {
+        let _ = host_filelock.abandon_replacement(&replacement)
+        return .err(operation_failure(prefixed(image, reason)))
+    }
+    return .ok(())
+}
+
+public func create_command(_ args: borrowing core.Array<core.Array<u8>>, _ first: Int) -> Result<Completion, Failure> {
+    guard let request = parse_create(args, first)? else { return .ok(.help_requested) }
+    if request.options.help_requested {
+        // "-o help" needs only the format; the image name may be absent.
+        let empty: [u8; 0] = []
+        let named = if request.filename >= 0 { args[request.filename].span() } else { empty[0..<0] }
+        let help = option_help_text(new_image_format(args, request.format_name, named)?)
+        if !emit(.standard_output, help.view()) { return .err(operation_message("could not write to standard output")) }
+        return .ok(.success)
+    }
+    let image = args[request.filename]
+    let format = new_image_format(args, request.format_name, image.span())?
+    var size: Optional<u64> = .none
+    if request.size_argument >= 0 { size = .some(image_size_argument(args[request.size_argument].span())?) }
+    var values = parse_create_values(request.options, format, image.span())?
+    if let given = request.backing { values.backing_file = .some(bytes_of(value_bytes(args, given))) }
+    if let given = request.backing_format { values.backing_fmt = .some(bytes_of(value_bytes(args, given))) }
+    if let option_size = values.size {
+        if let _ = size { return .err(operation_failure(prefixed(image.span(), "The image size must be specified only once"))) }
+        size = .some(option_size)
+    }
+    if let _ = values.backing_file {
+        if format != .qcow2 {
+            var message = prefixed(image.span(), "Backing file not supported for file format ")
+            message.quoted(core.string_bytes(storage.format_name(format)))
+            return .err(operation_failure(consume message))
+        }
+    }
+    open_backing(values, image, request.unsafe_backing, &size)?
+    guard let capacity = size else { return .err(operation_failure(prefixed(image.span(), "Image creation needs a size parameter"))) }
+    if !request.quiet {
+        let line = formatting_line(image.span(), format, values, capacity)
+        if !emit(.standard_output, line.view()) { return .err(operation_message("could not write to standard output")) }
+    }
+    if let _ = values.backing_fmt {
+        if case .none = values.backing_file {
+            return .err(operation_failure(prefixed(image.span(), "Backing format cannot be used without backing file")))
+        }
+    }
+    var backing: Optional<storage.BackingReference> = .none
+    if let name = values.backing_file {
+        if let format_name = values.backing_fmt {
+            let backing_format = backing_format_value(format_name.span(), image.span())?
+            backing = .some(storage.BackingReference(name: sync.share_array(name), format: .some(backing_format)))
+        }
+    }
+    let spec = create_spec(format, values, image.span(), backing)?
+    write_new_image(image.span(), spec, capacity)?
+    return .ok(.success)
+}
+
+// Check -b and -F before the "Formatting" line. A backing
+// file needs an explicit format; when the file opens, the diagnostic names
+// the format it appears to have. Unless -u, the backing file must open with
+// that format, and its virtual size becomes the new image's size when none
+// was given. With -u the format name is only checked after the line.
+func open_backing(_ values: borrowing CreateValues, _ image: core.Array<u8>, _ unsafe_backing: Bool,
+                  _ size: inout Optional<u64>) -> Result<(), Failure> {
+    guard let name = values.backing_file else { return .ok(()) }
+    guard let format_name = values.backing_fmt else {
+        var message = prefixed(image.span(), "Backing file specified without backing format")
+        if !unsafe_backing {
+            if let detected = detected_backing_format(image, name) {
+                message.literal("\nDetected format of ")
+                message.literal(storage.format_name(detected))
+                message.literal(".")
+            }
+        }
+        return .err(operation_failure(consume message))
+    }
+    if unsafe_backing { return .ok(()) }
+    let format = backing_format_value(format_name.span(), image.span())?
+    let capacity = backing_capacity(image, name, format)?
+    if case .none = size { size = .some(capacity) }
+    return .ok(())
+}
+
+// The format detection would choose for a backing file, if it opens.
+func detected_backing_format(_ image: core.Array<u8>, _ name: borrowing core.Array<u8>) -> Optional<storage.Format> {
+    guard case .ok(let resolved) = storage.backing_path(child: .some(image), name: name.span()) else { return .none }
+    guard case .ok(var opened) = host_filelock.open_inspected(resolved.span(), writable: false) else { return .none }
+    guard case .ok(let description) = storage.describe_image(&opened.file, format: .auto) else { return .none }
+    return .some(description.format)
+}

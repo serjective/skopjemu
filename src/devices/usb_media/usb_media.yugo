@@ -1,0 +1,145 @@
+import core
+import sync
+import devices.storage
+
+// One removable host attachment, independent of USB rings and guest RAM.
+// The media worker owns file locks/overlays across machine resets. Only the
+// controller acknowledges connection changes; opening/closing never blocks it.
+public enum Phase: core.Equatable { case idle; case opening; case attaching; case ejecting; case closing; case failed }
+public struct Status {
+    public var phase: Phase = .idle
+    public var revision: u64 = 0
+    public var present: Bool = false
+    public var message: StaticString = "USB disk: empty"
+    // Published under the same lock as phase/present, so a monitor cannot pair
+    // a new attachment's state with the previous image's path or mode.
+    public var options: Optional<storage.Options> = .none
+}
+struct State {
+    var status: Status
+    var image: Optional<storage.Port> = .none
+    var request: Optional<storage.Options> = .none
+    var stop: Bool = false
+}
+struct Control { let state: Mutex<State>; let changed: sync.Condvar }
+public struct Channel {
+    private let control: sync.Shared<Control>
+    public func status() -> Status { return core.lock_mutex(self.control.pointee.state).pointee.status }
+    public func port() -> Optional<storage.Port> { return core.lock_mutex(self.control.pointee.state).pointee.image }
+    public func attach(_ options: storage.Options) -> Bool {
+        let state = core.lock_mutex(self.control.pointee.state)
+        if state.pointee.stop || state.pointee.status.present || !available(state.pointee.status.phase) { return false }
+        state.pointee.request = .some(options)
+        update(&state.pointee, .opening, "USB disk: opening image")
+        self.control.pointee.changed.notify_one()
+        return true
+    }
+    public func eject() -> Bool {
+        let state = core.lock_mutex(self.control.pointee.state)
+        if state.pointee.stop || !state.pointee.status.present || !available(state.pointee.status.phase) { return false }
+        update(&state.pointee, .ejecting, "USB disk: waiting for idle transport and flushing writes")
+        return true
+    }
+    // Controller acknowledgments run at its ownership checkpoint, without DMA.
+    public func attached() {
+        let state = core.lock_mutex(self.control.pointee.state)
+        if state.pointee.status.phase == .attaching { update(&state.pointee, .idle, "USB disk: attached") }
+    }
+    public func ejected() {
+        let state = core.lock_mutex(self.control.pointee.state)
+        if state.pointee.status.phase != .ejecting { return }
+        state.pointee.image = .none
+        state.pointee.status.options = .none
+        state.pointee.status.present = false
+        update(&state.pointee, .closing, "USB disk: disconnected; releasing image")
+        self.control.pointee.changed.notify_one()
+    }
+    public func reject_eject(_ message: StaticString) {
+        let state = core.lock_mutex(self.control.pointee.state)
+        if state.pointee.status.phase == .ejecting { update(&state.pointee, .failed, message) }
+    }
+}
+func available(_ phase: Phase) -> Bool { return phase == .idle || phase == .failed }
+func update(_ state: inout State, _ phase: Phase, _ message: StaticString) {
+    state.status.phase = phase
+    state.status.message = message
+    state.status.revision &+= 1
+}
+public func channel() -> Channel {
+    let state = State(status: Status())
+    return Channel(control: sync.shared(Control(state: core.mutex(state), changed: sync.condvar())))
+}
+public struct Owner {
+    private let channel: Channel
+    private var threads: core.Buffer<Thread<Int>>
+    deinit {
+        {
+            let state = core.lock_mutex(self.channel.control.pointee.state)
+            state.pointee.stop = true
+            self.channel.control.pointee.changed.notify_one()
+        }
+        // Final session shutdown may wait for host I/O; live eject never joins
+        // on the CPU worker. The board has already relinquished its USB port.
+        while let thread = self.threads.pop() { let _ = core.join(consume thread) }
+    }
+}
+struct Job { let channel: Channel; var disk: storage.Disk }
+func worker(_ input: Job) -> Int {
+    var job = consume input
+    while true {
+        var request: Optional<storage.Options> = .none
+        var closing = false
+        {
+            let locked = core.lock_mutex(job.channel.control.pointee.state)
+            var waiting = { [] (state: borrowing State) -> Bool in
+                return !state.stop && state.status.phase != .opening && state.status.phase != .closing
+            }
+            let state = job.channel.control.pointee.changed.wait_while(consume locked, job.channel.control.pointee.state, &waiting)
+            if state.pointee.stop { return 0 }
+            closing = state.pointee.status.phase == .closing
+            request = state.pointee.request
+            state.pointee.request = .none
+        }
+        if closing {
+            // Replacement drops the old owner here, releasing its file lock
+            // before reporting completion or accepting another attachment.
+            switch storage.open(.none) {
+            case .ok(let empty): job.disk = consume empty
+            case .err(_): return 1
+            }
+            let state = core.lock_mutex(job.channel.control.pointee.state)
+            update(&state.pointee, .idle, "USB disk: ejected")
+        } else {
+            switch storage.open(request) {
+            case .err(let message):
+                let state = core.lock_mutex(job.channel.control.pointee.state)
+                update(&state.pointee, .failed, message)
+            case .ok(let disk):
+                job.disk = consume disk
+                let state = core.lock_mutex(job.channel.control.pointee.state)
+                state.pointee.image = job.disk.port()
+                state.pointee.status.options = request
+                state.pointee.status.present = true
+                update(&state.pointee, .attaching, "USB disk: waiting for guest connection checkpoint")
+            }
+        }
+    }
+}
+public func start(_ channel: Channel, _ options: Optional<storage.Options>) -> Result<Owner, StaticString> {
+    let disk = storage.open(options)?
+    {
+        let state = core.lock_mutex(channel.control.pointee.state)
+        state.pointee.image = disk.port()
+        state.pointee.status.options = options
+        if let _ = state.pointee.image {
+            state.pointee.status.present = true
+            update(&state.pointee, .idle, "USB disk: attached")
+        }
+    }
+    var threads = core.buffer<Thread<Int>>(capacity: 1)
+    switch core.try_spawn(worker, Job(channel: channel, disk: consume disk)) {
+    case .err(_): return .err("could not start USB media worker")
+    case .ok(let thread): threads.append(consume thread)
+    }
+    return .ok(Owner(channel: channel, threads: consume threads))
+}

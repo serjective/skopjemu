@@ -1,0 +1,824 @@
+import core
+import io
+import raw
+import base.diagnostics
+import base.execution
+import jit.host as host_jit
+import host.bytes as host_bytes
+import jit.aarch64 as jit_aarch64
+import jit.dispatch as jit_dispatch
+import jit.runtime.links as jit_links
+import jit.runtime.policy as jit_policy
+import jit.runtime.native as jit_native
+import jit.ir as jit_ir
+import jit.ir.optimize as jit_ir_optimize
+import jit.profile as jit_profile
+import jit.memory as jit_memory
+import base.mapped_memory
+import base.memory
+import cpu.powerpc
+
+// Bounded blocks reuse shared native dispatch and guarded RAM access. System,
+// exceptional memory paths return to the canonical interpreter; eligible cold
+// RAM mappings refill without changing architectural state.
+const maximum_instructions: Int = 16
+const instruction_bytes: Int = 4 // The supported PowerPC profile uses fixed 32-bit instructions.
+const maximum_source_bytes: Int = maximum_instructions * instruction_bytes
+// Linux boot still exhausted 32768 metadata entries ten times, well before
+// filling the 32-MiB executable lease. Allow that existing code budget to retain
+// a larger working set, while bounding metadata (including negative entries)
+// independently. This cap does not increase executable-memory allocation.
+const maximum_blocks: Int = 131072
+const source_node_limit: Int = jit_ir.maximum_nodes / 2 // Reserve room for context truncation nodes.
+enum CachePressure { case metadata; case executable }
+enum MemoryResolution { case native; case completed(execution.Exit) }
+enum WindowRefresh { case new_epoch; case resumed }
+struct NativeBlock {
+    var count: Int = 0
+    var entry: Int = 0
+}
+struct PreparedEntry {
+    let first: powerpc.PreparedInstruction
+    let native: Optional<NativeBlock> = .none
+}
+struct CompiledBlock {
+    // Keep source in guest byte order for comparisons after a code-page write,
+    // or when no trustworthy physical-page stamp is available.
+    // The first fetched word is separate: its PTE history commit can overwrite
+    // that word after fetch, and execution must still use the charged encoding.
+    var source: [u8; maximum_source_bytes] = [0; maximum_source_bytes]
+    var first_word: u32 = 0
+    var count: Int = 0
+    var entry: Int = 0
+    var source_witness: Optional<memory.PageWitness> = .none
+    mutating func record(_ word: u32, index: Int) {
+        if index == 0 { self.first_word = word }
+        for lane in 0..<instruction_bytes {
+            let shift = u32((instruction_bytes - 1 - lane) * 8)
+            self.source[index * instruction_bytes + lane] = u8(truncating: word >> shift)
+        }
+    }
+    func word(_ index: Int) -> u32 {
+        var value: u32 = 0
+        for lane in 0..<instruction_bytes {
+            value = (value << 8) | u32(self.source[index * instruction_bytes + lane])
+        }
+        return value
+    }
+    func native() -> NativeBlock { return NativeBlock(count: self.count, entry: self.entry) }
+}
+// A bounded first-level cache of protected fetches, separate from the persistent
+// compiled-word cache. A zero native count retains only a canonical helper's
+// fetch; it never supplies a callable native link. Full and single-word tail
+// blocks share a slot but retain distinct keys.
+struct ValidatedBlock {
+    var key: u64 = 0
+    var epoch: u64 = 0 // Zero is never a live run/guard epoch.
+    // The fetch's completed history and permissions share the source/PTE guard
+    // epoch. Retain its dependencies for precise RAM side exits and tail entries.
+    var fetch: powerpc.PreparedInstruction = powerpc.PreparedInstruction(word: 0,
+        mapping: powerpc.Translation(physical_address: 0), link_safe: false)
+    var native: NativeBlock = NativeBlock()
+    func miss(_ first: powerpc.PreparedInstruction, key: u64, epoch: u64) -> ValidationMiss {
+        if !first.link_safe { return .fetch_history }
+        if self.epoch == 0 { return .empty }
+        if self.epoch != epoch { return .expired }
+        if self.key != key { return .collision }
+        return .changed // The physical first word or its fetched encoding differs.
+    }
+}
+func block_key(_ pc: u64, limit: Int) -> u64 {
+    // Instructions are word aligned. Bit0 distinguishes exact single-step/tail
+    // entries without dropping guest address bits.
+    return pc | (if limit == 1 { u64(1) } else { 0 })
+}
+public struct Statistics {
+    public var native_instructions: u64 = 0
+    public var fallback_instructions: u64 = 0
+    public var blocks: u64 = 0
+    public var compilations: u64 = 0
+    public var cache_hits: u64 = 0
+    public var validation_hits: u64 = 0 // Subset of cache hits covered by the current code/PTE guards.
+    public var fetch_reuses: u64 = 0 // Charged entries reusing protected fetch permissions, history and bytes.
+    public var helper_fetch_reuses: u64 = 0 // Subset whose semantics still run through the canonical interpreter.
+    public var fast_entries: u64 = 0 // Reused full blocks entering without lookup, decode or guard publication.
+    public var source_checks: u64 = 0 // Full source comparisons of persistent cached blocks.
+    public var source_generation_hits: u64 = 0 // Source bytes certified by a physical-page watch.
+    public var invalidations: u64 = 0
+    public var flushes: u64 = 0
+    public var metadata_flushes: u64 = 0
+    public var executable_flushes: u64 = 0
+    public var linked_blocks: u64 = 0
+    public var native_memory: u64 = 0
+    public var memory_exits: u64 = 0
+    public var memory_refills: u64 = 0 // Read-only authorization/refill, without executing a semantic helper.
+    public var register_helpers: u64 = 0 // Successful fallbacks that retained the current code/RAM window.
+    public var validated_helpers: u64 = 0 // Other helpers whose RAM and execution controls stayed unchanged.
+    public var retained_runs: u64 = 0 // Reentries retaining guarded code/RAM after checking both witnesses.
+    public var retained_write_runs: u64 = 0 // Retained reentries after CPU or stopped-owner data writes.
+    public var retained_write_helpers: u64 = 0 // Canonical stores that preserved all execution dependencies.
+    public var stale_translation_boundaries: u64 = 0 // Boundary refreshes required by uncertified TLB mappings.
+    public var context_switches: u64 = 0 // Sound windows saved before a change of complete execution controls.
+    public var context_resumes: u64 = 0 // Saved windows whose controls and all dependency guards still match.
+}
+public struct Jit: execution.Backend {
+    public var machine: powerpc.Interpreter
+    public var statistics: Statistics = Statistics()
+    private let enabled: Bool
+    private let show_statistics: Bool
+    private var reported: Bool = false
+    private var code: Optional<host_jit.Code>
+    private var optimizer: jit_ir_optimize.Workspace
+    private var blocks: core.HashMap<u64, CompiledBlock>
+    private var links: jit_links.LinkTable
+    // The selected context bank for links, RAM windows, guards and saved
+    // contexts. A plain field: reading it inside updates of other fields must
+    // not copy the buffer-owning tables just to call an accessor (measured as
+    // extra shared retain/release traffic on PowerPC context switches).
+    private var bank: Int = 0
+    private var validated: core.Buffer<ValidatedBlock>
+    private var link_epoch: u64 = 0
+    private var epoch_serial: jit_links.Epoch = jit_links.Epoch() // Allocation never follows a restored older link_epoch.
+    private var saved_contexts: core.Buffer<Optional<SavedContext>>
+    private var memory_witness: Optional<memory.MutationWitness> = .none
+    private var dependency_witness: Optional<memory.DependencyWitness> = .none
+    private var window_tracked: Bool = true
+    private var context_witness: Optional<powerpc.NativeContext> = .none
+    private var reset_translated_boundary: Bool = false
+    private var previous_run_wrote: Bool = false
+    private var ram_cache: RamCache
+    private var memory_profile: MemoryProfile
+    private var cache_profile: CacheProfile
+    // Keep adaptive admission state together; separate fields penalize the eager run loop.
+    private var history: Optional<jit_policy.AdmissionHistory> = .none
+    public func policy() -> jit_policy.Policy {
+        if let _ = borrow self.history { return .adaptive }
+        return .eager
+    }
+    // Entries completed canonically because admission declined them; a
+    // subset of fallback_instructions (the helper path counts them too).
+    public func cold_instructions() -> u64 {
+        guard let history = borrow self.history else { return 0 }
+        return history.pointee.declined
+    }
+
+    // The same saved context selects dispatch, protected fetch and RAM banks.
+    // Native code receives each bank's base, so shared masks/ABI stay unchanged.
+    // The dispatch bank always equals the RAM-window bank (select_bank).
+    func dispatch_offset() -> Int { return self.links.offset() }
+    func dispatch_slot(_ pc: u64) -> Int { return self.links.slot(pc) }
+    mutating func select_bank(_ bank: Int) {
+        self.bank = bank
+        self.ram_cache.windows.select(bank)
+        self.links.select(bank)
+    }
+
+    public func capabilities() -> execution.Capabilities { return self.machine.capabilities() }
+    public func pc() -> u64 { return self.machine.pc() }
+    public func counter() -> u64 { return self.machine.counter() }
+    public func instruction_attempts() -> u64 { return self.machine.instruction_attempts() }
+    public func frequency() -> u64 { return self.machine.frequency() }
+    public func next_interrupt_deadline() -> Optional<u64> { return self.machine.next_interrupt_deadline() }
+    public mutating func set_irq(_ asserted: Bool) { self.machine.set_irq(asserted) }
+    public mutating func advance_idle(_ deadline: u64) { self.machine.advance_idle(deadline) }
+    public mutating func pause(_ enabled: Bool) -> Result<(), StaticString> { return self.machine.pause(enabled) }
+    public mutating func complete(_ value: u64) -> Result<(), StaticString> { return self.machine.complete(value) }
+    public mutating func complete_pair(_ first: u64, _ second: u64) -> Result<(), StaticString> { return self.machine.complete_pair(first, second) }
+    public mutating func map_readonly(_ region: borrowing mapped_memory.Region, executable: Bool) -> Result<(), StaticString> {
+        return self.machine.map_readonly(region, executable: executable)
+    }
+    public mutating func unmap_readonly(_ base: u64, _ size: u64) -> Result<(), StaticString> { return self.machine.unmap_readonly(base, size) }
+    public mutating func capture_state(_ report: inout diagnostics.Report) -> Result<(), StaticString> {
+        self.machine.capture_state(&report)?
+        if !self.enabled { return .ok(()) }
+        report.group("powerpc.jit")
+        report.value("native_instructions", self.statistics.native_instructions)
+        report.value("fallback_instructions", self.statistics.fallback_instructions)
+        report.value("cold_instructions", self.cold_instructions())
+        report.value("blocks", self.statistics.blocks)
+        report.value("compilations", self.statistics.compilations)
+        report.value("cache_hits", self.statistics.cache_hits)
+        report.value("validation_hits", self.statistics.validation_hits)
+        report.value("fetch_reuses", self.statistics.fetch_reuses)
+        report.value("helper_fetch_reuses", self.statistics.helper_fetch_reuses)
+        report.value("fast_entries", self.statistics.fast_entries)
+        report.value("source_checks", self.statistics.source_checks)
+        report.value("source_generation_hits", self.statistics.source_generation_hits)
+        report.value("invalidations", self.statistics.invalidations)
+        report.value("flushes", self.statistics.flushes)
+        report.value("metadata_flushes", self.statistics.metadata_flushes)
+        report.value("executable_flushes", self.statistics.executable_flushes)
+        report.value("linked_blocks", self.statistics.linked_blocks)
+        report.value("native_memory", self.statistics.native_memory)
+        report.value("memory_exits", self.statistics.memory_exits)
+        report.value("memory_refills", self.statistics.memory_refills)
+        report.value("register_helpers", self.statistics.register_helpers)
+        report.value("validated_helpers", self.statistics.validated_helpers)
+        report.value("retained_runs", self.statistics.retained_runs)
+        report.value("retained_write_runs", self.statistics.retained_write_runs)
+        report.value("retained_write_helpers", self.statistics.retained_write_helpers)
+        report.value("stale_translation_boundaries", self.statistics.stale_translation_boundaries)
+        report.value("context_switches", self.statistics.context_switches)
+        report.value("context_resumes", self.statistics.context_resumes)
+        if self.show_statistics { self.cache_profile.capture(&report) }
+        return .ok(())
+    }
+    public mutating func close() -> Result<(), StaticString> {
+        self.optimizer = jit_ir_optimize.workspace()
+        if self.show_statistics && !self.reported {
+            io.eprint_line("PowerPC JIT: native=\(self.statistics.native_instructions) fallback=\(self.statistics.fallback_instructions) blocks=\(self.statistics.blocks) compilations=\(self.statistics.compilations) hits=\(self.statistics.cache_hits) validation_hits=\(self.statistics.validation_hits) fetch_reuses=\(self.statistics.fetch_reuses) helper_fetch_reuses=\(self.statistics.helper_fetch_reuses) fast_entries=\(self.statistics.fast_entries) source_checks=\(self.statistics.source_checks) source_generation_hits=\(self.statistics.source_generation_hits) invalidations=\(self.statistics.invalidations) flushes=\(self.statistics.flushes) metadata_flushes=\(self.statistics.metadata_flushes) executable_flushes=\(self.statistics.executable_flushes) linked=\(self.statistics.linked_blocks) ram=\(self.statistics.native_memory) ram_exits=\(self.statistics.memory_exits) refills=\(self.statistics.memory_refills) register_helpers=\(self.statistics.register_helpers) validated_helpers=\(self.statistics.validated_helpers) retained_runs=\(self.statistics.retained_runs) retained_write_runs=\(self.statistics.retained_write_runs) retained_write_helpers=\(self.statistics.retained_write_helpers) stale_translation_boundaries=\(self.statistics.stale_translation_boundaries) context_switches=\(self.statistics.context_switches) context_resumes=\(self.statistics.context_resumes)")
+            self.memory_profile.report()
+            self.cache_profile.report()
+            self.reported = true
+        }
+        // Executable leases retire before canonical CPU/ROM and guest RAM.
+        self.blocks.clear()
+        self.clear_saved_contexts()
+        self.advance_window(.shutdown)
+        self.code = .none
+        return self.machine.close()
+    }
+    mutating func flush(_ pressure: CachePressure) {
+        self.blocks.clear()
+        self.clear_saved_contexts()
+        self.advance_window(.cache_pressure)
+        if let code = inout self.code { code.pointee.clear() }
+        self.statistics.flushes &+= 1
+        switch pressure {
+        case .metadata: self.statistics.metadata_flushes &+= 1
+        case .executable: self.statistics.executable_flushes &+= 1
+        }
+    }
+    mutating func advance_window(_ reason: WindowRetirement) {
+        if self.show_statistics { self.cache_profile.retirements[reason.raw_value()] += 1 }
+        if self.saved_contexts.count() != 0 { self.saved_contexts[self.bank] = .none }
+        let wrapped = self.epoch_serial.advance()
+        self.window_tracked = true
+        self.reset_translated_boundary = false
+        if wrapped {
+            self.links.clear()
+            for index in 0..<self.validated.count() { self.validated[index].epoch = 0 }
+            self.clear_saved_contexts()
+            self.ram_cache.clear()
+        }
+        self.link_epoch = self.epoch_serial.value
+    }
+    mutating func clear_saved_contexts() {
+        for index in 0..<self.saved_contexts.count() { self.saved_contexts[index] = .none }
+    }
+    mutating func refresh_window(_ ram: borrowing memory.Ram, reason: WindowRetirement) -> WindowRefresh {
+        // Reuse is only for a control change with still-sound dependencies.
+        // Stale canonical TLB mappings, raw exports and modified code/PTEs keep
+        // the conservative fresh-epoch path. Do not save those authorizations.
+        if self.link_epoch != 0 && self.window_tracked && !self.reset_translated_boundary &&
+           self.memory_unchanged(ram) && !self.context_unchanged() {
+            if let controls = self.context_witness {
+                if let dependencies = self.dependency_witness {
+                    self.saved_contexts[self.bank] = .some(SavedContext(
+                        epoch: self.link_epoch, controls: controls, dependencies: dependencies))
+                    self.statistics.context_switches += 1
+                    for index in 0..<self.saved_contexts.count() {
+                        if let saved = self.saved_contexts[index] {
+                            if saved.matches(self.machine, ram) {
+                                self.select_bank(index)
+                                self.link_epoch = saved.epoch
+                                self.statistics.context_resumes += 1
+                                self.observe_guard_state(ram)
+                                return .resumed
+                            }
+                        }
+                    }
+                    // Recycle a different native bank without overwriting the
+                    // window just saved. Unique epochs make old entries inert;
+                    // no table copy or clear is needed at each exception.
+                    self.select_bank((self.bank + 1) % context_banks)
+                }
+            }
+        }
+        self.advance_window(reason)
+        self.observe_guard_state(ram)
+        return .new_epoch
+    }
+    func all_memory_unchanged(_ ram: borrowing memory.Ram) -> Bool {
+        if let witness = borrow self.memory_witness { return witness.pointee.unchanged(ram) }
+        return false
+    }
+    func memory_unchanged(_ ram: borrowing memory.Ram) -> Bool {
+        if !self.window_tracked { return self.all_memory_unchanged(ram) }
+        if let witness = borrow self.dependency_witness { return witness.pointee.unchanged(ram) }
+        return false
+    }
+    func context_unchanged() -> Bool {
+        if let witness = borrow self.context_witness { return witness.pointee.unchanged(self.machine) }
+        return false
+    }
+    mutating func observe_memory_state(_ ram: borrowing memory.Ram) {
+        self.memory_witness = .some(ram.observe_mutations())
+        self.dependency_witness = .some(ram.observe_dependencies())
+    }
+    mutating func observe_guard_state(_ ram: borrowing memory.Ram) {
+        self.observe_memory_state(ram)
+        self.context_witness = .some(self.machine.observe_native_context())
+    }
+    mutating func guard_translation(_ ram: inout memory.Ram, effective: u32,
+        access: powerpc.AccessKind, dependencies: powerpc.TranslationDependencies) {
+        if !self.memory_unchanged(ram) {
+            self.advance_window(.completion)
+            self.observe_guard_state(ram)
+        }
+        let protection = self.machine.protect_native_translation(&ram, effective: effective,
+            access: access, dependencies: dependencies)
+        // New watches must guard previously writable entries before renewing
+        // this JIT's witness. Other JITs see the registration revision on reentry.
+        self.ram_cache.protect_dependencies(dependencies, epoch: self.link_epoch)
+        switch protection {
+        case .current: {}
+        case .stale: self.reset_translated_boundary = true
+        case .untracked:
+            self.window_tracked = false
+            self.reset_translated_boundary = true
+        }
+        self.observe_memory_state(ram)
+    }
+    mutating func guard_fetch(_ ram: inout memory.Ram, _ first: powerpc.PreparedInstruction) {
+        // Full-block protection also covers an entry-only budget tail without
+        // repeating fresh-walk certification or publishing another source watch.
+        let key = self.pc()
+        let validated = self.validated[self.dispatch_slot(key)]
+        if first.link_safe && validated.epoch == self.link_epoch && validated.key == key &&
+           validated.fetch.mapping.physical_address == first.mapping.physical_address && validated.fetch.word == first.word { return }
+        self.guard_translation(&ram, effective: self.machine.cpu.pc, access: .fetch, dependencies: first.dependencies)
+        // Every linked RAM block needs a watch, even a one-word block whose
+        // persistent source cache needs only its charged first instruction.
+        if ram.contains(u64(first.mapping.physical_address), u64(instruction_bytes)) && !ram.page_watched(u64(first.mapping.physical_address)) {
+            let watch = ram.watch_page(u64(first.mapping.physical_address), bytes: instruction_bytes)
+            if case .none = borrow watch { self.window_tracked = false }
+        }
+        self.ram_cache.protect_fetch(first, epoch: self.link_epoch)
+        self.observe_memory_state(ram)
+    }
+    mutating func retain_helper_fetch(_ ram: inout memory.Ram, _ first: powerpc.PreparedInstruction) {
+        // Native fetch reuse excludes tracing and instruction/data breakpoints.
+        // Helpers need the same exclusion: begin_instruction alone does not
+        // perform IABR's post-fetch/history check. R-changing fetches also stay
+        // canonical because their history write may have changed the source.
+        if !first.link_safe || self.machine.native_block_limit(1) == 0 { return }
+        let key = self.pc()
+        let current = self.validated[self.dispatch_slot(key)]
+        if current.epoch == self.link_epoch && current.key == key &&
+           current.fetch.mapping.physical_address == first.mapping.physical_address && current.fetch.word == first.word { return }
+        // Protect before execution: a canonical store can modify its own code
+        // or PTE. Existing completion checks must see that write and revoke the
+        // certificate, including when no native block has ever used this page.
+        self.guard_fetch(&ram, first)
+        self.validated[self.dispatch_slot(key)] = ValidatedBlock(key: key,
+            epoch: self.link_epoch, fetch: first, native: NativeBlock())
+    }
+    mutating func watch_source(_ ram: inout memory.Ram, _ first: powerpc.PreparedInstruction,
+                               count: Int) -> Optional<memory.PageWitness> {
+        // A one-word block depends only on the already charged first fetch.
+        if count <= 1 { return .none }
+        let window_unchanged = self.memory_unchanged(ram)
+        let witness = ram.watch_page(u64(first.mapping.physical_address), bytes: count * instruction_bytes)
+        if case .some(_) = borrow witness {
+            // Registration changes metadata only. Add this page to our live
+            // native store guards before renewing our mutation witness; other
+            // backends see the changed watch revision and revoke their mappings
+            // at reentry. No generated code runs during this operation.
+            if !window_unchanged { self.advance_window(.completion) }
+            self.ram_cache.protect_fetch(first, epoch: self.link_epoch)
+            self.observe_memory_state(ram)
+        }
+        return witness
+    }
+    func current(_ ram: borrowing memory.Ram, _ first: powerpc.PreparedInstruction, _ block: borrowing CompiledBlock) -> Bool {
+        if first.word != block.first_word { return false }
+        if block.count <= 1 { return true }
+        // Every compiled instruction stays in this translated 4-KiB page.
+        // Copy only the suffix: the first word belongs to the charged fetch,
+        // even if its history write changed the backing immediately afterward.
+        // read_into validates backing once and exposes no live RAM view; DMA
+        // cannot run during this exclusive CPU borrow. No assumptions survive
+        // this call, so stopped-owner edits and aliases remain observable.
+        let suffix_bytes = (block.count - 1) * instruction_bytes
+        var snapshot: [u8; maximum_source_bytes] = [0; maximum_source_bytes]
+        if case .ok(_) = ram.read_into(u64(first.mapping.physical_address) + u64(instruction_bytes), inout snapshot[0..<suffix_bytes]) {
+            return host_bytes.equal(snapshot[0..<suffix_bytes], block.source[instruction_bytes..<(block.count * instruction_bytes)])
+        }
+        // ROM or split backing retains canonical per-word lookahead. A failed
+        // bulk read commits nothing and is not itself a guest exception.
+        for index in 1..<block.count {
+            guard let word = self.machine.lookahead_word(ram, first: first, index: index) else { return false }
+            if word != block.word(index) { return false }
+        }
+        return true
+    }
+    // Keep admission off the hit path; the context is only a heuristic key.
+    @inline(.never) mutating func declines_new_site(_ key: u64) -> Bool {
+        if !core.is_some(self.history) { return false } // Eager.
+        if let _ = self.blocks.get(key) { return false }
+        guard let history = inout self.history else { return false }
+        let context = u64(self.bank) + 1 // Zero is reserved for unused history entries.
+        return history.pointee.visit(pc: self.pc(), context: context, work: self.machine.counter()) == .interpret
+    }
+    mutating func lookup(_ ram: inout memory.Ram, _ first: powerpc.PreparedInstruction, limit: Int) -> Result<NativeBlock, StaticString> {
+        let key = block_key(self.pc(), limit: limit)
+        let validated = self.validated[self.dispatch_slot(key)]
+        if first.link_safe && validated.native.count > 0 && validated.epoch == self.link_epoch && validated.key == key &&
+           validated.fetch.mapping.physical_address == first.mapping.physical_address && validated.fetch.word == first.word {
+            // Fetch authorization is canonical or retained under these same
+            // code/PTE guards. Every remaining word is in the protected page.
+            self.statistics.cache_hits &+= 1
+            self.statistics.validation_hits &+= 1
+            return .ok(validated.native)
+        }
+        if let previous = self.blocks.get(key) {
+            if first.word == previous.pointee.first_word {
+                // Single-word and negative entries have no source suffix.
+                // The charged fetch already supplied their complete encoding.
+                if previous.pointee.count <= 1 {
+                    self.statistics.cache_hits += 1
+                    return .ok(previous.pointee.native())
+                }
+                if let witness = borrow previous.pointee.source_witness {
+                    if witness.pointee.unchanged(ram, at: u64(first.mapping.physical_address)) {
+                        self.statistics.source_generation_hits += 1
+                        self.statistics.cache_hits += 1
+                        return .ok(previous.pointee.native())
+                    }
+                }
+            }
+            self.statistics.source_checks &+= 1
+            if self.show_statistics {
+                let reason = validated.miss(first, key: key, epoch: self.link_epoch)
+                self.cache_profile.validation[reason.raw_value()] += 1
+            }
+            if self.current(ram, first, previous.pointee) {
+                let native = previous.pointee.native()
+                let witness = self.watch_source(&ram, first, count: native.count)
+                if let cached = self.blocks.get_mut(key) { cached.pointee.source_witness = witness }
+                self.statistics.cache_hits &+= 1
+                return .ok(native)
+            }
+            self.statistics.invalidations &+= 1
+        }
+        // A new site's first visit is declined under adaptive admission. A
+        // zero-length result takes the canonical helper path exactly like a
+        // negative entry, but nothing is cached. A previously compiled block
+        // whose source changed recompiles immediately (no back-off on PowerPC).
+        if self.declines_new_site(key) { return .ok(NativeBlock()) }
+        if self.blocks.count() >= maximum_blocks { self.flush(.metadata) }
+        var compiled = CompiledBlock()
+        compiled.record(first.word, index: 0) // Negative entries still depend on their first word.
+        var program = jit_ir.program()
+        let count_limit = if limit == 1 { 1 } else { maximum_instructions }
+        for index in 0..<count_limit {
+            guard let word = self.machine.lookahead_word(ram, first: first, index: index) else { break }
+            let effective = self.machine.cpu.pc &+ u32(index * 4)
+            guard let lowered = lower(word, pc: effective, prefix: index) else { break }
+            let base = program.nodes.count()
+            if base + lowered.nodes.count() > source_node_limit { break }
+            for node in lowered.nodes.span() {
+                let operands = jit_ir.operands(node.operation)
+                let _ = program.emit(node.operation,
+                    if operands > 0 { base + node.left } else { 0 },
+                    if operands > 1 { base + node.right } else { 0 },
+                    third: if operands > 2 { base + node.third } else { 0 }, value: node.value)
+            }
+            compiled.record(word, index: index)
+            compiled.count += 1
+            if control_transfer(word) { break }
+        }
+        if compiled.count != 0 {
+            let optimized = self.optimizer.optimize_validated(program, state_bytes: raw.size_of<powerpc.Cpu>(), cache_state: true)?
+            let descriptor = jit_dispatch.Block(instructions: compiled.count, key_offset: pc_offset(), key_bytes: 4)
+            let words = jit_aarch64.emit_validated(optimized, link: .some(descriptor),
+                guard_layout: store_guard_layout())?
+            if let code = inout self.code {
+                if words.count() > (code.pointee.capacity_bytes() - code.pointee.used_bytes()) / 4 { self.flush(.executable) }
+            }
+            guard let code = inout self.code else { return .err("PowerPC JIT is closed") }
+            compiled.entry = code.pointee.publish(words.span())?
+            self.statistics.compilations &+= 1
+        }
+        compiled.source_witness = self.watch_source(&ram, first, count: compiled.count)
+        let _ = self.blocks.insert(key, compiled)
+        return .ok(compiled.native())
+    }
+    mutating func resolve_memory(_ ram: inout memory.Ram, _ first: powerpc.PreparedInstruction,
+                                _ transfer: powerpc.ScalarTransfer, allow_refill: Bool) -> MemoryResolution {
+        if self.show_statistics {
+            let miss = self.ram_cache.miss(transfer, epoch: self.link_epoch)
+            self.cache_profile.misses[miss.raw_value()] += 1
+        }
+        // Helpers run synchronously with no native execution in flight. Check
+        // the watched dependencies after data/history commits, retaining the
+        // window only when those effects left its code and mappings unchanged.
+        let authorization = self.machine.native_ram_access(ram, transfer)
+        var protected_target = false
+        switch authorization {
+        case .ok(let mapping):
+            let protected_page = transfer.store && (ram.page_watched(u64(mapping.physical_page) * jit_memory.page_bytes) ||
+                self.ram_cache.guarded_page(u64(mapping.physical_page), epoch: self.link_epoch) ||
+                self.ram_cache.protected_store(mapping, first))
+            protected_target = protected_page
+            if self.show_statistics {
+                self.memory_profile.observe(self.machine.cpu.pc, first.word, if protected_page { .protected_store } else { .refill })
+            }
+            if allow_refill && !protected_page {
+                self.guard_translation(&ram, effective: transfer.effective_address,
+                    access: if transfer.store { .write } else { .read }, dependencies: mapping.dependencies)
+                self.ram_cache.protect_fetch(first, epoch: self.link_epoch)
+                if self.ram_cache.fill(mapping, transfer, ram, epoch: self.link_epoch) {
+                    // Authorization never changes RAM, architectural state or
+                    // R/C bits. Retry native execution with this same charged
+                    // fetch; the ordinary guard still checks the actual access.
+                    self.statistics.memory_refills += 1
+                    return .native
+                }
+            }
+        case .err(let reason):
+            if self.show_statistics { self.memory_profile.observe(self.machine.cpu.pc, first.word, memory_cause(reason)) }
+        }
+        self.statistics.memory_exits += 1
+        self.statistics.fallback_instructions += 1
+        self.retain_helper_fetch(&ram, first)
+        let event = self.machine.execute_fetched(&ram, first.word)
+        if !self.memory_unchanged(ram) || !self.context_unchanged() {
+            let _ = self.refresh_window(ram, reason: if protected_target { .protected_store } else { .completion })
+        }
+        if event.kind != .cpu_local { return .completed(event) }
+        if let mapping = self.machine.native_ram_page(ram, transfer) {
+            self.guard_translation(&ram, effective: transfer.effective_address,
+                access: if transfer.store { .write } else { .read }, dependencies: mapping.dependencies)
+            // The completed access already passed the dependency/control
+            // checks above. Filling is optional: a conservative guard-hash
+            // collision can keep an ordinary store on the canonical path
+            // without changing any code or mapping. Keep those certificates;
+            // the native store guard still rejects the protected slot.
+            let _ = self.ram_cache.fill(mapping, transfer, ram, epoch: self.link_epoch)
+        }
+        return .completed(event)
+    }
+    public mutating func run(_ ram: inout memory.Ram, budget: Int) -> execution.Exit {
+        if !self.enabled { return self.machine.run(&ram, budget: budget) }
+        if let stopped = self.machine.begin_run(budget: budget) { return stopped }
+        if case .none = borrow self.code { return execution.fault(self.pc(), 0, "PowerPC JIT is closed") }
+        if self.reset_translated_boundary || !self.memory_unchanged(ram) || !self.context_unchanged() {
+            if self.reset_translated_boundary { self.statistics.stale_translation_boundaries += 1 }
+            let _ = self.refresh_window(ram, reason: .boundary)
+        } else {
+            self.statistics.retained_runs += 1
+            if self.previous_run_wrote || !self.all_memory_unchanged(ram) { self.statistics.retained_write_runs += 1 }
+            self.observe_memory_state(ram)
+        }
+        let initial_revision = ram.mutation_revision()
+        let event = self.run_window(&ram, budget: budget)
+        // Preparation can return an exception after modifying fetch history.
+        // No such early return may silently renew an old validation witness.
+        if !self.memory_unchanged(ram) {
+            self.advance_window(.completion)
+            self.observe_guard_state(ram)
+        }
+        // begin_run still clears the software TLB. Only mappings certified
+        // against their original walk may survive it through native entries.
+        // protect_native_translation marks stale mappings for that boundary;
+        // ordinary data writes cannot by themselves change the mapping.
+        self.previous_run_wrote = initial_revision != ram.mutation_revision()
+        return event
+    }
+    mutating func prepare_entry(_ ram: inout memory.Ram) -> Result<PreparedEntry, execution.Exit> {
+        if let stopped = self.machine.begin_instruction() { return .err(stopped) }
+        let pc = self.pc()
+        let validated = self.validated[self.dispatch_slot(pc)]
+        if validated.epoch == self.link_epoch && validated.key == pc {
+            // Executable blocks and helper-only entries publish after an
+            // R-stable fetch and code/PTE protection. Debug controls cannot
+            // change inside the epoch; boundaries compare the complete context.
+            // Cross-run reuse additionally requires fresh-walk certification.
+            self.machine.reuse_fetch(validated.fetch)
+            self.statistics.fetch_reuses += 1
+            if validated.native.count > 0 {
+                return .ok(PreparedEntry(first: validated.fetch, native: .some(validated.native)))
+            }
+            self.statistics.helper_fetch_reuses += 1
+            return .ok(PreparedEntry(first: validated.fetch))
+        }
+        let first: powerpc.PreparedInstruction
+        switch self.machine.fetch_instruction(&ram) {
+        case .err(let event): return .err(event)
+        case .ok(let fetched): first = fetched
+        }
+        if !first.link_safe {
+            self.advance_window(.fetch_history)
+            self.observe_guard_state(ram)
+        }
+        return .ok(PreparedEntry(first: first))
+    }
+    mutating func run_window(_ ram: inout memory.Ram, budget: Int) -> execution.Exit {
+        var remaining = budget
+        var retry: Optional<powerpc.PreparedInstruction> = .none
+        while remaining > 0 {
+            var first: powerpc.PreparedInstruction
+            var refilled_first = false
+            var cached: Optional<NativeBlock> = .none
+            if let prepared = retry {
+                first = prepared
+                retry = .none
+                refilled_first = true
+            } else {
+                switch self.prepare_entry(&ram) {
+                case .err(let event): return event
+                case .ok(let prepared):
+                    first = prepared.first
+                    cached = prepared.native
+                }
+            }
+            let limit = self.machine.native_block_limit(remaining)
+            // A full warm entry already owns both code and mapping guards.
+            // Let native RAM guards handle changed operand addresses directly;
+            // their precise side exit retains the charged first instruction.
+            var fast_entry = false
+            var block = NativeBlock()
+            if let native = cached {
+                if native.count <= limit {
+                    block = native
+                    fast_entry = true
+                }
+            }
+            if !fast_entry && limit > 0 && memory_candidate(first.word) {
+                if case .scalar(let transfer) = powerpc.decode_memory(self.machine.cpu, first.word) {
+                    // Refill eligible RAM before entering native code. Exact
+                    // one-instruction tails retain the cheap canonical path.
+                    // A retry may refill at most once per charged instruction;
+                    // cache flushes or new protection cannot cause a spin.
+                    if ordinary_memory(transfer) && !self.ram_cache.permits(transfer, epoch: self.link_epoch) {
+                        switch self.resolve_memory(&ram, first, transfer, allow_refill: limit > 1 && !refilled_first) {
+                        case .native: refilled_first = true
+                        case .completed(let event):
+                            remaining -= 1
+                            if event.kind != .cpu_local { return event }
+                            continue
+                        }
+                    }
+                }
+            }
+            if fast_entry || (limit > 0 && candidate(first.word)) {
+                var entry_limit = limit
+                if fast_entry {
+                    self.statistics.cache_hits += 1
+                    self.statistics.validation_hits += 1
+                    self.statistics.fast_entries += 1
+                } else {
+                    switch self.lookup(&ram, first, limit: limit) {
+                    case .err(let detail): return execution.fault(self.pc(), first.word, detail)
+                    case .ok(let compiled): block = compiled
+                    }
+                }
+                if block.count > limit {
+                    // No speculative overrun at budgets/DEC boundaries. Reuse
+                    // a one-instruction native tail without discarding the full block.
+                    switch self.lookup(&ram, first, limit: 1) {
+                    case .err(let detail): return execution.fault(self.pc(), first.word, detail)
+                    case .ok(let compiled): block = compiled
+                    }
+                    entry_limit = 1
+                }
+                if block.count > 0 {
+                    var executed: u64 = 0
+                    var blocks: u64 = 0
+                    var stores: u64 = 0
+                    var memory_exit: Optional<u64> = .none
+                    if !fast_entry {
+                        self.guard_fetch(&ram, first)
+                        self.ram_cache.protect_fetch(first, epoch: self.link_epoch)
+                    }
+                    // Budget tails are entry-only. Publishing a one-word tail
+                    // would displace the full target for later retained chains.
+                    if !fast_entry && first.link_safe && entry_limit != 1 {
+                        // Publish only the selected executable block, after
+                        // guarding both its source and fetch-history pages.
+                        // A fetch that changed R may have changed these bytes
+                        // after reading its first word, so it cannot be retained.
+                        let key = block_key(self.pc(), limit: entry_limit)
+                        self.validated[self.dispatch_slot(key)] = ValidatedBlock(key: key,
+                            epoch: self.link_epoch, fetch: first, native: block)
+                    }
+                    let dispatch_start = self.dispatch_offset()
+                    // The selected bank's exact windows, guards, and RAM tag
+                    // fast path table and tag (jit_memory.FastEntry).
+                    let selection = self.ram_cache.windows.native_selection(self.link_epoch)
+                    let ram_start = selection.entry_offset
+                    if let code = inout self.code {
+                        unsafe {
+                            // Code/PTE guards retain this target's dependencies
+                            // throughout the window, including linked RAM blocks.
+                            if !fast_entry && first.link_safe && entry_limit != 1 {
+                                self.links.entries[dispatch_start + jit_dispatch.slot(self.pc())] = jit_dispatch.Entry(key: self.pc(), epoch: self.link_epoch,
+                                    host_entry: code.pointee.entry_address(block.entry), instructions: u64(block.count))
+                            }
+                            // Stable buffer for this synchronous native entry.
+                            // Every linked target checks the remaining limit,
+                            // already shortened to the next enabled DEC IRQ.
+                            let guard_start = selection.guard_offset
+                            let entries = self.links.entries.mutable_span()
+                            let mappings = self.ram_cache.windows.entries.mutable_span()
+                            let guards = self.ram_cache.windows.guards.mutable_span()
+                            var frame = jit_dispatch.Frame(entries: raw.as_const(&entries[dispatch_start]), ram: raw.as_const(&mappings[ram_start]), store_guards: raw.as_const(&guards[guard_start]),
+                                epoch: self.link_epoch, remaining: u64(limit), ram_fast: selection.fast_table, ram_tag: selection.fast_tag)
+                            let outcome = jit_native.invoke(code.pointee, entry: block.entry, state: raw.erase(&self.machine.cpu), frame: &frame)
+                            if self.show_statistics {
+                                self.cache_profile.native_return(frame,
+                                    next: self.links.entries[dispatch_start + jit_dispatch.slot(self.pc())], pc: self.pc())
+                            }
+                            executed = outcome.executed
+                            blocks = outcome.blocks
+                            stores = outcome.native_stores
+                            self.statistics.native_memory += outcome.native_memory
+                            if outcome.memory_exit { memory_exit = .some(outcome.memory_address) }
+                        }
+                    }
+                    assert(executed <= u64(limit))
+                    if executed > 0 {
+                        self.machine.retire_native(Int(executed))
+                    }
+                    // Shared emission reports only completed stores, including
+                    // earlier linked blocks before a later memory guard exits.
+                    if stores > 0 {
+                        self.machine.cpu.reservation = .none
+                        // Native guards excluded every retained code/PTE page.
+                        // Notify other observers, then renew only our witness:
+                        // the existing dependencies remain valid for this JIT.
+                        ram.native_stores_completed()
+                        self.observe_memory_state(ram)
+                    }
+                    self.statistics.native_instructions += executed
+                    self.statistics.blocks += blocks
+                    if blocks > 0 { self.statistics.linked_blocks += blocks - 1 }
+                    remaining -= Int(executed)
+                    if let address = memory_exit {
+                        if executed > 0 {
+                            switch self.prepare_entry(&ram) {
+                            case .err(let event): return event
+                            case .ok(let prepared): first = prepared.first
+                            }
+                            refilled_first = false
+                        }
+                        guard case .scalar(let transfer) = powerpc.decode_memory(self.machine.cpu, first.word) else {
+                            return execution.fault(self.pc(), first.word, "PowerPC JIT RAM exit is not a scalar transfer")
+                        }
+                        if u64(transfer.effective_address) != address || !ordinary_memory(transfer) {
+                            return execution.fault(self.pc(), first.word, "PowerPC JIT RAM guard address mismatch")
+                        }
+                        let allow_refill = !refilled_first && self.machine.native_block_limit(remaining) > 1
+                        switch self.resolve_memory(&ram, first, transfer, allow_refill: allow_refill) {
+                        case .native: retry = .some(first)
+                        case .completed(let event):
+                            remaining -= 1
+                            if event.kind != .cpu_local { return event }
+                        }
+                    } else { assert(executed > 0 && blocks > 0) }
+                    continue
+                }
+            }
+            self.statistics.fallback_instructions += 1
+            remaining -= 1
+            self.retain_helper_fetch(&ram, first)
+            let helper_pc = self.machine.cpu.pc
+            let before_helper_revision = ram.mutation_revision()
+            let completed = self.machine.execute_fetched_with_effects(&ram, first.word)
+            // No native code or board/DMA service can run during this synchronous
+            // helper. Its canonical decoder reports effects only after completion;
+            // no duplicated opcode whitelist can silently preserve a context write.
+            if completed.effects == .registers { self.statistics.register_helpers += 1 }
+            else if (completed.event.kind == .cpu_local || completed.event.kind == .progress) &&
+                    self.memory_unchanged(ram) && self.context_unchanged() {
+                self.statistics.validated_helpers += 1
+                if before_helper_revision != ram.mutation_revision() { self.statistics.retained_write_helpers += 1 }
+            }
+            else {
+                let refreshed = self.refresh_window(ram, reason: .helper)
+                if case .new_epoch = refreshed {
+                    if self.show_statistics { self.cache_profile.helper(helper_pc, first.word) }
+                }
+            }
+            if completed.event.kind != .cpu_local { return completed.event }
+        }
+        return execution.Exit(kind: .timeslice)
+    }
+}
+public func create(_ machine: powerpc.Interpreter, enabled: Bool = true, statistics: Bool = false,
+                   policy: jit_policy.Policy = .eager) -> Result<Jit, StaticString> {
+    var code: Optional<host_jit.Code> = .none
+    if enabled { code = .some(host_jit.allocate()?) }
+    let dispatch_entries = if enabled { context_banks * jit_dispatch.slots } else { 0 }
+    let links = jit_links.link_table(banks: context_banks, enabled: enabled)
+    return .ok(Jit(machine: machine, enabled: enabled, show_statistics: statistics,
+        code: consume code, optimizer: jit_ir_optimize.workspace(), blocks: core.hash_map<u64, CompiledBlock>(capacity: if enabled { 256 } else { 0 }),
+        links: consume links,
+        validated: core.buffer_repeating<ValidatedBlock>(ValidatedBlock(), count: dispatch_entries),
+        saved_contexts: core.buffer_repeating<Optional<SavedContext>>(.none, count: if enabled { context_banks } else { 0 }),
+        ram_cache: ram_cache(enabled), memory_profile: MemoryProfile(sites: jit_profile.sites(enabled && statistics)),
+        cache_profile: cache_profile(enabled && statistics),
+        history: if enabled && policy == .adaptive { .some(jit_policy.admission_history()) } else { .none }))
+}

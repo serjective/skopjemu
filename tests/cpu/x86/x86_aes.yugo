@@ -1,0 +1,288 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import x86_mmx_fixture as state
+import x86_page_fixture as paged
+import test
+
+const data_address: u64 = 0x3000 // Aligned m128 in a separate data page.
+const pending_invalid: u64 = 0x8081 // FSW.B/ES/IE; AES never waits for x87 exceptions.
+const pending_mxcsr: u64 = 0x8041 // Unmasked IE, DAZ/FZ; AES preserves all SIMD status/control bits.
+
+func field_product(_ value: u64, _ coefficient: u64) -> u64 {
+    // Independent polynomial convolution, then long division by the full
+    // AES polynomial x^8+x^4+x^3+x+1. No production xtime/factorization.
+    var polynomial: u64 = 0
+    for bit in 0..<8 {
+        if (coefficient >> u64(bit)) & 1 != 0 { polynomial ^= value << u64(bit) }
+    }
+    for offset in 0..<7 {
+        let degree = 14-offset // A byte times a byte has degree at most 14.
+        if (polynomial >> u64(degree)) & 1 != 0 { polynomial ^= u64(0x11b) << u64(degree-8) }
+    }
+    return polynomial
+}
+func inverse_columns(_ input: x86.Xmm) -> x86.Xmm {
+    // Successive inverse-matrix rows rotate these coefficients right within a column.
+    let coefficients: [u64;4] = [0x0e,0x0b,0x0d,0x09]
+    var result = x86.Xmm()
+    for column in 0..<4 {
+        let half = if column < 2 { input.low } else { input.high }
+        for row in 0..<4 {
+            var byte: u64 = 0
+            for source in 0..<4 {
+                let input_byte = (half >> u64((column%2)*32+source*8)) & 255
+                byte ^= field_product(input_byte, coefficients[(source-row+4)%4])
+            }
+            let shift = u64((column%2)*32+row*8)
+            if column < 2 { result.low |= byte << shift }
+            else { result.high |= byte << shift }
+        }
+    }
+    return result
+}
+func fixture(_ mode: x86.Mode) -> x86.Cpu {
+    var cpu = state.fixture(mode, top: 5)
+    cpu.controls = .some(x86.ControlRegisters(cr0: x86.cr0_pe | x86.cr0_et | x86.cr0_ne, cr4: x86.cr4_osfxsr))
+    cpu.fpu.control &= ~u64(1) // Unmask x87 invalid, retaining its pending status.
+    cpu.fpu.status |= pending_invalid
+    cpu.mxcsr = pending_mxcsr
+    return cpu
+}
+func same(_ actual: x86.Xmm, _ expected: x86.Xmm) {
+    assert(actual.low == expected.low && actual.high == expected.high)
+}
+
+@test func aesimc_decode_extends_both_xmm_operands_and_requires_66() {
+    for destination in 0..<16 {
+        for source in 0..<16 {
+            for wide in [false,true] {
+                // 66 [REX] 0F38 DB /r. REX.W is ignored; R/B select XMM8..15.
+                let rex = u8(0x40+(destination/8)*4+source/8+(if wide { 8 } else { 0 }))
+                let code: [u8;6] = [0x66,rex,0x0f,0x38,0xdb,u8(0xc0+(destination%8)*8+source%8)]
+                let decoded = test.expect_ok(x86.decode(code[0..<6]))
+                assert(decoded.operation == .vector_aes_inverse_mix)
+                assert(decoded.destination.register == destination && decoded.destination.kind == .vector_register)
+                assert(decoded.source.register == source && decoded.source.kind == .vector_register)
+                assert(decoded.source.width == 16 && decoded.memory_alignment == 16)
+                for length in 0..<6 { assert(test.expect_err(x86.decode(code[0..<length])) == .need_byte) }
+            }
+        }
+    }
+    let memory: [u8;5] = [0x66,0x0f,0x38,0xdb,3] // AESIMC XMM0,[EBX].
+    let decoded = test.expect_ok(x86.decode(memory[0..<5],mode: .protected32))
+    assert(decoded.source.kind == .memory && decoded.source.address.base == 3 && decoded.source.width == 16)
+    let locked: [u8;6] = [0xf0,0x66,0x0f,0x38,0xdb,0xc1]
+    let missing: [u8;4] = [0x0f,0x38,0xdb,0xc1]
+    assert(test.expect_err(x86.decode(locked[0..<6])) == .invalid)
+    assert(test.expect_err(x86.decode(missing[0..<4])) == .unsupported)
+    for repeat in [u8(0xf2),0xf3] {
+        let conflict: [u8;6] = [repeat,0x66,0x0f,0x38,0xdb,0xc1]
+        assert(test.expect_err(x86.decode(conflict[0..<6])) == .unsupported)
+    }
+}
+@test func aesimc_every_byte_value_at_every_position_matches_direct_field_matrix() {
+    for mode in [x86.Mode.protected32,.long64] {
+        var ram = state.ram()
+        let code: [u8;5] = [0x66,0x0f,0x38,0xdb,0xc1] // AESIMC XMM0,XMM1.
+        test.expect_ok(ram.copy(code[0..<5],at: 0))
+        var jit = test.expect_ok(x86_jit.create(x86.interpreter(mode: mode),fallback: .error))
+        for position in 0..<16 {
+            for value in 0..<256 {
+                var cpu = x86.interpreter(mode: mode)
+                cpu.cpu = fixture(mode)
+                let bits = u64(value) << u64((position%8)*8)
+                cpu.cpu.xmm[1] = if position < 8 { x86.Xmm(low: bits) } else { x86.Xmm(high: bits) }
+                var expected = cpu.cpu
+                expected.xmm[0] = inverse_columns(cpu.cpu.xmm[1])
+                jit.machine.cpu = cpu.cpu
+                assert(cpu.run(&ram,budget: 1).kind == .timeslice && jit.run(&ram,budget: 1).kind == .timeslice)
+                state.same_state(cpu.cpu,expected)
+                state.same_state(jit.machine.cpu,expected)
+                assert(cpu.cpu.retired == 1 && jit.machine.cpu.retired == 1 && jit.machine.cpu.rip == 5)
+            }
+        }
+        assert(jit.statistics.compilations == 1 && jit.statistics.native_instructions == 4096)
+        assert(jit.statistics.native_float == 0 && jit.statistics.fallback_instructions == 0 && jit.statistics.predicate_helpers == 0)
+    }
+}
+@test func aesimc_all_register_pairs_snapshot_aliases_and_ignore_old_destination() {
+    let input = x86.Xmm(low: 0x0123456789abcdef,high: 0xfedcba9876543210)
+    for mode in [x86.Mode.protected32,.long64] {
+        let registers = if mode == .long64 { 16 } else { 8 }
+        var ram = state.ram()
+        var jit = test.expect_ok(x86_jit.create(x86.interpreter(mode: mode),fallback: .error))
+        for destination in 0..<registers {
+            for source in 0..<registers {
+                // Include ignored REX.W for every long-mode pair.
+                let code: [u8;6] = [0x66,u8(0x48+(destination/8)*4+source/8),0x0f,0x38,0xdb,u8(0xc0+(destination%8)*8+source%8)]
+                if mode == .long64 { test.expect_ok(ram.copy(code[0..<6],at: 0)) }
+                else {
+                    test.expect_ok(ram.write(0,1,0x66))
+                    test.expect_ok(ram.copy(code[2..<6],at: 1))
+                }
+                var cpu = x86.interpreter(mode: mode)
+                cpu.cpu = fixture(mode)
+                cpu.cpu.xmm[source] = input
+                var expected = cpu.cpu
+                expected.xmm[destination] = inverse_columns(input)
+                jit.machine.cpu = cpu.cpu
+                assert(cpu.run(&ram,budget: 1).kind == .timeslice && jit.run(&ram,budget: 1).kind == .timeslice)
+                state.same_state(cpu.cpu,expected)
+                state.same_state(jit.machine.cpu,expected)
+            }
+        }
+        assert(jit.statistics.native_instructions == u64(registers*registers) && jit.statistics.fallback_instructions == 0)
+    }
+}
+@test func aesimc_aligned_m128_preflight_preserves_state_until_retry_in_all_paging_modes() {
+    let input = x86.Xmm(low: 0x0123456789abcdef,high: 0xfedcba9876543210)
+    for paging in [x86.PagingMode.legacy32,.pae32,.long64] {
+        for native in [false,true] {
+            var ram = paged.ram()
+            var cpu = paged.engine(&ram,paging)
+            let paging_cpu = cpu.cpu
+            cpu.cpu = fixture(paging_cpu.mode)
+            cpu.cpu.paging = paging_cpu.paging
+            cpu.cpu.rip = paging_cpu.rip
+            let code: [u8;5] = [0x66,0x0f,0x38,0xdb,3]
+            test.expect_ok(ram.copy(code[0..<5],at: paged.code_physical))
+            let tail = paged.data_linear+paged.page_bytes-16
+            cpu.cpu.gpr[3] = tail+8 // Misaligned and crosses into an absent page.
+            test.expect_ok(ram.write(paged.data_physical+paged.page_bytes-16,8,input.low))
+            test.expect_ok(ram.write(paged.data_physical+paged.page_bytes-8,8,input.high))
+            var jit = test.expect_ok(x86_jit.create(x86.interpreter(),fallback: .error))
+            jit.machine.cpu = cpu.cpu
+            for stage in 0..<2 {
+                let before = if native { jit.machine.cpu } else { cpu.cpu }
+                let event = if native { jit.run(&ram,budget: 1) } else { cpu.run(&ram,budget: 1) }
+                var stopped = if native { jit.machine.cpu } else { cpu.cpu }
+                assert(event.kind == .guest_trap && event.value == (if stage == 0 { 13 } else { 14 }))
+                assert(stopped.paging.cr2 == (if stage == 0 { before.paging.cr2 } else { tail+16 }))
+                state.same_state(stopped,before)
+                assert(stopped.rip == paged.code_linear && stopped.retired == 0)
+                stopped.gpr[3] = if stage == 0 { tail+16 } else { tail }
+                if native { jit.machine.cpu = stopped } else { cpu.cpu = stopped }
+            }
+            var expected = if native { jit.machine.cpu } else { cpu.cpu }
+            expected.xmm[0] = inverse_columns(input)
+            assert((if native { jit.run(&ram,budget: 1) } else { cpu.run(&ram,budget: 1) }).kind == .timeslice)
+            let actual = if native { jit.machine.cpu } else { cpu.cpu }
+            state.same_state(actual,expected)
+            assert(actual.retired == 1)
+            if native { assert(jit.statistics.fallback_instructions == 0) }
+        }
+    }
+}
+@test func aesimc_cached_simd_availability_precedes_address_faults() {
+    var ram = state.ram()
+    let code: [u8;5] = [0x66,0x0f,0x38,0xdb,3]
+    test.expect_ok(ram.copy(code[0..<5],at: 0))
+    var cpu = x86.interpreter(mode: .protected32)
+    cpu.cpu = fixture(.protected32)
+    cpu.cpu.gpr[3] = data_address
+    var jit = test.expect_ok(x86_jit.create(consume cpu,fallback: .error))
+    assert(jit.run(&ram,budget: 1).kind == .timeslice)
+    for stage in 0..<3 {
+        jit.machine.cpu.rip = 0
+        jit.machine.cpu.gpr[3] = 0x5001 // Unbacked and misaligned; #UD/#NM win.
+        var controls = test.expect_some(jit.machine.cpu.controls)
+        controls.cr0 = x86.cr0_pe | x86.cr0_et | x86.cr0_ne | x86.cr0_ts
+        if stage == 0 { controls.cr0 |= x86.cr0_em }
+        controls.cr4 = if stage == 1 { 0 } else { x86.cr4_osfxsr }
+        jit.machine.cpu.controls = .some(controls)
+        let before = jit.machine.cpu
+        var reference = x86.interpreter(mode: .protected32)
+        reference.cpu = before
+        let event = jit.run(&ram,budget: 1)
+        let canonical = reference.run(&ram,budget: 1)
+        assert(event.kind == .guest_trap && canonical.kind == .guest_trap)
+        assert(event.value == canonical.value && event.value == (if stage < 2 { 6 } else { 7 }))
+        state.same_state(jit.machine.cpu,before)
+        state.same_state(reference.cpu,before)
+        assert(jit.machine.cpu.retired == 1 && jit.machine.cpu.rip == 0)
+    }
+    assert(jit.statistics.fallback_instructions == 0)
+}
+@test func aesimc_completed_result_survives_later_fault_without_replay() {
+    for native in [false,true] {
+        var ram = paged.ram()
+        var cpu = paged.engine(&ram,.long64)
+        cpu.cpu.controls = .some(x86.ControlRegisters(cr0: x86.cr0_pe | x86.cr0_et | x86.cr0_ne, cr4: x86.cr4_osfxsr))
+        // AESIMC XMM0,XMM1; MOVUPS [RBX],XMM0, with a missing store tail.
+        let code: [u8;8] = [0x66,0x0f,0x38,0xdb,0xc1,0x0f,0x11,3]
+        test.expect_ok(ram.copy(code[0..<8],at: paged.code_physical))
+        cpu.cpu.xmm[1] = x86.Xmm(low: 0x0123456789abcdef,high: 0xfedcba9876543210)
+        cpu.cpu.gpr[3] = paged.data_linear+paged.page_bytes-8
+        let wanted = inverse_columns(cpu.cpu.xmm[1])
+        var jit = test.expect_ok(x86_jit.create(x86.interpreter(),fallback: .error))
+        jit.machine.cpu = cpu.cpu
+        let event = if native { jit.run(&ram,budget: 2) } else { cpu.run(&ram,budget: 2) }
+        var stopped = if native { jit.machine.cpu } else { cpu.cpu }
+        assert(event.kind == .guest_trap && event.value == 14 && stopped.retired == 1)
+        assert(stopped.rip == paged.code_linear+5)
+        same(stopped.xmm[0],wanted)
+        assert(test.expect_ok(ram.read(paged.data_physical+paged.page_bytes-8,8)) == 0)
+        stopped.xmm[1] = x86.Xmm() // A replay would now erase the completed result.
+        stopped.gpr[3] -= 8
+        if native { jit.machine.cpu = stopped } else { cpu.cpu = stopped }
+        assert((if native { jit.run(&ram,budget: 1) } else { cpu.run(&ram,budget: 1) }).kind == .timeslice)
+        assert(test.expect_ok(ram.read(paged.data_physical+paged.page_bytes-16,8)) == wanted.low)
+        assert(test.expect_ok(ram.read(paged.data_physical+paged.page_bytes-8,8)) == wanted.high)
+        if native { assert(jit.statistics.fallback_instructions == 0) }
+    }
+}
+@test func aesimc_rip_relative_and_zero_sources_are_valid_memory_operands() {
+    let input = x86.Xmm(low: 0x0123456789abcdef,high: 0xfedcba9876543210)
+    for zero in [false,true] {
+        var ram = state.ram()
+        let pc: u64 = 0x100 // Leave guest address zero available as ordinary data.
+        let address: u64 = if zero { 0 } else { data_address }
+        // AESIMC XMM8,[RIP+disp32]; length 10 includes the full displacement.
+        let code: [u8;10] = [0x66,0x44,0x0f,0x38,0xdb,5,0,0,0,0]
+        test.expect_ok(ram.copy(code[0..<10],at: pc))
+        test.expect_ok(ram.write(pc+6,4,address &- (pc+10)))
+        test.expect_ok(ram.write(address,8,input.low))
+        test.expect_ok(ram.write(address+8,8,input.high))
+        var cpu = x86.interpreter()
+        cpu.cpu = fixture(.long64)
+        cpu.cpu.rip = pc
+        var expected = cpu.cpu
+        expected.xmm[8] = inverse_columns(input)
+        var jit = test.expect_ok(x86_jit.create(x86.interpreter(),fallback: .error))
+        jit.machine.cpu = cpu.cpu
+        assert(cpu.run(&ram,budget: 1).kind == .timeslice && jit.run(&ram,budget: 1).kind == .timeslice)
+        state.same_state(cpu.cpu,expected)
+        state.same_state(jit.machine.cpu,expected)
+        assert(jit.machine.cpu.rip == pc+10 && jit.statistics.fallback_instructions == 0)
+    }
+}
+@test func dense_aesimc_blocks_fit_with_full_legacy_address_guards() {
+    for memory in [false,true] {
+        var ram = state.ram()
+        // AESIMC XMM0,FS:[EBX+ECX*8+disp32], or XMM1. Worst legacy guards.
+        let load: [u8;11] = [0x64,0x66,0x0f,0x38,0xdb,0x84,0xcb,0,0,0,0]
+        let register: [u8;5] = [0x66,0x0f,0x38,0xdb,0xc1]
+        let length = if memory { 11 } else { 5 }
+        let count = 96
+        for index in 0..<count {
+            if memory { test.expect_ok(ram.copy(load[0..<11],at: u64(index*length))) }
+            else { test.expect_ok(ram.copy(register[0..<5],at: u64(index*length))) }
+        }
+        var cpu = x86.interpreter(mode: .protected32)
+        cpu.cpu = fixture(.protected32)
+        cpu.cpu.fs.base = 0x1000
+        cpu.cpu.gpr[3] = data_address-cpu.cpu.fs.base-8
+        cpu.cpu.gpr[1] = 1
+        cpu.cpu.xmm[1] = x86.Xmm(low: 0x0123456789abcdef,high: 0xfedcba9876543210)
+        test.expect_ok(ram.write(data_address,8,cpu.cpu.xmm[1].low))
+        test.expect_ok(ram.write(data_address+8,8,cpu.cpu.xmm[1].high))
+        var expected = cpu.cpu
+        expected.xmm[0] = inverse_columns(cpu.cpu.xmm[1])
+        var jit = test.expect_ok(x86_jit.create(consume cpu,fallback: .error))
+        assert(jit.run(&ram,budget: count).kind == .timeslice)
+        state.same_state(jit.machine.cpu,expected)
+        assert(jit.machine.cpu.retired == u64(count) && jit.machine.cpu.rip == u64(count*length))
+        assert(jit.statistics.native_instructions == u64(count) && jit.statistics.compilations > 1)
+        assert(jit.statistics.memory_helpers == 0 && jit.statistics.predicate_helpers == 0 && jit.statistics.fallback_instructions == 0)
+    }
+}

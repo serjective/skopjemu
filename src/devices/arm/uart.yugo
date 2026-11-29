@@ -1,0 +1,147 @@
+import base.checkpoint
+import core
+const uart_dr: u64 = 0x00 // data; reads pop RX, writes enqueue TX
+const uart_rsr_ecr: u64 = 0x04 // receive status on read, error clear on write
+const uart_fr: u64 = 0x18 // FIFO flags
+const uart_ibrd: u64 = 0x24 // integer baud divisor, 16 bits
+const uart_fbrd: u64 = 0x28 // fractional baud divisor, 6 bits (units of 1/64)
+const uart_lcr_h: u64 = 0x2c // line control, 8 bits
+const uart_cr: u64 = 0x30 // control, 16 bits
+const uart_ifls: u64 = 0x34 // TX[2:0]/RX[5:3] FIFO interrupt thresholds
+const uart_imsc: u64 = 0x38 // interrupt mask, 11 bits
+const uart_ris: u64 = 0x3c // raw interrupt status
+const uart_mis: u64 = 0x40 // masked interrupt status
+const uart_icr: u64 = 0x44 // write-one-to-clear interrupt latches
+const uart_dmacr: u64 = 0x48 // DMA control (only disabled is supported)
+const uart_id_start: u64 = 0xfe0 // four peripheral IDs then four PrimeCell IDs
+const uart_id_end: u64 = 0xffc // one identity byte per 32-bit register
+const uart_rx_empty: u64 = 1 << 4 // UARTFR.RXFE
+const uart_rx_full: u64 = 1 << 6 // UARTFR.RXFF
+const uart_tx_empty: u64 = 1 << 7 // UARTFR.TXFE; transmission completes immediately
+const uart_overrun_status: u64 = 1 << 3 // UARTRSR.OE
+const uart_output_limit: Int = 64 * 1024 // host backlog limit, not hardware FIFO size
+const uart_reset_control: u64 = (1 << 8) | (1 << 9) // TXE/RXE set, UARTEN clear
+const uart_half_full: u64 = 2 // IFLS encoding 010 means 1/2 full
+const uart_reset_fifo_levels: u64 = uart_half_full | (uart_half_full << 3)
+const uart_rx_interrupt: u64 = 1 << 4 // UARTRIS.RXRIS
+const uart_tx_interrupt: u64 = 1 << 5 // UARTRIS.TXRIS
+const uart_overrun_interrupt: u64 = 1 << 10 // UARTRIS.OERIS
+const uart_fifo_enable: u64 = 1 << 4 // UARTLCR_H.FEN
+const uart_transmit_enable: u64 = (1 << 8) | 1 // UARTCR.TXE and UARTEN
+const uart_rx_timeout_interrupt: u64 = 1 << 6 // UARTRIS/UARTMIS.RTRIS/RTMIS
+const uart_receive_enable: u64 = (1 << 9) | 1 // UARTCR.RXE and UARTEN
+public struct Uart: checkpoint.Record {
+    public func valid_checkpoint() -> Bool {
+        return self.received.valid_checkpoint() && self.baud_integer <= uart_integer_divisor_max &&
+            self.baud_fraction <= uart_fraction_divisor_max && self.output.count() <= uart_output_limit
+    }
+    private var received: ReceiveFifo = ReceiveFifo() // verified in uart_receive.yugo
+    public var control: u64 = uart_reset_control
+    public var mask: u64 = 0
+    public var line_control: u64 = 0
+    public var baud_integer: u64 = 0
+    public var baud_fraction: u64 = 0
+    public var fifo_levels: u64 = uart_reset_fifo_levels
+    public var overrun: Bool = false
+    private var receive_activity: u64 = 0
+    private var observed_activity: u64 = 0
+    private var receive_epoch: u64 = 0
+    private var receive_timeout: Bool = false
+    public var output: core.Buffer<u8>
+    public var dropped: u64 = 0
+    public func capacity() -> Int { return if self.line_control & uart_fifo_enable != 0 { uart_fifo_bytes } else { uart_holding_bytes } }
+    public func ready() -> Bool { return self.control & uart_receive_enable == uart_receive_enable && !self.received.full(self.capacity()) }
+    public mutating func receive(_ byte: u8) {
+        if self.control & uart_receive_enable != uart_receive_enable { return }
+        // No free space, including bytes left over after FEN was cleared:
+        // the character is lost and UARTRSR.OE is set.
+        if !self.received.push(byte, capacity: self.capacity()) { self.overrun = true; return }
+        self.receive_activity &+= 1
+        self.receive_timeout = false
+    }
+    // frequency is the backend counter frequency, below 2^32 for any running
+    // session (receive_timeout_ticks requires it).
+    public mutating func tick(_ now: u64, _ frequency: u64) {
+        if self.received.count == 0 || self.control & uart_receive_enable != uart_receive_enable || self.observed_activity != self.receive_activity {
+            self.observed_activity = self.receive_activity
+            self.receive_epoch = now
+            self.receive_timeout = false
+            return
+        }
+        // PL011 receive timeout: a nonempty FIFO idle for 32 bit periods.
+        if now &- self.receive_epoch >= receive_timeout_ticks(frequency, self.baud_integer, self.baud_fraction) {
+            self.receive_timeout = true
+        }
+    }
+    public func pending() -> u64 {
+        let threshold = receive_interrupt_level(fifo_enabled: self.line_control & uart_fifo_enable != 0,
+                                                fifo_levels: self.fifo_levels)
+        var pending: u64 = 0
+        if self.received.count >= threshold { pending |= uart_rx_interrupt }
+        if self.receive_timeout && self.received.count > 0 { pending |= uart_rx_timeout_interrupt }
+        if self.control & uart_transmit_enable == uart_transmit_enable { pending |= uart_tx_interrupt }
+        if self.overrun { pending |= uart_overrun_interrupt }
+        return pending
+    }
+    public func irq() -> Bool { return self.pending() & self.mask != 0 }
+    public mutating func access(_ offset: u64, _ width: Int, _ write: Bool, _ value: u64) -> Result<u64, StaticString> {
+        if (width != 1 && width != 2 && width != 4) || offset % 4 != 0 { return .err("invalid PL011 access") }
+        if write { return self.write(offset, value) }
+        if offset >= uart_id_start && offset <= uart_id_end {
+            // Peripheral ID 0x00141011: PL011 part 0x011, Arm designer 0x41,
+            // revision 1. Component ID 0xb105f00d identifies a PrimeCell.
+            let ids: [u64; 8] = [0x11, 0x10, 0x14, 0, 0x0d, 0xf0, 5, 0xb1]
+            return .ok(ids[Int((offset - uart_id_start) / 4)])
+        }
+        switch offset {
+        case uart_dr:
+            if let byte = self.received.pop() {
+                self.receive_activity &+= 1
+                self.receive_timeout = false
+                return .ok(u64(byte))
+            }
+            return .ok(0)
+        case uart_rsr_ecr: return .ok(if self.overrun { uart_overrun_status } else { 0 })
+        case uart_fr:
+            let rx_empty: u64 = if self.received.count == 0 { uart_rx_empty } else { 0 }
+            let rx_full: u64 = if self.received.full(self.capacity()) { uart_rx_full } else { 0 }
+            return .ok(uart_tx_empty | rx_empty | rx_full)
+        case uart_ibrd: return .ok(self.baud_integer)
+        case uart_fbrd: return .ok(self.baud_fraction)
+        case uart_lcr_h: return .ok(self.line_control)
+        case uart_cr: return .ok(self.control)
+        case uart_ifls: return .ok(self.fifo_levels)
+        case uart_imsc: return .ok(self.mask)
+        case uart_ris: return .ok(self.pending())
+        case uart_mis: return .ok(self.pending() & self.mask)
+        case uart_dmacr: return .ok(0)
+        default: return .err("unsupported PL011 register")
+        }
+    }
+    // Masks below retain the implemented register widths listed above.
+    mutating func write(_ offset: u64, _ value: u64) -> Result<u64, StaticString> {
+        switch offset {
+        case uart_dr:
+            if self.control & uart_transmit_enable == uart_transmit_enable {
+                if self.output.count() < uart_output_limit { self.output.append(u8(truncating: value)) } else { self.dropped += 1 }
+            }
+        case uart_rsr_ecr: self.overrun = false
+        case uart_ibrd: self.baud_integer = value & uart_integer_divisor_max
+        case uart_fbrd: self.baud_fraction = value & uart_fraction_divisor_max
+        case uart_lcr_h: self.line_control = value & 255
+        case uart_cr: self.control = value & 0xffff
+        case uart_ifls: self.fifo_levels = value & 63
+        case uart_imsc: self.mask = value & 0x7ff
+        case uart_icr:
+            if value & uart_overrun_interrupt != 0 { self.overrun = false }
+            if value & uart_rx_timeout_interrupt != 0 {
+                self.receive_timeout = false
+                self.receive_activity &+= 1
+            }
+        case uart_dmacr: if value != 0 { return .err("PL011 DMA is not implemented") }
+        default: return .err("unsupported PL011 write")
+        }
+        return .ok(0)
+    }
+}
+public func uart() -> Uart { return Uart(output: core.buffer<u8>(capacity: 4096)) }

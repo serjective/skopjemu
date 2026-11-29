@@ -1,0 +1,295 @@
+import core
+import raw
+import jit.dispatch as jit_dispatch
+import jit.memory as jit_memory
+import jit.host.link as host_jit_link
+import jit.host.scalar as host_jit_scalar
+
+// X9..X12 are reserved by the allocator. Every failure edge preserves
+// the guest VA in X9; X11 becomes the checked host VA.
+const condition_equal: u32 = 0
+const condition_not_equal: u32 = 1
+const condition_lower: u32 = 3
+const condition_higher: u32 = 8
+public struct SlowExit {
+    public var branches: [Int; 8] = [0; 8]
+    public var conditions: [u32; 8] = [0; 8]
+    public var count: Int = 0
+    public let retired: Int
+    public let bytes: Int
+    public let store: Bool
+}
+func fail(_ words: inout core.Buffer<u32>, _ exits: inout SlowExit, _ condition: u32) {
+    assert(exits.count < 8)
+    exits.branches[exits.count] = words.count()
+    exits.conditions[exits.count] = condition
+    exits.count += 1
+    words.append(0) // patched before executable publication
+}
+func extract(_ words: inout core.Buffer<u32>, _ destination: u32, _ source: u32, _ low: u32, _ high: u32) {
+    words.append(0xd3400000 | (low << 16) | (high << 10) | (source << 5) | destination) // UBFM X
+}
+func constant(_ words: inout core.Buffer<u32>, _ destination: u32, _ value: u32) {
+    words.append(0xd2800000 | (value << 5) | destination) // MOVZ X,#imm16
+}
+func compare(_ words: inout core.Buffer<u32>, _ left: u32, _ right: u32) {
+    words.append(0xeb00001f | (right << 16) | (left << 5)) // CMP Xn,Xm
+}
+func compare_zero(_ words: inout core.Buffer<u32>, _ register: u32) {
+    words.append(0xf100001f | (register << 5)) // CMP Xn,#0
+}
+func bit_and(_ words: inout core.Buffer<u32>, _ destination: u32, _ left: u32, _ right: u32) {
+    words.append(0x8a000000 | (right << 16) | (left << 5) | destination) // AND X
+}
+func add_shifted(_ words: inout core.Buffer<u32>, _ destination: u32, _ left: u32, _ right: u32, _ shift: u32 = 0) {
+    words.append(0x8b000000 | (right << 16) | (shift << 10) | (left << 5) | destination) // ADD X,LSL
+}
+// X9 is guest VA; X10..X12 are scratch; X24/X25 hold the fast table and epoch tag.
+const lsr_va_page: u32 = 0xd34cfd2a // LSR X10,X9,#12: virtual page of the first byte.
+const fold_slot: u32 = 0x8b4a294a // ADD X10,X10,X10,LSR #10: jit_memory.slot's additive fold.
+const fast_slot_offset: u32 = 0xd37b254a // UBFIZ X10,X10,#5,#10: slot * 32-byte FastEntry.
+const exact_slot_offset: u32 = 0xd37a254a // UBFIZ X10,X10,#6,#10: slot * 64-byte Entry.
+const add_entry_offset: u32 = 0x8b0a016b // ADD X11,X11,X10
+// The chain trampoline keeps Frame.ram_fast in X24 and Frame.ram_tag in X25.
+const add_fast_entry_offset: u32 = 0x8b0a030b // ADD X11,X24,X10: FastEntry address.
+const last_byte_address: u32 = 0x9100012a // ADD X10,X9,#imm12; span - 1 in imm12[21:10].
+const copy_address: u32 = 0xaa0903ea // MOV X10,X9: a one-byte access's last byte is its first.
+const insert_epoch_tag: u32 = 0xb3402f2a // BFXIL X10,X25,#0,#12: tag into the page-offset field.
+const load_read_tag_addend: u32 = 0xa9402d6c // LDP X12,X11,[X11]: read_tag, addend.
+const load_addend_write_tag: u32 = 0xa940b16b // LDP X11,X12,[X11,#8]: addend, write_tag.
+const compare_tags: u32 = 0xeb0c015f // CMP X10,X12
+const add_address: u32 = 0x8b09016b // ADD X11,X11,X9: host address = VA + addend.
+const branch_relative: u32 = 0x14000000 // B: signed imm26[25:0], in instruction words.
+const branch_offset_mask: u32 = 0x3ffffff
+// Where an access's exact cold path branches back after it succeeds.
+public struct FastGuard {
+    public let cold_branch: Int // Placeholder for B.NE to the cold path.
+    public let resume: Int // First word after X11 holds the checked host address.
+}
+// Inline fast path: one tag compare decides page, epoch, permission and
+// single-page extent (jit_memory.slot, fast_tag). A miss branches to the
+// exact checks emitted later by cold_guard, never directly to recovery.
+// The optional SP-alignment check stays inline and fails into `exits`.
+public func fast_guard(_ words: inout core.Buffer<u32>, address: u32, stack: u32, descriptor: u64, store: Bool,
+                       exits: inout SlowExit) -> FastGuard {
+    assert(raw.size_of<jit_memory.FastEntry>() == jit_memory.fast_entry_bytes)
+    assert(raw.offset_of<jit_memory.FastEntry>("read_tag") == 0 && raw.offset_of<jit_memory.FastEntry>("addend") == 8)
+    assert(raw.offset_of<jit_memory.FastEntry>("write_tag") == 16)
+    let span = jit_memory.span_bytes(descriptor)
+    if address != 9 { words.append(0xaa0003e9 | (address << 16)) } // MOV X9,Xaddress
+    if descriptor & jit_memory.stack_check != 0 {
+        host_jit_link.access(&words, true, 12, 1, raw.offset_of<jit_dispatch.Frame>("sp_alignment_mask"))
+        bit_and(&words, 12, stack, 12)
+        compare_zero(&words, 12)
+        fail(&words, &exits, condition_not_equal)
+    }
+    words.append(lsr_va_page)
+    words.append(fold_slot)
+    words.append(fast_slot_offset)
+    words.append(add_fast_entry_offset)
+    // Compare the tag of the access's LAST byte with the entry selected by its
+    // FIRST page: a page-crossing (or wrapping) access cannot match.
+    if span > 1 { words.append(last_byte_address | (u32(span - 1) << 10)) } else { words.append(copy_address) }
+    words.append(insert_epoch_tag)
+    words.append(if store { load_addend_write_tag } else { load_read_tag_addend })
+    words.append(compare_tags)
+    let cold = words.count()
+    words.append(0) // Patched B.NE to this access's cold exact path.
+    words.append(add_address)
+    return FastGuard(cold_branch: cold, resume: words.count())
+}
+// Shared checks specialize load/store and guard width; X10 packs span | (alignment - 1) << 10.
+public const exact_check_routines: Int = 40 // Two kinds for each of the 20 valid guard widths.
+// Every shared routine slot: the FP return
+// (host_jit_scalar.fp_return_routine_slot, slot 0), then the exact checks.
+public const routine_slots: Int = 1 + exact_check_routines
+const parameter_alignment_shift: u32 = 10 // X10[14:10] = alignment - 1; X10[9:0] = span.
+const maximum_parameter_span: Int = 1023 // jit_memory.maximum_span_bytes (576) fits ten bits.
+const maximum_parameter_alignment: Int = 32 // alignment_bytes reads a five-bit field.
+const return_from_routine: u32 = 0xd65f03c0 // RET X30, to the access's call stub.
+const test_bits: u32 = 0xea00001f // ANDS XZR,Xn,Xm (TST): Rm[20:16], Rn[9:5].
+// The routine slot of the exact check for one kind of access, shared by the
+// emitter (cold_guard) and jit.host.Code, which publishes the routines and
+// relocates calls to them.
+public func exact_check_slot(store: Bool, index_bits: Int) -> Int {
+    assert(index_bits >= 1 && index_bits <= exact_check_routines / 2)
+    return host_jit_scalar.fp_return_routine_slot + 1 + (index_bits - 1) * 2 + (if store { 1 } else { 0 })
+}
+// One shared exact check: the complete window rules (tag, epoch, permission,
+// byte window, alignment and store protection) against Frame.ram. Entered
+// with BL from an access's cold stub, with X9 = guest VA and X10 = the packed
+// span/alignment. Uses X10..X12 and Frame.ram_scratch; preserves X9 and every
+// value register. Returns with EQ and X11 = the checked host address, or NE
+// on any failed rule. The sequence is cold_guard's former inline check, with
+// the span and alignment read back from Frame.ram_scratch.
+public func exact_check_routine(store: Bool, index_bits: Int) -> core.Buffer<u32> {
+    assert(raw.size_of<jit_memory.Entry>() == 64) // indexed by exact_slot_offset
+    assert(index_bits >= 1 && index_bits <= exact_check_routines / 2)
+    var words = core.buffer<u32>(capacity: 64)
+    var exits = SlowExit(retired: 0, bytes: 0, store: store) // Only the failure edges are used.
+    let scratch = raw.offset_of<jit_dispatch.Frame>("ram_scratch")
+    host_jit_link.access(&words, false, 10, 1, scratch) // STR X10: X10 is needed as scratch.
+    words.append(lsr_va_page)
+    words.append(fold_slot)
+    words.append(exact_slot_offset)
+    host_jit_link.access(&words, true, 11, 1, raw.offset_of<jit_dispatch.Frame>("ram"))
+    words.append(add_entry_offset)
+    extract(&words, 10, 9, 12, 63) // full virtual-page number, never a sentinel
+    host_jit_link.access(&words, true, 12, 11, raw.offset_of<jit_memory.Entry>("virtual_page"))
+    compare(&words, 10, 12)
+    fail(&words, &exits, condition_not_equal)
+    host_jit_link.access(&words, true, 10, 1, raw.offset_of<jit_dispatch.Frame>("epoch"))
+    host_jit_link.access(&words, true, 12, 11, raw.offset_of<jit_memory.Entry>("epoch"))
+    compare(&words, 10, 12)
+    fail(&words, &exits, condition_not_equal)
+    host_jit_link.access(&words, true, 12, 11, raw.offset_of<jit_memory.Entry>("permissions"))
+    constant(&words, 10, u32(if store { jit_memory.writable } else { jit_memory.readable }))
+    bit_and(&words, 12, 12, 10)
+    compare_zero(&words, 12)
+    fail(&words, &exits, condition_equal)
+    extract(&words, 10, 9, 0, 11) // page offset; adding the bounded span cannot overflow
+    host_jit_link.access(&words, true, 12, 11, raw.offset_of<jit_memory.Entry>("first_byte"))
+    compare(&words, 10, 12)
+    fail(&words, &exits, condition_lower)
+    host_jit_link.access(&words, true, 12, 1, scratch)
+    extract(&words, 12, 12, 0, parameter_alignment_shift - 1) // the complete span
+    add_shifted(&words, 10, 10, 12)
+    host_jit_link.access(&words, true, 12, 11, raw.offset_of<jit_memory.Entry>("end_byte"))
+    compare(&words, 10, 12)
+    fail(&words, &exits, condition_higher)
+    // Alignment applies only when the access declares one (alignment - 1 is
+    // nonzero) and the window requires it (Entry.alignment nonzero).
+    host_jit_link.access(&words, true, 10, 1, scratch)
+    extract(&words, 10, 10, parameter_alignment_shift, 63) // alignment - 1
+    let no_declared_alignment = words.count()
+    words.append(0)
+    host_jit_link.access(&words, true, 12, 11, raw.offset_of<jit_memory.Entry>("alignment"))
+    let unaligned_allowed = words.count()
+    words.append(0)
+    words.append(test_bits | (10 << 16) | (9 << 5)) // TST X9,X10
+    fail(&words, &exits, condition_not_equal)
+    let aligned = words.count()
+    patch_branch_if_zero(&words, no_declared_alignment, aligned, register: 10)
+    patch_branch_if_zero(&words, unaligned_allowed, aligned, register: 12)
+    if store {
+        host_jit_link.access(&words, true, 12, 11, raw.offset_of<jit_memory.Entry>("physical_page"))
+        // Match the frontend's guard bank exactly. UBFM selects the declared
+        // low page bits; a slot equal to the frame epoch is protected.
+        extract(&words, 12, 12, 0, u32(index_bits - 1))
+        host_jit_link.access(&words, true, 10, 1, raw.offset_of<jit_dispatch.Frame>("store_guards"))
+        add_shifted(&words, 10, 10, 12, 3) // sizeof(u64) epoch per guard slot
+        host_jit_link.access(&words, true, 12, 10, 0)
+        host_jit_link.access(&words, true, 10, 1, raw.offset_of<jit_dispatch.Frame>("epoch"))
+        compare(&words, 10, 12)
+        fail(&words, &exits, condition_equal)
+    }
+    extract(&words, 10, 9, 0, 11)
+    host_jit_link.access(&words, true, 11, 11, raw.offset_of<jit_memory.Entry>("host_page"))
+    add_shifted(&words, 11, 11, 10)
+    compare(&words, 9, 9) // EQ: every rule held.
+    words.append(return_from_routine)
+    let failure = words.count()
+    for index in 0..<exits.count {
+        host_jit_link.forward(&words, exits.branches[index], failure, exits.conditions[index])
+    }
+    compare_zero(&words, 1) // NE: X1 holds the nonzero Frame address.
+    words.append(return_from_routine)
+    return consume words
+}
+// CBZ Xt to a later word: signed imm19[23:5] in instruction words, Rt[4:0].
+func patch_branch_if_zero(_ words: inout core.Buffer<u32>, _ at: Int, _ target: Int, register: u32) {
+    assert(target > at && target - at < (1 << 18))
+    words[at] = 0xb4000000 | (u32(target - at) << 5) | register
+}
+// An access's cold stub, after the block's main exit: pass the packed span
+// and alignment, call the lease's shared exact check (BL, relocated at
+// publication), and either resume the access with X11 = the checked host
+// address or join the access's recovery stub with X9 = VA. X30 holds the
+// trampoline's commit address for every RET to the runtime; the stub keeps
+// it in Frame.ram_link across its own BL.
+public func cold_guard(_ words: inout core.Buffer<u32>, descriptor: u64, store: Bool,
+                       layout: jit_memory.GuardLayout, exits: inout SlowExit, fast: FastGuard) {
+    assert(layout.valid())
+    let cold_start = words.count()
+    host_jit_link.forward(&words, fast.cold_branch, cold_start, condition_not_equal)
+    let alignment = jit_memory.alignment_bytes(descriptor)
+    let span = jit_memory.span_bytes(descriptor)
+    assert(span >= 1 && span <= maximum_parameter_span)
+    assert(alignment >= 1 && alignment <= maximum_parameter_alignment)
+    constant(&words, 10, u32(span) | (u32(alignment - 1) << parameter_alignment_shift))
+    let link = raw.offset_of<jit_dispatch.Frame>("ram_link")
+    host_jit_link.access(&words, false, 30, 1, link)
+    host_jit_scalar.call_routine(&words, slot: exact_check_slot(store: store, index_bits: layout.index_bits))
+    host_jit_link.access(&words, true, 30, 1, link) // Loads leave the routine's EQ/NE intact.
+    fail(&words, &exits, condition_not_equal)
+    let distance = fast.resume - words.count() // Negative: back into the block body.
+    words.append(branch_relative | (u32(truncating: distance) & branch_offset_mask))
+}
+// Native RAM transfers completed along one straight-line path of a block, in
+// program order. The emitter adds these totals to Frame.native_memory and
+// Frame.native_stores once at each exit, instead of a load/add/store through
+// the Frame after every transfer. A failed guard's exit adds only the
+// transfers before it; the budget check at word zero adds nothing.
+public struct CompletedTransfers {
+    public var transfers: Int = 0
+    public var stores: Int = 0
+    public mutating func record(store: Bool) {
+        self.transfers += 1
+        if store { self.stores += 1 }
+    }
+}
+// Largest total one ADD (immediate, unshifted imm12) can add.
+const maximum_counter_increment: Int = 4095
+func add_to_frame_counter(_ words: inout core.Buffer<u32>, _ offset: Int, _ increment: Int) {
+    if increment == 0 { return }
+    assert(increment <= maximum_counter_increment)
+    host_jit_link.access(&words, true, 10, 1, offset)
+    words.append(0x9100014a | (u32(increment) << 10)) // ADD X10,X10,#increment
+    host_jit_link.access(&words, false, 10, 1, offset)
+}
+// Uses only X10, so X9 keeps a failing guard's VA.
+public func publish_completed(_ words: inout core.Buffer<u32>, _ completed: CompletedTransfers) {
+    add_to_frame_counter(&words, raw.offset_of<jit_dispatch.Frame>("native_memory"), completed.transfers)
+    add_to_frame_counter(&words, raw.offset_of<jit_dispatch.Frame>("native_stores"), completed.stores)
+}
+// `count_inline` is for transfers that a runtime predicate can skip
+// (checked_store_if): their counts cannot be static, so they update the Frame
+// counters directly, only after the transfer completes. Every other transfer
+// is counted through CompletedTransfers.
+public func transfer(_ words: inout core.Buffer<u32>, _ register: u32, width: Int, store: Bool, floating: Bool = false,
+                     base: u32 = 11, offset_bytes: Int = 0, count_inline: Bool = false) {
+    // Unsigned LDR[B/H]/STR[B/H] or LDR/STR W/X. Signed extension and guest
+    // W-register zero extension remain portable IR operations after the load.
+    let size: u32 = if width == 1 { 0 } else { if width == 2 { 1 } else { if width == 4 { 2 } else { 3 } } }
+    let encoding: u32 = if store { 0x39000000 } else { 0x39400000 }
+    // V[26] selects the FP bank: size=10/11 gives LDR/STR S/D. A load is
+    // an exact bit transfer (including sNaNs), with the rest of Vt zeroed.
+    assert(!floating || width == 4 || width == 8)
+    let bank: u32 = if floating { 1 << 26 } else { 0 }
+    assert(offset_bytes >= 0 && offset_bytes % width == 0 && offset_bytes / width < 4096)
+    let offset = u32(offset_bytes / width) << 10 // unsigned imm12, scaled by element width
+    words.append(encoding | bank | (size << 30) | offset | (base << 5) | register)
+    if !count_inline { return }
+    host_jit_link.access(&words, true, 9, 1, raw.offset_of<jit_dispatch.Frame>("native_memory"))
+    words.append(0x91000529) // ADD X9,X9,#1
+    host_jit_link.access(&words, false, 9, 1, raw.offset_of<jit_dispatch.Frame>("native_memory"))
+    if store {
+        host_jit_link.access(&words, true, 9, 1, raw.offset_of<jit_dispatch.Frame>("native_stores"))
+        words.append(0x91000529) // ADD X9,X9,#1, only after the guarded store completes.
+        host_jit_link.access(&words, false, 9, 1, raw.offset_of<jit_dispatch.Frame>("native_stores"))
+    }
+}
+public func side_exit(_ words: inout core.Buffer<u32>, _ exit: SlowExit, completed: CompletedTransfers) {
+    // The emitter has materialized canonical pre-instruction state. X9
+    // still holds the faulting VA; the failing instruction has not retired.
+    publish_completed(&words, completed)
+    host_jit_link.access(&words, false, 9, 1, raw.offset_of<jit_dispatch.Frame>("memory_address"))
+    constant(&words, 9, 1)
+    host_jit_link.access(&words, false, 9, 1, raw.offset_of<jit_dispatch.Frame>("memory_exit"))
+    constant(&words, 9, u32(exit.bytes))
+    host_jit_link.access(&words, false, 9, 1, raw.offset_of<jit_dispatch.Frame>("memory_bytes"))
+    constant(&words, 9, if exit.store { 1 } else { 0 })
+    host_jit_link.access(&words, false, 9, 1, raw.offset_of<jit_dispatch.Frame>("memory_store"))
+    host_jit_link.account(&words, exit.retired)
+    host_jit_scalar.return_to_runtime(&words)
+}

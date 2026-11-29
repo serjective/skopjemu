@@ -1,0 +1,397 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import base.memory
+import test
+import x86_exception_fixture as fixture
+import x86_page_fixture as paged
+
+const return_selector: u16 = 24 // GDT slot 3; current code and stack use slots 1/2.
+const local_table: u64 = 0x3000
+const frame_pointer: u64 = 0x7003 // Unaligned, separated from descriptor and code pages.
+const present: u64 = 1<<47 // Descriptor access-byte P.
+const application: u64 = 1<<44 // S=1 for code/data.
+const executable: u64 = 1<<43 // Code type bit 3.
+const conforming: u64 = 1<<42 // Code type bit 2.
+const readable: u64 = 1<<41 // Code type bit 1.
+const accessed: u64 = 1<<40 // Descriptor type bit 0.
+const default32: u64 = 1<<54 // CS.D / SS.B.
+const long_code: u64 = 1<<53 // CS.L, requiring D=0 in IA-32e.
+const granularity: u64 = 1<<55 // G scales the 20-bit limit in pages.
+const full_limit: u64 = (15<<48) | 65535 // Split twenty-bit descriptor limit.
+const descriptor_dpl: u64 = 3<<45 // Descriptor DPL bits 46:45.
+const padding: u64 = 0xa55a987654320000 // Selector slots ignore all bits above bit 15.
+const pointer_high: u64 = 0xa55a0000 // Preserved ESP high word when SS.B=0.
+const noncanonical: u64 = 0x0000800000000000 // First noncanonical 48-bit address.
+
+struct Encoding {
+    var bytes: [u8;5] = [0;5]
+    var length: Int = 0
+}
+func encoding(_ width: Int, cleanup: u16 = 0, mode: x86.Mode = .long64) -> Encoding {
+    var result = Encoding()
+    if (width == 2 && mode != .real16) || (mode == .real16 && width == 4) {
+        result.bytes[0] = 0x66
+        result.length = 1
+    } else if width == 8 {
+        result.bytes[0] = 0x48 // REX.W; a plain CB in CS64 still pops dword slots.
+        result.length = 1
+    }
+    result.bytes[result.length] = if cleanup == 0 { 0xcb } else { 0xca }
+    result.length += 1
+    if cleanup != 0 {
+        result.bytes[result.length] = u8(truncating: cleanup)
+        result.bytes[result.length+1] = u8(cleanup>>8)
+        result.length += 2
+    }
+    return result
+}
+func code_descriptor(_ mode: x86.Mode, privilege: u8, conform: Bool = false) -> u64 {
+    return present | application | executable | readable | granularity | full_limit |
+        (if mode == .long64 { long_code } else { default32 }) |
+        (u64(privilege)<<45) | (if conform { conforming } else { 0 })
+}
+func seed_flags(_ cpu: inout x86.Cpu) {
+    cpu.flags.set(x86.interrupt_flag | x86.direction_flag | x86.nested_task_flag | x86.iopl_flags)
+    cpu.flags.defer_arithmetic(x86.flags_subtract,width: 1,left: 0,right: 1,result: 255)
+}
+func same_flags(_ actual: x86.Flags, _ expected: x86.Flags) {
+    assert(actual.read() == expected.read() && actual.stored == expected.stored && actual.operation == expected.operation)
+    assert(actual.width == expected.width && actual.left == expected.left && actual.right == expected.right)
+    assert(actual.result == expected.result && actual.carry == expected.carry && actual.changed == expected.changed)
+}
+func unchanged(_ cpu: x86.Cpu, _ old: x86.Cpu) {
+    assert(cpu.rip == old.rip && cpu.retired == old.retired && cpu.mode == old.mode && cpu.privilege == old.privilege)
+    assert(cpu.cs.selector == old.cs.selector && cpu.cs.base == old.cs.base && cpu.cs.limit == old.cs.limit)
+    assert(cpu.ss.selector == old.ss.selector && cpu.ss.base == old.ss.base && cpu.ss.default32 == old.ss.default32)
+    assert(cpu.ss_inhibit == old.ss_inhibit && cpu.sti_inhibit == old.sti_inhibit)
+    for register in 0..<16 { assert(cpu.gpr[register] == old.gpr[register]) }
+    same_flags(cpu.flags,old.flags)
+}
+func store_frame(_ ram: inout memory.Ram, pointer: u64, width: Int, selector: u16, target: u64 = fixture.handler,
+                 pointer_bytes: Int = 8, base: u64 = 0) {
+    test.expect_ok(ram.write(base+pointer,width,target))
+    let second = (pointer+u64(width)) & x86.width_mask(pointer_bytes)
+    test.expect_ok(ram.write(base+second,width,padding | u64(selector)))
+}
+
+const stack_selector: u16 = 32 // GDT slot 4, after the return-code slot.
+const new_stack: u64 = 0x17003 // Unaligned pointer, separate from the old frame and table pages.
+func data_descriptor(_ privilege: u8) -> u64 {
+    return present | application | readable | default32 | granularity | full_limit | (u64(privilege)<<45)
+}
+func outer_frame(_ ram: inout memory.Ram, width: Int, privilege: u8, cleanup: u16 = 0,
+                 target: u64 = fixture.handler, restored_pointer: u64 = new_stack, stack: u16 = stack_selector,
+                 pointer: u64 = frame_pointer) {
+    store_frame(&ram,pointer: pointer,width: width,selector: return_selector | u16(privilege),target: target)
+    let stack_offset = pointer+u64(2*width)+u64(cleanup)
+    test.expect_ok(ram.write(stack_offset,width,restored_pointer))
+    test.expect_ok(ram.write(stack_offset+u64(width),width,padding | u64(stack | u16(privilege))))
+}
+@test func outer_far_return_restores_stack_cpl_and_mode_and_cleans_both_stacks() {
+    for profile in 0..<3 {
+        let mode: x86.Mode = if profile == 2 { .long64 } else { .protected32 }
+        var ram = fixture.ram()
+        var jit = test.expect_ok(x86_jit.create(x86.interpreter(),fallback: .error))
+        for width in [2,4,8] {
+            if width == 8 && mode != .long64 { continue }
+            for old_privilege in 0..<3 {
+                for privilege in (old_privilege+1)..<4 {
+                    for returning_long in [false,true] {
+                        if profile == 0 && returning_long { continue }
+                        for cleanup in [u16(0),7,65535] {
+                            for native in [false,true] {
+                                var cpu = fixture.cpu(&ram,mode: mode,privilege: u8(old_privilege))
+                                cpu.controls = .some(x86.ControlRegisters(efer: if profile == 0 { 0 } else { x86.efer_lma }))
+                                cpu.gdtr.limit = 39
+                                cpu.gpr[4] = frame_pointer
+                                seed_flags(&cpu)
+                                cpu.ds.privilege = u8(old_privilege)
+                                cpu.es.privilege = 3
+                                cpu.fs = x86.SegmentCache(selector: 40,privilege: 3)
+                                // Null selector plus an independently installed hidden base.
+                                cpu.gs = x86.SegmentCache(selector: 0,base: 1234,privilege: 0,usable: false)
+                                let target_mode: x86.Mode = if returning_long { .long64 } else { .protected32 }
+                                let code = code_descriptor(target_mode,privilege: u8(privilege))
+                                let stack = data_descriptor(u8(privilege))
+                                test.expect_ok(ram.write(fixture.gdt+u64(return_selector),8,code))
+                                test.expect_ok(ram.write(fixture.gdt+u64(stack_selector),8,stack))
+                                outer_frame(&ram,width: width,privilege: u8(privilege),cleanup: cleanup)
+                                let bytes = encoding(width,cleanup: cleanup,mode: mode)
+                                test.expect_ok(ram.copy(bytes.bytes[0..<bytes.length],at: fixture.entry))
+                                let old = cpu
+                                jit.machine.cpu = cpu
+                                let event = if native { jit.run(&ram,budget: 1) } else { jit.machine.run(&ram,budget: 1) }
+                                assert(event.kind == .timeslice && jit.machine.cpu.retired == 1 && jit.machine.cpu.rip == fixture.handler)
+                                let expected_pointer = (new_stack & x86.width_mask(width))+u64(cleanup)
+                                assert(jit.machine.cpu.gpr[4] == expected_pointer && jit.machine.cpu.mode == target_mode)
+                                assert(jit.machine.cpu.privilege == u8(privilege) && jit.machine.cpu.ss.selector == stack_selector | u16(privilege))
+                                assert(jit.machine.cpu.cs.selector == return_selector | u16(privilege))
+                                assert(!jit.machine.cpu.ds.usable && jit.machine.cpu.ds.selector == 0)
+                                assert(jit.machine.cpu.es.selector == old.es.selector && jit.machine.cpu.fs.selector == old.fs.selector)
+                                assert(!jit.machine.cpu.gs.usable && jit.machine.cpu.gs.base == old.gs.base)
+                                assert(test.expect_ok(ram.read(fixture.gdt+u64(return_selector),8)) == code | accessed)
+                                assert(test.expect_ok(ram.read(fixture.gdt+u64(stack_selector),8)) == stack | accessed)
+                                same_flags(jit.machine.cpu.flags,old.flags)
+                                for register in 0..<16 { if register != 4 { assert(jit.machine.cpu.gpr[register] == old.gpr[register]) } }
+                                assert(jit.statistics.fallback_instructions == 0)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+@test func outer_far_return_checks_full_cleanup_extent_without_paging_skipped_bytes_or_new_stack() {
+    var ram = fixture.ram()
+    var cpu = fixture.cpu(&ram,mode: .protected32)
+    cpu.gdtr.limit = 39
+    cpu.gpr[4] = frame_pointer
+    fixture.enable_paging(&cpu,&ram)
+    let cleanup: u16 = 8192 // Two pages of discarded call parameters, never read.
+    let discarded_page: u64 = 0x8000
+    fixture.page(&ram,mode: .protected32,linear: discarded_page,flags: 0)
+    test.expect_ok(ram.write(fixture.gdt+u64(return_selector),8,code_descriptor(.protected32,privilege: 3)))
+    test.expect_ok(ram.write(fixture.gdt+u64(stack_selector),8,data_descriptor(3)))
+    // A restored pointer outside guest RAM is legal until an actual stack use.
+    let unmapped_stack: u64 = 0x80000000
+    outer_frame(&ram,width: 4,privilege: 3,cleanup: cleanup,restored_pointer: unmapped_stack)
+    let bytes = encoding(4,cleanup: cleanup,mode: .protected32)
+    let instruction = test.expect_ok(x86.decode(bytes.bytes[0..<bytes.length],mode: .protected32))
+    let old = cpu
+    cpu.ss.limit = frame_pointer+u64(cleanup)+14 // Final byte of the SS slot is outside the limit.
+    switch test.expect_err(x86.execute(&cpu,&ram,instruction)) {
+    case .guest(let fault): assert(fault.vector == 12 && fault.error_code == .some(0))
+    default: assert(false)
+    }
+    assert(cpu.paging.cr2 == old.paging.cr2 && cpu.gpr[4] == frame_pointer && cpu.retired == 0)
+    cpu.ss.limit = x86.width_mask(4)
+    test.expect_ok(x86.execute(&cpu,&ram,instruction))
+    assert(cpu.gpr[4] == unmapped_stack+u64(cleanup) && cpu.privilege == 3 && cpu.paging.cr2 == 0)
+}
+@test func outer_far_return_stack_descriptor_faults_precede_target_and_all_cpu_state_commit() {
+    for scenario in 0..<10 {
+        var ram = fixture.ram()
+        var cpu = fixture.cpu(&ram,mode: .long64)
+        cpu.controls = .some(x86.ControlRegisters(efer: x86.efer_lma))
+        cpu.gdtr.limit = 39
+        cpu.gpr[4] = frame_pointer
+        seed_flags(&cpu)
+        var code = code_descriptor(.long64,privilege: 3)
+        var stack = data_descriptor(3)
+        var selector = stack_selector | 3
+        var vector: u64 = 13
+        var error: u64 = u64(stack_selector)
+        if scenario == 0 { selector = 3; error = 0 }
+        else if scenario == 1 { cpu.gdtr.limit = 38 }
+        else if scenario == 2 { selector = stack_selector | 2 }
+        else if scenario == 3 { stack &= ~application }
+        else if scenario == 4 { stack |= executable }
+        else if scenario == 5 { stack &= ~readable }
+        else if scenario == 6 { stack &= ~descriptor_dpl }
+        else if scenario == 7 { stack &= ~present; vector = 12 }
+        else if scenario == 8 { code &= ~present; vector = 11; error = u64(return_selector) }
+        else { selector = 7; error = 4 } // Missing LDT, including valid LDT index zero.
+        test.expect_ok(ram.write(fixture.gdt+u64(return_selector),8,code))
+        test.expect_ok(ram.write(fixture.gdt+u64(stack_selector),8,stack))
+        outer_frame(&ram,width: 8,privilege: 3,target: noncanonical)
+        test.expect_ok(ram.write(frame_pointer+24,8,padding | u64(selector)))
+        let bytes = encoding(8)
+        let old = cpu
+        switch test.expect_err(x86.execute(&cpu,&ram,test.expect_ok(x86.decode(bytes.bytes[0..<bytes.length])))) {
+        case .guest(let fault): assert(fault.vector == vector && fault.error_code == .some(u32(error)))
+        default: assert(false)
+        }
+        unchanged(cpu,old)
+        assert(test.expect_ok(ram.read(fixture.gdt+u64(return_selector),8)) == code)
+        assert(test.expect_ok(ram.read(fixture.gdt+u64(stack_selector),8)) == stack)
+    }
+}
+@test func outer_far_return_null_ss_requires_a_64bit_nonuser_destination_and_matching_rpl() {
+    for privilege in [u8(1),2,3] {
+        for returning_long in [false,true] {
+            for matching in [false,true] {
+                var ram = fixture.ram()
+                var cpu = fixture.cpu(&ram,mode: .long64)
+                cpu.controls = .some(x86.ControlRegisters(efer: x86.efer_lma))
+                cpu.gdtr.limit = 31
+                cpu.gpr[4] = frame_pointer
+                let mode: x86.Mode = if returning_long { .long64 } else { .protected32 }
+                test.expect_ok(ram.write(fixture.gdt+u64(return_selector),8,code_descriptor(mode,privilege: privilege)))
+                outer_frame(&ram,width: 8,privilege: privilege,stack: 0)
+                if !matching { test.expect_ok(ram.write(frame_pointer+24,8,0)) }
+                let bytes = encoding(8)
+                let instruction = test.expect_ok(x86.decode(bytes.bytes[0..<bytes.length]))
+                let old = cpu
+                if returning_long && privilege != 3 && matching {
+                    test.expect_ok(x86.execute(&cpu,&ram,instruction))
+                    assert(cpu.mode == .long64 && cpu.privilege == privilege && !cpu.ss.usable && cpu.ss.selector == u16(privilege))
+                    assert(cpu.gpr[4] == new_stack)
+                } else {
+                    switch test.expect_err(x86.execute(&cpu,&ram,instruction)) {
+                    case .guest(let fault): assert(fault.vector == 13 && fault.error_code == .some(0))
+                    default: assert(false)
+                    }
+                    unchanged(cpu,old)
+                }
+            }
+        }
+    }
+}
+@test func outer_far_return_paged_frame_and_descriptor_faults_retry_without_native_prefix_replay() {
+    for paging in [x86.PagingMode.legacy32,.pae32,.long64] {
+        let mode: x86.Mode = if paging == .long64 { .long64 } else { .protected32 }
+        let width = if mode == .long64 { 8 } else { 4 }
+        for fault_kind in 0..<4 {
+            var ram = paged.ram()
+            var engine = paged.engine(&ram,paging)
+            engine.cpu.controls = .some(x86.ControlRegisters(efer: if mode == .long64 { x86.efer_lma } else { 0 }))
+            // The two descriptors straddle separate pages so their A writes
+            // can fault independently, after all four frame slots are read.
+            let stack_table = paged.code_linear+paged.page_bytes
+            engine.cpu.gdtr = x86.DescriptorTable(base: stack_table-u64(stack_selector),limit: 39)
+            engine.cpu.cs.selector = fixture.code_selector
+            engine.cpu.ds.privilege = 3
+            engine.cpu.es.privilege = 3
+            engine.cpu.fs.privilege = 3
+            engine.cpu.gs.privilege = 3
+            paged.map(&ram,paging,linear: stack_table,physical: paged.other_data,
+                flags: if fault_kind == 3 { paged.present } else { paged.present | paged.writable })
+            if fault_kind == 2 { paged.map(&ram,paging,linear: paged.code_linear,physical: paged.code_physical,flags: paged.present | paged.user) }
+            let code_address = paged.code_physical+paged.page_bytes-8
+            let code = code_descriptor(mode,privilege: 3)
+            let stack = data_descriptor(3)
+            test.expect_ok(ram.write(code_address,8,code))
+            test.expect_ok(ram.write(paged.other_data,8,stack))
+            let boundary = paged.data_linear+paged.page_bytes
+            let cleanup: u16 = if fault_kind == 0 { 4096 } else { 0 }
+            let pointer = if fault_kind == 1 { boundary-u64(3*width)-2 } else { paged.data_linear }
+            engine.cpu.gpr[4] = pointer
+            let physical = paged.data_physical+pointer-paged.data_linear
+            test.expect_ok(ram.write(physical,width,paged.code_linear+128))
+            test.expect_ok(ram.write(physical+u64(width),width,u64(return_selector | 3)))
+            if fault_kind != 0 {
+                test.expect_ok(ram.write(physical+u64(2*width),width,new_stack))
+                if fault_kind == 1 { test.expect_ok(ram.write(physical+u64(3*width),2,u64(stack_selector | 3))) }
+                else { test.expect_ok(ram.write(physical+u64(3*width),width,padding | u64(stack_selector | 3))) }
+            }
+            let bytes = encoding(width,cleanup: cleanup,mode: mode)
+            test.expect_ok(ram.write(paged.code_physical,2,0x0104)) // Native ADD AL,1.
+            test.expect_ok(ram.copy(bytes.bytes[0..<bytes.length],at: paged.code_physical+2))
+            test.expect_ok(ram.write(paged.code_physical+128,1,0x90))
+            engine.cpu.gpr[0] = 127
+            var jit = test.expect_ok(x86_jit.create(consume engine,fallback: .error))
+            let event = jit.run(&ram,budget: 8)
+            var fault_address = boundary
+            if fault_kind == 0 { fault_address += u64(2*width) }
+            else if fault_kind == 2 { fault_address = stack_table-3 } // CS descriptor access byte.
+            else if fault_kind == 3 { fault_address = stack_table+5 } // SS descriptor access byte.
+            assert(event.kind == .guest_trap && event.value == 14 && event.argument2 == (if fault_kind < 2 { 0 } else { 3 }))
+            assert(jit.machine.cpu.paging.cr2 == fault_address && jit.machine.cpu.privilege == 0)
+            assert(jit.machine.cpu.gpr[4] == pointer && jit.machine.cpu.rip == paged.code_linear+2)
+            assert(jit.machine.cpu.retired == 1 && jit.machine.cpu.gpr[0] == 128 && jit.machine.cpu.flags.read() == 0x892)
+            assert(test.expect_ok(ram.read(code_address,8)) == code | (if fault_kind == 3 { accessed } else { 0 }))
+            assert(test.expect_ok(ram.read(paged.other_data,8)) == stack)
+            // Repair all relevant mappings with owner writes. No invisible
+            // page-table edits or replay of the already committed ADD.
+            paged.map(&ram,paging,linear: paged.code_linear,physical: paged.code_physical)
+            paged.map(&ram,paging,linear: stack_table,physical: paged.other_data,flags: paged.present | paged.writable)
+            if fault_kind < 2 {
+                paged.map(&ram,paging,linear: boundary,physical: paged.other_code)
+                if fault_kind == 0 {
+                    test.expect_ok(ram.write(paged.other_code+u64(2*width),width,new_stack))
+                    test.expect_ok(ram.write(paged.other_code+u64(3*width),width,u64(stack_selector | 3)))
+                }
+            }
+            assert(jit.run(&ram,budget: 2).kind == .timeslice)
+            assert(jit.machine.cpu.retired == 3 && jit.machine.cpu.gpr[0] == 128 && jit.machine.cpu.privilege == 3)
+            assert(jit.machine.cpu.gpr[4] == new_stack+u64(cleanup) && jit.machine.cpu.rip == paged.code_linear+129)
+            assert(jit.statistics.system_helpers == 2 && jit.statistics.native_instructions == 2 && jit.statistics.fallback_instructions == 0)
+        }
+    }
+}
+@test func outer_far_return_retains_conforming_segments_and_defers_new_pointer_access() {
+    for pointer in [noncanonical,~u64(3)] {
+        var ram = fixture.ram()
+        var cpu = fixture.cpu(&ram,mode: .long64)
+        cpu.controls = .some(x86.ControlRegisters(efer: x86.efer_lma))
+        cpu.gdtr.limit = 39
+        cpu.gpr[4] = frame_pointer
+        cpu.ds = x86.SegmentCache(selector: 48,privilege: 0,conforming: true,executable: true,writable: false)
+        cpu.fs = x86.SegmentCache(selector: 56,base: 1234,privilege: 0,conforming: false,executable: true,writable: false)
+        cpu.gs = x86.SegmentCache(selector: 0,base: 5678,usable: false)
+        test.expect_ok(ram.write(fixture.gdt+u64(return_selector),8,code_descriptor(.long64,privilege: 3)))
+        test.expect_ok(ram.write(fixture.gdt+u64(stack_selector),8,data_descriptor(3)))
+        outer_frame(&ram,width: 8,privilege: 3,cleanup: 7,restored_pointer: pointer)
+        let bytes = encoding(8,cleanup: 7)
+        test.expect_ok(x86.execute(&cpu,&ram,test.expect_ok(x86.decode(bytes.bytes[0..<bytes.length]))))
+        assert(cpu.gpr[4] == pointer &+ 7 && cpu.privilege == 3)
+        assert(cpu.ds.selector == 48 && cpu.ds.conforming)
+        assert(!cpu.fs.usable && cpu.fs.base == 0)
+        assert(!cpu.gs.usable && cpu.gs.base == 5678) // Already-null TLS base survives the return.
+    }
+    var ram = fixture.ram()
+    var cpu = fixture.cpu(&ram,mode: .long64)
+    cpu.controls = .some(x86.ControlRegisters(efer: x86.efer_lma))
+    cpu.gdtr.limit = 39
+    cpu.gpr[4] = frame_pointer
+    test.expect_ok(ram.write(fixture.gdt+u64(return_selector),8,code_descriptor(.protected32,privilege: 3)))
+    test.expect_ok(ram.write(fixture.gdt+u64(stack_selector),8,data_descriptor(3) & ~default32))
+    outer_frame(&ram,width: 8,privilege: 3)
+    let bytes = encoding(8)
+    let old = cpu
+    switch test.expect_err(x86.execute(&cpu,&ram,test.expect_ok(x86.decode(bytes.bytes[0..<bytes.length])))) {
+    case .unsupported(_): {} // New SS.B=0 remains explicit, as with IRET.
+    default: assert(false)
+    }
+    unchanged(cpu,old)
+}
+@test func outer_far_return_uses_old_16bit_stack_base_then_installs_new_stack_attributes() {
+    for width in [2,4] {
+        for returning_long in [false,true] {
+            var ram = fixture.ram()
+            var cpu = fixture.cpu(&ram,mode: .protected32)
+            cpu.controls = .some(x86.ControlRegisters(efer: x86.efer_lma))
+            cpu.gdtr.limit = 39
+            cpu.ss.base = 0x4000
+            cpu.ss.limit = 65535
+            cpu.ss.default32 = false
+            cpu.gpr[4] = pointer_high | frame_pointer
+            let mode: x86.Mode = if returning_long { .long64 } else { .protected32 }
+            test.expect_ok(ram.write(fixture.gdt+u64(return_selector),8,code_descriptor(mode,privilege: 3)))
+            let new_base: u64 = 0x10000 // Descriptor base[23:0] occupies bits 39:16.
+            test.expect_ok(ram.write(fixture.gdt+u64(stack_selector),8,data_descriptor(3) | (new_base<<16)))
+            outer_frame(&ram,width: width,privilege: 3,cleanup: 7,pointer: cpu.ss.base+frame_pointer)
+            let bytes = encoding(width,cleanup: 7,mode: .protected32)
+            test.expect_ok(x86.execute(&cpu,&ram,test.expect_ok(x86.decode(bytes.bytes[0..<bytes.length],mode: .protected32))))
+            assert(cpu.mode == mode && cpu.privilege == 3 && cpu.ss.base == new_base && cpu.ss.default32)
+            assert(cpu.gpr[4] == (new_stack & x86.width_mask(width))+7)
+        }
+    }
+}
+@test func outer_far_return_commits_new_cpl_before_target_fetch_permission_checks() {
+    var ram = paged.ram()
+    var engine = paged.engine(&ram,.long64)
+    engine.cpu.controls = .some(x86.ControlRegisters(efer: x86.efer_lma))
+    engine.cpu.gdtr = x86.DescriptorTable(base: paged.code_linear+paged.page_bytes,limit: 39)
+    engine.cpu.gpr[4] = paged.data_linear
+    let target = paged.code_linear+2*paged.page_bytes
+    paged.map(&ram,.long64,linear: engine.cpu.gdtr.base,physical: paged.other_data,flags: paged.present | paged.writable)
+    paged.map(&ram,.long64,linear: target,physical: paged.other_code,flags: paged.present | paged.writable)
+    test.expect_ok(ram.write(paged.other_data+u64(return_selector),8,code_descriptor(.long64,privilege: 3)))
+    test.expect_ok(ram.write(paged.other_data+u64(stack_selector),8,data_descriptor(3)))
+    outer_frame(&ram,width: 8,privilege: 3,target: target,pointer: paged.data_physical)
+    let bytes = encoding(8)
+    test.expect_ok(ram.copy(bytes.bytes[0..<bytes.length],at: paged.code_physical))
+    test.expect_ok(ram.write(paged.other_code,1,0x90))
+    var jit = test.expect_ok(x86_jit.create(consume engine,fallback: .error))
+    let event = jit.run(&ram,budget: 8)
+    // P|U|I/D: the return succeeded, but CPL3 cannot fetch a supervisor page.
+    assert(event.kind == .guest_trap && event.value == 14 && event.argument2 == 21)
+    assert(jit.machine.cpu.rip == target && jit.machine.cpu.retired == 1 && jit.machine.cpu.privilege == 3)
+    assert(jit.machine.cpu.gpr[4] == new_stack && jit.machine.cpu.cs.selector == return_selector | 3)
+    paged.map(&ram,.long64,linear: target,physical: paged.other_code)
+    assert(jit.run(&ram,budget: 1).kind == .timeslice)
+    assert(jit.machine.cpu.rip == target+1 && jit.machine.cpu.retired == 2)
+    assert(jit.statistics.system_helpers == 1 && jit.statistics.native_instructions == 1 && jit.statistics.fallback_instructions == 0)
+}

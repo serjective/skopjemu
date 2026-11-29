@@ -1,0 +1,329 @@
+// Fixed-work observations for the DOS interpreter and VGA hot paths.
+// Compare matching optimization levels; timing is evidence, never a CI gate.
+import core
+import frontend.display
+import host.bytes as host_bytes
+import io
+import base.memory
+import sync
+import system
+import devices.vga
+import cpu.x86
+import devices.xapic
+
+const iterations: u64 = 200000 // Three guest instructions per arithmetic loop.
+const code_base: u64 = 0x10000 // Nonzero CS base keeps this representative of segmented DOS code.
+const ram_bytes: u64 = 0x20000 // Host-page-aligned storage for the code segment.
+const frame_count: Int = 30
+const frame_interval_us: u64 = 16667 // Match the functional VGA publication interval.
+const cursor_frames: Int = 12 // Stay within the first 266-ms visible cursor phase.
+const cursor_updates_per_frame: Int = 20 // BIOS-style cursor traffic faster than display sampling.
+func now() -> Int { unsafe { return sync.monotonic_nanoseconds() } }
+
+func cpu_bench() -> Result<Int, StaticString> {
+    let ranges = [memory.Range(base: 0, bytes: ram_bytes)]
+    var ram = memory.allocate_ranges(ranges[0..<1])?
+    // INC AX; ADD BX,AX; JMP -5. The branch returns to INC without touching IF.
+    let code: [u8; 5] = [0x40, 0x01, 0xc3, 0xeb, 0xfb]
+    ram.copy(code[0..<5], at: code_base)?
+    var cpu = x86.interpreter(entry: 0, mode: .real16)
+    cpu.cpu.cs.base = code_base
+    cpu.cpu.cs.selector = u16(code_base >> 4)
+    cpu.cpu.flags.set(2 | x86.interrupt_flag)
+    var apic = xapic.local(virtual_wire: true)
+    let _ = apic.access(0xf0, width: 4, write: true, value: 0x1ff)? // SVR: software enable, spurious vector FFh.
+    cpu.cpu.local_apic = .some(apic)
+    let start = now()
+    let event = cpu.run(&ram, budget: Int(iterations * 3))
+    let elapsed = now() - start
+    assert(event.kind == .timeslice && cpu.cpu.retired == iterations * 3 && cpu.cpu.rip == 0)
+    assert(cpu.cpu.gpr[0] == iterations & 65535)
+    assert(cpu.cpu.gpr[3] == (iterations * (iterations + 1) / 2) & 65535)
+    return .ok(elapsed)
+}
+func indexed(_ device: inout vga.Device, _ port: u16, _ index: u8, _ value: u8) -> Result<(), StaticString> {
+    let _ = device.io(port, width: 2, write: true, value: u64(index) | (u64(value) << 8))?
+    return .ok(())
+}
+// 640x480 sixteen-color planar graphics: twenty 128x128 tiles.
+func planar_device() -> Result<vga.Device, StaticString> {
+    var device = vga.device(vram_bytes: 1024 * 1024)?
+    indexed(&device, 0x3ce, 6, 5)? // Planar graphics, A0000h aperture.
+    indexed(&device, 0x3c4, 1, 1)? // Eight dots per character clock.
+    indexed(&device, 0x3c4, 4, 4)? // Disable odd/even addressing.
+    indexed(&device, 0x3b4, 1, 79)? // 80 eight-pixel groups per row.
+    indexed(&device, 0x3b4, 0x12, 0xdf)?
+    indexed(&device, 0x3b4, 7, 0x12)? // Vertical display end 479, line-compare bit8.
+    indexed(&device, 0x3b4, 9, 0x40)? // Single scanline, line-compare bit9.
+    indexed(&device, 0x3b4, 0x18, 255)? // Line compare 1023, beyond the frame.
+    indexed(&device, 0x3b4, 0x13, 40)? // 80 source bytes per plane row.
+    indexed(&device, 0x3b4, 0x17, 3)? // Linear row addressing.
+    let _ = device.io(0x3c0, width: 1, write: true, value: 0x20)? // PAS enabled.
+    return .ok(consume device)
+}
+func vga_bench() -> Result<Int, StaticString> {
+    var device = planar_device()?
+    let output = display.port()
+    var scan = vga.scanout(output)
+    let start = now()
+    for frame in 0..<frame_count {
+        // Change palette entry 0, which every zero-filled pixel references.
+        // Each frame must render and publish; dirty-memory skipping cannot win.
+        let _ = device.io(0x3c8, width: 1, write: true, value: 0)?
+        for _ in 0..<3 { let _ = device.io(0x3c9, width: 1, write: true, value: u64(frame + 1))? }
+        for _ in 0..<5 { scan.poll(device, microseconds: u64(frame) * frame_interval_us)? } // Twenty 128x128 tiles, four per poll.
+    }
+    let elapsed = now() - start
+    guard let frame = display.capture(output.snapshot()) else { return .err("VGA benchmark has no frame") }
+    assert(frame.width == 640 && frame.height == 480)
+    let expected: u8 = 120 // DAC input 30 has bit 0 clear, leaving both added low bits zero.
+    for index in 0..<frame.pixels.count() {
+        assert(frame.pixels[index] == (if index % 4 == 3 { u8(255) } else { expected }))
+    }
+    return .ok(elapsed)
+}
+const pointer_edge: Int = 16 // Pointer width and height in pixels.
+const planar_row_groups: u64 = 80 // 640 pixels in eight-pixel plane groups.
+// Sets or clears a pointer_edge-square block at (x, y): every plane byte of
+// each eight-pixel group it touches, as a driver draws a software cursor.
+func pointer(_ device: inout vga.Device, x: Int, y: Int, value: u64) -> Result<(), StaticString> {
+    for row in y..<y + pointer_edge {
+        for group in x / 8...(x + pointer_edge - 1) / 8 {
+            // Four interleaved plane bytes per group (vga/memory.yugo).
+            let _ = device.linear((u64(row) * planar_row_groups + u64(group)) * 4, width: 4, write: true, value: value)?
+        }
+    }
+    return .ok(())
+}
+// A static 640x480 screen with a pointer erased and redrawn at a new position
+// every frame: tiles whose VRAM is unchanged can reuse their pixels.
+func pointer_bench() -> Result<Int, StaticString> {
+    var device = planar_device()?
+    // Attribute palette entry 15 selects DAC entry 15, programmed white.
+    let _ = device.io(0x3ba, width: 1, write: false)? // Input Status 1 resets the attribute flip-flop.
+    let _ = device.io(0x3c0, width: 1, write: true, value: 0x2f)? // Index 15, PAS kept set.
+    let _ = device.io(0x3c0, width: 1, write: true, value: 15)?
+    let _ = device.io(0x3c8, width: 1, write: true, value: 15)?
+    for _ in 0..<3 { let _ = device.io(0x3c9, width: 1, write: true, value: 63)? }
+    let output = display.port()
+    var scan = vga.scanout(output)
+    for _ in 0..<5 { scan.poll(device, microseconds: 0)? } // First complete frame, outside the timer.
+    var x = 0
+    var y = 0
+    let start = now()
+    for frame in 1...frame_count {
+        pointer(&device, x: x, y: y, value: 0)?
+        x = (frame * 37) % (640 - pointer_edge) // Unaligned positions crossing tile edges.
+        y = (frame * 23) % (480 - pointer_edge)
+        pointer(&device, x: x, y: y, value: 0xffffffff)?
+        for _ in 0..<5 { scan.poll(device, microseconds: u64(frame) * frame_interval_us)? }
+    }
+    let elapsed = now() - start
+    guard let image = display.capture(output.snapshot()) else { return .err("pointer benchmark has no frame") }
+    guard let expected = device.legacy_graphics_frame()? else { return .err("pointer benchmark has no raster") }
+    if !host_bytes.equal(image.pixels.span(), expected.pixels.span()) { return .err("pointer benchmark frame differs") }
+    return .ok(elapsed)
+}
+func text_device() -> Result<vga.Device, StaticString> {
+    var device = vga.device(vram_bytes: 1024 * 1024)?
+    // DOS mode3 geometry: 80x25 nine-dot characters, sixteen glyph rows.
+    indexed(&device, 0x3c4, 1, 0)?
+    indexed(&device, 0x3b4, 1, 79)?
+    indexed(&device, 0x3b4, 0x12, 0x8f)?
+    indexed(&device, 0x3b4, 7, 0x12)? // Display end399 and line-compare bit8.
+    indexed(&device, 0x3b4, 9, 0x4f)? // Sixteen scanlines and line-compare bit9.
+    indexed(&device, 0x3b4, 0x18, 255)? // No split within the displayed rows.
+    indexed(&device, 0x3b4, 0x13, 40)? // Eighty four-byte cells per source row.
+    indexed(&device, 0x3b4, 0x0a, 0x20)? // Disable the cursor for fixed pixel expectations.
+    for index in 0..<16 {
+        let _ = device.io(0x3ba, width: 1, write: false)?
+        let _ = device.io(0x3c0, width: 1, write: true, value: u64(index) | 0x20)? // Attribute index and PAS.
+        let _ = device.io(0x3c0, width: 1, write: true, value: u64(index))?
+    }
+    let _ = device.io(0x3c8, width: 1, write: true, value: 0)?
+    for index in 0..<16 {
+        let _ = device.io(0x3c9, width: 1, write: true, value: u64(index * 4))? // Red expands to index*16.
+        for _ in 0..<2 { let _ = device.io(0x3c9, width: 1, write: true, value: 0)? }
+    }
+    let character: u64 = 65 // 'A', deliberately outside the ninth-column line-graphics range.
+    let glyph_base = character * 32 * 4 + 2 // Thirty-two rows per glyph, interleaved plane2.
+    for row in 0..<16 {
+        let _ = device.linear(glyph_base + u64(row * 4), width: 1, write: true, value: 0x81)? // Left/right glyph pixels.
+    }
+    return .ok(consume device)
+}
+func text_bench() -> Result<Int, StaticString> {
+    var device = text_device()?
+    let character: u64 = 65 // The fixture's 'A' glyph.
+    let output = display.port()
+    var scan = vga.scanout(output)
+    let start = now()
+    for frame in 0..<frame_count {
+        for cell in 0..<80 * 25 {
+            let foreground = (cell + frame) % 16
+            let background = (foreground + 1) % 16
+            let colors = u64(foreground | (background << 4))
+            let _ = device.linear(u64(cell * 4), width: 2, write: true, value: character | (colors << 8))?
+        }
+        // Twenty-four tiles, four per bounded poll. Every cell changes color.
+        for _ in 0..<6 { scan.poll(device, microseconds: u64(frame) * frame_interval_us)? }
+    }
+    let elapsed = now() - start
+    guard let image = display.capture(output.snapshot()) else { return .err("text benchmark has no frame") }
+    assert(image.width == 720 && image.height == 400)
+    for y in 0..<image.height {
+        for x in 0..<image.width {
+            let cell = y / 16 * 80 + x / 9
+            let foreground = (cell + frame_count - 1) % 16
+            let index = if x % 9 == 0 || x % 9 == 7 { foreground } else { (foreground + 1) % 16 }
+            let offset = (y * image.width + x) * display.bytes_per_pixel
+            assert(image.pixels[offset] == 0 && image.pixels[offset + 1] == 0)
+            assert(image.pixels[offset + 2] == u8(index * 16) && image.pixels[offset + 3] == 255)
+        }
+    }
+    return .ok(elapsed)
+}
+func cursor_bench() -> Result<Int, StaticString> {
+    var device = text_device()?
+    indexed(&device, 0x3b4, 0x0a, 15)? // Enable a bottom-scanline cursor in sixteen-row cells.
+    indexed(&device, 0x3b4, 0x0b, 15)?
+    for cell in 0..<80 * 25 {
+        let _ = device.linear(u64(cell * 4), width: 2, write: true, value: 0x1041)? // 'A', black ink/red16 background.
+    }
+    let output = display.port()
+    var scan = vga.scanout(output)
+    let start = now()
+    for frame in 0..<cursor_frames {
+        for update in 0..<cursor_updates_per_frame {
+            let cell = frame * cursor_updates_per_frame + update
+            indexed(&device, 0x3b4, 0x0e, u8(cell >> 8))?
+            indexed(&device, 0x3b4, 0x0f, u8(truncating: cell))?
+            let time = u64(frame) * frame_interval_us + u64(update) * frame_interval_us / u64(cursor_updates_per_frame)
+            // Enough service opportunities for a complete frame after each
+            // cursor write. Only the sampler decides whether rendering is due.
+            for _ in 0..<6 { scan.poll(device, microseconds: time)? }
+        }
+    }
+    for _ in 0..<6 { scan.poll(device, microseconds: u64(cursor_frames) * frame_interval_us)? }
+    let elapsed = now() - start
+    guard let image = display.capture(output.snapshot()) else { return .err("cursor benchmark has no frame") }
+    assert(image.width == 720 && image.height == 400)
+    let last_cursor = cursor_frames * cursor_updates_per_frame - 1
+    for y in 0..<image.height {
+        for x in 0..<image.width {
+            let cell = y / 16 * 80 + x / 9
+            let ink = x % 9 == 0 || x % 9 == 7 || (cell == last_cursor && y % 16 == 15)
+            let offset = (y * image.width + x) * display.bytes_per_pixel
+            assert(image.pixels[offset] == 0 && image.pixels[offset + 1] == 0)
+            assert(image.pixels[offset + 2] == (if ink { u8(0) } else { u8(16) }))
+            assert(image.pixels[offset + 3] == 255)
+        }
+    }
+    return .ok(elapsed)
+}
+func indexed_bench() -> Result<Int, StaticString> {
+    var device = vga.device(vram_bytes: 1024 * 1024)?
+    // Windows' supplied driver selects VBE105: 1024x768, eight-bit indices.
+    let _ = device.vbe(1, write: true, value: 1024)
+    let _ = device.vbe(2, write: true, value: 768)
+    let _ = device.vbe(3, write: true, value: 8)
+    let _ = device.vbe(4, write: true, value: 0x81) // Enable and retain initialized VRAM.
+    let _ = device.io(0x3c0, width: 1, write: true, value: 0x20)? // PAS.
+    // Exercise all DAC entries. Four adjacent pixels share an index, as in fills.
+    for offset in 0..<1024 * 768 / 4 {
+        let index = u64(offset % 256)
+        let _ = device.linear(u64(offset * 4), width: 4, write: true, value: index * 0x01010101)?
+    }
+    let output = display.port()
+    var scan = vga.scanout(output)
+    let start = now()
+    for frame in 0..<frame_count {
+        let _ = device.io(0x3c8, width: 1, write: true, value: 0)?
+        for index in 0..<256 {
+            for _ in 0..<3 {
+                let _ = device.io(0x3c9, width: 1, write: true, value: u64((index + frame) % 64))?
+            }
+        }
+        for _ in 0..<12 { scan.poll(device, microseconds: u64(frame) * frame_interval_us)? } // Forty-eight tiles.
+    }
+    let elapsed = now() - start
+    guard let image = display.capture(output.snapshot()) else { return .err("indexed benchmark has no frame") }
+    assert(image.width == 1024 && image.height == 768)
+    for pixel in 0..<1024 * 768 {
+        let component = u8((pixel / 4 % 256 + frame_count - 1) % 64)
+        // Six-bit DAC expansion copies input bit 0 to both added low bits.
+        let expected = (component << 2) | (if component & 1 != 0 { u8(3) } else { u8(0) })
+        for channel in 0..<3 { assert(image.pixels[pixel * 4 + channel] == expected) }
+        assert(image.pixels[pixel * 4 + 3] == 255)
+    }
+    return .ok(elapsed)
+}
+func main() -> Int {
+    let args: core.Array<core.Array<u8>>
+    switch system.Environment.arguments(allocator: core.allocator()) {
+    case .ok(let values): args = values
+    case .err(_): return 1
+    }
+    if args.count() != 2 {
+        io.eprint_line("dos-paths-bench cpu|vga|text|indexed|cursor|pointer")
+        return 1
+    }
+    let cpu = host_bytes.equal(args[1].span(), core.string_bytes("cpu"))
+    let graphics = host_bytes.equal(args[1].span(), core.string_bytes("vga"))
+    let text = host_bytes.equal(args[1].span(), core.string_bytes("text"))
+    let indexed = host_bytes.equal(args[1].span(), core.string_bytes("indexed"))
+    let cursor = host_bytes.equal(args[1].span(), core.string_bytes("cursor"))
+    let moving_pointer = host_bytes.equal(args[1].span(), core.string_bytes("pointer"))
+    if !cpu && !graphics && !text && !indexed && !cursor && !moving_pointer { return 1 }
+    for _ in 0..<3 {
+        if cursor {
+            switch cursor_bench() {
+            case .ok(let elapsed): io.print_line("{\"workload\":\"cursor_updates\",\"work\":\(cursor_frames * cursor_updates_per_frame),\"elapsed_ns\":\(elapsed)}")
+            case .err(let message):
+                io.eprint_line("\(message)")
+                return 1
+            }
+        }
+        if cpu {
+            switch cpu_bench() {
+            case .ok(let elapsed): io.print_line("{\"workload\":\"segmented_cpu\",\"work\":\(iterations * 3),\"elapsed_ns\":\(elapsed)}")
+            case .err(let message):
+                io.eprint_line("\(message)")
+                return 1
+            }
+        }
+        if graphics {
+            switch vga_bench() {
+            case .ok(let elapsed): io.print_line("{\"workload\":\"planar_frames\",\"work\":\(frame_count),\"elapsed_ns\":\(elapsed)}")
+            case .err(let message):
+                io.eprint_line("\(message)")
+                return 1
+            }
+        }
+        if text {
+            switch text_bench() {
+            case .ok(let elapsed): io.print_line("{\"workload\":\"text_frames\",\"work\":\(frame_count),\"elapsed_ns\":\(elapsed)}")
+            case .err(let message):
+                io.eprint_line("\(message)")
+                return 1
+            }
+        }
+        if moving_pointer {
+            switch pointer_bench() {
+            case .ok(let elapsed): io.print_line("{\"workload\":\"pointer_frames\",\"work\":\(frame_count),\"elapsed_ns\":\(elapsed)}")
+            case .err(let message):
+                io.eprint_line("\(message)")
+                return 1
+            }
+        }
+        if indexed {
+            switch indexed_bench() {
+            case .ok(let elapsed): io.print_line("{\"workload\":\"indexed_frames\",\"work\":\(frame_count),\"elapsed_ns\":\(elapsed)}")
+            case .err(let message):
+                io.eprint_line("\(message)")
+                return 1
+            }
+        }
+    }
+    return 0
+}

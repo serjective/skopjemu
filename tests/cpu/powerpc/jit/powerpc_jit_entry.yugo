@@ -1,0 +1,227 @@
+import base.diagnostics
+import base.memory
+import cpu.powerpc
+import cpu.powerpc.jit as powerpc_jit
+import test
+
+const entry: u32 = 0x1000 // Code, data and hash table use separate physical pages.
+const data: u32 = 0x4000
+const table: u32 = 0x10000 // Minimum 64-KiB hash table.
+const effective: u32 = 0x20003000
+const vsid: u32 = 0x123
+const primary_group: u32 = table + ((vsid ^ 3) & 1023) * 64
+const secondary_group: u32 = table + ((~(vsid ^ 3)) & 1023) * 64
+const tag: u32 = 0x80000000 | (vsid << 7) // Valid primary PTE, API0.
+const referenced_rw: u32 = 0x102 // PTE1.R already set, PP=10 read/write.
+func ram_fixture() -> memory.Ram {
+    let ranges = [memory.Range(base: 0, bytes: 1024 * 1024)]
+    return test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+}
+func put(_ ram: inout memory.Ram, _ address: u32, _ word: u32) {
+    test.expect_ok(powerpc.write_big(&ram, physical: address, width: 4, value: u64(word)))
+}
+func loop(_ ram: inout memory.Ram, at: u32 = entry) {
+    put(&ram, at, 0x38630001) // addi r3,r3,1; b -4.
+    put(&ram, at + 4, 0x4bfffffc)
+}
+func cpu() -> powerpc_jit.Jit {
+    var jit = test.expect_ok(powerpc_jit.create(powerpc.interpreter(entry: entry)))
+    jit.machine.cpu.msr = 0
+    return consume jit
+}
+func hashed(_ jit: inout powerpc_jit.Jit) {
+    jit.machine.cpu.pc = effective
+    jit.machine.cpu.msr = powerpc.msr_ir
+    jit.machine.cpu.sdr1 = table
+    jit.machine.cpu.segment[2] = vsid
+}
+func fetch_misses(_ jit: inout powerpc_jit.Jit) -> u64 {
+    var report = diagnostics.report()
+    test.expect_ok(jit.capture_state(&report))
+    for value in report.span() {
+        if value.section == "powerpc.tlb" && value.name == "misses" { return value.value }
+    }
+    test.fail("missing canonical TLB counters")
+}
+func expect_cpu(_ actual: borrowing powerpc.Cpu, _ expected: borrowing powerpc.Cpu) {
+    for index in 0..<32 { assert(actual.gpr[index] == expected.gpr[index]) }
+    assert(actual.pc == expected.pc && actual.msr == expected.msr)
+    assert(actual.srr0 == expected.srr0 && actual.srr1 == expected.srr1)
+    assert(actual.dar == expected.dar && actual.dsisr == expected.dsisr)
+    assert(actual.timebase == expected.timebase && actual.decrementer == expected.decrementer)
+    assert(actual.decrementer_pending == expected.decrementer_pending)
+}
+
+@test func certified_hashed_fetches_survive_slices_without_rewalking_or_losing_tail_protection() {
+    var ram = ram_fixture()
+    loop(&ram)
+    put(&ram, primary_group, tag)
+    put(&ram, primary_group + 4, entry | referenced_rw)
+    var jit = cpu()
+    hashed(&jit)
+    assert(jit.run(&ram, budget: 8).kind == .timeslice)
+    let misses = fetch_misses(&jit)
+    for _ in 0..<4 {
+        assert(jit.run(&ram, budget: 8).kind == .timeslice)
+        // Entry-only tails share the full block's fetch certificate. Returning
+        // to its start avoids needing a new certificate for the branch word.
+        assert(jit.run(&ram, budget: 1).kind == .timeslice)
+        jit.machine.cpu.pc = effective
+    }
+    assert(jit.machine.cpu.gpr[3] == 24 && jit.instruction_attempts() == 44)
+    assert(fetch_misses(&jit) == misses && jit.statistics.fetch_reuses == 8)
+    assert(jit.statistics.fast_entries == 4 && jit.statistics.stale_translation_boundaries == 0)
+}
+
+@test func pending_external_interrupt_precedes_a_warm_fetch_without_charging_an_attempt() {
+    var ram = ram_fixture()
+    loop(&ram)
+    var jit = cpu()
+    jit.machine.cpu.msr = powerpc.msr_ee
+    jit.machine.cpu.decrementer = 1000
+    assert(jit.run(&ram, budget: 8).kind == .timeslice)
+    let ticks = jit.counter()
+    jit.set_irq(true)
+    assert(jit.run(&ram, budget: 8).kind == .progress)
+    assert(jit.pc() == 0x500 && jit.machine.cpu.srr0 == entry) // External interrupt vector.
+    assert(jit.machine.cpu.gpr[3] == 4 && jit.instruction_attempts() == 8 && jit.counter() == ticks)
+    assert(jit.statistics.fetch_reuses == 0)
+}
+
+@test func warm_entries_preserve_every_short_budget_and_decrementer_underflow_position() {
+    var ram = ram_fixture()
+    let words: [u32; 4] = [0x38630001, 0x38840002, 0x38a50003, 0x4bfffff4] // addi/addi/addi/b.
+    for index in 0..<4 { put(&ram, entry + u32(index * 4), words[index]) }
+    for decrementer in 0..<9 {
+        for budget in 1..<13 {
+            var jit = cpu()
+            jit.machine.cpu.msr = powerpc.msr_ee
+            jit.machine.cpu.decrementer = 1000
+            assert(jit.run(&ram, budget: 8).kind == .timeslice)
+            jit.machine.cpu.decrementer = u32(decrementer)
+            var reference = powerpc.interpreter(entry: entry)
+            reference.cpu = jit.machine.cpu
+            let before = jit.instruction_attempts()
+            assert(jit.run(&ram, budget: budget).kind == reference.run(&ram, budget: budget).kind)
+            expect_cpu(jit.machine.cpu, reference.cpu)
+            assert(jit.instruction_attempts() - before == reference.instruction_attempts())
+            assert(jit.statistics.fetch_reuses > 0)
+        }
+    }
+}
+
+@test func reference_bit_clears_and_instruction_breakpoints_revoke_cached_fetch_authorization() {
+    var ram = ram_fixture()
+    loop(&ram)
+    put(&ram, primary_group, tag)
+    put(&ram, primary_group + 4, entry | referenced_rw)
+    var jit = cpu()
+    hashed(&jit)
+    assert(jit.run(&ram, budget: 8).kind == .timeslice)
+    // Removing R requires a canonical history commit even though the code and
+    // physical mapping did not change. IABR follows that commit, before addi.
+    put(&ram, primary_group + 4, entry | 2)
+    jit.machine.cpu.iabr = effective | 3 // IABR BE=1, TE=1 matches translated fetch.
+    assert(jit.run(&ram, budget: 8).kind == .progress)
+    assert(jit.pc() == 0x1300 && jit.machine.cpu.srr0 == effective)
+    assert(jit.machine.cpu.gpr[3] == 4 && jit.instruction_attempts() == 9)
+    assert(test.expect_ok(powerpc.read_big(ram, physical: primary_group + 4, width: 4)) == u64(entry | referenced_rw))
+    assert(jit.statistics.fetch_reuses == 0)
+}
+
+@test func inserting_a_primary_pte_replaces_a_cached_secondary_instruction_mapping() {
+    var ram = ram_fixture()
+    loop(&ram)
+    loop(&ram, at: data)
+    put(&ram, data, 0x38630007) // Replacement addi r3,r3,7.
+    put(&ram, secondary_group, tag | (1 << 6)) // PTE0.H selects secondary group.
+    put(&ram, secondary_group + 4, entry | referenced_rw)
+    var jit = cpu()
+    hashed(&jit)
+    assert(jit.run(&ram, budget: 8).kind == .timeslice)
+    assert(jit.run(&ram, budget: 8).kind == .timeslice)
+    put(&ram, primary_group, tag)
+    put(&ram, primary_group + 4, data | referenced_rw)
+    assert(jit.run(&ram, budget: 4).kind == .timeslice)
+    assert(jit.machine.cpu.gpr[3] == 22 && jit.statistics.fetch_reuses == 1)
+    put(&ram, primary_group + 4, data | referenced_rw | (1 << 3)) // PTE1.G prohibits instruction fetch.
+    assert(jit.run(&ram, budget: 4).kind == .progress)
+    assert(jit.pc() == 0x400 && jit.machine.cpu.srr0 == effective) // ISI, no instruction execution.
+    assert(jit.machine.cpu.gpr[3] == 22 && jit.instruction_attempts() == 21)
+}
+
+@test func reused_fetch_still_seeds_the_architectural_tlb_before_a_pte_store_without_tlbie() {
+    var ram = ram_fixture()
+    for base in [entry, data] {
+        put(&ram, base, 0x90c70000) // stw r6,0(r7); addi r3,r3,1 or 7; b -8.
+        put(&ram, base + 4, if base == entry { 0x38630001 } else { 0x38630007 })
+        put(&ram, base + 8, 0x4bfffff8)
+    }
+    put(&ram, primary_group, tag)
+    put(&ram, primary_group + 4, entry | referenced_rw)
+    var jit = cpu()
+    hashed(&jit)
+    jit.machine.cpu.gpr[6] = data | referenced_rw
+    jit.machine.cpu.gpr[7] = 0x8000 // Warm with ordinary real-mode data stores.
+    assert(jit.run(&ram, budget: 6).kind == .timeslice)
+    jit.machine.cpu.gpr[7] = primary_group + 4
+    // The fast fetch must populate the ordinary ITLB just as a canonical fetch
+    // would. The store revokes native guards but does not perform tlbie; the
+    // next instruction in this run still executes from the old physical page.
+    assert(jit.run(&ram, budget: 3).kind == .timeslice)
+    assert(jit.machine.cpu.gpr[3] == 3 && jit.statistics.fast_entries == 1)
+    // Board reentry clears the canonical TLB and rejects the stale certificate.
+    assert(jit.run(&ram, budget: 3).kind == .timeslice)
+    assert(jit.machine.cpu.gpr[3] == 10 && jit.instruction_attempts() == 12)
+}
+
+@test func warm_memory_entry_and_later_guard_fault_charge_only_the_completed_prefix_and_faulting_word() {
+    for prefix in [false, true] {
+        var ram = ram_fixture()
+        let offset: u32 = if prefix { 4 } else { 0 }
+        if prefix { put(&ram, entry, 0x38a50001) } // addi r5,r5,1 before the faulting load.
+        put(&ram, entry + offset, 0x84640000) // lwzu r3,0(r4), destination/writeback must not commit on DSI.
+        put(&ram, entry + offset + 4, if prefix { 0x4bfffff8 } else { 0x4bfffffc })
+        put(&ram, data, 42)
+        var jit = cpu()
+        jit.machine.cpu.msr = powerpc.msr_dr
+        jit.machine.cpu.dbat[0] = powerpc.Bat(upper: 2, lower: 2) // Low 128-KiB supervisor RW.
+        jit.machine.cpu.gpr[4] = data
+        assert(jit.run(&ram, budget: if prefix { 12 } else { 8 }).kind == .timeslice)
+        jit.machine.cpu.gpr[4] = 0x20000000 // Unmapped segment; leaves the live fetch/context certificate intact.
+        var reference = powerpc.interpreter(entry: entry)
+        reference.cpu = jit.machine.cpu
+        let before = jit.instruction_attempts()
+        assert(jit.run(&ram, budget: 8).kind == .progress)
+        assert(reference.run(&ram, budget: 8).kind == .progress)
+        expect_cpu(jit.machine.cpu, reference.cpu)
+        assert(jit.instruction_attempts() - before == (if prefix { u64(2) } else { 1 }))
+        assert(jit.statistics.fast_entries == 1 && jit.statistics.fetch_reuses >= 1)
+        assert(jit.machine.cpu.gpr[3] == 42 && jit.machine.cpu.gpr[4] == 0x20000000)
+    }
+}
+
+@test func pause_sleep_alignment_and_pending_mmio_keep_their_pre_attempt_boundaries() {
+    var ram = ram_fixture()
+    loop(&ram)
+    var jit = cpu()
+    assert(jit.run(&ram, budget: 8).kind == .timeslice)
+    test.expect_ok(jit.pause(true))
+    assert(jit.run(&ram, budget: 8).kind == .timeslice)
+    test.expect_ok(jit.pause(false))
+    jit.machine.cpu.msr = powerpc.msr_pow
+    jit.machine.cpu.hid0 = powerpc.hid0_doze
+    assert(jit.run(&ram, budget: 8).kind == .idle)
+    jit.machine.cpu.msr = 0
+    jit.machine.cpu.pc = entry + 1
+    assert(jit.run(&ram, budget: 8).kind == .fault)
+    assert(jit.instruction_attempts() == 8 && jit.statistics.fetch_reuses == 0)
+    jit.machine.cpu.pc = entry
+    put(&ram, entry, 0x80640000) // lwz r3,0(r4), replacing the cached first word.
+    jit.machine.cpu.gpr[4] = 0x80000000 // Real-mode bus address, outside RAM.
+    assert(jit.run(&ram, budget: 8).kind == .read)
+    assert(jit.run(&ram, budget: 8).kind == .fault)
+    assert(jit.instruction_attempts() == 9 && jit.machine.cpu.gpr[3] == 4)
+    test.expect_ok(jit.complete(0x2a000000)) // Bus word arrives little endian, guest value 42.
+    assert(jit.machine.cpu.gpr[3] == 42 && jit.pc() == u64(entry + 4))
+}

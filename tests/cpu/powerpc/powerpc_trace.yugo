@@ -1,0 +1,332 @@
+import base.memory
+import cpu.powerpc
+import test
+
+const entry: u32 = 0x1000 // Outside low exception vectors, for independent handler fixtures.
+const device_base: u32 = 0x80000000 // Unbacked physical range dispatched to a test bus.
+const trace_vector: u32 = 0xd00
+const external_vector: u32 = 0x500
+const decrementer_vector: u32 = 0x900
+func ram_fixture() -> memory.Ram {
+    let ranges = [memory.Range(base: 0, bytes: 1024 * 1024)]
+    return test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+}
+func put(_ ram: inout memory.Ram, _ address: u32, _ instruction: u32) {
+    test.expect_ok(powerpc.write_big(&ram, physical: address, width: 4, value: u64(instruction)))
+}
+
+@test func explicit_trace_context_works_at_low_addresses_without_vector_address_heuristics() {
+    var ram = ram_fixture()
+    // Exception entry clears SE/BE; an address in the vector range is not by
+    // itself an exception-handler context. The guest may use low memory freely.
+    for address in [u32(0), u32(0x100), u32(0x800), u32(0xf00)] {
+        var machine = powerpc.interpreter(entry: address)
+        machine.cpu.msr = powerpc.msr_se
+        put(&ram, address, 0x3860002a) // li r3,42.
+        assert(machine.run(&ram, budget: 8).kind == .progress)
+        assert(machine.pc() == u64(trace_vector) && machine.cpu.srr0 == address + 4)
+        assert(machine.cpu.gpr[3] == 42 && machine.cpu.srr1 == powerpc.msr_se)
+    }
+}
+
+@test func single_step_commits_integer_flags_before_entry_and_does_not_trace_handler() {
+    var ram = ram_fixture()
+    var machine = powerpc.interpreter(entry: entry)
+    let old_msr = powerpc.msr_se | powerpc.msr_pr | powerpc.msr_ee | powerpc.msr_me | powerpc.msr_fp | powerpc.msr_ri
+    machine.cpu.msr = old_msr
+    machine.cpu.gpr[4] = 0xffffffff
+    machine.cpu.reservation = .some(0)
+    put(&ram, entry, 0x34640001) // addic. r3,r4,1: zero result, carry, CR0[EQ].
+    put(&ram, trace_vector, 0x38e0002a) // li r7,42: handler must wait for another run.
+    assert(machine.run(&ram, budget: 8).kind == .progress)
+    assert(machine.pc() == u64(trace_vector) && machine.cpu.srr0 == entry + 4)
+    assert(machine.cpu.srr1 == old_msr && machine.cpu.msr == powerpc.msr_me)
+    assert(machine.cpu.gpr[3] == 0 && machine.cpu.xer == 0x20000000 && machine.cpu.cr == 0x20000000)
+    assert(machine.cpu.reservation == .none && machine.cpu.gpr[7] == 0)
+    assert(machine.instruction_attempts() == 1 && machine.counter() == 1)
+    assert(machine.run(&ram, budget: 1).kind == .timeslice)
+    assert(machine.pc() == u64(trace_vector + 4) && machine.cpu.gpr[7] == 42)
+}
+
+@test func branch_trace_covers_taken_untaken_link_absolute_and_register_targets() {
+    var ram = ram_fixture()
+    // instruction, following PC, LR, CTR, CR. BO=12 tests CR0[EQ]=0, so beq
+    // falls through. bdnz decrements CTR; bclrl must read old LR before linking.
+    let cases: [[u32; 5]; 10] = [
+        [0x48000008, entry + 8, 0x2347, 2, 0], // b +8.
+        [0x4800000b, 8, entry + 4, 2, 0], // bla 8.
+        [0x41820008, entry + 4, 0x2347, 2, 0], // beq +8, not taken.
+        [0x41820009, entry + 8, entry + 4, 2, 0x20000000], // beql +8, taken.
+        [0x42000008, entry + 8, 0x2347, 1, 0], // bdnz +8.
+        [0x4280000a, 8, 0x2347, 2, 0], // bca 20,0,8, absolute conditional form.
+        [0x4e800021, 0x2344, entry + 4, 2, 0], // blrl.
+        [0x4d820020, entry + 4, 0x2347, 2, 0], // beqlr, not taken.
+        [0x4e800420, 0, 0x2347, 2, 0], // bctr masks low address bits.
+        [0x4d820421, entry + 4, entry + 4, 2, 0], // beqctrl, not taken, still links.
+    ]
+    for mode in [powerpc.msr_be, powerpc.msr_se, powerpc.msr_be | powerpc.msr_se] {
+        for row in cases {
+            var machine = powerpc.interpreter(entry: entry)
+            machine.cpu.msr = mode
+            machine.cpu.lr = 0x2347
+            machine.cpu.ctr = 2
+            machine.cpu.cr = row[4]
+            put(&ram, entry, row[0])
+            assert(machine.run(&ram, budget: 8).kind == .progress)
+            assert(machine.pc() == u64(trace_vector) && machine.cpu.srr0 == row[1])
+            assert(machine.cpu.srr1 == mode && machine.cpu.lr == row[2] && machine.cpu.ctr == row[3])
+            assert(machine.cpu.cr == row[4] && machine.instruction_attempts() == 1)
+        }
+    }
+    // CR logical instructions also use primary19, but are not branches.
+    for instruction in [u32(0x4c000242), u32(0x3860002a)] { // creqv 0,0,0; li r3,42.
+        var machine = powerpc.interpreter(entry: entry)
+        machine.cpu.msr = powerpc.msr_be
+        put(&ram, entry, instruction)
+        assert(machine.run(&ram, budget: 1).kind == .timeslice)
+        assert(machine.pc() == u64(entry + 4) && machine.cpu.srr0 == 0)
+    }
+}
+
+@test func isync_and_rfi_are_exempt_and_restored_trace_applies_to_following_instruction() {
+    var ram = ram_fixture()
+    for instruction in [u32(0x4c00012c), u32(0x4c000064)] { // isync; rfi, both exempt on 750.
+        for before in [u32(0), powerpc.msr_se, powerpc.msr_be] {
+            var machine = powerpc.interpreter(entry: entry)
+            machine.cpu.msr = before
+            machine.cpu.srr0 = entry + 0x80
+            machine.cpu.srr1 = powerpc.msr_se
+            put(&ram, entry, instruction)
+            assert(machine.run(&ram, budget: 1).kind == .timeslice)
+            let following = if instruction == 0x4c000064 { entry + 0x80 } else { entry + 4 }
+            assert(machine.pc() == u64(following) && machine.cpu.srr0 == entry + 0x80)
+            put(&ram, following, 0x3860002a) // li r3,42.
+            let traced = instruction == 0x4c000064 || before == powerpc.msr_se
+            assert(machine.run(&ram, budget: 1).kind == (if traced { .progress } else { .timeslice }))
+            assert(machine.cpu.gpr[3] == 42)
+            if traced { assert(machine.pc() == u64(trace_vector) && machine.cpu.srr0 == following + 4) }
+        }
+    }
+}
+
+@test func mtmsr_trace_uses_execution_context_before_write_but_saves_committed_msr() {
+    var ram = ram_fixture()
+    for before in [u32(0), powerpc.msr_se] {
+        for after in [u32(0), powerpc.msr_se] {
+            var machine = powerpc.interpreter(entry: entry)
+            machine.cpu.msr = before
+            machine.cpu.gpr[3] = after
+            put(&ram, entry, 0x7c600124) // mtmsr r3.
+            put(&ram, entry + 4, 0x3880002a) // li r4,42.
+            assert(machine.run(&ram, budget: 1).kind == (if before == 0 { .timeslice } else { .progress }))
+            if before != 0 {
+                assert(machine.pc() == u64(trace_vector) && machine.cpu.srr0 == entry + 4)
+                assert(machine.cpu.srr1 == after && machine.cpu.msr == 0)
+            } else {
+                assert(machine.pc() == u64(entry + 4) && machine.cpu.msr == after)
+                assert(machine.run(&ram, budget: 1).kind == (if after == 0 { .timeslice } else { .progress }))
+                assert(machine.cpu.gpr[4] == 42)
+                if after != 0 { assert(machine.cpu.srr0 == entry + 8) }
+            }
+        }
+    }
+}
+
+@test func synchronous_exceptions_and_unsupported_operations_never_become_trace() {
+    var ram = ram_fixture()
+    // instruction, extra MSR, vector, SRR0, syndrome: sc; taken twi; illegal
+    // AltiVec; privileged mfpvr; FP unavailable; lfd alignment; unmapped lwz.
+    let cases: [[u32; 5]; 7] = [
+        [0x44000002, 0, 0xc00, entry + 4, 0],
+        [0x0fe00000, 0, 0x700, entry, 0x20000],
+        [0x10000000, 0, 0x700, entry, 0x80000],
+        [0x7c7f42a6, 0x4000, 0x700, entry, 0x40000],
+        [0xfc602090, 0, 0x800, entry, 0],
+        [0xc8640000, 0x2000, 0x600, entry, 0],
+        [0x80640000, 0x10, 0x300, entry, 0],
+    ]
+    for row in cases {
+        var machine = powerpc.interpreter(entry: entry)
+        machine.cpu.msr = powerpc.msr_se | row[1]
+        machine.cpu.gpr[4] = device_base + 1
+        put(&ram, entry, row[0])
+        assert(machine.run(&ram, budget: 8).kind == .progress)
+        assert(machine.pc() == u64(row[2]) && machine.cpu.srr0 == row[3])
+        assert(machine.cpu.srr1 == (powerpc.msr_se | row[1] | row[4]))
+        assert(machine.cpu.gpr[3] == 0 && machine.instruction_attempts() == 1)
+        test.expect_err(machine.complete(0))
+    }
+    var machine = powerpc.interpreter(entry: entry)
+    machine.cpu.msr = powerpc.msr_se
+    put(&ram, entry, 0x7c1c42a6) // mfspr r0,284: defined but currently unsupported.
+    assert(machine.run(&ram, budget: 8).kind == .fault)
+    assert(machine.pc() == u64(entry) && machine.cpu.srr0 == 0 && machine.cpu.msr == powerpc.msr_se)
+    machine.cpu.msr |= powerpc.msr_ir // Missing instruction PTE outranks decoding and trace.
+    assert(machine.run(&ram, budget: 8).kind == .progress)
+    assert(machine.pc() == 0x400 && machine.cpu.srr0 == entry)
+}
+
+@test func enabled_floating_exceptions_and_pending_msr_delivery_outrank_trace() {
+    var ram = ram_fixture()
+    // fdiv f3,f4,f5, and mtmsr r3 enabling a preexisting FEX+ZX+ZE cause.
+    for restore in [false, true] {
+        var machine = powerpc.interpreter(entry: entry)
+        machine.cpu.msr = powerpc.msr_se | powerpc.msr_fp
+        machine.cpu.fpscr = if restore { 0xc4000010 } else { 0x10 } // ZX/FEX/FX and ZE, or only ZE.
+        machine.cpu.gpr[3] = powerpc.msr_se | powerpc.msr_fp | powerpc.msr_fe0
+        machine.cpu.fpr[4] = 0x3ff0000000000000 // +1.0 / +0.0.
+        if !restore { machine.cpu.msr |= powerpc.msr_fe0 }
+        put(&ram, entry, if restore { 0x7c600124 } else { 0xfc642824 })
+        assert(machine.run(&ram, budget: 8).kind == .progress)
+        assert(machine.pc() == 0x700 && machine.cpu.srr0 == entry + (if restore { 4 } else { 0 }))
+        assert(machine.cpu.srr1 == (u32(0x00102c00) | (if restore { u32(0x10000) } else { u32(0) })))
+        assert(machine.instruction_attempts() == 1)
+    }
+}
+
+@test func ram_transfers_commit_before_trace_and_nontrapping_trap_still_traces() {
+    var ram = ram_fixture()
+    // stwu r3,4(r4); lmw r30,0(r4); twi 0,r0,0 never traps.
+    for instruction in [u32(0x94640004), u32(0xbbc40000), u32(0x0c000000)] {
+        var machine = powerpc.interpreter(entry: entry)
+        machine.cpu.msr = powerpc.msr_se
+        machine.cpu.gpr[3] = 0x12345678
+        machine.cpu.gpr[4] = 0x2000 // Data separate from fixture and vector.
+        put(&ram, 0x2000, 0xaabbccdd)
+        put(&ram, 0x2004, 0x11223344)
+        put(&ram, entry, instruction)
+        assert(machine.run(&ram, budget: 8).kind == .progress)
+        assert(machine.pc() == u64(trace_vector) && machine.cpu.srr0 == entry + 4)
+        if instruction == 0x94640004 {
+            assert(machine.cpu.gpr[4] == 0x2004)
+            assert(test.expect_ok(powerpc.read_big(ram, physical: 0x2004, width: 4)) == 0x12345678)
+        } else if instruction == 0xbbc40000 {
+            assert(machine.cpu.gpr[30] == 0xaabbccdd && machine.cpu.gpr[31] == 0x11223344)
+        }
+    }
+}
+
+@test func deferred_scalar_and_pair_completions_trace_once_after_all_register_updates() {
+    var ram = ram_fixture()
+    for pair in [false, true] {
+        for store in [false, true] {
+            var machine = powerpc.interpreter(entry: entry)
+            machine.cpu.msr = powerpc.msr_se | powerpc.msr_fp
+            machine.cpu.gpr[4] = device_base
+            machine.cpu.gpr[3] = 0x12345678
+            machine.cpu.fpr[3] = 0x0123456789abcdef
+            // lwzu/stwu r3,4(r4), or word-aligned lfdu/stfdu f3,4(r4).
+            let instruction: u32 = if pair { if store { 0xdc640004 } else { 0xcc640004 } }
+                else { if store { 0x94640004 } else { 0x84640004 } }
+            put(&ram, entry, instruction)
+            let event = machine.run(&ram, budget: 8)
+            assert(event.kind == (if store { .write } else { .read }) && event.width == 4)
+            assert(machine.pc() == u64(entry) && machine.cpu.srr0 == 0 && machine.cpu.gpr[4] == device_base)
+            assert(machine.run(&ram, budget: 1).kind == .fault)
+            if pair {
+                let second = test.expect_some(event.second)
+                assert(second.address == u64(device_base) + 8 && second.width == 4)
+                test.expect_err(machine.complete(0)) // Wrong shape must retain pending trace.
+                test.expect_ok(machine.complete_pair(0x67452301, 0xefcdab89))
+                assert(machine.cpu.fpr[3] == 0x0123456789abcdef)
+            } else {
+                test.expect_none(event.second)
+                test.expect_err(machine.complete_pair(0, 0))
+                test.expect_ok(machine.complete(0x78563412))
+                assert(machine.cpu.gpr[3] == 0x12345678)
+            }
+            assert(machine.pc() == u64(trace_vector) && machine.cpu.srr0 == entry + 4)
+            assert(machine.cpu.gpr[4] == device_base + 4 && machine.cpu.srr1 == 0x2400)
+            assert(machine.cpu.msr == 0 && machine.instruction_attempts() == 1 && machine.counter() == 1)
+            test.expect_err(machine.complete(0))
+            test.expect_err(machine.complete_pair(0, 0))
+        }
+    }
+}
+
+@test func abandoned_device_access_cannot_commit_or_trace_after_close() {
+    var ram = ram_fixture()
+    var machine = powerpc.interpreter(entry: entry)
+    machine.cpu.msr = powerpc.msr_se
+    machine.cpu.gpr[4] = device_base
+    put(&ram, entry, 0x84640004) // lwzu r3,4(r4).
+    assert(machine.run(&ram, budget: 8).kind == .read)
+    test.expect_ok(machine.close()) // Device failure: no completion or trace may be fabricated.
+    test.expect_err(machine.complete(0x78563412))
+    assert(machine.pc() == u64(entry) && machine.cpu.srr0 == 0 && machine.cpu.gpr[4] == device_base)
+    assert(machine.cpu.msr == powerpc.msr_se && machine.instruction_attempts() == 1)
+}
+
+@test func pending_async_interrupt_precedes_execution_and_new_decrementer_outranks_trace() {
+    var ram = ram_fixture()
+    for external in [false, true] {
+        var machine = powerpc.interpreter(entry: entry)
+        machine.cpu.msr = powerpc.msr_se | powerpc.msr_ee
+        machine.set_irq(external)
+        machine.cpu.decrementer_pending = !external
+        put(&ram, entry, 0x3860002a) // li r3,42.
+        assert(machine.run(&ram, budget: 1).kind == .progress)
+        assert(machine.pc() == (if external { u64(0x500) } else { u64(0x900) }))
+        assert(machine.cpu.srr0 == entry && machine.cpu.gpr[3] == 0 && machine.instruction_attempts() == 0)
+    }
+    var machine = powerpc.interpreter(entry: entry)
+    machine.cpu.msr = powerpc.msr_se | powerpc.msr_ee
+    machine.cpu.decrementer = 0 // Functional tick makes DEC pending during this instruction.
+    assert(machine.run(&ram, budget: 8).kind == .progress)
+    assert(machine.pc() == u64(decrementer_vector) && machine.cpu.srr0 == entry + 4)
+    assert(!machine.cpu.decrementer_pending && machine.cpu.gpr[3] == 42)
+    assert(machine.cpu.srr1 == (powerpc.msr_se | powerpc.msr_ee) && machine.instruction_attempts() == 1)
+    put(&ram, decrementer_vector, 0x4c000064) // rfi restores SE/EE without replaying the discarded trace.
+    put(&ram, entry + 4, 0x38800007) // li r4,7: next instruction gets its own trace.
+    assert(machine.run(&ram, budget: 1).kind == .timeslice)
+    assert(machine.pc() == u64(entry + 4) && machine.cpu.gpr[4] == 0)
+    assert(machine.run(&ram, budget: 1).kind == .progress)
+    assert(machine.pc() == u64(trace_vector) && machine.cpu.srr0 == entry + 8)
+    assert(machine.cpu.gpr[4] == 7 && machine.instruction_attempts() == 3)
+}
+
+@test func mtmsr_enable_delivers_pending_external_before_trace_and_clear_ee_retains_pending_dec() {
+    var ram = ram_fixture()
+    var machine = powerpc.interpreter(entry: entry)
+    machine.cpu.msr = powerpc.msr_se // IRQ masked until mtmsr completes.
+    machine.cpu.gpr[3] = powerpc.msr_se | powerpc.msr_ee
+    machine.cpu.decrementer_pending = true
+    machine.set_irq(true)
+    put(&ram, entry, 0x7c600124) // mtmsr r3.
+    assert(machine.run(&ram, budget: 8).kind == .progress)
+    assert(machine.pc() == u64(external_vector) && machine.cpu.srr0 == entry + 4 && machine.cpu.srr1 == (powerpc.msr_se | powerpc.msr_ee))
+    assert(machine.cpu.decrementer_pending && machine.instruction_attempts() == 1) // External outranks DEC too.
+    machine.set_irq(false)
+    machine.cpu.pc = entry
+    machine.cpu.msr = powerpc.msr_se | powerpc.msr_ee
+    machine.cpu.decrementer_pending = false
+    machine.cpu.decrementer = 0 // Becomes pending during this mtmsr, which clears EE.
+    machine.cpu.gpr[3] = powerpc.msr_se
+    assert(machine.run(&ram, budget: 8).kind == .progress)
+    assert(machine.pc() == u64(trace_vector) && machine.cpu.srr0 == entry + 4)
+    assert(machine.cpu.srr1 == powerpc.msr_se && machine.cpu.decrementer_pending)
+    assert(machine.instruction_attempts() == 2)
+}
+
+@test func completed_mmio_commits_result_before_irq_and_discards_its_pending_trace() {
+    var ram = ram_fixture()
+    for pair in [false, true] {
+        var machine = powerpc.interpreter(entry: entry)
+        machine.cpu.msr = powerpc.msr_se | powerpc.msr_ee | powerpc.msr_fp
+        machine.cpu.gpr[4] = device_base
+        put(&ram, entry, if pair { 0xcc640004 } else { 0x84640004 }) // lfdu f3 / lwzu r3,4(r4).
+        assert(machine.run(&ram, budget: 8).kind == .read)
+        machine.set_irq(true) // Device owner publishes a line while handling the bus access.
+        if pair { test.expect_ok(machine.complete_pair(0x67452301, 0xefcdab89)) }
+        else { test.expect_ok(machine.complete(0x78563412)) }
+        assert(machine.pc() == u64(external_vector) && machine.cpu.srr0 == entry + 4 && machine.cpu.srr1 == (powerpc.msr_se | powerpc.msr_ee | powerpc.msr_fp))
+        assert(machine.cpu.gpr[4] == device_base + 4 && machine.instruction_attempts() == 1)
+        if pair { assert(machine.cpu.fpr[3] == 0x0123456789abcdef) }
+        else { assert(machine.cpu.gpr[3] == 0x12345678) }
+        machine.set_irq(false)
+        put(&ram, external_vector, 0x4c000064) // rfi: completion's trace was consumed, not deferred across IRQ.
+        assert(machine.run(&ram, budget: 1).kind == .timeslice)
+        assert(machine.pc() == u64(entry + 4))
+        test.expect_err(machine.complete(0))
+    }
+}

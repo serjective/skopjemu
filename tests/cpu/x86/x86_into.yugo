@@ -1,0 +1,335 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import base.memory
+import test
+import x86_exception_fixture as fixture
+import x86_task_fixture as task
+
+const overflow: u64 = 1 << 11 // EFLAGS.OF is INTO's only condition.
+const resume: u64 = 1 << 16 // RF belongs to replacement faults, not software trap frames.
+const interrupt_enable: u64 = 1 << 9 // IF is preserved by trap gates, cleared by interrupt gates.
+const long_code: u64 = 1 << 53 // Descriptor L; clear for compatibility code.
+const default32: u64 = 1 << 54 // Descriptor D/B; select 32-bit compatibility code.
+const descriptor_dpl: u64 = 3 << 45 // Descriptor privilege bits 46:45.
+const overflow_vector: u64 = 4
+const idt_overflow_error: u64 = overflow_vector*8+2 // Selector error: IDT=1, EXT=0, vector index.
+const invalid_linear: u64 = 0x0000800000000000 // First noncanonical address with 48-bit paging.
+
+func machine(_ ram: inout memory.Ram, compatibility: Bool, privilege: u8 = 0,
+             policy: x86.ExceptionPolicy = .deliver) -> x86.Interpreter {
+    var result = x86.interpreter(exceptions: policy)
+    if !compatibility {
+        result.cpu = if privilege == 3 { task.user(&ram,mode: .protected32) } else { task.cpu(&ram,mode: .protected32) }
+        result.cpu.flags.set(2 | interrupt_enable)
+        return consume result
+    }
+    var cpu = task.cpu(&ram,mode: .long64)
+    cpu.controls = .some(x86.ControlRegisters(efer: x86.efer_lma))
+    test.expect_ok(x86.load_task_register(&cpu,&ram,selector: task.task_selector))
+    task.kernel_stack_pointer(&ram,mode: .long64)
+    let code_address = fixture.gdt+u64(task.user_code & ~u16(7))
+    let data_address = fixture.gdt+u64(task.user_data & ~u16(7))
+    let code = test.expect_ok(ram.read(code_address,8))
+    let data = test.expect_ok(ram.read(data_address,8))
+    test.expect_ok(ram.write(code_address,8,(code & ~(long_code | descriptor_dpl)) | default32 | (u64(privilege)<<45)))
+    test.expect_ok(ram.write(data_address,8,(data & ~descriptor_dpl) | (u64(privilege)<<45)))
+    fixture.enable_paging(&cpu,&ram) // Keep IA-32e paging while IRETQ selects a CS32 descriptor.
+    let code_selector = (task.user_code & ~u16(3)) | u16(privilege)
+    let data_selector = (task.user_data & ~u16(3)) | u16(privilege)
+    task.user_return_frame(&cpu,&ram,flags: 2 | interrupt_enable)
+    test.expect_ok(ram.write(cpu.gpr[4]+8,8,u64(code_selector)))
+    test.expect_ok(ram.write(cpu.gpr[4]+32,8,u64(data_selector)))
+    test.expect_ok(x86.execute(&cpu,&ram,task.return_instruction(.long64)))
+    for segment in [x86.Segment.ds,.es,.fs,.gs] {
+        test.expect_ok(x86.load_segment(&cpu,&ram,segment: segment,selector: data_selector))
+    }
+    result.cpu = cpu
+    return consume result
+}
+func same_registers(_ actual: x86.Cpu, _ expected: x86.Cpu, stack: Bool = true) {
+    for register in 0..<16 {
+        if stack || register != x86.stack_pointer { assert(actual.gpr[register] == expected.gpr[register]) }
+    }
+}
+func unchanged_flags(_ actual: x86.Flags, _ expected: x86.Flags) {
+    assert(actual.read() == expected.read() && actual.stored == expected.stored && actual.changed == expected.changed)
+    assert(actual.operation == expected.operation && actual.left == expected.left && actual.right == expected.right && actual.result == expected.result)
+}
+@test func into_decodes_only_outside_cs64_and_ignores_data_address_and_segment_prefixes() {
+    for mode in [x86.Mode.real16,.protected32,.long64] {
+        for prefix_count in 0..<4 {
+            let bytes: [u8;4] = [0x66,0x67,0x64,0xce] // Operand/address/FS overrides do not select the IDT frame.
+            let start = 3-prefix_count
+            if mode == .long64 {
+                assert(test.expect_err(x86.decode(bytes[start..<4],mode: mode)) == .invalid)
+            } else {
+                let decoded = test.expect_ok(x86.decode(bytes[start..<4],mode: mode))
+                assert(decoded.operation == .interrupt_overflow && decoded.length == prefix_count+1)
+                if prefix_count > 0 { assert(test.expect_err(x86.decode(bytes[start..<3],mode: mode)) == .need_byte) }
+            }
+        }
+        let locked: [u8;2] = [0xf0,0xce] // LOCK INTO is #UD, even when OF=0.
+        assert(test.expect_err(x86.decode(locked[0..<2],mode: mode)) == .invalid)
+        for prefix in [u8(0xf2),0xf3] {
+            let repeated = [prefix,u8(0xce)]
+            assert(test.expect_err(x86.decode(repeated[0..<2],mode: mode)) == (if mode == .long64 { .invalid } else { .unsupported }))
+        }
+    }
+}
+@test func untaken_into_never_reads_invalid_idt_task_or_stack_and_keeps_deferred_flags() {
+    for compatibility in [false,true] {
+        for privilege in [u8(0),3] {
+            for native in [false,true] {
+                var ram = fixture.ram()
+                var engine = machine(&ram,compatibility: compatibility,privilege: privilege)
+                let bytes: [u8;4] = [0x66,0x67,0x64,0xce]
+                test.expect_ok(ram.copy(bytes[0..<4],at: fixture.entry))
+                engine.cpu.idtr = x86.DescriptorTable(base: invalid_linear,limit: 0)
+                engine.cpu.tr.valid = false
+                engine.cpu.gpr[4] = invalid_linear
+                engine.cpu.flags.defer_arithmetic(x86.flags_add,width: 1,left: 1,right: 2,result: 3)
+                let old = engine.cpu
+                var jit = test.expect_ok(x86_jit.create(x86.interpreter(),fallback: .error))
+                jit.machine = consume engine
+                let event = if native { jit.run(&ram,budget: 1) } else { jit.machine.run(&ram,budget: 1) }
+                assert(event.kind == .timeslice && jit.machine.cpu.rip == fixture.entry+4)
+                assert(jit.machine.cpu.retired == old.retired+1 && jit.machine.exception_entries == 0)
+                same_registers(jit.machine.cpu,old)
+                unchanged_flags(jit.machine.cpu.flags,old.flags)
+                if native { assert(jit.statistics.native_instructions == 1 && jit.statistics.predicate_helpers == 0 && jit.statistics.fallback_instructions == 0) }
+            }
+        }
+    }
+}
+@test func taken_into_observation_retires_at_next_pc_without_consulting_idt() {
+    for compatibility in [false,true] {
+        for native in [false,true] {
+            for restored_rf in [false,true] {
+                var ram = fixture.ram()
+                let engine = machine(&ram,compatibility: compatibility,privilege: 3,policy: .exit)
+                var jit = test.expect_ok(x86_jit.create(consume engine,fallback: .error))
+                let bytes: [u8;2] = [0x66,0xce]
+                test.expect_ok(ram.copy(bytes[0..<2],at: fixture.entry))
+                jit.machine.cpu.idtr.limit = 0
+                jit.machine.cpu.flags.stored |= if restored_rf { resume } else { 0 }
+                jit.machine.cpu.flags.defer_arithmetic(x86.flags_add,width: 1,left: 127,right: 1,result: 128)
+                let old = jit.machine.cpu
+                let event = if native { jit.run(&ram,budget: 1) } else { jit.machine.run(&ram,budget: 1) }
+                assert(event.kind == .guest_trap && event.value == overflow_vector && event.pc == fixture.entry)
+                assert(jit.machine.cpu.rip == fixture.entry+2 && jit.machine.cpu.retired == old.retired+1)
+                assert(jit.machine.cpu.flags.read() == old.flags.read() & ~resume && jit.machine.exception_entries == 0)
+                same_registers(jit.machine.cpu,old)
+                if native {
+                    assert(jit.statistics.fallback_instructions == 0)
+                    assert(jit.statistics.predicate_helpers == (if restored_rf { 0 } else { 1 }))
+                }
+            }
+        }
+    }
+}
+@test func taken_into_uses_gate_width_privilege_stack_and_software_saved_flags() {
+    for compatibility in [false,true] {
+        for privilege in [u8(0),3] {
+            for trap in [false,true] {
+                for native in [false,true] {
+                    var ram = fixture.ram()
+                    let engine = machine(&ram,compatibility: compatibility,privilege: privilege)
+                    var jit = test.expect_ok(x86_jit.create(consume engine,fallback: .error))
+                    let bytes: [u8;2] = [0x66,0xce] // 66 cannot narrow a 32-bit/IA-32e gate's frame.
+                    test.expect_ok(ram.copy(bytes[0..<2],at: fixture.entry))
+                    fixture.gate(&ram,mode: if compatibility { .long64 } else { .protected32 },vector: overflow_vector,trap: trap,privilege: 3)
+                    jit.machine.cpu.flags.set(2 | interrupt_enable | overflow | resume)
+                    let old = jit.machine.cpu
+                    let event = if native { jit.run(&ram,budget: 1) } else { jit.machine.run(&ram,budget: 1) }
+                    let actual = jit.machine.cpu
+                    assert(event.kind == .timeslice && actual.privilege == 0 && actual.rip == fixture.handler)
+                    assert(actual.mode == (if compatibility { .long64 } else { .protected32 }))
+                    assert(actual.retired == old.retired+1 && jit.machine.exception_entries == 1)
+                    let word = if compatibility { 8 } else { 4 }
+                    let top = if privilege == 3 { task.kernel_stack } else { old.gpr[4] }
+                    let fields = if compatibility || privilege == 3 { 5 } else { 3 }
+                    assert(actual.gpr[4] == top-u64(fields*word)) // Aligned fixture tops avoid unrelated rounding.
+                    assert(test.expect_ok(ram.read(actual.gpr[4],word)) == fixture.entry+2)
+                    assert(test.expect_ok(ram.read(actual.gpr[4]+u64(word),word)) == u64(old.cs.selector))
+                    assert(test.expect_ok(ram.read(actual.gpr[4]+u64(2*word),word)) == (old.flags.read() & ~resume))
+                    if fields == 5 {
+                        assert(test.expect_ok(ram.read(actual.gpr[4]+u64(3*word),word)) == old.gpr[4])
+                        assert(test.expect_ok(ram.read(actual.gpr[4]+u64(4*word),word)) == u64(old.ss.selector))
+                    }
+                    assert(actual.flags.read() == 2 | overflow | (if trap { interrupt_enable } else { 0 }))
+                    same_registers(actual,old,stack: false)
+                    if native { assert(jit.statistics.fallback_instructions == 0 && jit.statistics.resume_helpers == 1) }
+                }
+            }
+        }
+    }
+}
+@test func into_delivery_faults_preserve_faulting_pc_rf_and_unretired_instruction() {
+    for compatibility in [false,true] {
+        for absent in [false,true] {
+            for native in [false,true] {
+                var ram = fixture.ram()
+                let engine = machine(&ram,compatibility: compatibility,privilege: 3)
+                var jit = test.expect_ok(x86_jit.create(consume engine,fallback: .error))
+                test.expect_ok(ram.write(fixture.entry,1,0xce))
+                let mode = if compatibility { x86.Mode.long64 } else { .protected32 }
+                fixture.gate(&ram,mode: mode,vector: overflow_vector,available: !absent,privilege: if absent { 3 } else { 0 })
+                fixture.gate(&ram,mode: mode,vector: if absent { 11 } else { 13 })
+                jit.machine.cpu.flags.defer_arithmetic(x86.flags_add,width: 1,left: 127,right: 1,result: 128)
+                let old = jit.machine.cpu
+                let event = if native { jit.run(&ram,budget: 1) } else { jit.machine.run(&ram,budget: 1) }
+                assert(event.kind == .timeslice && jit.machine.cpu.rip == fixture.handler && jit.machine.cpu.retired == old.retired)
+                let word = if compatibility { 8 } else { 4 }
+                let frame = jit.machine.cpu.gpr[4]
+                assert(test.expect_ok(ram.read(frame,word)) == idt_overflow_error)
+                assert(test.expect_ok(ram.read(frame+u64(word),word)) == fixture.entry)
+                assert(test.expect_ok(ram.read(frame+u64(3*word),word)) == old.flags.read() | resume)
+                assert(jit.machine.exception_entries == 1 && !jit.machine.cpu.shutdown)
+                if native { assert(jit.statistics.predicate_helpers == 1 && jit.statistics.fallback_instructions == 0) }
+            }
+        }
+    }
+}
+@test func cs64_into_raises_ud_even_when_overflow_is_clear() {
+    for flag in [u64(0),overflow] {
+        for native in [false,true] {
+            var ram = fixture.ram()
+            let bytes: [u8;2] = [0x66,0xce]
+            test.expect_ok(ram.copy(bytes[0..<2],at: fixture.entry))
+            var engine = x86.interpreter(entry: fixture.entry,mode: .long64)
+            engine.cpu.flags.set(2 | flag)
+            var jit = test.expect_ok(x86_jit.create(consume engine,fallback: .error))
+            let event = if native { jit.run(&ram,budget: 1) } else { jit.machine.run(&ram,budget: 1) }
+            assert(event.kind == .guest_trap && event.value == 6 && jit.machine.cpu.retired == 0)
+            assert(jit.machine.cpu.rip == fixture.entry && jit.machine.cpu.flags.read() == 2 | flag)
+            assert(jit.statistics.fallback_instructions == 0)
+        }
+    }
+}
+@test func into_flag_forwarding_and_handler_roundtrip_match_every_budget_cut() {
+    for compatibility in [false,true] {
+        for taken in [false,true] {
+            let instructions = if taken { 8 } else { 6 }
+            for cut in 0..<instructions+1 {
+                var reference_ram = fixture.ram()
+                var native_ram = fixture.ram()
+                var reference = machine(&reference_ram,compatibility: compatibility,privilege: 3)
+                var native = machine(&native_ram,compatibility: compatibility,privilege: 3)
+                // ADD AL,1; SAHF; INTO; SETO DL; ADC ESI,0; NOP.
+                // SAHF replaces CF (from AH=1) while preserving deferred OF.
+                let bytes: [u8;11] = [0x04,1,0x9e,0xce,0x0f,0x90,0xc2,0x83,0xd6,0,0x90]
+                let handler: [u8;5] = [0x83,0xc1,1,if compatibility { u8(0x48) } else { u8(0xcf) },0xcf]
+                test.expect_ok(reference_ram.copy(bytes[0..<11],at: fixture.entry))
+                test.expect_ok(native_ram.copy(bytes[0..<11],at: fixture.entry))
+                test.expect_ok(reference_ram.copy(handler[0..<5],at: fixture.handler))
+                test.expect_ok(native_ram.copy(handler[0..<5],at: fixture.handler))
+                let mode = if compatibility { x86.Mode.long64 } else { .protected32 }
+                fixture.gate(&reference_ram,mode: mode,vector: overflow_vector,privilege: 3)
+                fixture.gate(&native_ram,mode: mode,vector: overflow_vector,privilege: 3)
+                reference.cpu.gpr[0] = if taken { 0x17f } else { 0x13f }
+                native.cpu = reference.cpu
+                let initial = reference.cpu
+                var jit = test.expect_ok(x86_jit.create(consume native,fallback: .error))
+                for budget in [cut,instructions-cut] {
+                    assert(reference.run(&reference_ram,budget: budget).kind == .timeslice)
+                    assert(jit.run(&native_ram,budget: budget).kind == .timeslice)
+                    same_registers(jit.machine.cpu,reference.cpu)
+                    assert(jit.machine.cpu.flags.read() == reference.cpu.flags.read() && jit.machine.cpu.rip == reference.cpu.rip)
+                    assert(jit.machine.cpu.mode == reference.cpu.mode && jit.machine.cpu.privilege == reference.cpu.privilege)
+                    assert(jit.machine.cpu.retired == reference.cpu.retired)
+                }
+                assert(jit.machine.cpu.retired == initial.retired+u64(instructions))
+                assert(jit.machine.cpu.gpr[1] == (if taken { 1 } else { 0 }) && jit.machine.cpu.gpr[2] == (if taken { 1 } else { 0 }))
+                assert(jit.machine.cpu.gpr[6] == 1 && jit.machine.cpu.gpr[4] == initial.gpr[4])
+                assert(jit.machine.cpu.rip == fixture.entry+11 && jit.machine.cpu.privilege == 3)
+                assert(jit.statistics.fallback_instructions == 0 && jit.machine.exception_entries == (if taken { 1 } else { 0 }))
+                assert(jit.statistics.native_instructions == 6)
+            }
+        }
+    }
+}
+@test func dense_untaken_into_stays_native_across_blocks_and_budget_tails() {
+    var ram = fixture.ram()
+    const count: Int = 160 // Exceeds the 64-instruction native block limit twice.
+    for offset in 0..<count { test.expect_ok(ram.write(fixture.entry+u64(offset),1,0xce)) }
+    var engine = machine(&ram,compatibility: false)
+    engine.cpu.flags.defer_arithmetic(x86.flags_subtract,width: 1,left: 0,right: 1,result: 255)
+    engine.cpu.idtr.limit = 0 // Any accidentally taken software event would fail.
+    let old = engine.cpu
+    var jit = test.expect_ok(x86_jit.create(consume engine,fallback: .error))
+    assert(jit.run(&ram,budget: 73).kind == .timeslice)
+    assert(jit.run(&ram,budget: count-73).kind == .timeslice)
+    assert(jit.machine.cpu.retired == old.retired+u64(count) && jit.machine.cpu.rip == fixture.entry+u64(count))
+    unchanged_flags(jit.machine.cpu.flags,old.flags)
+    assert(jit.statistics.native_instructions == u64(count) && jit.statistics.predicate_helpers == 0 && jit.statistics.fallback_instructions == 0)
+}
+
+@test func direct_into_execution_requires_adapter_only_for_taken_software_event() {
+    for taken in [false,true] {
+        var ram = fixture.ram()
+        var engine = machine(&ram,compatibility: false)
+        let bytes: [u8;1] = [0xce]
+        let instruction = test.expect_ok(x86.decode(bytes[0..<1],mode: .protected32))
+        engine.cpu.flags.set(2 | resume | (if taken { overflow } else { 0 }))
+        engine.cpu.ss_inhibit = true
+        let old = engine.cpu
+        if taken {
+            let error = test.expect_err(x86.execute(&engine.cpu,&ram,instruction))
+            switch error { case .unsupported(_): {}; default: assert(false) }
+            assert(engine.cpu.rip == old.rip && engine.cpu.retired == old.retired && engine.cpu.ss_inhibit)
+            unchanged_flags(engine.cpu.flags,old.flags)
+        } else {
+            test.expect_ok(x86.execute(&engine.cpu,&ram,instruction))
+            assert(engine.cpu.rip == old.rip+1 && engine.cpu.retired == old.retired+1 && !engine.cpu.ss_inhibit)
+            assert(engine.cpu.flags.read() == 2) // Ordinary retirement consumes RF once.
+        }
+        same_registers(engine.cpu,old)
+    }
+}
+@test func into_delivers_word_gates_but_does_not_treat_unimplemented_task_gates_as_success() {
+    let task_gate: u64 = 5 // Legacy task gate; task-switch delivery is unimplemented.
+    let word_bytes = 2 // 286 interrupt/trap gates push a 16-bit IP, CS and FLAGS frame.
+    const word_mask: u64 = 0xffff // A word frame keeps IP and FLAGS bits 15:0.
+    for gate_kind in [task_gate,6,7] { // Task gate, 16-bit interrupt gate, 16-bit trap gate.
+        for taken in [false,true] {
+            var ram = fixture.ram()
+            let engine = machine(&ram,compatibility: false)
+            var jit = test.expect_ok(x86_jit.create(consume engine,fallback: .error))
+            fixture.gate(&ram,mode: .protected32,vector: overflow_vector)
+            let address = fixture.idt+overflow_vector*8
+            let gate = test.expect_ok(ram.read(address,8))
+            const type_mask: u64 = 15 << 40 // IDT type bits 43:40; preserve P/DPL/S/selector/offset.
+            test.expect_ok(ram.write(address,8,(gate & ~type_mask) | (gate_kind<<40)))
+            test.expect_ok(ram.write(fixture.entry,1,0xce))
+            jit.machine.cpu.flags.set(2 | (if taken { overflow } else { 0 }))
+            let old = jit.machine.cpu
+            let event = jit.run(&ram,budget: 1)
+            let actual = jit.machine.cpu
+            if !taken {
+                assert(event.kind == .timeslice && actual.retired == old.retired+1 && actual.rip == old.rip+1)
+                assert(jit.machine.exception_entries == 0)
+                same_registers(actual,old)
+                unchanged_flags(actual.flags,old.flags)
+            } else if gate_kind == task_gate {
+                // The unimplemented task switch must not look like delivery or retirement.
+                assert(event.kind == .fault && actual.retired == old.retired && actual.rip == old.rip)
+                assert(jit.machine.exception_entries == 0)
+                same_registers(actual,old)
+                unchanged_flags(actual.flags,old.flags)
+            } else {
+                // Word gates enter the gate's 16-bit target offset with a word
+                // frame whose return IP follows INTO. IF was already clear, so
+                // interrupt and trap gates leave the same FLAGS here.
+                assert(event.kind == .timeslice && actual.rip == fixture.handler)
+                assert(actual.retired == old.retired+1 && jit.machine.exception_entries == 1)
+                assert(actual.gpr[4] == old.gpr[4]-u64(3*word_bytes))
+                assert(test.expect_ok(ram.read(actual.gpr[4],word_bytes)) == (old.rip+1) & word_mask)
+                assert(test.expect_ok(ram.read(actual.gpr[4]+u64(word_bytes),word_bytes)) == u64(old.cs.selector))
+                assert(test.expect_ok(ram.read(actual.gpr[4]+u64(2*word_bytes),word_bytes)) == old.flags.read() & word_mask)
+                assert(actual.flags.read() == 2 | overflow)
+                same_registers(actual,old,stack: false)
+            }
+            assert(jit.statistics.fallback_instructions == 0)
+        }
+    }
+}

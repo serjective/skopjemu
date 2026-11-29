@@ -1,0 +1,126 @@
+import base.memory
+
+public const real_segment_limit: u64 = 0xffff // Normal real-address segments span 64 KiB.
+const real_segment_shift: u64 = 4 // A selector names a 16-byte paragraph.
+const real_vector_bytes: u64 = 4 // IVT entries contain IP16 followed by CS16.
+const real_vector_limit: u16 = 1023 // 256 four-byte entries, inclusive IDTR limit.
+
+public func real_mode_cpu(entry: u64 = 0, profile: Profile = .x64) -> Cpu {
+    // Direct CPU-fixture entry at 0000:entry, not hardware RESET. A firmware
+    // loader must separately establish reset CS's high hidden base and ROMs.
+    let data = SegmentCache(selector: 0, limit: real_segment_limit, default32: false)
+    var code = data
+    code.executable = true
+    code.writable = false // Cached code type is read/execute; real-address accesses ignore type rights.
+    return Cpu(rip: entry, mode: .real16, controls: .some(ControlRegisters(cr0: cr0_et)),
+        cs: code, ds: data, es: data, ss: data, fs: data, gs: data,
+        idtr: DescriptorTable(base: 0, limit: real_vector_limit), profile: profile)
+}
+
+func real_segment_load(_ previous: SegmentCache, selector: u16) -> SegmentCache {
+    // No descriptor lookup, null-selector rejection or RPL interpretation.
+    // Preserve the hidden limits/attributes installed before PE was cleared;
+    // replacing them with a fresh 64-KiB cache would break unreal-mode data.
+    var loaded = previous
+    loaded.selector = selector
+    loaded.base = u64(selector) << real_segment_shift
+    loaded.usable = true // A real-address load accepts every selector, including zero.
+    return loaded
+}
+
+public func code_width(_ cpu: borrowing Cpu) -> Int {
+    // CS.D, not CR0.PE or SS.B, selects sequential IP truncation. This also
+    // covers VM86 and the cached CS attributes during real-mode transitions.
+    return if cpu.mode == .long64 { 8 } else { if cpu.cs.default32 { 4 } else { 2 } }
+}
+func next_instruction_pointer(_ cpu: borrowing Cpu, length: Int) -> u64 {
+    return (cpu.rip &+ u64(length)) & width_mask(code_width(cpu))
+}
+
+func execute_real_far_call(_ cpu: inout Cpu, _ ram: inout memory.Ram,
+                          _ pointer: FarPointer, width: Int, next: u64) -> Result<u64, CpuError> {
+    // CALL's operand size selects the two slots; SS.B selects their addresses.
+    // Check both segment extents and the target before writing the frame.
+    let pointer_width = stack_width(cpu)
+    let mask = width_mask(pointer_width)
+    let old_pointer = cpu.read_register(stack_pointer, width: pointer_width)
+    let selector_pointer = (old_pointer &- u64(width)) & mask
+    let return_pointer = (selector_pointer &- u64(width)) & mask
+    let selector_linear = segment_linear(cpu, segment: .ss, offset: selector_pointer, bytes: width, access: .write)?
+    let return_linear = segment_linear(cpu, segment: .ss, offset: return_pointer, bytes: width, access: .write)?
+    if pointer.offset > cpu.cs.limit { return .err(protection_fault()) }
+    write_data(&cpu, &ram, linear: selector_linear, width: width, value: u64(cpu.cs.selector))?
+    write_data(&cpu, &ram, linear: return_linear, width: width, value: next)?
+    cpu.write_register(stack_pointer, width: pointer_width, value: return_pointer)
+    cpu.cs = paragraph_code(cpu, selector: pointer.selector)
+    return .ok(pointer.offset)
+}
+
+func execute_real_far_return(_ cpu: inout Cpu, _ ram: inout memory.Ram,
+                            width: Int, cleanup: u64) -> Result<u64, CpuError> {
+    let pointer_width = stack_width(cpu)
+    let pointer = cpu.read_register(stack_pointer, width: pointer_width)
+    let target = frame_read(&cpu, &ram, pointer: pointer, index: 0, width: width)?
+    let selector = u16(truncating: frame_read(&cpu, &ram, pointer: pointer, index: 1, width: width)?)
+    if target > cpu.cs.limit { return .err(protection_fault()) }
+    let advanced = (pointer &+ u64(2 * width) &+ cleanup) & width_mask(pointer_width)
+    cpu.write_register(stack_pointer, width: pointer_width, value: advanced)
+    cpu.cs = paragraph_code(cpu, selector: selector)
+    return .ok(target)
+}
+
+func return_from_real_exception(_ cpu: inout Cpu, _ ram: inout memory.Ram, width: Int) -> Result<u64, CpuError> {
+    if width != 2 && width != 4 { return .err(.host("invalid real-mode IRET operand width")) }
+    let pointer_width = stack_width(cpu)
+    let pointer = cpu.read_register(stack_pointer, width: pointer_width)
+    let target = frame_read(&cpu, &ram, pointer: pointer, index: 0, width: width)?
+    let selector = u16(truncating: frame_read(&cpu, &ram, pointer: pointer, index: 1, width: width)?)
+    let image = frame_read(&cpu, &ram, pointer: pointer, index: 2, width: width)?
+    if target > cpu.cs.limit { return .err(protection_fault()) }
+    let writable = arithmetic_flags | trap_flag | interrupt_flag | direction_flag | iopl_flags | nested_task_flag |
+        (if width == 4 { resume_flag | alignment_flag | identification_flag } else { 0 })
+    let retained = if width == 2 { ~width_mask(2) } else { virtual_mode_flag | virtual_interrupt_flag | virtual_pending_flag }
+    let flags = (image & writable) | (cpu.flags.read() & retained) | reserved_flag
+    let advanced = (pointer &+ u64(3 * width)) & width_mask(pointer_width)
+    cpu.write_register(stack_pointer, width: pointer_width, value: advanced)
+    cpu.cs = real_segment_load(cpu.cs, selector: selector)
+    cpu.flags.set(flags)
+    return .ok(target)
+}
+
+func enter_real_exception(_ cpu: inout Cpu, _ ram: inout memory.Ram,
+                          vector: u64, return_pc: u64) -> Result<(), CpuError> {
+    // Real-mode interrupts always save a 16-bit frame, ignoring 66 and protected-mode error-code conventions.
+    if vector > 255 { return .err(.host("x86 exception vector exceeds IVT range")) }
+    let offset = vector * real_vector_bytes
+    if offset + real_vector_bytes - 1 > u64(cpu.idtr.limit) { return .err(protection_fault()) }
+    if cpu.idtr.base > full_legacy_limit - offset - (real_vector_bytes - 1) {
+        return .err(.unsupported("x86 IVT access across the 32-bit linear boundary is not implemented"))
+    }
+    let vector_linear = cpu.idtr.base + offset
+    let target = read_linear(&cpu.paging, &ram, linear: vector_linear, width: 2, user: false)?
+    let selector = u16(read_linear(&cpu.paging, &ram, linear: vector_linear + 2, width: 2, user: false)?)
+    let pointer_width = stack_width(cpu)
+    let mask = width_mask(pointer_width)
+    var pointer = cpu.read_register(stack_pointer, width: pointer_width)
+    // Preflight all three complete slots before any store. Subsequent backing
+    // failures may leave earlier stores, but never partially commit CPU state.
+    for slot in 1..<4 {
+        let address = (pointer &- u64(slot * 2)) & mask
+        let _ = segment_linear(cpu, segment: .ss, offset: address, bytes: 2, access: .write)?
+    }
+    if target > cpu.cs.limit { return .err(protection_fault()) }
+    let saved_flags = cpu.flags.read()
+    let saved_cs = u64(cpu.cs.selector)
+    push_frame_slot(&cpu, &ram, &pointer, pointer_width: pointer_width, width: 2, value: saved_flags)?
+    push_frame_slot(&cpu, &ram, &pointer, pointer_width: pointer_width, width: 2, value: saved_cs)?
+    push_frame_slot(&cpu, &ram, &pointer, pointer_width: pointer_width, width: 2, value: return_pc)?
+    cpu.write_register(stack_pointer, width: pointer_width, value: pointer)
+    cpu.cs = real_segment_load(cpu.cs, selector: selector)
+    cpu.rip = target
+    cpu.flags.set(cpu.flags.read() & ~(interrupt_flag | trap_flag | resume_flag | alignment_flag))
+    cpu.ss_inhibit = false
+    cpu.sti_inhibit = false
+    cpu.halted = false
+    return .ok(())
+}

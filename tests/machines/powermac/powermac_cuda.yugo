@@ -1,0 +1,905 @@
+import core
+import base.memory
+import machines.powermac
+import test
+import base.diagnostics
+import devices.adb
+import frontend.input
+import base.lifecycle
+
+// Independent VIA register addresses and CUDA packets, from OpenBIOS's CUDA
+// driver and Linux via-cuda.c. Avoid sharing encodings with the implementation.
+const port_b: u64 = 0x0000
+const direction_b: u64 = 0x0400
+const shift: u64 = 0x1400
+const auxiliary: u64 = 0x1600
+const flags: u64 = 0x1a00
+const enables: u64 = 0x1c00
+const request_pin: u64 = 8 // /TREQ, PB3.
+const ack_pin: u64 = 16 // /TACK, PB4.
+const transfer_pin: u64 = 32 // /TIP, PB5.
+const sr_done: u64 = 4 // IFR2, independent of IER2.
+const byte_delay_us: u64 = 20
+
+func write(_ device: inout powermac.Cuda, _ register: u64, _ value: u64) {
+    test.expect_ok(device.access(register, width: 1, write: true, value: value))
+}
+func read(_ device: inout powermac.Cuda, _ register: u64) -> u64 {
+    return test.expect_ok(device.access(register, width: 1, write: false))
+}
+func complete(_ device: inout powermac.Cuda, _ now: inout u64) {
+    now += byte_delay_us
+    device.tick(now)
+    assert(read(&device, flags) & sr_done != 0)
+    write(&device, flags, sr_done)
+}
+func drive(_ device: inout powermac.Cuda, set: u64 = 0, clear: u64 = 0, toggle: u64 = 0) {
+    let pins = read(&device, port_b)
+    write(&device, port_b, ((pins | set) & ~clear) ^ toggle)
+}
+func start(_ device: inout powermac.Cuda) {
+    drive(&device, set: request_pin | transfer_pin)
+}
+func send(_ device: inout powermac.Cuda, _ now: inout u64, _ bytes: ReadSpan<Int>) {
+    write(&device, auxiliary, 0x10) // Firmware's output mode, leaving SR clock bits at reset.
+    write(&device, shift, u64(bytes[0]))
+    drive(&device, clear: transfer_pin)
+    for index in 1..<bytes.count {
+        complete(&device, &now)
+        write(&device, shift, u64(bytes[index]))
+        drive(&device, toggle: ack_pin)
+    }
+    complete(&device, &now)
+    write(&device, auxiliary, 0)
+    let _ = read(&device, shift)
+}
+func transaction(_ device: inout powermac.Cuda, _ now: inout u64, _ bytes: ReadSpan<Int>, _ expected: ReadSpan<Int>) {
+    send(&device, &now, bytes)
+    drive(&device, set: transfer_pin | ack_pin)
+    complete(&device, &now)
+    let _ = read(&device, shift) // Discard the last host byte before requesting the reply.
+    assert(read(&device, port_b) & request_pin == 0)
+    drive(&device, clear: transfer_pin)
+    for index in 0..<expected.count {
+        complete(&device, &now)
+        assert(read(&device, shift) == u64(expected[index]))
+        let pins = read(&device, port_b)
+        assert((pins & request_pin != 0) == (index == expected.count - 1))
+        if index != expected.count - 1 { write(&device, port_b, pins ^ ack_pin) }
+    }
+    drive(&device, set: transfer_pin | ack_pin)
+    complete(&device, &now)
+    let _ = read(&device, shift)
+}
+
+@test func cuda_openbios_rtc_and_adb_discovery() {
+    var device = powermac.cuda()
+    var now: u64 = 0
+    start(&device)
+    let initial_time_request = [1, 3]
+    let initial_time_reply = [1, 0, 3, 0x7c, 0x25, 0xb0, 0x80] // Unix epoch in the 1904 clock.
+    transaction(&device, &now, initial_time_request[0..<2], initial_time_reply[0..<7])
+    let bus_reset_request = [0, 0]
+    let bus_reset_reply = [0, 0, 0] // ADB bus reset.
+    transaction(&device, &now, bus_reset_request[0..<2], bus_reset_reply[0..<3])
+    for address in 1..<16 {
+        if address == 2 || address == 3 { continue } // Default keyboard/mouse addresses.
+        let talk_register_3 = (address << 4) | 15
+        let absent_device_request = [0, talk_register_3]
+        let absent_device_reply = [0, 2, talk_register_3]
+        transaction(&device, &now, absent_device_request[0..<2], absent_device_reply[0..<3])
+    }
+    let keyboard_request = [0, 0x2f] // TALK keyboard register 3.
+    let keyboard_reply = [0, 0, 2, 1] // CUDA header + address / standard keyboard handler.
+    transaction(&device, &now, keyboard_request[0..<2], keyboard_reply[0..<4])
+    let mouse_request = [0, 0x3f]
+    let mouse_reply = [0, 0, 3, 2] // Classic mouse, 200 cpi.
+    transaction(&device, &now, mouse_request[0..<2], mouse_reply[0..<4])
+    let set_time_request = [1, 9, 0x12, 0x34, 0x56, 0x78]
+    let set_time_reply = [1, 0, 9]
+    transaction(&device, &now, set_time_request[0..<6], set_time_reply[0..<3])
+    let updated_time_request = [1, 3]
+    let updated_time_reply = [1, 0, 3, 0x12, 0x34, 0x56, 0x78]
+    transaction(&device, &now, updated_time_request[0..<2], updated_time_reply[0..<7])
+    assert(!device.irq()) // Polling completion does not implicitly enable IRQs.
+}
+
+func adb_identity(_ device: inout powermac.Cuda, _ now: inout u64, address: Int, handler: Int) {
+    let request = [0, (address << 4) | 15] // TALK register 3.
+    let reply = [0, 0, address, handler]
+    transaction(&device, &now, request[0..<2], reply[0..<4])
+}
+
+@test func cuda_solicited_adb_input_uses_the_existing_packet_and_shift_irq_path() {
+    var device = powermac.cuda()
+    var now: u64 = 0
+    start(&device)
+    write(&device, enables, 0x84)
+    assert(device.key(0, down: true) && device.key(0, down: false))
+    let keyboard = [0, 0x2c]
+    let press = [0, 0, 0, 255]
+    let release = [0, 0, 128, 255]
+    transaction(&device, &now, keyboard[0..<2], press[0..<4])
+    transaction(&device, &now, keyboard[0..<2], release[0..<4])
+    let empty = [0, 0, 0x2c]
+    transaction(&device, &now, keyboard[0..<2], empty[0..<3])
+    assert(device.motion(-64, 70, buttons: adb.Buttons(left: true)))
+    let mouse = [0, 0x3c]
+    let first_motion = [0, 0, 63, 193]
+    let remaining_motion = [0, 0, 7, 255]
+    transaction(&device, &now, mouse[0..<2], first_motion[0..<4])
+    transaction(&device, &now, mouse[0..<2], remaining_motion[0..<4])
+    assert(!device.irq())
+    assert(device.next_deadline_microseconds() == .none) // No automatic polling while disabled.
+}
+
+@test func cuda_reset_discards_owned_input_before_accepting_new_epoch_events() {
+    var device = powermac.cuda()
+    assert(device.key(127, down: true))
+    assert(device.motion(5, 6, buttons: adb.Buttons(left: true, right: true)))
+    device.reset()
+    var now: u64 = 0
+    start(&device)
+    let keyboard = [0, 0x2c]
+    let empty_keyboard = [0, 0, 0x2c]
+    transaction(&device, &now, keyboard[0..<2], empty_keyboard[0..<3])
+    let mouse = [0, 0x3c]
+    let empty_mouse = [0, 0, 0x3c]
+    transaction(&device, &now, mouse[0..<2], empty_mouse[0..<3])
+    assert(device.key(127, down: false))
+    let release = [0, 0, 255, 255]
+    transaction(&device, &now, keyboard[0..<2], release[0..<4])
+}
+func adb_listen_identity(_ device: inout powermac.Cuda, _ now: inout u64,
+                         address: Int, new_address: Int, selector: Int) {
+    let command = (address << 4) | 11 // LISTEN register 3.
+    let request = [0, command, new_address, selector]
+    let reply = [0, 0, command] // A command with no data echoes its command byte.
+    transaction(&device, &now, request[0..<4], reply[0..<3])
+}
+
+@test func cuda_adb_relocation_handlers_and_reset() {
+    var device = powermac.cuda()
+    var now: u64 = 0
+    start(&device)
+    // OpenBIOS relocates devices with FE, then negotiates their handler ID.
+    adb_listen_identity(&device, &now, address: 2, new_address: 0x6f, selector: 0xfe)
+    adb_identity(&device, &now, address: 15, handler: 1)
+    let old_keyboard = [0, 0x2f]
+    let absent_keyboard = [0, 2, 0x2f]
+    transaction(&device, &now, old_keyboard[0..<2], absent_keyboard[0..<3])
+    for handler in 1..<4 {
+        adb_listen_identity(&device, &now, address: 15, new_address: 15, selector: handler)
+        adb_identity(&device, &now, address: 15, handler: handler)
+    }
+    // Unsupported handlers retain the previous handler while moving address.
+    adb_listen_identity(&device, &now, address: 15, new_address: 14, selector: 4)
+    adb_identity(&device, &now, address: 14, handler: 3)
+    adb_listen_identity(&device, &now, address: 14, new_address: 13, selector: 0xff)
+    adb_identity(&device, &now, address: 14, handler: 3) // Self-test changes neither field.
+    adb_listen_identity(&device, &now, address: 3, new_address: 13, selector: 1)
+    adb_identity(&device, &now, address: 13, handler: 1)
+    adb_listen_identity(&device, &now, address: 13, new_address: 12, selector: 3)
+    adb_identity(&device, &now, address: 12, handler: 1) // Extended mouse protocol is absent.
+    let reset = [0, 0x70] // Bus RESET ignores the address nibble.
+    let reset_reply = [0, 0, 0x70]
+    transaction(&device, &now, reset[0..<2], reset_reply[0..<3])
+    adb_identity(&device, &now, address: 2, handler: 1)
+    adb_identity(&device, &now, address: 3, handler: 2)
+    adb_listen_identity(&device, &now, address: 2, new_address: 15, selector: 0xfd)
+    device.reset()
+    start(&device)
+    adb_identity(&device, &now, address: 2, handler: 1)
+}
+
+@test func cuda_adb_quiescent_input_and_led_profile() {
+    var device = powermac.cuda()
+    var now: u64 = 0
+    start(&device)
+    for command in [0x2c, 0x3c, 0x2d, 0x3d, 0x3e, 0x21, 0x31] {
+        // TALK reg0 has no queued events; reg1/mouse reg2 have no payload.
+        // FLUSH acknowledges an already empty device.
+        let request = [0, command]
+        let reply = [0, 0, command]
+        transaction(&device, &now, request[0..<2], reply[0..<3])
+    }
+    let leds = [0, 0x2e]
+    let all_off = [0, 0, 0, 7] // Fixed all-off response for active-low LEDs.
+    transaction(&device, &now, leds[0..<2], all_off[0..<4])
+    let set_leds = [0, 0x2a, 0, 0]
+    let set_reply = [0, 0, 0x2a]
+    transaction(&device, &now, set_leds[0..<4], set_reply[0..<3])
+    transaction(&device, &now, leds[0..<2], all_off[0..<4])
+}
+
+@test func cuda_adb_malformed_listen_preserves_identity_and_collision_order() {
+    var device = powermac.cuda()
+    var now: u64 = 0
+    start(&device)
+    for address in [2, 3] {
+        let command = (address << 4) | 11
+        let malformed = [0, command, 15, 1, 0]
+        let reply = [0, 0, command]
+        for length in [2, 3, 5] {
+            transaction(&device, &now, malformed[0..<length], reply[0..<3])
+            adb_identity(&device, &now, address: address, handler: address - 1)
+        }
+    }
+    // Collision resolution uses a fixed keyboard-first enumeration order.
+    adb_listen_identity(&device, &now, address: 2, new_address: 3, selector: 0)
+    adb_identity(&device, &now, address: 3, handler: 1)
+    adb_listen_identity(&device, &now, address: 3, new_address: 2, selector: 0xfe)
+    adb_identity(&device, &now, address: 3, handler: 2)
+}
+
+@test func cuda_delayed_shift_acknowledgment_and_ier() {
+    var device = powermac.cuda()
+    start(&device)
+    write(&device, enables, 0x84) // Set IER2.
+    device.tick(19)
+    assert(read(&device, flags) == 0 && !device.irq())
+    device.tick(20)
+    assert(read(&device, flags) == 0x84 && device.irq())
+    write(&device, flags, 0x80) // Writing IFR7 cannot clear IFR2.
+    assert(device.irq())
+    write(&device, enables, 0x7f) // Clear all enables; the raw completion remains pending.
+    assert(read(&device, enables) == 0x80 && read(&device, flags) == 4 && !device.irq())
+    write(&device, enables, 0x84)
+    let _ = read(&device, shift)
+    assert(read(&device, flags) == 0 && !device.irq())
+    // Linux's idle synchronization toggles /TACK; /TREQ follows it.
+    drive(&device, set: ack_pin)
+    assert(read(&device, port_b) & request_pin != 0)
+    device.tick(40)
+    write(&device, shift, 0xab) // A shift-register write acknowledges the interrupt.
+    assert(read(&device, flags) == 0)
+    drive(&device, clear: ack_pin)
+    assert(read(&device, port_b) & request_pin == 0)
+    write(&device, flags, sr_done)
+    let _ = read(&device, shift) // An early acknowledgment must not cancel a future completion.
+    device.tick(59)
+    assert(read(&device, flags) == 0)
+    device.tick(60)
+    var report = diagnostics.report()
+    device.capture_state(&report)
+    var captured_pending = false
+    for entry in report.span() {
+        if entry.name == "flags" {
+            assert(entry.value == sr_done)
+            captured_pending = true
+        }
+    }
+    assert(captured_pending && device.irq())
+    assert(read(&device, flags) == 0x84)
+}
+
+@test func cuda_delay_rescheduling_reset_and_clock_wrap() {
+    var device = powermac.cuda()
+    start(&device)
+    device.tick(10)
+    drive(&device, set: ack_pin)
+    device.tick(20) // Second edge postponed completion to 30us.
+    assert(read(&device, flags) == 0)
+    device.tick(30)
+    assert(read(&device, flags) == 4)
+    drive(&device, clear: ack_pin)
+    device.reset()
+    device.tick(100)
+    assert(read(&device, flags) == 0 && read(&device, port_b) == 0)
+    var now: u64 = 100
+    start(&device)
+    let last_second_request = [1, 9, 0xff, 0xff, 0xff, 0xff]
+    let last_second_reply = [1, 0, 9]
+    transaction(&device, &now, last_second_request[0..<6], last_second_reply[0..<3])
+    device.reset() // Reset preserves RTC and its oscillator phase.
+    now = 1000000
+    device.tick(now)
+    device.tick(500000) // Regressing board time cannot run the clock backward.
+    start(&device)
+    let wrapped_time_request = [1, 3]
+    let wrapped_time_reply = [1, 0, 3, 0, 0, 0, 0] // 32-bit 1904 time wraps in 2040.
+    transaction(&device, &now, wrapped_time_request[0..<2], wrapped_time_reply[0..<7])
+    device.tick(0xffffffffffffffff) // Large idle advance must not overflow its arithmetic.
+    device.reset()
+    assert(read(&device, flags) == 0)
+}
+
+@test func cuda_malformed_rtc_command_is_a_guest_error_packet() {
+    var device = powermac.cuda()
+    var now: u64 = 0
+    start(&device)
+    let bad_get_request = [1, 3, 0]
+    let bad_get_reply = [2, 5, 1, 3]
+    transaction(&device, &now, bad_get_request[0..<3], bad_get_reply[0..<4])
+    let bad_set_request = [1, 9, 0x12]
+    let bad_set_reply = [2, 5, 1, 9]
+    transaction(&device, &now, bad_set_request[0..<3], bad_set_reply[0..<4])
+    let unchanged_time_request = [1, 3]
+    let unchanged_time_reply = [1, 0, 3, 0x7c, 0x25, 0xb0, 0x80]
+    transaction(&device, &now, unchanged_time_request[0..<2], unchanged_time_reply[0..<7])
+}
+
+@test func cuda_unsupported_operations_and_packet_overflow_do_not_commit() {
+    var device = powermac.cuda()
+    var now: u64 = 0
+    start(&device)
+    for mode in [0x20, 0x80, 0x01, 0x02, 0x04, 0x08] {
+        // PB6 pulse counting, PB7 timer output, port latches, internal SR clocks.
+        test.expect_err(device.access(auxiliary, width: 1, write: true, value: u64(mode)))
+        assert(read(&device, auxiliary) == 0)
+    }
+    test.expect_err(device.access(enables, width: 1, write: true, value: 0xe5)) // CA2 enable with supported bits.
+    assert(read(&device, enables) == 0x80)
+    test.expect_err(device.access(0x1800, width: 1, write: true, value: 2)) // CA2 handshake.
+    test.expect_err(device.access(port_b, width: 2, write: true, value: 0))
+    test.expect_err(device.access(0x2000, width: 1, write: false))
+    let unsupported_packet = [0x7f, 0x0a] // Deliberately unsupported packet type, not a CUDA command.
+    send(&device, &now, unsupported_packet[0..<2])
+    let pins = read(&device, port_b)
+    test.expect_err(device.access(port_b, width: 1, write: true, value: pins | transfer_pin | ack_pin))
+    assert(read(&device, port_b) == pins && read(&device, flags) == 0)
+    // Rejection leaves the exact command available through non-destructive
+    // diagnostics; capture cannot acknowledge an interrupt or consume a byte.
+    var report = diagnostics.report()
+    device.capture_state(&report, requester: 0x60) // MacIO bus0/device12/function0.
+    var captured_bytes = 0
+    var captured_count = false
+    for entry in report.span() {
+        assert(entry.section == "powermac.cuda" && entry.instance == 0x60)
+        if entry.name == "request_count" {
+            assert(entry.value == 2)
+            captured_count = true
+        }
+        if entry.name == "request_byte" {
+            assert(entry.index == u64(captured_bytes))
+            assert(entry.value == u64(unsupported_packet[captured_bytes]))
+            captured_bytes += 1
+        }
+    }
+    assert(captured_count && captured_bytes == 2)
+    assert(read(&device, port_b) == pins && read(&device, flags) == 0)
+    device.reset()
+    start(&device)
+    write(&device, auxiliary, 0x1c) // External shift clock, output.
+    write(&device, shift, 0)
+    drive(&device, clear: transfer_pin)
+    for _ in 1..<16 { drive(&device, toggle: ack_pin) }
+    let full_pins = read(&device, port_b)
+    test.expect_err(device.access(port_b, width: 1, write: true, value: full_pins ^ ack_pin))
+    assert(read(&device, port_b) == full_pins)
+}
+
+@test func cuda_raw_mcu_memory_returns_mac99_error_without_data_or_state_changes() {
+    var device = powermac.cuda()
+    var now: u64 = 0
+    start(&device)
+    write(&device, enables, 0x84) // Exercise delayed SR IRQs while consuming error replies.
+    // Independently encoded ERROR/unknown-command/CUDA/command. The controller
+    // rejects these command IDs before inspecting their arguments. Cover the
+    // entire bounded packet-length range, including missing address and data.
+    for command in [2, 8] {
+        let expected = [2, 2, 1, command]
+        var request: [Int; 16] = [0; 16]
+        request[0] = 1
+        request[1] = command
+        request[3] = 0xa1 // Exact CD read address, then arbitrary write payload.
+        for index in 4..<16 { request[index] = index * 13 }
+        for count in 2..<17 { transaction(&device, &now, request[0..<count], expected[0..<4]) }
+    }
+    // Raw writes cannot modify clock state, even at the firmware's RTC bytes.
+    let raw_rtc_write = [1, 8, 0, 0xab, 0x12, 0x34, 0x56, 0x78]
+    let write_rejected = [2, 2, 1, 8]
+    transaction(&device, &now, raw_rtc_write[0..<8], write_rejected[0..<4])
+    let clock_request = [1, 3]
+    let clock_reply = [1, 0, 3, 0x7c, 0x25, 0xb0, 0x80]
+    transaction(&device, &now, clock_request[0..<2], clock_reply[0..<7])
+    assert(!device.irq()) // Every reply and final handshake has been acknowledged.
+}
+
+@test func cuda_unknown_profile_commands_return_errors_and_leave_transport_usable() {
+    var device = powermac.cuda()
+    var now: u64 = 0
+    start(&device)
+    write(&device, enables, 0x84) // Enable SR IRQ throughout every request/reply.
+    for command in 0..<256 {
+        // Independently enumerated command IDs. These known commands must
+        // never be reclassified as unknown just because an implementation lags.
+        if command == 1 || command == 3 || command == 9 || command == 10 ||
+           command == 17 || command == 19 || command == 20 || command == 25 || command == 33 { continue }
+        var request: [Int; 16] = [0; 16]
+        request[0] = 1
+        request[1] = command
+        for index in 2..<16 { request[index] = index * 7 }
+        let expected = [2, 2, 1, command]
+        for count in [2, 16] { transaction(&device, &now, request[0..<count], expected[0..<4]) }
+    }
+    // GET_SET_IIC exact CD request and both IIC command lengths. No attached
+    // IIC device is invented; read and write-shaped payloads both fail.
+    for command in [0x22, 0x25] {
+        var request: [Int; 16] = [0; 16]
+        request[0] = 1
+        request[1] = command
+        request[2] = 0x41
+        for index in 3..<16 { request[index] = index * 11 }
+        let expected = [2, 2, 1, command]
+        for count in 2..<17 { transaction(&device, &now, request[0..<count], expected[0..<4]) }
+    }
+    assert(now < 1000000) // All transactions finish before the RTC's first second.
+    let clock_request = [1, 3]
+    let clock_reply = [1, 0, 3, 0x7c, 0x25, 0xb0, 0x80]
+    transaction(&device, &now, clock_request[0..<2], clock_reply[0..<7])
+    assert(!device.irq())
+}
+
+@test func cuda_power_requests_commit_at_packet_completion_and_are_consumed_once() {
+    for command in [0x0a, 0x11] { // POWERDOWN, RESET_SYSTEM.
+        var device = powermac.cuda()
+        var now: u64 = 0
+        start(&device)
+        let request = [1, command]
+        send(&device, &now, request[0..<2])
+        assert(device.take_machine_request() == .none) // Command bytes alone do not act.
+        let pins = read(&device, port_b)
+        test.expect_err(device.access(port_b, width: 2, write: true, value: pins | transfer_pin | ack_pin))
+        assert(device.take_machine_request() == .none)
+        drive(&device, set: transfer_pin | ack_pin)
+        // No 20-us shift completion or reply read is needed before the owner
+        // sees the transition. Masking IRQs must not hide a power request.
+        assert(!device.irq())
+        let expected: lifecycle.MachineRequest = if command == 0x0a { .power_off } else { .reset }
+        var report = diagnostics.report()
+        device.capture_state(&report)
+        assert(device.take_machine_request() == .some(expected))
+        assert(device.take_machine_request() == .none)
+        device.tick(now + byte_delay_us)
+        assert(device.take_machine_request() == .none)
+    }
+}
+
+@test func cuda_power_packets_validate_length_and_keep_a_pending_request() {
+    for command in [0x0a, 0x11] {
+        var device = powermac.cuda()
+        var now: u64 = 0
+        start(&device)
+        var request: [Int; 16] = [0; 16]
+        request[0] = 1
+        request[1] = command
+        let bad_reply = [2, 5, 1, command] // CUDA ERROR/BAD_PARAMETERS.
+        for count in 3..<17 {
+            transaction(&device, &now, request[0..<count], bad_reply[0..<4])
+            assert(device.take_machine_request() == .none)
+        }
+        let good_reply = [1, 0, command]
+        transaction(&device, &now, request[0..<2], good_reply[0..<3])
+        // Invalid later requests still receive guest errors and cannot replace
+        // the accepted request waiting for its worker checkpoint.
+        transaction(&device, &now, request[0..<3], bad_reply[0..<4])
+        let expected: lifecycle.MachineRequest = if command == 0x0a { .power_off } else { .reset }
+        assert(device.take_machine_request() == .some(expected))
+        assert(device.take_machine_request() == .none)
+    }
+}
+
+@test func cuda_unconsumed_machine_request_rejects_replacement_and_reset_clears_it() {
+    var device = powermac.cuda()
+    var now: u64 = 0
+    start(&device)
+    let shutdown_request = [1, 0x0a]
+    let shutdown_reply = [1, 0, 0x0a]
+    transaction(&device, &now, shutdown_request[0..<2], shutdown_reply[0..<3])
+    let reset_request = [1, 0x11]
+    send(&device, &now, reset_request[0..<2])
+    let pins = read(&device, port_b)
+    test.expect_err(device.access(port_b, width: 1, write: true, value: pins | transfer_pin | ack_pin))
+    assert(read(&device, port_b) == pins && read(&device, flags) == 0)
+    assert(device.take_machine_request() == .some(.power_off))
+    // The rejected packet remains available. Once the owner has consumed the
+    // old request it can be retried, then controller reset discards that latch.
+    drive(&device, set: transfer_pin | ack_pin)
+    device.reset()
+    assert(device.take_machine_request() == .none)
+    start(&device)
+    let reset_reply = [1, 0, 0x11]
+    transaction(&device, &now, reset_request[0..<2], reset_reply[0..<3])
+    assert(device.take_machine_request() == .some(.reset))
+}
+
+@test func cuda_virtual_power_policy_matches_mac99_without_changing_clock_or_polling() {
+    var device = powermac.cuda()
+    var now: u64 = 0
+    start(&device)
+    write(&device, enables, 0x84)
+    let enable = [1, 1, 1]
+    let enabled = [1, 0, 1]
+    transaction(&device, &now, enable[0..<3], enabled[0..<3])
+    let set_rate = [1, 0x14, 7]
+    let rate_reply = [1, 0, 0x14]
+    transaction(&device, &now, set_rate[0..<3], rate_reply[0..<3])
+    let set_mask = [1, 0x19, 0xa5, 0x5a]
+    let mask_reply = [1, 0, 0x19]
+    transaction(&device, &now, set_mask[0..<4], mask_reply[0..<3])
+    for command in [0x13, 0x21] { // FILE_SERVER_FLAG, SET_POWER_MESSAGES: one policy byte.
+        let success = [1, 0, command]
+        for policy in 0..<256 {
+            let request = [1, command, policy]
+            transaction(&device, &now, request[0..<3], success[0..<3])
+        }
+        var request: [Int; 16] = [0; 16]
+        request[0] = 1
+        request[1] = command
+        let bad_length = [2, 5, 1, command]
+        for count in 2..<17 {
+            if count == 3 { continue }
+            transaction(&device, &now, request[0..<count], bad_length[0..<4])
+        }
+    }
+    expect_polling(&device, enabled: true, rate_ms: 7, mask: 0xa55a)
+    assert(now < 1000000)
+    let clock_request = [1, 3]
+    let clock_reply = [1, 0, 3, 0x7c, 0x25, 0xb0, 0x80]
+    transaction(&device, &now, clock_request[0..<2], clock_reply[0..<7])
+    assert(!device.irq() && read(&device, port_b) & request_pin != 0)
+    assert(device.next_deadline_microseconds() == .none)
+}
+
+func expect_polling(_ device: inout powermac.Cuda, enabled: Bool, rate_ms: u64, mask: u64) {
+    var report = diagnostics.report()
+    device.capture_state(&report)
+    var fields = 0
+    for entry in report.span() {
+        if entry.name == "autopoll_enabled" {
+            assert(entry.value == (if enabled { u64(1) } else { u64(0) }))
+            fields += 1
+        }
+        if entry.name == "autopoll_rate_ms" {
+            assert(entry.value == rate_ms)
+            fields += 1
+        }
+        if entry.name == "autopoll_address_mask" {
+            assert(entry.value == mask)
+            fields += 1
+        }
+    }
+    assert(fields == 3)
+}
+
+@test func cuda_quiescent_adb_autopoll_controls_preserve_configuration_and_stay_quiet() {
+    var device = powermac.cuda()
+    var now: u64 = 0
+    start(&device)
+    write(&device, enables, 0x84)
+    expect_polling(&device, enabled: false, rate_ms: 20, mask: 0xffff)
+    for enabled in 0..<256 {
+        let request = [1, 1, enabled] // AUTOPOLL boolean byte; all nonzero values enable.
+        let reply = [1, 0, 1]
+        transaction(&device, &now, request[0..<3], reply[0..<3])
+        expect_polling(&device, enabled: enabled != 0, rate_ms: 20, mask: 0xffff)
+    }
+    for rate in 1..<256 {
+        let request = [1, 0x14, rate] // SET_AUTO_RATE: nonzero milliseconds.
+        let reply = [1, 0, 0x14]
+        transaction(&device, &now, request[0..<3], reply[0..<3])
+        expect_polling(&device, enabled: true, rate_ms: u64(rate), mask: 0xffff)
+    }
+    for mask in [0, 1, 0x8000, 0xffff, 0xa55a] {
+        let request = [1, 0x19, mask >> 8, mask & 255] // SET_DEVICE_LIST: big-endian bitmap.
+        let reply = [1, 0, 0x19]
+        transaction(&device, &now, request[0..<4], reply[0..<3])
+        expect_polling(&device, enabled: true, rate_ms: 255, mask: u64(mask))
+        now += 1000000 // Many polling periods, no input data pending on either device.
+        device.tick(now)
+        assert(!device.irq() && read(&device, flags) & sr_done == 0)
+        assert(read(&device, port_b) & request_pin != 0)
+        assert(device.next_deadline_microseconds() == .none)
+    }
+    let reset_bus = [0, 0]
+    let reset_reply = [0, 0, 0]
+    transaction(&device, &now, reset_bus[0..<2], reset_reply[0..<3])
+    // ADB bus reset resets attached devices, not the controller's poll policy.
+    expect_polling(&device, enabled: true, rate_ms: 255, mask: 0xa55a)
+    device.reset()
+    expect_polling(&device, enabled: false, rate_ms: 20, mask: 0xffff)
+    assert(!device.irq())
+}
+
+@test func cuda_malformed_polling_commands_preserve_prior_policy() {
+    var device = powermac.cuda()
+    var now: u64 = 0
+    start(&device)
+    let enable = [1, 1, 1]
+    let enabled = [1, 0, 1]
+    transaction(&device, &now, enable[0..<3], enabled[0..<3])
+    let set_rate = [1, 0x14, 7]
+    let rate_reply = [1, 0, 0x14]
+    transaction(&device, &now, set_rate[0..<3], rate_reply[0..<3])
+    let set_mask = [1, 0x19, 0xa5, 0x5a]
+    let mask_reply = [1, 0, 0x19]
+    transaction(&device, &now, set_mask[0..<4], mask_reply[0..<3])
+    for command in [1, 0x14, 0x19] {
+        var request: [Int; 16] = [0; 16]
+        request[0] = 1
+        request[1] = command
+        let expected = [2, 5, 1, command] // ERROR/bad parameters/CUDA/command.
+        let required = if command == 0x19 { 4 } else { 3 }
+        for count in 2..<17 {
+            if count == required { continue }
+            transaction(&device, &now, request[0..<count], expected[0..<4])
+            expect_polling(&device, enabled: true, rate_ms: 7, mask: 0xa55a)
+        }
+    }
+    let zero_rate = [1, 0x14, 0]
+    let invalid_rate = [2, 5, 1, 0x14]
+    transaction(&device, &now, zero_rate[0..<3], invalid_rate[0..<4])
+    expect_polling(&device, enabled: true, rate_ms: 7, mask: 0xa55a)
+    // The command set exposes SET_AUTO_RATE only.
+    let get_rate = [1, 0x16]
+    let unknown_rate = [2, 2, 1, 0x16]
+    transaction(&device, &now, get_rate[0..<2], unknown_rate[0..<4])
+    expect_polling(&device, enabled: true, rate_ms: 7, mask: 0xa55a)
+}
+
+@test func cuda_register_aliases_directions_and_macio_time() {
+    var device = powermac.cuda()
+    assert(read(&device, direction_b) == 0xff)
+    write(&device, direction_b, 0)
+    write(&device, port_b, 0xff)
+    assert(read(&device, port_b + 0x1ff) == 0) // Low nine address bits are unconnected.
+    write(&device, direction_b, 0xff)
+    start(&device)
+    assert(read(&device, port_b) == 0x28)
+    let ram = test.expect_ok(memory.allocate(1024 * 1024))
+    var host = powermac.uninorth()
+    host.bus.attach(powermac.macio(powermac.serial_console()))
+    test.expect_ok(host.bus.config_function(0x60, 0x10, 4, true, 0x80000000, memory.dma(ram).pointee))
+    test.expect_ok(host.bus.config_function(0x60, 4, 2, true, 2, memory.dma(ram).pointee))
+    test.expect_ok(host.bus.access(0x80016000, 1, true, 0x28, memory.dma(ram).pointee))
+    host.bus.tick(19)
+    assert(test.expect_ok(host.bus.access(0x80017a00, 1, false, 0, memory.dma(ram).pointee)) == 0)
+    host.bus.tick(20)
+    var report = diagnostics.report()
+    host.bus.capture_state(&report)
+    var captured_cuda = false
+    for entry in report.span() {
+        if entry.section == "powermac.cuda" && entry.name == "flags" {
+            assert(entry.instance == 0x60 && entry.value == sr_done)
+            captured_cuda = true
+        }
+    }
+    assert(captured_cuda)
+    assert(test.expect_ok(host.bus.access(0x80017a00, 1, false, 0, memory.dma(ram).pointee)) == 4)
+    assert(!host.bus.irq(0)) // CUDA uses OpenPIC source 25, never PCI INTx.
+}
+
+func enable_polling(_ device: inout powermac.Cuda, _ now: inout u64) {
+    let request = [1, 1, 1]
+    let reply = [1, 0, 1]
+    transaction(&device, &now, request[0..<3], reply[0..<3])
+}
+func receive_packet(_ device: inout powermac.Cuda, _ now: inout u64, _ expected: ReadSpan<Int>) -> u64 {
+    assert(read(&device, port_b) & request_pin == 0)
+    let _ = read(&device, shift)
+    drive(&device, clear: transfer_pin)
+    var last_byte_us = now
+    for index in 0..<expected.count {
+        last_byte_us = now // The byte just entered SR; its completion IRQ follows 20 us later.
+        complete(&device, &now)
+        assert(read(&device, shift) == u64(expected[index]))
+        assert((read(&device, port_b) & request_pin != 0) == (index == expected.count - 1))
+        if index != expected.count - 1 { drive(&device, toggle: ack_pin) }
+    }
+    drive(&device, set: transfer_pin | ack_pin)
+    complete(&device, &now)
+    let _ = read(&device, shift)
+    return last_byte_us
+}
+func poll_at_deadline(_ device: inout powermac.Cuda, _ now: inout u64) {
+    now = test.expect_some(device.next_deadline_microseconds())
+    device.tick(now)
+    assert(read(&device, port_b) & request_pin == 0)
+}
+
+@test func cuda_autopoll_exact_deadline_deferred_irq_and_sticky_device_selection() {
+    var device = powermac.cuda()
+    var now: u64 = 0
+    start(&device)
+    write(&device, enables, 0x84)
+    enable_polling(&device, &now)
+    assert(device.key(0, down: true) && device.key(0, down: false))
+    assert(device.motion(5, -6, buttons: adb.Buttons()))
+    let deadline = test.expect_some(device.next_deadline_microseconds())
+    assert(deadline == 20000) // Millisecond-floor scheduling from the last reply byte, before 1 ms.
+    now = deadline - 1
+    device.tick(now)
+    assert(!device.irq() && read(&device, port_b) & request_pin != 0)
+    now = deadline
+    device.tick(now)
+    assert(!device.irq() && read(&device, port_b) & request_pin == 0)
+    assert(device.next_deadline_microseconds() == .some(deadline + byte_delay_us))
+    now += byte_delay_us - 1
+    device.tick(now)
+    assert(!device.irq())
+    now += 1
+    device.tick(now)
+    assert(device.irq())
+    let press = [0, 0x40, 0x2c, 0, 255]
+    let unblocked_at = receive_packet(&device, &now, press[0..<5])
+    assert(!device.irq())
+    assert(device.next_deadline_microseconds() == .some((unblocked_at / 1000 + 20) * 1000))
+    poll_at_deadline(&device, &now)
+    let release = [0, 0x40, 0x2c, 128, 255]
+    let _ = receive_packet(&device, &now, release[0..<5])
+    poll_at_deadline(&device, &now)
+    let mouse = [0, 0x40, 0x3c, 250, 133]
+    let _ = receive_packet(&device, &now, mouse[0..<5])
+    test.expect_none(device.next_deadline_microseconds())
+}
+
+@test func cuda_autopoll_masks_disable_and_rate_changes_preserve_queued_input() {
+    var device = powermac.cuda()
+    var now: u64 = 0
+    start(&device)
+    enable_polling(&device, &now)
+    let zero_mask = [1, 0x19, 0, 0]
+    let mask_reply = [1, 0, 0x19]
+    transaction(&device, &now, zero_mask[0..<4], mask_reply[0..<3])
+    assert(device.key(1, down: true) && device.motion(0, 0, buttons: adb.Buttons(left: true)))
+    test.expect_none(device.next_deadline_microseconds())
+    let mouse_mask = [1, 0x19, 0, 8]
+    transaction(&device, &now, mouse_mask[0..<4], mask_reply[0..<3])
+    let rate = [1, 0x14, 1]
+    let rate_reply = [1, 0, 0x14]
+    transaction(&device, &now, rate[0..<3], rate_reply[0..<3])
+    // The final reply byte is shifted 40 us before transaction() returns.
+    assert(device.next_deadline_microseconds() == .some(((now - 40) / 1000 + 1) * 1000))
+    poll_at_deadline(&device, &now)
+    let mouse = [0, 0x40, 0x3c, 0, 128]
+    let _ = receive_packet(&device, &now, mouse[0..<5])
+    test.expect_none(device.next_deadline_microseconds()) // Keyboard remains masked.
+    let key_mask = [1, 0x19, 0, 4]
+    transaction(&device, &now, key_mask[0..<4], mask_reply[0..<3])
+    test.expect_some(device.next_deadline_microseconds())
+    let disable = [1, 1, 0]
+    let enable_reply = [1, 0, 1]
+    transaction(&device, &now, disable[0..<3], enable_reply[0..<3])
+    test.expect_none(device.next_deadline_microseconds())
+    now += 50000
+    device.tick(now)
+    let key_request = [0, 0x2c]
+    let key_reply = [0, 0, 1, 255]
+    transaction(&device, &now, key_request[0..<2], key_reply[0..<4])
+    enable_polling(&device, &now)
+    test.expect_none(device.next_deadline_microseconds())
+}
+
+@test func cuda_autopoll_retains_unread_packet_and_remaining_input_under_late_service() {
+    var device = powermac.cuda()
+    var now: u64 = 0
+    start(&device)
+    enable_polling(&device, &now)
+    for code in 0..<3 { assert(device.key(u8(code), down: true)) }
+    now = 1000333 // Late sampled time produces one packet, not fifty queued callbacks.
+    device.tick(now)
+    now += 1000000 // More than fifty further periods must not replace the unread packet.
+    device.tick(now)
+    test.expect_none(device.next_deadline_microseconds()) // Pending packet waits for guest handshake; no busy loop.
+    let first = [0, 0x40, 0x2c, 0, 255]
+    let unblocked_at = receive_packet(&device, &now, first[0..<5])
+    assert(device.next_deadline_microseconds() == .some((unblocked_at / 1000 + 20) * 1000))
+    poll_at_deadline(&device, &now)
+    let second = [0, 0x40, 0x2c, 1, 255]
+    let _ = receive_packet(&device, &now, second[0..<5])
+    let key_request = [0, 0x2c]
+    let third = [0, 0, 2, 255]
+    transaction(&device, &now, key_request[0..<2], third[0..<4])
+    test.expect_none(device.next_deadline_microseconds())
+}
+
+@test func cuda_host_request_blocks_autopoll_until_the_solicited_reply_is_consumed() {
+    var device = powermac.cuda()
+    var now: u64 = 0
+    start(&device)
+    enable_polling(&device, &now)
+    assert(device.key(127, down: true))
+    let time_request = [1, 3]
+    send(&device, &now, time_request[0..<2]) // Host still owns /TIP, command not committed yet.
+    now += 100000
+    device.tick(now)
+    drive(&device, set: transfer_pin | ack_pin)
+    complete(&device, &now)
+    now += 100000 // Pending solicited response also owns the input slot.
+    device.tick(now)
+    let time_reply = [1, 0, 3, 0x7c, 0x25, 0xb0, 0x80]
+    let _ = receive_packet(&device, &now, time_reply[0..<7])
+    poll_at_deadline(&device, &now)
+    let power = [0, 0x40, 0x2c, 127, 127]
+    let _ = receive_packet(&device, &now, power[0..<5])
+}
+
+@test func cuda_overlapping_host_request_rejects_before_consuming_or_overwriting_poll_data() {
+    var device = powermac.cuda()
+    var now: u64 = 0
+    start(&device)
+    enable_polling(&device, &now)
+    assert(device.key(2, down: true))
+    poll_at_deadline(&device, &now)
+    write(&device, auxiliary, 0x10)
+    write(&device, shift, 1)
+    let pins = read(&device, port_b)
+    test.expect_err(device.access(port_b, width: 1, write: true, value: pins & ~transfer_pin))
+    assert(read(&device, port_b) == pins)
+    write(&device, auxiliary, 0)
+    let expected = [0, 0x40, 0x2c, 2, 255]
+    let _ = receive_packet(&device, &now, expected[0..<5])
+    test.expect_none(device.next_deadline_microseconds())
+}
+
+@test func cuda_polling_reset_and_unrepresentable_future_deadlines_do_not_spin() {
+    var device = powermac.cuda()
+    var now: u64 = 0xffffffffffffffff - 500 // Enough time for enable packet, no future whole-ms poll.
+    device.tick(now)
+    start(&device)
+    enable_polling(&device, &now)
+    assert(device.key(0, down: true))
+    test.expect_none(device.next_deadline_microseconds())
+    device.tick(0xffffffffffffffff)
+    device.tick(0xffffffffffffffff)
+    assert(read(&device, port_b) & request_pin != 0)
+    device.reset()
+    test.expect_none(device.next_deadline_microseconds())
+}
+
+@test func cuda_input_barrier_finishes_partial_poll_packet_before_releasing_the_key() {
+    let port = input.port()
+    var device = powermac.cuda(input_source: .some(port))
+    var now: u64 = 0
+    start(&device)
+    enable_polling(&device, &now)
+    assert(port.submit(.key(.a, true)))
+    assert(device.input_ready())
+    device.tick(now)
+    poll_at_deadline(&device, &now)
+    drive(&device, clear: transfer_pin)
+    complete(&device, &now)
+    assert(read(&device, shift) == 0) // The first header byte is already visible.
+    port.clear()
+    assert(device.input_ready())
+    device.tick(now) // A same-clock worker service must consume the barrier.
+    for byte in [0x40, 0x2c, 0, 255] {
+        drive(&device, toggle: ack_pin)
+        complete(&device, &now)
+        assert(read(&device, shift) == u64(byte))
+    }
+    drive(&device, set: transfer_pin | ack_pin)
+    complete(&device, &now)
+    let _ = read(&device, shift)
+    poll_at_deadline(&device, &now)
+    let release = [0, 0x40, 0x2c, 128, 255]
+    let _ = receive_packet(&device, &now, release[0..<5])
+    test.expect_none(device.next_deadline_microseconds())
+}
+
+@test func cuda_bus_reset_publishes_host_epoch_barrier_before_command_completion() {
+    let port = input.port()
+    var device = powermac.cuda(input_source: .some(port))
+    var now: u64 = 0
+    start(&device)
+    assert(port.submit(.key(.a, true)))
+    device.tick(now)
+    let previous_generation = port.generation()
+    let reset = [0, 0]
+    send(&device, &now, reset[0..<2])
+    drive(&device, set: transfer_pin | ack_pin)
+    assert(port.generation() != previous_generation)
+    assert(port.submit(.key(.b, true))) // Fresh input after reset must survive the next worker tick.
+    complete(&device, &now)
+    let reset_reply = [0, 0, 0]
+    let _ = receive_packet(&device, &now, reset_reply[0..<3])
+    let request = [0, 0x2c]
+    let reply = [0, 0, 0x0b, 255]
+    transaction(&device, &now, request[0..<2], reply[0..<4])
+    device.reset()
+    assert(!device.input_ready())
+    let empty = [0, 0, 0x2c]
+    start(&device)
+    transaction(&device, &now, request[0..<2], empty[0..<3])
+}

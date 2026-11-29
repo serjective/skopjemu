@@ -1,0 +1,261 @@
+import core
+import base.memory
+
+public const page_bytes: u32 = 4096
+const page_offset_mask: u32 = page_bytes - 1
+const physical_page_mask: u32 = ~page_offset_mask
+const segment_direct: u32 = 1 << 31
+const segment_supervisor_key: u32 = 1 << 30 // SR[Ks].
+const segment_user_key: u32 = 1 << 29 // SR[Kp].
+const segment_no_execute: u32 = 1 << 28 // SR[N].
+const segment_vsid_mask: u32 = 0x00ffffff // SR[8:31], 24-bit virtual segment ID.
+const pte_valid: u32 = 1 << 31 // PTE0[V].
+const pte_secondary: u32 = 1 << 6 // PTE0[H], complement-hash group.
+const pte_referenced: u32 = 1 << 8 // PTE1[R], set by successful translation.
+const pte_changed: u32 = 1 << 7 // PTE1[C], set by stores.
+const pte_guarded: u32 = 1 << 3 // PTE1[G]; instruction fetch is prohibited.
+const pte_cache_inhibited: u32 = 1 << 5 // PTE1/BATL[I]; prohibits cache allocation.
+const pte_write_through: u32 = 1 << 6 // PTE1/BATL[W]; prohibits dcbz allocation.
+const protection_mask: u32 = 3 // PP[0:1] in the low two descriptor bits.
+const bat_supervisor_valid: u32 = 1 << 1 // BATU[Vs].
+const bat_user_valid: u32 = 1 // BATU[Vp].
+const bat_page_mask: u32 = 0xfffe0000 // BEPI/BRPN, minimum 128-KiB block.
+const bat_length_mask: u32 = 0x00001ffc // BATU[BL], 11 bits in host positions 2:12.
+const bat_minimum_offset: u32 = 0x0001ffff // Low 17 effective-address bits.
+const hash_base_mask: u32 = 0xffff0000 // SDR1[HTABORG], minimum 64-KiB table.
+const hash_size_mask: u32 = 0x000001ff // SDR1[HTABMASK], contiguous low ones.
+const minimum_hash_mask: u32 = 0x3ff // Minimum table has 1024 PTE groups.
+const pteg_bytes: u32 = 64 // Eight entries, each PTE0/PTE1 pair is eight bytes.
+
+public const fault_missing: u32 = 1 << 30 // DSISR/SRR1[1], translation not found.
+public const fault_protection: u32 = 1 << 27 // DSISR/SRR1[4], protection violation.
+public const fault_store: u32 = 1 << 25 // DSISR[6], faulting access is a store.
+public const fault_no_execute: u32 = 1 << 28 // SRR1[3], no-execute/direct-store segment.
+public const fault_direct_store: u32 = 1 << 26
+
+public enum AccessKind: core.Equatable { case fetch; case read; case write }
+public struct MemoryFault {
+    public let effective_address: u32
+    public let status: u32
+    public let access: AccessKind
+}
+public enum TranslationError {
+    case guest(MemoryFault)
+    case alignment(u32) // Effective operand address; DSISR also needs the instruction.
+    case unsupported(StaticString)
+    case host(StaticString)
+}
+public struct PageHistory {
+    public let descriptor_physical: u32 // Address of PTE1, not its mapped page.
+    public let descriptor: u32
+}
+// Pages searched by a successful hash walk, not just the matched PTE page.
+// A new primary match can supersede a secondary match after a boundary flush.
+// Real-mode and BAT translations have no RAM-resident table dependencies.
+public struct TranslationDependencies {
+    public let primary: Optional<u32> = .none // Physical 4-KiB page number.
+    public let secondary: Optional<u32> = .none
+}
+public struct Translation {
+    public let physical_address: u32
+    public let guarded: Bool = false
+    public let cache_inhibited: Bool = false
+    public let write_through: Bool = false
+    public let history: Optional<PageHistory> = .none
+}
+
+// Derive only for a successful mapping under the same CPU controls as its
+// walk/cache hit. Keep this JIT metadata out of per-byte preflight arrays.
+public func translation_dependencies(_ cpu: borrowing Cpu, _ mapping: Translation,
+                                     effective: u32) -> TranslationDependencies {
+    guard let history = mapping.history else { return TranslationDependencies() }
+    let vsid = cpu.segment[Int(effective >> 28)] & segment_vsid_mask
+    let page_index = (effective >> 12) & 0xffff // EA[4:19] within its segment.
+    let group_mask = ((cpu.sdr1 & hash_size_mask) << 10) | minimum_hash_mask
+    let primary_group = (cpu.sdr1 & hash_base_mask) | (((vsid ^ page_index) & group_mask) * pteg_bytes)
+    let primary_page = primary_group >> 12
+    let matched_page = history.descriptor_physical >> 12
+    // Valid SDR1 geometry keeps complementary groups in distinct pages. A
+    // secondary match also depends on the unsuccessful primary-group search.
+    return TranslationDependencies(primary: .some(primary_page),
+        secondary: if matched_page != primary_page { .some(matched_page) } else { .none })
+}
+
+// Equality for retention certification, not a new architectural translation.
+// History includes the PTE address and the descriptor with required R/C bits;
+// matching only the physical target would miss changed history obligations.
+func same_translation(_ cached: Translation, _ current: Translation) -> Bool {
+    if cached.physical_address != current.physical_address || cached.guarded != current.guarded ||
+        cached.cache_inhibited != current.cache_inhibited || cached.write_through != current.write_through { return false }
+    if let previous = cached.history {
+        guard let live = current.history else { return false }
+        return previous.descriptor_physical == live.descriptor_physical && previous.descriptor == live.descriptor
+    }
+    if case .some(_) = current.history { return false }
+    return true
+}
+
+public func reverse_bytes(_ value: u64, width: Int) -> u64 {
+    // The RAM/bus contract is little-endian physical byte order. Truncate
+    // first so narrow transfers discard high source bits, then use Yugo's
+    // integer intrinsic rather than assembling each byte in a runtime loop.
+    switch width {
+    case 1: return u64(u8(truncating: value))
+    case 2: return u64(core.byte_swap(u16(truncating: value)))
+    case 4: return u64(core.byte_swap(u32(truncating: value)))
+    case 8: return core.byte_swap(value)
+    default:
+        assert(false)
+        return 0
+    }
+}
+public func read_big(_ ram: borrowing memory.Ram, physical address: u32, width: Int) -> Result<u64, StaticString> {
+    return .ok(reverse_bytes(ram.read(u64(address), width)?, width: width))
+}
+public func write_big(_ ram: inout memory.Ram, physical address: u32, width: Int, value: u64) -> Result<(), StaticString> {
+    return ram.write(u64(address), width, reverse_bytes(value, width: width))
+}
+
+func translation_fault(_ address: u32, _ access: AccessKind, _ status: u32) -> TranslationError {
+    let write_status = if access == .write { fault_store } else { u32(0) }
+    return .guest(MemoryFault(effective_address: address, status: status | write_status, access: access))
+}
+
+public func page_permits(_ protection: u32, key: Bool, write: Bool) -> Bool {
+    assert(protection <= 3)
+    // PowerPC OEA page-protection table: key=0 grants RW for PP=0/1/2,
+    // key=1 grants no access for PP=0 and RW only for PP=2. PP=3 is RO.
+    if key {
+        if protection == 0 { return false }
+        return !write || protection == 2
+    }
+    return !write || protection != 3
+}
+
+public func translate(_ cpu: borrowing Cpu, _ ram: borrowing memory.Ram,
+                      effective address: u32, access: AccessKind) -> Result<Translation, TranslationError> {
+    if cpu.msr & msr_le != 0 { return .err(.unsupported("PPC750 little-endian execution is not implemented")) }
+    let enabled = cpu.msr & (if access == .fetch { msr_ir } else { msr_dr }) != 0
+    if !enabled { return .ok(Translation(physical_address: address)) }
+    let user = cpu.user()
+    let valid_bit = if user { bat_user_valid } else { bat_supervisor_valid }
+    for index in 0..<4 {
+        let bat = if access == .fetch { cpu.ibat[index] } else { cpu.dbat[index] }
+        if bat.upper & valid_bit == 0 { continue }
+        let length = (bat.upper & bat_length_mask) >> 2
+        if length & (length + 1) != 0 { return .err(.unsupported("noncontiguous PPC BAT block length")) }
+        let offset_mask = (length << 17) | bat_minimum_offset
+        let effective_base = (bat.upper & bat_page_mask) & ~offset_mask
+        if address & ~offset_mask != effective_base { continue }
+        let protection = bat.lower & protection_mask
+        if protection == 0 || (access == .write && protection != 2) {
+            return .err(translation_fault(address, access, fault_protection))
+        }
+        let guarded = bat.lower & pte_guarded != 0
+        if access == .fetch && guarded { return .err(translation_fault(address, access, fault_no_execute)) }
+        let physical_base = (bat.lower & bat_page_mask) & ~offset_mask
+        return .ok(Translation(physical_address: physical_base | (address & offset_mask), guarded: guarded,
+            cache_inhibited: bat.lower & pte_cache_inhibited != 0, write_through: bat.lower & pte_write_through != 0))
+    }
+    let segment = cpu.segment[Int(address >> 28)]
+    if segment & segment_direct != 0 {
+        // The selected 750 lacks the old direct-store interface. This is its
+        // architectural DSI/ISI behavior, not an unimplemented host operation.
+        return .err(translation_fault(address, access, if access == .fetch { fault_no_execute } else { fault_direct_store }))
+    }
+    if access == .fetch && segment & segment_no_execute != 0 {
+        return .err(translation_fault(address, access, fault_no_execute))
+    }
+    let vsid = segment & segment_vsid_mask
+    let page_index = (address >> 12) & 0xffff // EA[4:19] within the 256-MiB segment.
+    let abbreviated_index = (address >> 22) & 63 // PTE0[API] is EA[4:9].
+    let table_size = cpu.sdr1 & hash_size_mask
+    if table_size & (table_size + 1) != 0 || cpu.sdr1 & 0x0000fe00 != 0 {
+        return .err(.unsupported("invalid PPC SDR1 hash-table geometry"))
+    }
+    let group_mask = (table_size << 10) | minimum_hash_mask
+    let table_base = cpu.sdr1 & hash_base_mask
+    if table_base & (group_mask << 6) != 0 {
+        return .err(.unsupported("PPC hash table is not aligned to its size"))
+    }
+    let primary_hash = vsid ^ page_index
+    let key = segment & (if user { segment_user_key } else { segment_supervisor_key }) != 0
+    for secondary in 0..<2 {
+        let hash = if secondary == 0 { primary_hash } else { ~primary_hash }
+        let group_physical = table_base | ((hash & group_mask) * pteg_bytes)
+        let expected = pte_valid | (vsid << 7) | abbreviated_index | (if secondary != 0 { pte_secondary } else { u32(0) })
+        if !ram.contains(u64(group_physical), u64(pteg_bytes)) {
+            return .err(.unsupported("PPC hash-table walk outside physical RAM"))
+        }
+        for slot in 0..<8 {
+            let descriptor_physical = group_physical + u32(slot * 8)
+            let first_result = read_big(ram, physical: descriptor_physical, width: 4)
+            guard case .ok(let first) = first_result else { return .err(.host("PPC PTE0 read failed")) }
+            if u32(first) != expected { continue }
+            guard case .ok(let second) = read_big(ram, physical: descriptor_physical + 4, width: 4) else {
+                return .err(.host("PPC PTE1 read failed"))
+            }
+            let descriptor = u32(second)
+            if !page_permits(descriptor & protection_mask, key: key, write: access == .write) {
+                return .err(translation_fault(address, access, fault_protection))
+            }
+            let guarded = descriptor & pte_guarded != 0
+            if access == .fetch && guarded { return .err(translation_fault(address, access, fault_no_execute)) }
+            let history_bits = pte_referenced | (if access == .write { pte_changed } else { u32(0) })
+            return .ok(Translation(physical_address: (descriptor & physical_page_mask) | (address & page_offset_mask),
+                guarded: guarded, cache_inhibited: descriptor & pte_cache_inhibited != 0,
+                write_through: descriptor & pte_write_through != 0,
+                history: .some(PageHistory(descriptor_physical: descriptor_physical + 4,
+                    descriptor: descriptor | history_bits))))
+        }
+    }
+    return .err(translation_fault(address, access, fault_missing))
+}
+
+public func commit_history(_ ram: inout memory.Ram, _ translation: Translation) -> Result<(), StaticString> {
+    let _ = commit_history_changed(&ram, translation)?
+    return .ok(())
+}
+func commit_history_changed(_ ram: inout memory.Ram, _ translation: Translation) -> Result<Bool, StaticString> {
+    // Translation itself is read-only, including JIT lookahead and denied
+    // accesses. Commit R/C only when the caller has preflighted the transfer.
+    if let history = translation.history {
+        let current = read_big(ram, physical: history.descriptor_physical, width: 4)?
+        let flags = u64(history.descriptor & (pte_referenced | pte_changed))
+        // R/C bits usually become set on the first access. Preserve the live
+        // descriptor read: a value remembered during translation can be stale
+        // at completion, and an invalid descriptor address must still fail.
+        // Ordinary RAM has no write side effect when all required bits are set.
+        if current & flags == flags { return .ok(false) }
+        write_big(&ram, physical: history.descriptor_physical, width: 4, value: current | flags)?
+        return .ok(true)
+    }
+    return .ok(false)
+}
+
+// All supported translations preserve the low twelve effective-address bits.
+// Used only within the already validated 4-KiB page, never to cross a page.
+func translation_at_offset(_ mapping: Translation, effective: u32) -> Translation {
+    return Translation(physical_address: (mapping.physical_address & physical_page_mask) | (effective & page_offset_mask),
+        guarded: mapping.guarded, cache_inhibited: mapping.cache_inhibited,
+        write_through: mapping.write_through, history: mapping.history)
+}
+
+// The caller has preflighted the entire transfer. No guest/device mutation
+// occurs between these commits. Adjacent bytes sharing a descriptor therefore
+// need only one live read/merge; a different PTE or newly required bit still
+// receives its own commit. Never deduplicate across separate instructions.
+func commit_histories(_ ram: inout memory.Ram, _ translations: ReadSpan<Translation>) -> Result<(), StaticString> {
+    var previous: Optional<u32> = .none
+    var previous_flags: u32 = 0
+    for translated in translations {
+        guard let history = translated.history else { continue }
+        let flags = history.descriptor & (pte_referenced | pte_changed)
+        if previous == .some(history.descriptor_physical) && previous_flags & flags == flags { continue }
+        commit_history(&ram, translated)?
+        if previous != .some(history.descriptor_physical) { previous_flags = 0 }
+        previous = .some(history.descriptor_physical)
+        previous_flags |= flags
+    }
+    return .ok(())
+}

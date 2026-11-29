@@ -1,0 +1,213 @@
+import core
+import base.memory
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import x86_exception_fixture as fixture
+import test
+
+const device_source: u64 = 0xfee00000 // Unbacked fixture page; only normalized bus exits may access it.
+const device_target: u64 = device_source + fixture.page_bytes
+const real_source_base: u64 = 0xa0000 // Separate real-address VGA-like apertures, outside fixture RAM.
+const real_target_base: u64 = 0xb0000
+const initial_offset: u64 = 0x200 // Leaves room for both directions and the widest element.
+
+const rcx: Int = 1 // CX/ECX/RCX: repeat count.
+const rsi: Int = 6 // SI/ESI/RSI: source offset.
+const rdi: Int = 7 // DI/EDI/RDI: destination offset.
+func copy_case(mode: x86.Mode, native: Bool, width: Int, repeat_prefix: u8, backwards: Bool) {
+    var code = core.buffer<u8>(capacity: 4)
+    if repeat_prefix != 0 { code.append(repeat_prefix) }
+    if (mode == .real16 && width == 4) || (mode != .real16 && width == 2) { code.append(0x66) }
+    if width == 8 { code.append(0x48) } // REX.W selects MOVSQ.
+    code.append(if width == 1 { 0xa4 } else { 0xa5 }) // MOVSB or MOVSW/D/Q.
+    var ram = fixture.ram()
+    test.expect_ok(ram.copy(code.span(), at: fixture.entry))
+    var cpu = x86.interpreter(entry: fixture.entry, mode: mode)
+    cpu.device_memory = true
+    let real = mode == .real16
+    let source = if real { initial_offset } else { device_source + initial_offset }
+    let target = if real { initial_offset } else { device_target + initial_offset }
+    if real {
+        cpu.cpu.ds.base = real_source_base
+        cpu.cpu.es.base = real_target_base
+    }
+    let count = if repeat_prefix != 0 { 2 } else { 1 }
+    cpu.cpu.gpr[rcx] = u64(count)
+    cpu.cpu.gpr[rsi] = source
+    cpu.cpu.gpr[rdi] = target
+    let flags = 2 | x86.carry_flag | x86.zero_flag | (if backwards { x86.direction_flag } else { u64(0) })
+    cpu.cpu.flags.set(flags) // MOVS never changes arithmetic flags; F2 must ignore ZF.
+    var engine = test.expect_ok(x86_jit.create(consume cpu, fallback: .error,
+        engine: if native { .jit } else { .interp }))
+    let mask = if width == 8 { ~u64(0) } else { (u64(1) << u64(width * 8)) - 1 }
+    for index in 0..<count {
+        let offset = if backwards { u64(0) &- u64(index * width) } else { u64(index * width) }
+        let before_source = source &+ offset
+        let before_target = target &+ offset
+        let read = engine.run(&ram, budget: 1)
+        assert(read.kind == .read && read.width == width)
+        assert(read.address == (if real { real_source_base } else { 0 }) + before_source)
+        assert(read.virtual_address == .some(read.address))
+        let sampled: u64 = 0xfedcba9876543210 | u64(index)
+        test.expect_ok(engine.complete_with_ram(&ram, sampled))
+        assert(engine.machine.cpu.gpr[rsi] == before_source && engine.machine.cpu.gpr[rdi] == before_target)
+        assert(engine.machine.cpu.gpr[rcx] == u64(count - index) && engine.machine.cpu.retired == 0)
+        assert(engine.machine.cpu.rip == fixture.entry && engine.machine.cpu.flags.read() == flags)
+        test.expect_err(engine.complete(0)) // The write must first be returned to its owner.
+        let work = engine.counter()
+        let write = engine.run(&ram, budget: 1)
+        assert(write.kind == .write && write.width == width && write.value == sampled & mask)
+        assert(write.address == (if real { real_target_base } else { 0 }) + before_target)
+        assert(write.virtual_address == .some(write.address) && engine.counter() == work)
+        assert(engine.run(&ram, budget: 1).kind == .fault) // No duplicate bus access while awaiting completion.
+        test.expect_ok(engine.complete(0))
+        let next_offset = if backwards { u64(0) &- u64((index + 1) * width) } else { u64((index + 1) * width) }
+        assert(engine.machine.cpu.gpr[rsi] == source &+ next_offset && engine.machine.cpu.gpr[rdi] == target &+ next_offset)
+        assert(engine.machine.cpu.flags.read() == flags)
+    }
+    assert(engine.machine.cpu.rip == fixture.entry + u64(code.count()) && engine.machine.cpu.retired == 1)
+    assert(engine.machine.cpu.gpr[rcx] == (if repeat_prefix != 0 { u64(0) } else { 1 }))
+    assert(engine.counter() == u64(count))
+}
+
+@test func device_to_device_movs_commits_only_after_both_cycles_in_all_execution_widths() {
+    for mode in [x86.Mode.real16, .protected32, .long64] {
+        for native in [false, true] {
+            if mode == .real16 && native { continue } // Native real-address execution remains unsupported.
+            for width in [1, 2, 4, 8] {
+                if width == 8 && mode != .long64 { continue }
+                for repeat_prefix in [u8(0), 0xf2, 0xf3] {
+                    for backwards in [false, true] {
+                        copy_case(mode: mode, native: native, width: width, repeat_prefix: repeat_prefix, backwards: backwards)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@test func second_cycle_retains_translation_across_pause_and_precedes_interrupt_admission() {
+    for native in [false, true] {
+        var ram = fixture.ram()
+        let code: [u8; 2] = [0xf3, 0xa5] // REP MOVSD, one element in long mode.
+        test.expect_ok(ram.copy(code[0..<2], at: fixture.entry))
+        var cpu = x86.interpreter(entry: fixture.entry)
+        cpu.cpu = fixture.cpu(&ram, mode: .long64)
+        fixture.enable_paging(&cpu.cpu, &ram)
+        cpu.device_memory = true
+        test.expect_ok(ram.write(fixture.leaf(.long64, linear: 0x4000), 8, device_source | 7)) // P|R/W|U/S.
+        test.expect_ok(ram.write(fixture.leaf(.long64, linear: 0x5000), 8, device_target | 7))
+        cpu.cpu.gpr[rcx] = 1
+        cpu.cpu.gpr[rsi] = 0x4000
+        cpu.cpu.gpr[rdi] = 0x5000
+        cpu.cpu.flags.set(2 | x86.interrupt_flag)
+        var engine = test.expect_ok(x86_jit.create(consume cpu, fallback: .error, engine: if native { .jit } else { .interp }))
+        assert(engine.run(&ram, budget: 1).kind == .read)
+        test.expect_ok(engine.complete(0xaabbccdd))
+        fixture.page(&ram, mode: .long64, linear: 0x5000, flags: 0) // A later PTE change cannot redirect the admitted store.
+        engine.set_irq(true)
+        test.expect_ok(engine.pause(true))
+        assert(engine.run(&ram, budget: 1).kind == .timeslice)
+        test.expect_ok(engine.pause(false))
+        let write = engine.run(&ram, budget: 1)
+        assert(write.kind == .write && write.address == device_target && write.virtual_address == .some(0x5000))
+        assert(write.value == 0xaabbccdd && engine.counter() == 1 && engine.machine.cpu.retired == 0)
+        test.expect_ok(engine.complete_with_ram(&ram, 0))
+        assert(engine.machine.cpu.gpr[rcx] == 0 && engine.machine.cpu.gpr[rsi] == 0x4004 && engine.machine.cpu.gpr[rdi] == 0x5004)
+        assert(engine.run(&ram, budget: 1).kind == .interrupt_acknowledge)
+        assert(engine.machine.cpu.retired == 1 && engine.counter() == 1)
+    }
+}
+
+@test func both_device_extents_are_preflighted_and_zero_count_has_no_bus_effect() {
+    for native in [false, true] {
+        for scenario in 0..<5 {
+            var ram = fixture.ram()
+            let code: [u8; 2] = [0xf3, 0xa5] // REP MOVSD.
+            test.expect_ok(ram.copy(code[0..<2], at: fixture.entry))
+            var cpu = x86.interpreter(entry: fixture.entry)
+            cpu.cpu = fixture.cpu(&ram, mode: .long64, privilege: if scenario == 4 { 3 } else { 0 })
+            fixture.enable_paging(&cpu.cpu, &ram)
+            cpu.device_memory = true
+            test.expect_ok(ram.write(fixture.leaf(.long64, linear: 0x4000), 8, device_source | 7))
+            let destination_permissions: u64 = if scenario == 4 { 5 } else { 7 } // User read-only or read/write.
+            test.expect_ok(ram.write(fixture.leaf(.long64, linear: 0x5000), 8, device_target | destination_permissions))
+            // The destination straddles a missing page, a noncontiguous device
+            // page, or RAM. All must fail before publishing a source read.
+            let second: u64 = if scenario == 0 { 0 } else if scenario == 1 { device_target + 2 * fixture.page_bytes | 7 } else { 0x6000 | 7 }
+            test.expect_ok(ram.write(fixture.leaf(.long64, linear: 0x6000), 8, second))
+            cpu.cpu.gpr[rcx] = if scenario == 3 { 0 } else { 1 }
+            cpu.cpu.gpr[rsi] = 0x4000
+            let target_linear: u64 = if scenario == 4 { 0x5000 } else { 0x5ffe }
+            cpu.cpu.gpr[rdi] = target_linear
+            var engine = test.expect_ok(x86_jit.create(consume cpu, fallback: .error, engine: if native { .jit } else { .interp }))
+            let event = engine.run(&ram, budget: 1)
+            if scenario == 0 || scenario == 4 { assert(event.kind == .guest_trap && event.value == 14) }
+            else if scenario == 3 { assert(event.kind == .timeslice && engine.machine.cpu.retired == 1) }
+            else { assert(event.kind == .fault && engine.machine.cpu.retired == 0) }
+            assert(engine.machine.cpu.gpr[rsi] == 0x4000 && engine.machine.cpu.gpr[rdi] == target_linear)
+            test.expect_err(engine.complete(0))
+        }
+    }
+}
+
+@test func close_discards_a_started_element_without_committing_string_progress() {
+    // Cancel before the source completion, between cycles, and after the store
+    // exit without its successful completion (the failed-device-store boundary).
+    for stage in 0..<3 {
+        var ram = fixture.ram()
+        let code: [u8; 1] = [0xa4] // MOVSB without REP.
+        test.expect_ok(ram.copy(code[0..<1], at: fixture.entry))
+        var cpu = x86.interpreter(entry: fixture.entry)
+        cpu.device_memory = true
+        cpu.cpu.gpr[rsi] = device_source
+        cpu.cpu.gpr[rdi] = device_target
+        assert(cpu.run(&ram, budget: 1).kind == .read)
+        if stage >= 1 { test.expect_ok(cpu.complete(0x41)) }
+        if stage == 2 { assert(cpu.run(&ram, budget: 1).kind == .write) }
+        test.expect_ok(cpu.close())
+        test.expect_err(cpu.complete(0))
+        assert(cpu.run(&ram, budget: 1).kind == .fault)
+        assert(cpu.cpu.rip == fixture.entry && cpu.cpu.retired == 0)
+        assert(cpu.cpu.gpr[rsi] == device_source && cpu.cpu.gpr[rdi] == device_target)
+    }
+}
+
+@test func f2_stos_and_lods_defer_each_element_and_ignore_zero_flag() {
+    for loading in [false, true] {
+        for count in [0, 2] {
+            for native in [false, true] {
+                var ram = fixture.ram()
+                let code: [u8; 2] = [0xf2, if loading { 0xac } else { 0xaa }] // Compatibility REP LODSB/STOSB.
+                test.expect_ok(ram.copy(code[0..<2], at: fixture.entry))
+                var cpu = x86.interpreter(entry: fixture.entry)
+                cpu.device_memory = true
+                cpu.cpu.gpr[0] = 0x5a
+                cpu.cpu.gpr[rcx] = u64(count)
+                cpu.cpu.gpr[rsi] = device_source
+                cpu.cpu.gpr[rdi] = device_target
+                let flags = x86.reserved_flag | x86.zero_flag | x86.carry_flag
+                cpu.cpu.flags.set(flags)
+                var engine = test.expect_ok(x86_jit.create(consume cpu, fallback: .error,
+                    engine: if native { .jit } else { .interp }))
+                if count == 0 {
+                    assert(engine.run(&ram, budget: 1).kind == .timeslice)
+                } else {
+                    for index in 0..<count {
+                        let event = engine.run(&ram, budget: 1)
+                        assert(event.kind == (if loading { .read } else { .write }) && event.width == 1)
+                        assert(event.address == (if loading { device_source } else { device_target }) + u64(index))
+                        assert(event.value == (if loading { 0 } else { u64(0x5a) }))
+                        assert(engine.machine.cpu.gpr[rcx] == u64(count - index) && engine.machine.cpu.retired == 0)
+                        test.expect_ok(engine.complete(u64(0x70 + index)))
+                    }
+                }
+                let actual = engine.machine.cpu
+                assert(actual.gpr[rcx] == 0 && actual.retired == 1 && actual.rip == fixture.entry + 2)
+                assert(actual.gpr[rsi] == device_source + (if loading { u64(count) } else { 0 }))
+                assert(actual.gpr[rdi] == device_target + (if loading { 0 } else { u64(count) }))
+                assert(actual.gpr[0] == (if loading && count != 0 { u64(0x71) } else { 0x5a }) && actual.flags.read() == flags)
+            }
+        }
+    }
+}

@@ -1,0 +1,247 @@
+import core
+import raw
+import system
+import nativefilelock
+
+const private_file: Int = 384 // POSIX 0600, owner read/write.
+const private_directory: Int = 448 // POSIX 0700, owner read/write/search.
+const profile_limit: Int = 128 * 1024 // Bound work before decoding local JSON.
+const path_buffer_size: Int = Int(nativefilelock.PATH_MAX) // Darwin realpath(3) output includes NUL.
+
+func cwd() -> Result<Bytes, Bytes> {
+    unsafe {
+        guard case .ok(let path) = system.os_files().current_directory(allocator: core.allocator()) else {
+            return .err(literal("could not read working directory"))
+        }
+        return .ok(path)
+    }
+}
+func home_directory() -> Result<Bytes, Bytes> {
+    unsafe {
+        if case .ok(let entries) = system.os_environment().variables(allocator: core.allocator()) {
+            let prefix = core.string_bytes("HOME=")
+            for item in entries.span() {
+                let bytes = item.span()
+                if bytes.count > prefix.count && core.bytes_equal(bytes[0..<prefix.count], prefix) {
+                    return .ok(copy_bytes(bytes[prefix.count..<bytes.count]))
+                }
+            }
+        }
+    }
+    return .err(literal("HOME is required to expand ~"))
+}
+func path_join(_ base: borrowing Bytes, _ name: borrowing Bytes) -> Bytes {
+    if equal(base, "/") { return joined(base.span(), "", name.span()) }
+    return joined(base.span(), "/", name.span())
+}
+struct PathParts {
+    let parent: Bytes
+    let name: Bytes
+}
+func split_path(_ path: borrowing Bytes) -> PathParts {
+    let bytes = path.span()
+    var end = bytes.count
+    while end > 1 && bytes[end - 1] == b'/' { end -= 1 }
+    var separator = end - 1
+    while separator > 0 && bytes[separator] != b'/' { separator -= 1 }
+    if separator < 0 || bytes[separator] != b'/' {
+        return PathParts(parent: literal("."), name: copy_bytes(bytes[0..<end]))
+    }
+    return PathParts(parent: copy_bytes(bytes[0..<(if separator == 0 { 1 } else { separator })]),
+                     name: copy_bytes(bytes[(separator + 1)..<end]))
+}
+func absolute_path(_ value: Bytes, _ base: borrowing Bytes) -> Result<Bytes, Bytes> {
+    let checked = checked_text(value, "path")?
+    let path = checked.span()
+    if path[0] == b'/' { return .ok(checked) }
+    if path[0] == b'~' && (path.count == 1 || path[1] == b'/') {
+        let home = home_directory()?
+        if path.count == 1 { return .ok(home) }
+        return .ok(path_join(home, copy_bytes(path[2..<path.count])))
+    }
+    return .ok(path_join(base, checked))
+}
+// A datagram peer compares the sender name byte for byte. Normalize dot
+// components without resolving links such as /tmp -> /private/tmp.
+func lexical_path(_ absolute: borrowing Bytes) -> Bytes {
+    let bytes = absolute.span()
+    var components = core.buffer<Bytes>(capacity: 8)
+    var offset = 1
+    while offset < bytes.count {
+        let start = offset
+        while offset < bytes.count && bytes[offset] != b'/' { offset += 1 }
+        let component = bytes[start..<offset]
+        if core.bytes_equal(component, core.string_bytes("..")) {
+            if components.count() > 0 { let _ = components.pop() }
+        } else if component.count > 0 && !core.bytes_equal(component, core.string_bytes(".")) {
+            components.append(copy_bytes(component))
+        }
+        offset += 1
+    }
+    var output = core.buffer<u8>(capacity: bytes.count)
+    output.append(b'/')
+    for index in 0..<components.count() {
+        if index > 0 { output.append(b'/') }
+        append_bytes(&output, components[index].span())
+    }
+    return core.freeze(consume output)
+}
+func terminated(_ path: borrowing Bytes) -> Bytes {
+    return joined(path.span(), "\0", core.string_bytes(""))
+}
+func real_path(_ path: borrowing Bytes) -> Result<Bytes, i32> {
+    let input = terminated(path)
+    var result: [u8; path_buffer_size] = [0; path_buffer_size]
+    unsafe {
+        let value = nativefilelock.realpath(raw.cast_const<u8, i8>(&input[0]), raw.cast<u8, i8>(&result[0]))
+        if raw.address(raw.as_const(value)) == 0 { return .err(nativefilelock.__error().pointee) }
+    }
+    var length = 0
+    while length < path_buffer_size && result[length] != 0 { length += 1 }
+    return .ok(copy_bytes(result[0..<length]))
+}
+func canonical_path(_ absolute: borrowing Bytes) -> Result<Bytes, Bytes> {
+    switch real_path(absolute) {
+    case .ok(let value): return .ok(value)
+    case .err(let error):
+        if error != nativefilelock.ENOENT || equal(absolute, "/") {
+            return .err(problem(absolute, "could not resolve path"))
+        }
+    }
+    // Runtime directories may not exist yet. Resolve the nearest existing
+    // ancestor, keeping the missing suffix for the launch to create.
+    let parts = split_path(absolute)
+    let parent = canonical_path(parts.parent)?
+    return .ok(lexical_path(path_join(parent, parts.name)))
+}
+func resolved_path(_ value: Bytes, _ base: borrowing Bytes) -> Result<Bytes, Bytes> {
+    return canonical_path(absolute_path(value, base)?)
+}
+func directory(_ path: borrowing Bytes) -> Result<system.Directory, Bytes> {
+    unsafe {
+        guard case .ok(let handle) = system.os_files().directory(path.span(), allocator: core.allocator()) else {
+            return .err(problem(path, "expected an accessible directory"))
+        }
+        return .ok(consume handle)
+    }
+}
+func ensure_directory(_ path: borrowing Bytes) -> Result<system.Directory, Bytes> {
+    unsafe {
+        let allocator = core.allocator()
+        switch system.os_files().directory(path.span(), allocator: allocator) {
+        case .ok(let existing): return .ok(consume existing)
+        case .err(let error):
+            if error.kind != .not_found { return .err(problem(path, "could not open directory")) }
+        }
+        let parts = split_path(path)
+        let parent = ensure_directory(parts.parent)?
+        if case .err(let error) = parent.create_directory(parts.name.span(), permissions: private_directory, allocator: allocator) {
+            if error.kind != .exists { return .err(problem(path, "could not create directory")) }
+        }
+        return directory(path)
+    }
+}
+func entry(_ path: borrowing Bytes) -> Result<Optional<system.FileMetadata>, Bytes> {
+    let parts = split_path(path)
+    unsafe {
+        let allocator = core.allocator()
+        let parent: system.Directory
+        switch system.os_files().directory(parts.parent.span(), allocator: allocator) {
+        case .ok(let opened): parent = consume opened
+        case .err(let error):
+            if error.kind == .not_found { return .ok(.none) }
+            return .err(problem(path, "could not inspect entry"))
+        }
+        if parts.name.count() == 0 {
+            guard case .ok(let info) = parent.metadata() else {
+                return .err(problem(path, "could not inspect entry"))
+            }
+            return .ok(.some(info))
+        }
+        guard case .ok(let name) = system.entry_name(parts.name.span()) else {
+            return .err(problem(path, "invalid entry name"))
+        }
+        while true {
+            switch parent.entry_metadata(name) {
+            case .ok(let info): return .ok(.some(info))
+            case .err(let error):
+                if error.kind == .not_found { return .ok(.none) }
+                if error.kind != .interrupted { return .err(problem(path, "could not inspect entry")) }
+            }
+        }
+    }
+}
+func checked_file(_ path: borrowing Bytes, writable: Bool = false, executable: Bool = false) -> Result<system.FileIdentity, Bytes> {
+    guard let item = entry(path)? else { return .err(problem(path, "required file does not exist")) }
+    if item.kind != .regular { return .err(problem(path, "expected a regular file")) }
+    let input = terminated(path)
+    var mode = nativefilelock.R_OK
+    if writable { mode |= nativefilelock.W_OK }
+    if executable { mode |= nativefilelock.X_OK }
+    unsafe {
+        if nativefilelock.access(raw.cast_const<u8, i8>(&input[0]), mode) != 0 {
+            return .err(problem(path, "file lacks required read/write/execute access"))
+        }
+    }
+    return .ok(item.identity)
+}
+func open_file(_ path: borrowing Bytes, _ options: system.OpenOptions) -> Result<system.File, Bytes> {
+    unsafe {
+        guard case .ok(let file) = system.os_files().open_with(path.span(), options: options, allocator: core.allocator()) else {
+            return .err(problem(path, "could not open file"))
+        }
+        return .ok(consume file)
+    }
+}
+func read_profile(_ path: borrowing Bytes) -> Result<Fields, Bytes> {
+    var file = open_file(path, system.OpenOptions(nonblocking: true))?
+    guard case .ok(let info) = file.metadata() else { return .err(problem(path, "could not read file metadata")) }
+    if info.kind != .regular || info.size > profile_limit {
+        return .err(problem(path, "expected a regular profile file within 128 KiB"))
+    }
+    var bytes = core.buffer<u8>(capacity: info.size)
+    var chunk: [u8; 4096] = [0; 4096]
+    while true {
+        switch file.read(inout chunk[0..<4096]) {
+        case .ok(let count):
+            if count == 0 { return object_fields(core.freeze(consume bytes), "profile", unique_keys: true) }
+            if count > profile_limit - bytes.count() { return .err(problem(path, "profile exceeds 128 KiB")) }
+            append_bytes(&bytes, chunk[0..<count])
+        case .err(let error):
+            if error.kind != .interrupted { return .err(problem(path, "could not read profile")) }
+        }
+    }
+}
+func publish_file(_ path: borrowing Bytes, _ bytes: ReadSpan<u8>) -> Result<(), Bytes> {
+    let parts = split_path(path)
+    let parent = directory(parts.parent)?
+    let allocator = core.allocator()
+    unsafe {
+        provide system.Entropy = system.os_entropy() {
+            guard case .ok(var temporary) = system.temporary_file(parent: parent, allocator: allocator) else {
+                return .err(problem(path, "could not create private temporary file"))
+            }
+            let file = temporary.file()
+            write_all(&file.pointee, bytes)?
+            if case .err(_) = file.pointee.sync() { return .err(problem(path, "could not sync temporary file")) }
+            rename_exclusive(parent, temporary.name(), name: parts.name.span(), destination: path)?
+            temporary.keep()
+        }
+    }
+    return .ok(())
+}
+func rename_exclusive(_ parent: borrowing system.Directory, _ source: ReadSpan<u8>,
+    name: ReadSpan<u8>, destination: borrowing Bytes) -> Result<(), Bytes> {
+    guard case .ok(let from) = system.entry_name(source),
+          case .ok(let to) = system.entry_name(name) else {
+        return .err(problem(destination, "invalid entry name"))
+    }
+    if case .err(let error) = parent.rename_entry(from, to: parent, name: to, no_replace: true,
+        allocator: core.allocator()) {
+        if error.kind == .exists {
+            return .err(problem(destination, "destination already exists"))
+        }
+        return .err(problem(destination, "could not publish file"))
+    }
+    return .ok(())
+}

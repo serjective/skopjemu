@@ -1,0 +1,167 @@
+import base.memory
+import cpu.powerpc
+import cpu.powerpc.jit as powerpc_jit
+import test
+
+const entry: u32 = 0x1000
+const data: u32 = 0x4000 // Separate data/code pages so ordinary native stores are permitted.
+const multiply_identity: u32 = 0x1c630001 // mulli r3,r3,1, deliberately a register-only fallback.
+const fp_move: u32 = 0xfc200090 // fmr f1,f0; not a memory or context instruction.
+func ram_fixture() -> memory.Ram {
+    let ranges = [memory.Range(base: 0, bytes: 1024 * 1024)]
+    return test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+}
+func put(_ ram: inout memory.Ram, _ address: u32, _ value: u32) {
+    test.expect_ok(powerpc.write_big(&ram, physical: address, width: 4, value: u64(value)))
+}
+func get(_ ram: borrowing memory.Ram, _ address: u32) -> u32 {
+    return u32(test.expect_ok(powerpc.read_big(ram, physical: address, width: 4)))
+}
+func expect_cpu(_ actual: borrowing powerpc.Cpu, _ expected: borrowing powerpc.Cpu) {
+    for index in 0..<32 {
+        assert(actual.gpr[index] == expected.gpr[index])
+        assert(actual.fpr[index] == expected.fpr[index])
+    }
+    assert(actual.pc == expected.pc && actual.msr == expected.msr)
+    assert(actual.cr == expected.cr && actual.xer == expected.xer && actual.fpscr == expected.fpscr)
+    assert(actual.srr0 == expected.srr0 && actual.srr1 == expected.srr1)
+    assert(actual.dar == expected.dar && actual.dsisr == expected.dsisr)
+    assert(actual.reservation == expected.reservation)
+    assert(actual.timebase == expected.timebase && actual.decrementer == expected.decrementer)
+    assert(actual.decrementer_pending == expected.decrementer_pending)
+}
+@test func effects_come_from_canonical_completion_and_exception_trace_outcomes() {
+    var ram = ram_fixture()
+    let registers: [u32; 5] = [multiply_identity, 0x7c630670, 0x4c000182, fp_move, 0xfc21102a]
+    // srawi r3,r3,0; crxor0,0,0; fmr f1,f0; fadd f1,f1,f2.
+    for instruction in registers {
+        var cpu = powerpc.interpreter(entry: entry)
+        cpu.cpu.msr = powerpc.msr_fp
+        let completed = cpu.execute_fetched_with_effects(&ram, instruction)
+        assert(completed.event.kind == .cpu_local && completed.effects == .registers)
+        assert(cpu.cpu.pc == entry + 4)
+    }
+    let general: [u32; 4] = [0x80640000, 0x90640000, 0x7c7f42a6, 0x7cc00124]
+    // lwz/stw r3,0(r4), mfpvr r3, mtmsr r6: reads and harmless system
+    // completions remain conservative; the optimization is not a whitelist.
+    for instruction in general {
+        var cpu = powerpc.interpreter(entry: entry)
+        cpu.cpu.msr = 0
+        cpu.cpu.gpr[4] = data
+        let completed = cpu.execute_fetched_with_effects(&ram, instruction)
+        assert(completed.event.kind == .cpu_local && completed.effects == .memory_or_context)
+    }
+    for instruction in [multiply_identity, fp_move, u32(0x10000000), 0x44000002] {
+        var cpu = powerpc.interpreter(entry: entry)
+        cpu.cpu.msr = if instruction == multiply_identity { powerpc.msr_se } else { 0 }
+        // Trace, FP unavailable, absent AltiVec, and syscall all change context.
+        let completed = cpu.execute_fetched_with_effects(&ram, instruction)
+        assert(completed.event.kind == .progress && completed.effects == .memory_or_context)
+    }
+}
+@test func integer_and_fp_helpers_retain_warm_ram_without_becoming_native_instructions() {
+    var ram = ram_fixture()
+    let helpers: [u32; 3] = [multiply_identity, fp_move, 0xfc21102a]
+    var jit = test.expect_ok(powerpc_jit.create(powerpc.interpreter(entry: entry)))
+    for helper in helpers {
+        put(&ram, entry, 0x80640000) // lwz r3,0(r4); helper; stw r3,0(r4); b back.
+        put(&ram, entry + 4, helper)
+        put(&ram, entry + 8, 0x90640000)
+        put(&ram, entry + 12, 0x4bfffff4)
+        var reference = powerpc.interpreter(entry: entry)
+        reference.cpu.msr = powerpc.msr_fp
+        reference.cpu.gpr[4] = data
+        reference.cpu.fpr[0] = 0x3ff0000000000000 // Exact binary64 1.0.
+        reference.cpu.fpr[2] = 0x4000000000000000 // Exact binary64 2.0.
+        jit.machine.cpu = reference.cpu
+        put(&ram, data, 41)
+        assert(reference.run(&ram, budget: 128).kind == .timeslice)
+        let expected = get(ram, data)
+        put(&ram, data, 41)
+        let native = jit.statistics.native_memory
+        let exits = jit.statistics.memory_exits
+        let fallback = jit.statistics.fallback_instructions
+        assert(jit.run(&ram, budget: 128).kind == .timeslice)
+        expect_cpu(jit.machine.cpu, reference.cpu)
+        assert(get(ram, data) == expected)
+        assert(jit.statistics.native_memory - native == 64) // Both initially cold permissions now refill without semantic execution.
+        assert(jit.statistics.memory_exits - exits == 0)
+        assert(jit.statistics.fallback_instructions - fallback == 32) // Only the 32 explicit register helpers execute canonically.
+    }
+}
+@test func helper_boundaries_keep_every_short_budget_and_enabled_decrementer_precise() {
+    var ram = ram_fixture()
+    put(&ram, entry, 0x80640000)
+    put(&ram, entry + 4, multiply_identity)
+    put(&ram, entry + 8, 0x90640000)
+    put(&ram, entry + 12, 0x4bfffff4)
+    var jit = test.expect_ok(powerpc_jit.create(powerpc.interpreter(entry: entry)))
+    for budget in 0..<24 {
+        for interrupt in [false, true] {
+            var reference = powerpc.interpreter(entry: entry)
+            reference.cpu.msr = if interrupt { powerpc.msr_ee } else { 0 }
+            reference.cpu.gpr[4] = data
+            reference.cpu.decrementer = 9
+            jit.machine.cpu = reference.cpu
+            let attempts = jit.instruction_attempts()
+            assert(jit.run(&ram, budget: budget).kind == reference.run(&ram, budget: budget).kind)
+            expect_cpu(jit.machine.cpu, reference.cpu)
+            assert(jit.instruction_attempts() - attempts == reference.instruction_attempts())
+        }
+    }
+}
+@test func a_context_write_after_register_helpers_retires_the_old_hashed_ram_mapping() {
+    var ram = ram_fixture()
+    let old_table: u32 = 0x10000
+    let new_table: u32 = 0x20000
+    let group_offset: u32 = ((u32(0x123) ^ 3) & 1023) * 64
+    let tag: u32 = 0x80000000 | (0x123 << 7) // VSID0x123, primary PTEG, API0, valid.
+    put(&ram, old_table + group_offset, tag)
+    put(&ram, old_table + group_offset + 4, data | 2) // PP10 read/write.
+    put(&ram, new_table + group_offset, tag)
+    put(&ram, new_table + group_offset + 4, (data + 4096) | 2)
+    put(&ram, data, 11)
+    put(&ram, data + 4096, 29)
+    // lwz r3,0(r4); mulli; lwz r5,0(r4); mtspr SDR1,r6; lwz r7,0(r4).
+    let words: [u32; 5] = [0x80640000, multiply_identity, 0x80a40000, 0x7cd903a6, 0x80e40000]
+    for index in 0..<5 { put(&ram, entry + u32(index * 4), words[index]) }
+    var jit = test.expect_ok(powerpc_jit.create(powerpc.interpreter(entry: entry)))
+    jit.machine.cpu.msr = powerpc.msr_dr
+    jit.machine.cpu.segment[2] = 0x123
+    jit.machine.cpu.sdr1 = old_table
+    jit.machine.cpu.gpr[4] = 0x20003000
+    jit.machine.cpu.gpr[6] = new_table
+    assert(jit.run(&ram, budget: 5).kind == .timeslice)
+    assert(jit.machine.cpu.gpr[3] == 11 && jit.machine.cpu.gpr[5] == 11 && jit.machine.cpu.gpr[7] == 29)
+    assert(jit.statistics.native_memory == 1 && jit.statistics.memory_exits == 2)
+}
+@test func a_general_fp_store_helper_retires_old_links_retained_across_a_register_helper() {
+    var ram = ram_fixture()
+    put(&ram, entry, 0x38600001) // li r3,1, then branch to writer; this target becomes linked.
+    put(&ram, entry + 4, 0x48000004)
+    put(&ram, entry + 8, multiply_identity) // Must preserve the old target until the following store.
+    put(&ram, entry + 12, 0xd8040000) // stfd f0,0(r4), replacing the first two words.
+    put(&ram, entry + 16, 0x4bfffff0) // b back to entry; a stale link would execute li r3,1.
+    var jit = test.expect_ok(powerpc_jit.create(powerpc.interpreter(entry: entry)))
+    jit.machine.cpu.msr = powerpc.msr_fp
+    jit.machine.cpu.gpr[4] = entry
+    jit.machine.cpu.fpr[0] = 0x3860002a48000004 // li r3,42; same branch to writer, in big-endian word order.
+    assert(jit.run(&ram, budget: 7).kind == .timeslice)
+    assert(jit.machine.cpu.gpr[3] == 42 && jit.statistics.invalidations == 1)
+    assert(jit.statistics.fallback_instructions == 2 && jit.instruction_attempts() == 7)
+}
+@test func an_exception_in_a_register_helper_never_reports_preserved_context() {
+    var ram = ram_fixture()
+    put(&ram, entry, 0x80640000) // Warm then use RAM before FP-unavailable.
+    put(&ram, entry + 4, 0x80a40000)
+    put(&ram, entry + 8, fp_move)
+    var reference = powerpc.interpreter(entry: entry)
+    reference.cpu.msr = 0
+    reference.cpu.gpr[4] = data
+    var jit = test.expect_ok(powerpc_jit.create(powerpc.interpreter(entry: entry)))
+    jit.machine.cpu = reference.cpu
+    assert(jit.run(&ram, budget: 8).kind == reference.run(&ram, budget: 8).kind)
+    expect_cpu(jit.machine.cpu, reference.cpu)
+    assert(jit.machine.cpu.pc == 0x800 && jit.machine.cpu.srr0 == entry + 8)
+    assert(jit.statistics.native_memory == 2 && jit.instruction_attempts() == 3)
+}

@@ -1,0 +1,289 @@
+import core
+import devices.storage
+
+const compare_buffer_bytes: u64 = 2 * 1024 * 1024 // Maximum bytes read from each image per comparison.
+const compare_sector_bytes: Int = 512 // BDRV_SECTOR_SIZE: mismatch granularity
+const open_failure_status: Int = 2
+const allocation_failure_status: Int = 3
+const read_failure_status: Int = 4
+const images_differ_status: Int = 1
+
+enum CompareOption: core.Equatable {
+    case help
+    case first_format
+    case second_format
+    case quiet
+    case strict
+    case progress // recognized only to reject it
+    case cache // recognized only to reject it
+    case force_share // recognized only to reject it
+    case image_opts // recognized only to reject it
+    case object // recognized only to reject it
+}
+
+func compare_option_table() -> [OptionSpec<CompareOption>; 10] {
+    return [
+        OptionSpec<CompareOption>(short: b'h', long: "help", takes_value: false, id: .help),
+        OptionSpec<CompareOption>(short: b'f', long: "", takes_value: true, id: .first_format),
+        OptionSpec<CompareOption>(short: b'F', long: "", takes_value: true, id: .second_format),
+        OptionSpec<CompareOption>(short: b'q', long: "", takes_value: false, id: .quiet),
+        OptionSpec<CompareOption>(short: b's', long: "", takes_value: false, id: .strict),
+        OptionSpec<CompareOption>(short: b'p', long: "", takes_value: false, id: .progress),
+        OptionSpec<CompareOption>(short: b'T', long: "", takes_value: true, id: .cache),
+        OptionSpec<CompareOption>(short: b'U', long: "force-share", takes_value: false, id: .force_share),
+        OptionSpec<CompareOption>(short: 0, long: "image-opts", takes_value: false, id: .image_opts),
+        OptionSpec<CompareOption>(short: 0, long: "object", takes_value: true, id: .object),
+    ]
+}
+
+struct CompareRequest {
+    var first: Int = -1
+    var second: Int = -1
+    var extra: Int = 0
+    var first_format: Optional<OptionValue> = .none
+    var second_format: Optional<OptionValue> = .none
+    var quiet: Bool = false
+    var strict: Bool = false
+}
+
+func apply_compare_option(_ request: inout CompareRequest, _ option: CompareOption, _ value: Optional<OptionValue>) -> Result<(), Failure> {
+    switch option {
+    case .help: return .ok(()) // handled by the caller
+    case .first_format: request.first_format = value
+    case .second_format: request.second_format = value
+    case .quiet: request.quiet = true
+    case .strict: request.strict = true
+    case .progress: return .err(unsupported_message("option '-p' (progress output) for compare"))
+    case .cache: return .err(unsupported_message("option '-T' (QEMU cache modes)"))
+    case .force_share: return .err(force_share_unsupported())
+    case .image_opts: return .err(unsupported_message("option '--image-opts' (block-driver option strings)"))
+    case .object: return .err(unsupported_message("option '--object' (QEMU user-creatable objects)"))
+    }
+    return .ok(())
+}
+
+func parse_compare(_ args: borrowing core.Array<core.Array<u8>>, _ first: Int) -> Result<Optional<CompareRequest>, Failure> {
+    let table = compare_option_table()
+    var scanner = scanner(first: first)
+    var request = CompareRequest()
+    while let token = scanner.next(args, table[0..<10])? {
+        switch token {
+        case .positional(let index):
+            if request.first < 0 { request.first = index }
+            else if request.second < 0 { request.second = index }
+            else { request.extra += 1 }
+        case .option(let option, let value):
+            if option == .help { return .ok(.none) }
+            apply_compare_option(&request, option, value)?
+        }
+    }
+    if request.second < 0 || request.extra > 0 { return .err(usage_message("Expecting two image file names")) }
+    return .ok(.some(request))
+}
+
+// Strict mode compares block-status flags for allocation, zero,
+// data, a valid host offset, and whether the run reaches the image's end.
+struct StatusFlags: core.Equatable {
+    let allocated: Bool
+    let zero: Bool
+    let data: Bool
+    let offset_valid: Bool
+    let end_of_file: Bool
+}
+func status_flags(_ status: borrowing storage.BlockStatus, _ offset: u64, _ size: u64) -> StatusFlags {
+    let offset_valid = if let _ = status.host_offset { true } else { false }
+    return StatusFlags(allocated: status.present, zero: status.zero, data: status.data,
+        offset_valid: offset_valid, end_of_file: offset + status.bytes == size)
+}
+
+struct Comparison {
+    var first: InspectedImage
+    var second: InspectedImage
+    var buffer_one: core.Buffer<u8>
+    var buffer_two: core.Buffer<u8>
+    let quiet: Bool
+}
+
+// What a comparison found, before it is printed.
+enum CompareResult {
+    case identical
+    case content_mismatch(u64)
+    case status_mismatch(u64)
+}
+
+func status_or_fail(_ image: inout storage.OpenedImage, _ offset: u64, _ limit: u64, _ path: ReadSpan<u8>) -> Result<storage.BlockStatus, Failure> {
+    switch image.image.pointee.block_status(offset, limit) {
+    case .ok(let status): return .ok(status)
+    case .err(_):
+        var message = text_of("Sector allocation test failed for ")
+        message.raw(path)
+        return .err(with_exit_status(operation_failure(consume message), allocation_failure_status))
+    }
+}
+// Reads `count` bytes into the start of `buffer`.
+func read_or_fail(_ image: inout storage.OpenedImage, _ buffer: inout core.Buffer<u8>, _ count: Int, _ offset: u64,
+                  _ path: ReadSpan<u8>) -> Result<(), Failure> {
+    let destination = buffer.mutable_span()
+    if case .err(_) = read_fully(&image, inout destination[0..<count], offset) {
+        var message = text_of("Error while reading offset ")
+        message.decimal(offset)
+        message.literal(" of ")
+        message.raw(path)
+        return .err(with_exit_status(operation_failure(consume message), read_failure_status))
+    }
+    return .ok(())
+}
+
+// The first 512-byte sector at which the buffers differ, if any.
+func first_difference(_ left: ReadSpan<u8>, _ right: ReadSpan<u8>) -> Optional<u64> {
+    var sector = 0
+    while sector < left.count {
+        let end = core.min(sector + compare_sector_bytes, left.count)
+        if !same_bytes(left[sector..<end], right[sector..<end]) { return .some(u64(sector)) }
+        sector = end
+    }
+    return .none
+}
+func first_nonzero(_ bytes: ReadSpan<u8>) -> Optional<u64> {
+    var sector = 0
+    while sector < bytes.count {
+        let end = core.min(sector + compare_sector_bytes, bytes.count)
+        for index in sector..<end { if bytes[index] != 0 { return .some(u64(sector)) } }
+        sector = end
+    }
+    return .none
+}
+
+extension Comparison {
+    // Compares [0, min(size1, size2)). Returns the first difference found.
+    mutating func common_range(_ strict: Bool, _ first_path: ReadSpan<u8>, _ second_path: ReadSpan<u8>) -> Result<CompareResult, Failure> {
+        let first_size = u64(self.first.opened.capacity)
+        let second_size = u64(self.second.opened.capacity)
+        let total = core.min(first_size, second_size)
+        var offset: u64 = 0
+        while offset < total {
+            let first_status = status_or_fail(&self.first.opened, offset, first_size - offset, first_path)?
+            let second_status = status_or_fail(&self.second.opened, offset, second_size - offset, second_path)?
+            var chunk = core.min(first_status.bytes, second_status.bytes)
+            if strict && status_flags(first_status, offset, first_size) != status_flags(second_status, offset, second_size) {
+                return .ok(.status_mismatch(offset))
+            }
+            if first_status.zero && second_status.zero {
+                // Both read as zeros: nothing to compare.
+            } else if first_status.present == second_status.present {
+                if first_status.present {
+                    chunk = core.min(chunk, compare_buffer_bytes)
+                    let count = Int(chunk)
+                    read_or_fail(&self.first.opened, &self.buffer_one, count, offset, first_path)?
+                    read_or_fail(&self.second.opened, &self.buffer_two, count, offset, second_path)?
+                    let one = self.buffer_one.span()
+                    let two = self.buffer_two.span()
+                    if let sector = first_difference(one[0..<count], two[0..<count]) { return .ok(.content_mismatch(offset + sector)) }
+                }
+                // Unallocated through both whole chains: both read as zeros.
+            } else {
+                // Only one side is allocated; the other reads as zeros.
+                chunk = core.min(chunk, compare_buffer_bytes)
+                let count = Int(chunk)
+                if first_status.present {
+                    read_or_fail(&self.first.opened, &self.buffer_one, count, offset, first_path)?
+                } else {
+                    read_or_fail(&self.second.opened, &self.buffer_one, count, offset, second_path)?
+                }
+                let bytes = self.buffer_one.span()
+                if let sector = first_nonzero(bytes[0..<count]) { return .ok(.content_mismatch(offset + sector)) }
+            }
+            offset += chunk
+        }
+        return .ok(.identical)
+    }
+
+    // After a size mismatch, the larger image's extra bytes must read as zeros.
+    mutating func larger_tail(_ path: ReadSpan<u8>, _ second_is_larger: Bool) -> Result<CompareResult, Failure> {
+        var offset = u64(core.min(self.first.opened.capacity, self.second.opened.capacity))
+        let size = u64(core.max(self.first.opened.capacity, self.second.opened.capacity))
+        while offset < size {
+            let status: storage.BlockStatus
+            if second_is_larger { status = status_or_fail(&self.second.opened, offset, size - offset, path)? }
+            else { status = status_or_fail(&self.first.opened, offset, size - offset, path)? }
+            var chunk = status.bytes
+            if status.present && !status.zero {
+                chunk = core.min(chunk, compare_buffer_bytes)
+                let count = Int(chunk)
+                if second_is_larger { read_or_fail(&self.second.opened, &self.buffer_one, count, offset, path)? }
+                else { read_or_fail(&self.first.opened, &self.buffer_one, count, offset, path)? }
+                let bytes = self.buffer_one.span()
+                if let sector = first_nonzero(bytes[0..<count]) { return .ok(.content_mismatch(offset + sector)) }
+            }
+            offset += chunk
+        }
+        return .ok(.identical)
+    }
+}
+
+func compare_message(_ output: inout Text, _ result: borrowing CompareResult) {
+    switch result {
+    case .identical: output.literal("Images are identical.\n")
+    case .content_mismatch(let offset):
+        output.literal("Content mismatch at offset ")
+        output.decimal(offset)
+        output.literal("!\n")
+    case .status_mismatch(let offset):
+        output.literal("Strict mode: Offset ")
+        output.decimal(offset)
+        output.literal(" block status mismatch!\n")
+    }
+}
+
+func open_compared(_ args: borrowing core.Array<core.Array<u8>>, _ index: Int, _ format_name: Optional<OptionValue>) -> Result<InspectedImage, Failure> {
+    let path = args[index]
+    var format = storage.Format.auto
+    if let name = format_name {
+        switch requested_format(value_bytes(args, name), image: path.span()) {
+        case .err(let failure): return .err(with_exit_status(failure, open_failure_status))
+        case .ok(let found): format = found
+        }
+    }
+    switch open_inspected_image(path, format) {
+    case .err(let failure): return .err(with_exit_status(failure, open_failure_status))
+    case .ok(let image): return .ok(consume image)
+    }
+}
+
+public func compare_command(_ args: borrowing core.Array<core.Array<u8>>, _ first: Int) -> Result<Completion, Failure> {
+    guard let request = parse_compare(args, first)? else { return .ok(.help_requested) }
+    let first_image = open_compared(args, request.first, request.first_format)?
+    let second_image = open_compared(args, request.second, request.second_format)?
+    var buffer_one: core.Buffer<u8>
+    var buffer_two: core.Buffer<u8>
+    switch core.try_buffer_repeating<u8>(0, count: Int(compare_buffer_bytes), allocator: core.allocator()) {
+    case .none: return .err(with_exit_status(operation_message("could not allocate comparison buffers"), open_failure_status))
+    case .some(let buffer): buffer_one = consume buffer
+    }
+    switch core.try_buffer_repeating<u8>(0, count: Int(compare_buffer_bytes), allocator: core.allocator()) {
+    case .none: return .err(with_exit_status(operation_message("could not allocate comparison buffers"), open_failure_status))
+    case .some(let buffer): buffer_two = consume buffer
+    }
+    var comparison = Comparison(first: consume first_image, second: consume second_image, buffer_one: consume buffer_one,
+        buffer_two: consume buffer_two, quiet: request.quiet)
+    let first_size = comparison.first.opened.capacity
+    let second_size = comparison.second.opened.capacity
+    var output = text()
+    if request.strict && first_size != second_size {
+        output.literal("Strict mode: Image size mismatch!\n")
+        if !request.quiet { let _ = emit(.standard_output, output.view()) }
+        return .ok(.status(images_differ_status))
+    }
+    var result = comparison.common_range(request.strict, args[request.first].span(), args[request.second].span())?
+    if case .identical = result {
+        if first_size != second_size {
+            output.literal("Warning: Image size mismatch!\n")
+            let larger = if second_size > first_size { request.second } else { request.first }
+            result = comparison.larger_tail(args[larger].span(), second_size > first_size)?
+        }
+    }
+    compare_message(&output, result)
+    if !request.quiet { let _ = emit(.standard_output, output.view()) }
+    if case .identical = result { return .ok(.success) }
+    return .ok(.status(images_differ_status))
+}

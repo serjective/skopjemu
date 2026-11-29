@@ -1,0 +1,286 @@
+import core
+import base.memory
+import devices.dbdma
+import test
+import dbdma_memory
+import dma_fixture
+
+const ram_bytes: u64 = 1024 * 1024 // Aligned to supported host page sizes.
+const payload: u64 = 1024
+const completion_sentinel: u64 = 0x55aa9876 // Reserved residual must survive non-stream commands.
+func ram() -> memory.Ram {
+    let regions = [memory.Range(base: 0, bytes: ram_bytes)]
+    return test.expect_ok(memory.allocate_ranges(regions[0..<1]))
+}
+func store(_ ram: inout memory.Ram, _ address: u64, _ width: Int, _ value: u64) {
+    test.expect_ok(ram.write(address, width, value))
+}
+func load(_ ram: borrowing memory.Ram, _ address: u64, _ width: Int = 4) -> u64 {
+    return test.expect_ok(ram.read(address, width))
+}
+func descriptor(_ ram: inout memory.Ram, at address: u64, command: u64,
+                count: u64 = 0, data: u64 = 0, dependent: u64 = 0) {
+    store(&ram, address, 4, count | (command << 16))
+    store(&ram, address + 4, 4, data)
+    store(&ram, address + 8, 4, dependent)
+    store(&ram, address + 12, 4, completion_sentinel)
+}
+func write(_ device: inout dbdma.Controller, _ offset: u64, _ value: u64) {
+    test.expect_ok(device.access(offset, width: 4, write: true, value: value))
+}
+func read(_ device: inout dbdma.Controller, _ offset: u64) -> u64 {
+    return test.expect_ok(device.access(offset, width: 4, write: false))
+}
+func poll(_ device: inout dbdma.Controller, _ ram: inout memory.Ram) {
+    test.expect_ok(device.poll(&memory.dma_mut(&ram).pointee))
+}
+func start(_ device: inout dbdma.Controller, at address: u64 = 0) {
+    write(&device, 0x0c, address)
+    write(&device, 0, 0x80008000) // RUN.
+}
+
+@test func nop_stop_and_wake_use_gpa_zero_and_only_publish_owned_completion_fields() {
+    var ram = ram()
+    var device = dbdma.controller(channels: 1)
+    descriptor(&ram, at: 0, command: 0x6030, count: 0xabcd, data: 0x12345678, dependent: 0x87654321) // NOP + always IRQ.
+    descriptor(&ram, at: 16, command: 0x703f) // STOP ignores interrupt/branch/wait fields.
+    start(&device)
+    poll(&device, &ram)
+    assert(read(&device, 4) == 0x8000 && read(&device, 0x0c) == 16 && !device.work_ready())
+    assert(load(ram, 0) == 0x6030abcd && load(ram, 4) == 0x12345678 && load(ram, 8) == 0x87654321)
+    assert(load(ram, 12) == 0x84009876 && load(ram, 28) == completion_sentinel)
+    assert(device.take_interrupt(0) && !device.take_interrupt(0))
+    descriptor(&ram, at: 16, command: 0x6000)
+    descriptor(&ram, at: 32, command: 0x7000)
+    write(&device, 0, 0x10001000) // WAKE must refetch the overwritten STOP.
+    poll(&device, &ram)
+    assert(read(&device, 4) == 0x8000 && read(&device, 0x0c) == 32 && load(ram, 28) == 0x84009876)
+    assert(!device.take_interrupt(0))
+}
+
+@test func word_transfer_size_alignment_and_short_load_preservation_match_macio() {
+    for count in 0..<8 {
+        var ram = ram()
+        var device = dbdma.controller(channels: 1)
+        let width = if count >= 4 { 4 } else { if count >= 2 { 2 } else { 1 } }
+        let address = payload + 3
+        let aligned = address & ~u64(width - 1)
+        store(&ram, payload, 8, 0xaaaaaaaaaaaaaaaa)
+        descriptor(&ram, at: 0, command: 0x4600, count: u64(count), data: address, dependent: 0x12345678)
+        descriptor(&ram, at: 16, command: 0x560c, count: u64(count), data: address, dependent: 0xaabbccdd) // Branch ignored on LOAD.
+        descriptor(&ram, at: 32, command: 0x7000)
+        start(&device)
+        poll(&device, &ram)
+        let mask = (u64(1) << u64(width * 8)) - 1
+        assert(load(ram, aligned, width) == 0x12345678 & mask)
+        assert(load(ram, 24) == (0xaabbccdd & ~mask) | (0x12345678 & mask))
+        for index in 0..<8 {
+            let byte_address = payload + u64(index)
+            if byte_address < aligned || byte_address >= aligned + u64(width) { assert(load(ram, byte_address, 1) == 0xaa) }
+        }
+        assert(load(ram, 12) == 0x84009876 && load(ram, 28) == 0x84009876 && read(&device, 0x0c) == 32)
+    }
+}
+
+@test func all_condition_modes_test_the_full_eight_bit_selector_and_publish_branch_taken() {
+    for action in 0..<4 {
+        for matches in [false, true] {
+            var ram = ram()
+            var device = dbdma.controller(channels: 1)
+            let expected = action == 3 || (action == 1 && matches) || (action == 2 && !matches)
+            descriptor(&ram, at: 0, command: 0x6000 | u64(action << 4) | u64(action << 2), dependent: 32)
+            descriptor(&ram, at: 16, command: 0x7000)
+            descriptor(&ram, at: 32, command: 0x7000)
+            write(&device, 0, 0x00800080) // Set s7 to check that the selector includes the high status nibble.
+            let selector: u64 = if matches { 0x00800080 } else { 0x00800000 }
+            write(&device, 0x10, selector)
+            write(&device, 0x14, selector)
+            start(&device)
+            poll(&device, &ram)
+            assert(device.take_interrupt(0) == expected)
+            assert(read(&device, 0x0c) == (if expected { u64(32) } else { u64(16) }))
+            assert(load(ram, 14, 2) == (if expected { u64(0x8580) } else { u64(0x8480) }))
+        }
+    }
+}
+
+@test func wait_delays_completion_without_repeating_a_store_or_refetching_guest_edits() {
+    var ram = ram()
+    var device = dbdma.controller(channels: 1)
+    descriptor(&ram, at: 0, command: 0x4631, count: 4, data: payload, dependent: 0x12345678) // STORE, IRQ always, WAIT if equal.
+    descriptor(&ram, at: 16, command: 0x7000)
+    write(&device, 0x18, 0x00010000) // Wait while s0=0.
+    start(&device)
+    poll(&device, &ram)
+    assert(load(ram, payload) == 0x12345678 && load(ram, 12) == completion_sentinel)
+    assert(read(&device, 0x0c) == 0 && !device.work_ready() && !device.take_interrupt(0))
+    store(&ram, payload, 4, 0xdeadbeef)
+    store(&ram, 0, 4, 0xffffffff) // Active command is already captured; edits must not be overwritten.
+    store(&ram, 8, 4, 0xfeedface)
+    write(&device, 0, 0x00010001) // Release wait.
+    assert(device.work_ready())
+    poll(&device, &ram)
+    assert(load(ram, payload) == 0xdeadbeef && load(ram, 0) == 0xffffffff && load(ram, 8) == 0xfeedface)
+    assert(load(ram, 12) == 0x84019876 && device.take_interrupt(0))
+}
+
+@test func pause_retains_waiting_load_and_run_clear_returns_status_before_restarting() {
+    var ram = ram()
+    var device = dbdma.controller(channels: 1)
+    store(&ram, payload, 4, 0x12345678)
+    descriptor(&ram, at: 0, command: 0x5633, count: 4, data: payload) // LOAD + always IRQ + always WAIT.
+    descriptor(&ram, at: 16, command: 0x7000)
+    start(&device)
+    poll(&device, &ram)
+    write(&device, 0, 0x40004000) // Pause does not refetch/repeat the load.
+    store(&ram, payload, 4, 0xdeadbeef)
+    poll(&device, &ram)
+    assert(load(ram, 8) == 0 && load(ram, 12) == completion_sentinel)
+    write(&device, 0, 0x40000000)
+    write(&device, 0, 0x80000000) // Abort releases WAIT and returns the captured result.
+    assert(device.work_ready())
+    poll(&device, &ram)
+    assert(load(ram, 8) == 0x12345678 && load(ram, 12) == 0x84009876)
+    assert(read(&device, 4) == 0 && !device.work_ready() && device.take_interrupt(0))
+    start(&device, at: 16)
+    poll(&device, &ram)
+    assert(read(&device, 4) == 0x8000)
+}
+
+@test func cyclic_lists_are_bounded_and_reset_discards_retained_work_and_interrupts() {
+    var ram = ram()
+    var device = dbdma.controller(channels: 2)
+    descriptor(&ram, at: 0, command: 0x603c, dependent: 0) // Always branch to GPA zero, always IRQ.
+    descriptor(&ram, at: 16, command: 0x7000)
+    start(&device)
+    write(&device, 0x8c, 16)
+    write(&device, 0x80, 0x80008000)
+    poll(&device, &ram)
+    assert(device.work_ready() && read(&device, 4) == 0x8500)
+    assert(read(&device, 0x84) == 0x8000) // Other channels progress despite the cycle.
+    assert(load(ram, 12) == 0x85009876)
+    device.reset()
+    assert(!device.work_ready() && !device.take_interrupt(0) && read(&device, 4) == 0)
+    poll(&device, &ram)
+    assert(load(ram, 12) == 0x85009876) // Reset does not touch already-published guest memory.
+}
+
+@test func invalid_fetch_data_branch_and_reserved_opcode_raise_dead_without_success() {
+    for failure in 0..<4 {
+        var ram = ram()
+        var device = dbdma.controller(channels: 1)
+        if failure == 0 { start(&device, at: ram_bytes) } // Unmapped command fetch.
+        else {
+            let opcode: u64 = if failure == 1 { 0x4600 } else { if failure == 2 { 0x600c } else { 0x8000 } }
+            descriptor(&ram, at: 0, command: opcode, count: 4, data: ram_bytes, dependent: 3)
+            start(&device)
+        }
+        poll(&device, &ram)
+        assert(read(&device, 4) & 0x8c00 == 0x8800 && !device.work_ready() && device.take_interrupt(0))
+        if failure == 1 || failure == 3 { assert(load(ram, 14, 2) & 0x8c00 == 0x8c00) }
+        if failure == 2 { assert(read(&device, 0x0c) == 3 && load(ram, 14, 2) == 0x8500) }
+        write(&device, 0, 0x10001000) // WAKE cannot cure DEAD.
+        assert(!device.work_ready())
+        write(&device, 0, 0x80000000) // Explicit RUN clear permits recovery.
+        assert(read(&device, 4) & 0x8c00 == 0)
+    }
+}
+
+@test func unsupported_streams_are_emulator_errors_and_never_guest_completion_or_dead() {
+    var ram = ram()
+    var device = dbdma.controller(channels: 1)
+    for command in [0x0000, 0x3000, 0x4500, 0x5700] {
+        device.reset()
+        descriptor(&ram, at: 0, command: u64(command), count: 4, data: payload)
+        start(&device)
+        test.expect_err(device.poll(&memory.dma_mut(&ram).pointee))
+        assert(read(&device, 4) == 0x8400 && read(&device, 0x0c) == 0 && !device.take_interrupt(0))
+        assert(load(ram, 12) == completion_sentinel && load(ram, payload) == 0)
+        // An error must remain observable on the next board poll, rather than
+        // disappearing because the channel was removed from the polling set.
+        test.expect_err(device.poll(&memory.dma_mut(&ram).pointee))
+    }
+}
+
+@test func sparse_channels_keep_ascending_service_order_and_reset_cancels_all_work() {
+    var ram = ram()
+    var device = dbdma.controller()
+    const register_stride: u64 = 128 // CHRP channel bank size, independent of production constants.
+    const list_stride: u64 = 32 // One STORE_WORD descriptor followed by STOP.
+    // Start out of order, including both ends of the 32-channel bank. Each
+    // writes the same payload, so the final value observes arbitration order.
+    for channel in [31, 7, 0] {
+        let registers = u64(channel) * register_stride
+        let list = u64(channel) * list_stride
+        descriptor(&ram, at: list, command: 0x4600, count: 4, data: payload, dependent: u64(channel + 1))
+        descriptor(&ram, at: list + 16, command: 0x7000)
+        write(&device, registers + 12, list)
+        write(&device, registers, 0x80008000) // RUN.
+    }
+    poll(&device, &ram)
+    assert(load(ram, payload) == 32 && !device.work_ready())
+    assert(device.next_poll_channel() == .none)
+    for channel in [0, 7, 31] {
+        let registers = u64(channel) * register_stride
+        assert(read(&device, registers + 12) == u64(channel) * list_stride + 16)
+        write(&device, registers, 0x80000000) // Clear RUN before selecting the original list.
+        write(&device, registers + 12, u64(channel) * list_stride)
+        write(&device, registers, 0x80008000)
+    }
+    device.reset()
+    store(&ram, payload, 4, 0)
+    poll(&device, &ram)
+    assert(load(ram, payload) == 0 && !device.work_ready())
+    assert(device.next_poll_channel(starting_at: 32) == .none)
+}
+
+@test func failed_status_publication_does_not_advance_or_repeat_an_already_performed_store() {
+    var owned = ram()
+    descriptor(&owned, at: 0, command: 0x4600, count: 4, data: payload, dependent: 0x12345678)
+    descriptor(&owned, at: 16, command: 0x7000)
+    let shared = memory.into_concurrent(consume owned)
+    var fault = dbdma_memory.InjectedFailure(port: shared.device_port())
+    var device = dbdma.controller(channels: 1)
+    start(&device)
+    test.expect_ok(device.poll(&memory.dma_mut(&fault).pointee))
+    assert(test.expect_ok(shared.read(payload, 4)) == 0x12345678) // The prior data operation is not rolled back.
+    assert(test.expect_ok(shared.read(12, 4)) == completion_sentinel)
+    assert(read(&device, 4) == 0x8800 && read(&device, 0x0c) == 0 && device.take_interrupt(0))
+    assert(fault.attempts == 2) // Failed normal publication, then one best-effort DEAD status return.
+    test.expect_ok(shared.write(payload, 4, 0xdeadbeef))
+    test.expect_ok(device.poll(&memory.dma_mut(&fault).pointee))
+    assert(fault.attempts == 2 && test.expect_ok(shared.read(payload, 4)) == 0xdeadbeef)
+    write(&device, 0, 0x80000000) // Recovery drops a failed command; it must not retry completion as an abort.
+    test.expect_ok(device.poll(&memory.dma_mut(&fault).pointee))
+    assert(fault.attempts == 2 && read(&device, 0x0c) == 0 && !device.work_ready())
+}
+
+@test func command_capture_survives_concurrent_descriptor_rewrite() {
+    var owned = ram()
+    descriptor(&owned, at: 0, command: 0x4600, count: 4, data: payload, dependent: 0x12345678)
+    descriptor(&owned, at: 16, command: 0x7000)
+    let shared = memory.into_concurrent(consume owned)
+    var hostile = dma_fixture.RewriteAfterCapture(port: shared.device_port(), target: 0,
+        changed: 4, width: 4, value: ram_bytes) // Replace data GPA just after the command snapshot.
+    var device = dbdma.controller(channels: 1)
+    start(&device)
+    test.expect_ok(device.poll(&memory.dma_mut(&hostile).pointee))
+    assert(test.expect_ok(shared.read(payload, 4)) == 0x12345678)
+    assert(test.expect_ok(shared.read(4, 4)) == ram_bytes) // Completion must not overwrite the guest edit.
+    assert(read(&device, 4) == 0x8000 && read(&device, 0x0c) == 16)
+}
+
+@test func zero_data_address_and_wrapping_32_bit_command_pointer_are_valid() {
+    // Both mappings are host-page aligned, while the command sits at the final
+    // 16-byte record of the 32-bit physical address space.
+    let regions = [memory.Range(base: 0, bytes: ram_bytes), memory.Range(base: 0xfff00000, bytes: ram_bytes)]
+    var ram = test.expect_ok(memory.allocate_ranges(regions[0..<2]))
+    var device = dbdma.controller(channels: 1)
+    descriptor(&ram, at: 128, command: 0x4600, count: 4, data: 0, dependent: 0x70000000) // Store STOP at GPA zero.
+    descriptor(&ram, at: 144, command: 0x600c, dependent: 0xfffffff0) // Branch to top record.
+    descriptor(&ram, at: 0xfffffff0, command: 0x6000)
+    start(&device, at: 128)
+    poll(&device, &ram)
+    assert(read(&device, 0x0c) == 0 && read(&device, 4) == 0x8000)
+    assert(load(ram, 0) == 0x70000000 && load(ram, 0xfffffffc) == 0x84009876)
+}

@@ -1,0 +1,674 @@
+import cpu.aarch64
+import cpu.aarch64.jit as aarch64_jit
+import base.memory
+import test
+
+// Independent expectations from the baseline A64 long-descriptor format.
+// Low descriptor bits: valid[0], table/page[1], AP.user[6], AP.RO[7], AF[10].
+// MAIR index 0 is normal (0xff); addresses below are fixture VA/PA choices.
+const fixture_page_user_rw: u64 = 0x443
+const fixture_page_kernel_rw: u64 = 0x403
+const fixture_page_kernel_ro: u64 = 0x483
+const fixture_page_user_ro: u64 = 0x4c3
+const fixture_page_user_no_af: u64 = 0x43
+const fixture_block: u64 = 0x401 // valid+AF, bit 1 clear selects L1/L2 block
+// SCTLR baseline RES1 bits (29,28,23,22,20,11) plus MMU enable bit 0.
+const fixture_sctlr_mmu: u64 = 0x30d00801
+// TCR fields: T0SZ[5:0], T1SZ[21:16], EPD1[23], TG1[31:30], IPS[34:32].
+const fixture_tcr_low48: u64 = 0x500800010 // T0SZ=16, EPD1=1, IPS=5 (48-bit PA)
+const fixture_tcr_both48: u64 = 0x580100010 // T0SZ=T1SZ=16, TG1=2 (4 KiB), IPS=5
+const fixture_tcr_low25: u64 = 0x500800027 // T0SZ=39 => 25-bit VA, 128-byte L2 root
+
+@test func native_ram_detects_guest_writes_to_data_translation_tables() {
+    check_data_table_store(floating: false)
+    check_data_table_store(floating: false, pair: true)
+    check_data_table_store(floating: true)
+    check_data_table_store(floating: true, pair: true)
+    check_data_table_store(floating: true, wide: true)
+    check_data_table_store(floating: true, pair: true, wide: true)
+}
+func check_data_table_store(floating: Bool, pair: Bool = false, wide: Bool = false) {
+    for backend in 0..<2 {
+        var ram = test.expect_ok(memory.allocate(1048576))
+        var cpu = tables(&ram)
+        cpu.pc = 0
+        let code = memory.ram_base + 0x10000
+        let original = memory.ram_base + 0x11000
+        let replacement = memory.ram_base + 0x12000
+        let data_table = memory.ram_base + 0x4000
+        // Code VA 0 and alias VA 0x1000 share the first L3 table. Data VA
+        // 0x200000 uses a DIFFERENT L3 page: protecting fetch tables alone must
+        // not accidentally make this data-translation invalidation test pass.
+        test.expect_ok(ram.write(memory.ram_base + 0x3000, 8, code | fixture_page_kernel_rw))
+        test.expect_ok(ram.write(memory.ram_base + 0x3008, 8, data_table | fixture_page_kernel_rw))
+        test.expect_ok(ram.write(memory.ram_base + 0x2008, 8, data_table | 3)) // L2 entry1 -> data L3
+        test.expect_ok(ram.write(data_table, 8, original | fixture_page_kernel_rw))
+        test.expect_ok(ram.write(original, 8, 11))
+        test.expect_ok(ram.write(replacement, 8, 29))
+        // LDR X0,[X1]; LDR X2,[X1]; LDR X7,[X4]; STR X3,[X4];
+        // LDR X5,[X1]; LDR X6,[X1]; B . . Warming the table alias first
+        // ensures STR reaches the native dependency guard, not just a miss.
+        var words: [u32; 7] = [0xf9400020, 0xf9400022, 0xf9400087, 0xf9000083, 0xf9400025, 0xf9400026, 0x14000000]
+        // STR D3 writes the same descriptor bits; FP memory must protect
+        // data-walk dependencies exactly as the integer store does.
+        if floating { words[3] = 0xfd000083 } // STR D3,[X4]
+        if pair {
+            // STP D3,D7 / X3,XZR,[X4]; the unused next descriptor stays zero.
+            words[3] = if floating { 0x6d001c83 } else { 0xa9007c83 }
+        }
+        if wide { words[3] = if pair { 0xad001c83 } else { 0x3d800083 } } // STP Q3,Q7 / STR Q3,[X4]
+        cpu.cpacr = 3 << 20 // CPACR_EL1.FPEN=11
+        cpu.v[3].low = replacement | fixture_page_kernel_rw
+        for index in 0..<7 { test.expect_ok(ram.write(code + u64(index * 4), 4, u64(words[index]))) }
+        cpu.x[1] = 0x200000
+        cpu.x[3] = replacement | fixture_page_kernel_rw
+        cpu.x[4] = 0x1000 // virtual alias of the descriptor, not its physical address
+        var machine = aarch64.interpreter(entry: 0, stack: 0, dtb: 0)
+        machine.cpu = cpu
+        var actual = cpu
+        if backend == 0 {
+            assert(machine.run(&ram, budget: 7).kind == .timeslice)
+            actual = machine.cpu
+        } else {
+            var compiled = test.expect_ok(aarch64_jit.create(machine, policy: .error))
+            assert(compiled.run(&ram, budget: 7).kind == .timeslice)
+            actual = compiled.machine.cpu
+            assert(compiled.statistics.native_memory == 2 && compiled.statistics.memory_exits == 4)
+        }
+        assert(actual.x[0] == 11 && actual.x[2] == 11 && actual.x[5] == 29 && actual.x[6] == 29)
+        assert(actual.pc == 24 && actual.ticks == 7)
+        assert(test.expect_ok(ram.read(data_table, 8)) == replacement | fixture_page_kernel_rw)
+    }
+}
+@test func native_store_to_a_code_alias_redecodes_the_remaining_block() {
+    check_code_alias_store(floating: false)
+    check_code_alias_store(floating: false, pair: true)
+    check_code_alias_store(floating: true)
+    check_code_alias_store(floating: true, pair: true)
+    check_code_alias_store(floating: true, wide: true)
+    check_code_alias_store(floating: true, pair: true, wide: true)
+}
+func check_code_alias_store(floating: Bool, pair: Bool = false, wide: Bool = false) {
+    var ram = test.expect_ok(memory.allocate(1048576))
+    var cpu = tables(&ram)
+    cpu.pc = 0
+    let code = memory.ram_base + 0x10000
+    test.expect_ok(ram.write(memory.ram_base + 0x3000, 8, code | fixture_page_kernel_rw))
+    test.expect_ok(ram.write(memory.ram_base + 0x3008, 8, code | fixture_page_kernel_rw)) // writable alias
+    // LDR W9,[X1] twice; STR W2,[X1]; MOV X0,#1; B . . The store
+    // patches the MOV already decoded into this block, via another guest VA.
+    var words: [u32; 5] = [0xb9400029, 0xb9400029, 0xb9000022, 0xd2800020, 0x14000000]
+    if floating {
+        // Independent LDR S9,[X1]; STR S2,[X1] encodings.
+        words[0] = 0xbd400029
+        words[1] = 0xbd400029
+        words[2] = if pair { 0x2d000c22 } else { 0xbd000022 } // STP S2,S3 / STR S2,[X1]
+    }
+    if pair && !floating { words[2] = 0x29000c22 } // STP W2,W3,[X1]
+    cpu.x[3] = 0x14000000 // preserve B . following the patched instruction
+    cpu.cpacr = 3 << 20 // CPACR_EL1.FPEN=11
+    cpu.v[2].low = 0xd28000e0 // replacement MOV X0,#7, transferred as bits
+    cpu.v[3].low = 0x14000000 // preserve the following B . when storing a pair
+    if wide {
+        words[2] = if pair { 0xad000c22 } else { 0x3d800022 } // STP Q2,Q3 / STR Q2,[X1]
+        // First Q contains MOV X0,#7; B . followed by unused zero padding.
+        cpu.v[2].low = 0x14000000d28000e0
+        cpu.v[3].low = 0
+    }
+    for index in 0..<5 { test.expect_ok(ram.write(code + u64(index * 4), 4, u64(words[index]))) }
+    cpu.x[1] = 0x1000 + 12
+    cpu.x[2] = 0xd28000e0 // replacement MOV X0,#7
+    var machine = aarch64.interpreter(entry: 0, stack: 0, dtb: 0)
+    machine.cpu = cpu
+    var compiled = test.expect_ok(aarch64_jit.create(machine, policy: .error))
+    assert(compiled.run(&ram, budget: 5).kind == .timeslice)
+    assert(compiled.machine.cpu.x[0] == 7 && compiled.machine.cpu.ticks == 5)
+    assert(compiled.statistics.native_memory == 1 && compiled.statistics.memory_exits == 2)
+    assert(test.expect_ok(ram.read(code + 12, 4)) == 0xd28000e0)
+}
+
+@test func jit_revalidates_remapped_code_and_execute_permissions() {
+    var ram = test.expect_ok(memory.allocate(1048576))
+    let leaf = memory.ram_base + 0x3000
+    let original = memory.ram_base + 0x10000
+    let replacement = memory.ram_base + 0x11000
+    var cpu = tables(&ram)
+    cpu.pc = 0 // address zero is a real block key
+    test.expect_ok(ram.write(leaf, 8, original | fixture_page_kernel_rw))
+    // ADD X0,X0,#1 (original), ADD X0,X0,#5 (replacement), B back one.
+    test.expect_ok(ram.write(original, 4, 0x91000400))
+    test.expect_ok(ram.write(replacement, 4, 0x91001400))
+    test.expect_ok(ram.write(original + 4, 4, 0x17ffffff))
+    test.expect_ok(ram.write(replacement + 4, 4, 0x17ffffff))
+    var machine = aarch64.interpreter(entry: 0, stack: 0, dtb: 0)
+    machine.cpu = cpu
+    var compiled = test.expect_ok(aarch64_jit.create(machine, policy: .error))
+    assert(compiled.run(&ram, budget: 10).kind == .timeslice)
+    assert(compiled.machine.cpu.x[0] == 5)
+    test.expect_ok(ram.write(leaf, 8, replacement | fixture_page_kernel_rw))
+    assert(compiled.run(&ram, budget: 10).kind == .timeslice)
+    assert(compiled.machine.cpu.x[0] == 30 && compiled.statistics.invalidations == 1)
+    // Long descriptor PXN[53] denies privileged instruction fetch even though
+    // the physical bytes and virtual block key remain unchanged.
+    test.expect_ok(ram.write(leaf, 8, replacement | fixture_page_kernel_rw | (u64(1) << 53)))
+    assert(compiled.run(&ram, budget: 1).kind == .timeslice)
+    assert(compiled.machine.cpu.x[0] == 30 && compiled.machine.cpu.elr == 0)
+    assert(compiled.machine.cpu.esr & 63 == 15 && compiled.machine.cpu.ticks == 21)
+}
+
+@test func cached_native_accesses_preserve_alignment_permission_and_cross_page_faults() {
+    check_cached_access_faults(floating: false)
+    check_cached_access_faults(floating: false, pair: true)
+    check_cached_access_faults(floating: true)
+    check_cached_access_faults(floating: true, pair: true)
+    check_cached_access_faults(floating: true, wide: true)
+    check_cached_access_faults(floating: true, pair: true, wide: true)
+}
+func check_cached_access_faults(floating: Bool, pair: Bool = false, wide: Bool = false) {
+    let initial: u64 = 0x1122334455667788
+    let stored: u64 = 0x8877665544332211
+    let code_page = memory.ram_base + 0x10000
+    let data_page = memory.ram_base + 0x11000
+    let data_virtual_page: u64 = 4096
+    // SCTLR_EL1.A[1] checks data alignment; SA[3] checks SP's 16-byte
+    // alignment at EL1 independently of the transfer's natural alignment.
+    let check_data_alignment: u64 = 1 << 1
+    let check_stack_alignment: u64 = 1 << 3
+    // Each scenario warms the cache, performs a native read, then attempts a
+    // failing access. The fourth scenario is store-only on a read-only page.
+    for scenario in 0..<4 {
+        for store in [false, true] {
+            if scenario == 3 && !store { continue }
+            for backend in 0..<2 {
+                var ram = test.expect_ok(memory.allocate(1048576))
+                var cpu = tables(&ram)
+                cpu.pc = 0
+                let data_offset: u64 = if scenario == 2 { 4096 - (if wide && pair { 16 } else { 8 }) } else { 0 }
+                let data_address = data_virtual_page + data_offset
+                let descriptor = if scenario == 3 { fixture_page_kernel_ro } else { fixture_page_kernel_rw }
+                test.expect_ok(ram.write(memory.ram_base + 0x3000, 8, code_page | fixture_page_kernel_rw))
+                test.expect_ok(ram.write(memory.ram_base + 0x3008, 8, data_page | descriptor))
+                test.expect_ok(ram.write(data_page + data_offset, 8, initial))
+                // LDR X0,[X1] twice, followed by an independently encoded
+                // address adjustment and LDR/STR X2 with post-index writeback.
+                var adjust: u32 = 0x91000421 // ADD X1,X1,#1: data misalignment
+                var access: u32 = if store { 0xf8008422 } else { 0xf8408422 } // [X1],#8
+                if scenario == 0 {
+                    cpu.sctlr |= check_data_alignment
+                    if wide { adjust = 0x91002021 } // ADD X1,X1,#8: aligned pieces, misaligned Q
+                }
+                if scenario == 1 {
+                    cpu.sctlr |= check_stack_alignment
+                    adjust = 0x910023ff // ADD SP,SP,#8: naturally aligned but SP misaligned
+                    access = if store { 0xf80087e2 } else { 0xf84087e2 } // [SP],#8
+                }
+                if scenario == 2 {
+                    // A pair's first element fits; only its second crosses the page.
+                    adjust = if pair || wide { 0x91000021 } else { 0x91001021 } // ADD X1,X1,#0/#4
+                }
+                if scenario == 3 { adjust = 0x91000021 } // ADD X1,X1,#0: keep read-only address
+                var words: [u32; 4] = [0xf9400020, 0xf9400020, adjust, access]
+                if floating {
+                    words[0] = 0xfd400020 // LDR D0,[X1]
+                    words[1] = 0xfd400020
+                    // V[26] selects D instead of X; both have size[31:30]=11.
+                    words[3] = access | (1 << 26)
+                    if pair {
+                        words[3] = if store { 0x6c810c22 } else { 0x6cc10c22 } // STP/LDP D2,D3,[X1],#16
+                        if scenario == 1 { words[3] = if store { 0x6c810fe2 } else { 0x6cc10fe2 } } // [SP],#16
+                    }
+                }
+                if pair && !floating {
+                    words[3] = if store { 0xa8810c22 } else { 0xa8c10c22 } // STP/LDP X2,X3,[X1],#16
+                    if scenario == 1 { words[3] = if store { 0xa8810fe2 } else { 0xa8c10fe2 } } // [SP],#16
+                }
+                if wide {
+                    words[3] = if store { 0x3c810422 } else { 0x3cc10422 } // STR/LDR Q2,[X1],#16
+                    if pair { words[3] = if store { 0xac810c22 } else { 0xacc10c22 } } // STP/LDP Q2,Q3,[X1],#32
+                    if scenario == 1 {
+                        words[3] = if store { 0x3c8107e2 } else { 0x3cc107e2 } // [SP],#16
+                        if pair { words[3] = if store { 0xac810fe2 } else { 0xacc10fe2 } } // [SP],#32
+                    }
+                }
+                cpu.x[3] = 123 // second destination must survive a fault
+                cpu.cpacr = 3 << 20 // CPACR_EL1.FPEN=11
+                cpu.v[0] = aarch64.Vector(low: 99, high: 77)
+                cpu.v[2] = aarch64.Vector(low: stored, high: 89)
+                cpu.v[3] = aarch64.Vector(low: 123, high: 456)
+                for index in 0..<4 { test.expect_ok(ram.write(code_page + u64(index * 4), 4, u64(words[index]))) }
+                cpu.x[1] = data_address
+                cpu.x[2] = stored
+                cpu.sp = data_address
+                var machine = aarch64.interpreter(entry: 0, stack: 0, dtb: 0)
+                machine.cpu = cpu
+                var actual = cpu
+                if backend == 0 {
+                    assert(machine.run(&ram, budget: 4).kind == .timeslice)
+                    actual = machine.cpu
+                } else {
+                    var compiled = test.expect_ok(aarch64_jit.create(machine, policy: .error))
+                    assert(compiled.run(&ram, budget: 4).kind == .timeslice)
+                    actual = compiled.machine.cpu
+                    assert(compiled.statistics.native_memory == 1 && compiled.statistics.memory_exits == 2)
+                }
+                assert(actual.elr == 12 && actual.ticks == 4 && actual.x[2] == stored && actual.x[3] == 123)
+                if floating {
+                    assert(actual.v[0].low == initial && actual.v[0].high == 0)
+                    assert(actual.v[2].low == stored && actual.v[2].high == 89)
+                    assert(actual.v[3].low == 123 && actual.v[3].high == 456)
+                } else { assert(actual.x[0] == initial) }
+                let adjustment: u64 = if scenario == 0 { if wide { 8 } else { 1 } } else { if scenario == 2 && !pair && !wide { 4 } else { 0 } }
+                assert(actual.x[1] == data_address + adjustment)
+                assert(actual.sp == data_address + (if scenario == 1 { 8 } else { 0 }))
+                if scenario == 1 {
+                    assert(actual.esr >> 26 == 0x26) // ESR_EL1.EC: SP alignment fault
+                } else {
+                    let status: u64 = if scenario == 0 { 33 } else { if scenario == 2 { 7 } else { 15 } }
+                    assert(actual.esr & 63 == status) // alignment, L3 translation, L3 permission FSC
+                    assert(actual.far == (if scenario == 2 { data_virtual_page + 4096 } else { data_address + adjustment }))
+                }
+                assert(test.expect_ok(ram.read(data_page + data_offset, 8)) == initial)
+                assert(test.expect_ok(ram.read(data_page + data_offset + 8, 8)) == 0)
+            }
+        }
+    }
+}
+
+@test func native_pairs_require_element_alignment_not_pair_alignment() {
+    check_pair_alignment(floating: false)
+    check_pair_alignment(floating: true)
+}
+func check_pair_alignment(floating: Bool) {
+    for single in [false, true] {
+        for store in [false, true] {
+            var ram = test.expect_ok(memory.allocate(1048576))
+            var cpu = tables(&ram)
+            let code = memory.ram_base + 0x10000
+            let data = memory.ram_base + 0x11000
+            let width: Int = if single { 4 } else { 8 }
+            let first: u64 = if single { 0x7f800042 } else { 0x7ff0000000000042 } // sNaN payload
+            let second: u64 = if single { 0xff800089 } else { 0xfff0000000000089 }
+            test.expect_ok(ram.write(memory.ram_base + 0x3000, 8, code | fixture_page_kernel_rw))
+            test.expect_ok(ram.write(memory.ram_base + 0x3008, 8, data | fixture_page_kernel_rw))
+            test.expect_ok(ram.write(data + u64(width), width, first))
+            test.expect_ok(ram.write(data + u64(width * 2), width, second))
+            var pair: u32 = if store { 0x6d001c20 } else { 0x6d401c20 } // STP/LDP D0,D7,[X1]
+            if single { pair = if store { 0x2d001c20 } else { 0x2d401c20 } } // S forms
+            if !floating {
+                pair = if store { 0xa9001c20 } else { 0xa9401c20 } // STP/LDP X0,X7,[X1]
+                if single { pair = if store { 0x29001c20 } else { 0x29401c20 } } // W forms
+            }
+            test.expect_ok(ram.write(code, 4, 0xb9400029)) // LDR W9,[X1] warms the page
+            test.expect_ok(ram.write(code + 4, 4, u64(pair)))
+            test.expect_ok(ram.write(code + 8, 4, 0x14000000)) // B . keeps pair out of the single-attempt tail
+            cpu.pc = 0
+            cpu.cpacr = 3 << 20 // CPACR_EL1.FPEN=11
+            cpu.sctlr |= 1 << 1 // SCTLR_EL1.A: enforce natural element alignment
+            cpu.x[1] = 4096 + u64(width) // aligned to element, not total pair width
+            cpu.x[0] = if store { second } else { 0xffffffffffffffff }
+            cpu.x[7] = if store { first } else { 0xffffffffffffffff }
+            cpu.v[0] = aarch64.Vector(low: if store { second } else { 123 }, high: 456)
+            cpu.v[7] = aarch64.Vector(low: if store { first } else { 789 }, high: 987)
+            var machine = aarch64.interpreter(entry: 0, stack: 0, dtb: 0)
+            machine.cpu = cpu
+            var compiled = test.expect_ok(aarch64_jit.create(machine, policy: .error))
+            assert(compiled.run(&ram, budget: 3).kind == .timeslice)
+            assert(compiled.machine.cpu.pc == 8 && compiled.machine.cpu.esr == 0)
+            assert(compiled.statistics.native_memory == 2 && compiled.statistics.memory_exits == 1)
+            if store {
+                assert(test.expect_ok(ram.read(data + u64(width), width)) == second)
+                assert(test.expect_ok(ram.read(data + u64(width * 2), width)) == first)
+            } else if !floating {
+                assert(compiled.machine.cpu.x[0] == first && compiled.machine.cpu.x[7] == second)
+            } else {
+                assert(compiled.machine.cpu.v[0].low == first && compiled.machine.cpu.v[0].high == 0)
+                assert(compiled.machine.cpu.v[7].low == second && compiled.machine.cpu.v[7].high == 0)
+            }
+            assert(compiled.machine.cpu.fpsr == 0) // bit transfers do not quiet sNaNs
+        }
+    }
+}
+
+@test func q_guards_use_architectural_alignment_without_overaligning_pairs() {
+    for pair in [false, true] {
+        for store in [false, true] {
+            for offset in [u64(8), u64(16)] {
+                check_q_alignment(pair: pair, store: store, offset: offset, enforce: false)
+                check_q_alignment(pair: pair, store: store, offset: offset, enforce: true)
+            }
+        }
+    }
+}
+func check_q_alignment(pair: Bool, store: Bool, offset: u64, enforce: Bool) {
+    var ram = test.expect_ok(memory.allocate(1048576))
+    var cpu = tables(&ram)
+    let code = memory.ram_base + 0x10000
+    let data = memory.ram_base + 0x11000
+    let fault = enforce && offset == 8
+    let pieces = if pair { 4 } else { 2 }
+    test.expect_ok(ram.write(memory.ram_base + 0x3000, 8, code | fixture_page_kernel_rw))
+    test.expect_ok(ram.write(memory.ram_base + 0x3008, 8, data | fixture_page_kernel_rw))
+    for piece in 0..<4 { test.expect_ok(ram.write(data + offset + u64(piece * 8), 8, u64(piece + 17))) }
+    // Warm with LDR X0,[X1] twice; the second read is native.
+    // Keep the Q transfer last so a fault consumes the exact
+    // final attempt without executing another exception vector.
+    let transfer: u32 = if pair {
+        if store { 0xad001c20 } else { 0xad401c20 } // STP/LDP Q0,Q7,[X1]
+    } else { if store { 0x3d800020 } else { 0x3dc00020 } } // STR/LDR Q0,[X1]
+    let words: [u32; 3] = [0xf9400020, 0xf9400020, transfer]
+    for index in 0..<3 { test.expect_ok(ram.write(code + u64(index * 4), 4, u64(words[index]))) }
+    cpu.pc = 0
+    cpu.cpacr = 3 << 20 // CPACR_EL1.FPEN=11
+    if enforce { cpu.sctlr |= 1 << 1 } // SCTLR_EL1.A; data descriptors are Normal
+    cpu.x[1] = 4096 + offset // 16 mod 32 is valid even for a Q pair
+    cpu.v[0] = aarch64.Vector(low: 123, high: 456)
+    cpu.v[7] = aarch64.Vector(low: 789, high: 987)
+    var machine = aarch64.interpreter(entry: 0, stack: 0, dtb: 0)
+    machine.cpu = cpu
+    var compiled = test.expect_ok(aarch64_jit.create(machine, policy: .error))
+    assert(compiled.run(&ram, budget: 3).kind == .timeslice)
+    assert(compiled.statistics.native_memory == u64(1 + (if fault { 0 } else { pieces })))
+    assert(compiled.statistics.memory_exits == (if fault { 2 } else { 1 }))
+    if fault {
+        assert(compiled.machine.cpu.elr == 8 && compiled.machine.cpu.esr & 63 == 33) // alignment FSC
+        assert(compiled.machine.cpu.far == 4096 + offset)
+    } else { assert(compiled.machine.cpu.pc == 12 && compiled.machine.cpu.esr == 0) }
+    if store || fault {
+        assert(compiled.machine.cpu.v[0].low == 123 && compiled.machine.cpu.v[0].high == 456)
+        assert(compiled.machine.cpu.v[7].low == 789 && compiled.machine.cpu.v[7].high == 987)
+    } else {
+        assert(compiled.machine.cpu.v[0].low == 17 && compiled.machine.cpu.v[0].high == 18)
+        if pair { assert(compiled.machine.cpu.v[7].low == 19 && compiled.machine.cpu.v[7].high == 20) }
+    }
+    let stored: [u64; 4] = [123, 456, 789, 987]
+    for piece in 0..<4 {
+        let expected = if store && !fault && piece < pieces { stored[piece] } else { u64(piece + 17) }
+        assert(test.expect_ok(ram.read(data + offset + u64(piece * 8), 8)) == expected)
+    }
+}
+
+@test func scalar_ram_paths_preserve_failed_accesses_and_writeback() {
+    // LDR/STR X0,[X1],#8. Independent expectations exercise an unaligned
+    // same-page RAM success, a cross-page fault, read-only memory, and SCTLR.A.
+    let operations: [u32; 2] = [0xf8408420, 0xf8008420]
+    let initial: u64 = 0x1122334455667788
+    let stored: u64 = 0x8877665544332211
+    for operation in operations {
+        let load = operation == operations[0]
+        for scenario in 0..<4 {
+            for backend in 0..<2 {
+                var ram = test.expect_ok(memory.allocate(1048576))
+                var cpu = tables(&ram)
+                cpu.pc = 0
+                let page = memory.ram_base + 0x10000
+                let descriptor = if scenario == 2 { fixture_page_kernel_ro } else { fixture_page_kernel_rw }
+                test.expect_ok(ram.write(memory.ram_base + 0x3000, 8, page | descriptor))
+                let address: u64 = if scenario == 1 { 4096 - 4 } else { 0x801 }
+                if scenario == 3 { cpu.sctlr |= 1 << 1 } // SCTLR_EL1.A alignment check
+                cpu.x[0] = stored
+                cpu.x[1] = address
+                test.expect_ok(ram.write(page, 4, u64(operation)))
+                test.expect_ok(ram.write(page + address, 8, initial))
+                var machine = aarch64.interpreter(entry: 0, stack: 0, dtb: 0)
+                machine.cpu = cpu
+                var actual = cpu
+                if backend == 0 {
+                    assert(machine.run(&ram, budget: 1).kind == .timeslice)
+                    actual = machine.cpu
+                } else {
+                    var compiled = test.expect_ok(aarch64_jit.create(machine, policy: .error))
+                    assert(compiled.run(&ram, budget: 1).kind == .timeslice)
+                    assert(compiled.statistics.helpers == 1 && compiled.statistics.fallback == 0)
+                    actual = compiled.machine.cpu
+                }
+                let succeeds = scenario == 0 || (scenario == 2 && load)
+                if succeeds {
+                    assert(actual.pc == 4 && actual.x[1] == address + 8)
+                    assert(actual.x[0] == (if load { initial } else { stored }))
+                } else {
+                    assert(actual.elr == 0 && actual.x[1] == address && actual.x[0] == stored)
+                    let status: u64 = if scenario == 1 { 7 } else { if scenario == 2 { 15 } else { 33 } }
+                    assert(actual.esr & 63 == status) // L3 translation/permission or alignment FSC
+                    assert(actual.far == (if scenario == 1 { 4096 } else { address }))
+                }
+                assert(test.expect_ok(ram.read(page + address, 8)) == (if succeeds && !load { stored } else { initial }))
+                assert(actual.ticks == 1)
+            }
+        }
+    }
+}
+
+@test func vector_cross_page_faults_preserve_registers_writeback_and_memory() {
+    // Independent assembler words: ST1/LD1 {V0.16B..V3.16B},[X1],#64.
+    // The first 16 bytes are writable, but the following page is unmapped.
+    // Our software profile preflights the whole transfer before any effects.
+    let operations: [u32; 2] = [0x4c9f2020, 0x4cdf2020]
+    for operation in operations {
+        for backend in 0..<2 {
+            var ram = test.expect_ok(memory.allocate(1048576))
+            var cpu = tables(&ram)
+            // EL1 fetch cannot use an EL0-writable mapping (PAN-independent
+            // execute rule). This page contains both test code and kernel data.
+            test.expect_ok(ram.write(memory.ram_base + 0x3000, 8, (memory.ram_base + 0x10000) | fixture_page_kernel_rw))
+            cpu.pc = 0
+            cpu.cpacr = 3 << 20 // CPACR_EL1.FPEN=11
+            cpu.x[1] = 0xff0
+            for register in 0..<4 { cpu.v[register] = aarch64.Vector(low: 0x123456789abcdef0, high: 0xfedcba9876543210) }
+            test.expect_ok(ram.write(memory.ram_base + 0x10000, 4, u64(operation)))
+            test.expect_ok(ram.write(memory.ram_base + 0x10ff0, 8, 0x1122334455667788))
+            test.expect_ok(ram.write(memory.ram_base + 0x10ff8, 8, 0x8877665544332211))
+            var reference = aarch64.interpreter(entry: 0, stack: 0, dtb: 0)
+            reference.cpu = cpu
+            var actual = cpu
+            if backend == 0 {
+                assert(reference.run(&ram, budget: 1).kind == .timeslice)
+                actual = reference.cpu
+            } else {
+                var compiled = test.expect_ok(aarch64_jit.create(reference, policy: .error))
+                assert(compiled.run(&ram, budget: 1).kind == .timeslice)
+                assert(compiled.statistics.helpers == 1 && compiled.statistics.fallback == 0)
+                actual = compiled.machine.cpu
+            }
+            assert(actual.far == 0x1000 && actual.elr == 0 && actual.x[1] == 0xff0)
+            assert(actual.esr & 63 == 7) // level-3 translation fault
+            for register in 0..<4 { assert(actual.v[register].low == cpu.v[register].low && actual.v[register].high == cpu.v[register].high) }
+            assert(test.expect_ok(ram.read(memory.ram_base + 0x10ff0, 8)) == 0x1122334455667788)
+            assert(test.expect_ok(ram.read(memory.ram_base + 0x10ff8, 8)) == 0x8877665544332211)
+        }
+    }
+}
+@test func fp_access_traps_precede_address_checks_in_both_engines() {
+    // FADD V0.4S,V1.4S,V2.4S; LDR Q0,[X1],#16; MRS X0,FPCR.
+    // CPACR_EL1.FPEN=00 must trap before the unmapped/unaligned X1 is used.
+    let operations: [u32; 3] = [0x4e22d420, 0x3cc10420, 0xd53b4400]
+    for operation in operations {
+        var ram = test.expect_ok(memory.allocate(1048576))
+        test.expect_ok(ram.write(memory.ram_base, 4, u64(operation)))
+        var reference = aarch64.interpreter(entry: memory.ram_base, stack: 0, dtb: 0)
+        reference.cpu.v[0] = aarch64.Vector(low: 67, high: 89)
+        reference.cpu.x[1] = 1
+        var compiled = test.expect_ok(aarch64_jit.create(reference, policy: .error))
+        let _ = reference.run(&ram, budget: 1)
+        let _ = compiled.run(&ram, budget: 1)
+        assert(reference.cpu.esr == 0x1e000000) // EC=7, IL=1, ISS=0
+        assert(compiled.machine.cpu.esr == reference.cpu.esr)
+        assert(compiled.machine.cpu.v[0].low == 67 && compiled.machine.cpu.v[0].high == 89)
+        assert(compiled.machine.cpu.x[1] == 1 && compiled.machine.cpu.ticks == 1)
+    }
+}
+
+func tables(_ ram: inout memory.Ram) -> aarch64.Cpu {
+    // Four consecutive table pages map VA 0 to RAM+64 KiB via entry zero.
+    let base = memory.ram_base
+    test.expect_ok(ram.write(base, 8, (base + 0x1000) | 3))
+    test.expect_ok(ram.write(base + 0x1000, 8, (base + 0x2000) | 3))
+    test.expect_ok(ram.write(base + 0x2000, 8, (base + 0x3000) | 3))
+    test.expect_ok(ram.write(base + 0x3000, 8, (base + 0x10000) | fixture_page_user_rw))
+    return aarch64.Cpu(sctlr: fixture_sctlr_mmu, tcr: fixture_tcr_low48, ttbr0: base, mair: 0xff, pc: 0x8000, vbar: 0x1000)
+}
+func fault(_ cpu: aarch64.Cpu, _ ram: borrowing memory.Ram, _ va: u64, _ access: aarch64.AccessKind, _ status: Int) {
+    switch aarch64.translate(cpu, ram, va, access) {
+    case .ok(_): assert(false)
+    case .err(let error):
+        switch error { case .abort(let entry): assert(entry.address == va && entry.status == status); case .unsupported(_): assert(false) }
+    }
+}
+@test func skopje_exception_banks_and_returns() {
+    var ram = test.expect_ok(memory.allocate(1048576))
+    test.expect_ok(ram.write(memory.ram_base, 4, 0xd69f03e0)) // ERET; raw word avoids assembler dependence
+    var machine = aarch64.interpreter(entry: memory.ram_base, stack: 0x8000, dtb: 0)
+    // Saved PSTATE=EL0t with N/C set (0xa0000000); stacks are distinct sentinels.
+    machine.cpu.sp0 = 0x9000; machine.cpu.spsr = 0xa0000000; machine.cpu.elr = memory.ram_base + 4
+    assert(machine.run(&ram, budget: 1).kind == .timeslice)
+    assert(machine.cpu.user() && machine.cpu.reg(31, sp: true) == 0x9000)
+    machine.cpu.put(31, 0x9010, sp: true)
+    machine.cpu.vbar = memory.ram_base
+    machine.cpu.irq()
+    // VBAR offsets: lower-A64 IRQ=0x480, current-EL SP0 IRQ=0x80.
+    assert(machine.cpu.pc == memory.ram_base + 0x480 && machine.cpu.spsr == 0xa0000000)
+    assert(machine.cpu.reg(31, sp: true) == 0x8000 && machine.cpu.sp0 == 0x9010)
+    machine.cpu.pstate = 4; machine.cpu.pc = 0x1234; machine.cpu.irq()
+    assert(machine.cpu.pc == memory.ram_base + 0x80 && machine.cpu.spsr == 4)
+}
+@test func skopje_syscall_and_undefined_pc() {
+    var ram = test.expect_ok(memory.allocate(1048576))
+    test.expect_ok(ram.write(memory.ram_base, 4, 0xd4000541)) // SVC #42
+    test.expect_ok(ram.write(memory.ram_base + 0x400, 4, 0)) // UDF #0
+    var machine = aarch64.interpreter(entry: memory.ram_base, stack: 0, dtb: 0)
+    machine.cpu.vbar = memory.ram_base; machine.cpu.pstate = 0
+    let _ = machine.run(&ram, budget: 1)
+    // ESR: SVC64 EC=0x15 at [31:26], IL[25], immediate 42 at [15:0].
+    assert(machine.cpu.esr == 0x5600002a && machine.cpu.elr == memory.ram_base + 4)
+    assert(machine.pc() == memory.ram_base + 0x400 && machine.cpu.spsr == 0)
+    let _ = machine.run(&ram, budget: 1)
+    // UDF: unknown EC=0, IL=1, no ISS; current-EL SPx sync vector=0x200.
+    assert(machine.cpu.esr == 0x02000000 && machine.cpu.elr == memory.ram_base + 0x400)
+    assert(machine.pc() == memory.ram_base + 0x200)
+}
+@test func skopje_illegal_return_and_fault_budget() {
+    var ram = test.expect_ok(memory.allocate(1048576))
+    test.expect_ok(ram.write(memory.ram_base, 4, 0xd69f03e0)) // ERET; raw word avoids assembler dependence
+    var machine = aarch64.interpreter(entry: memory.ram_base, stack: 0, dtb: 0)
+    // M=9 requests unsupported EL2h; illegal return retains EL1h and sets IL[20].
+    machine.cpu.vbar = memory.ram_base; machine.cpu.spsr = 9; machine.cpu.elr = memory.ram_base + 4
+    let _ = machine.run(&ram, budget: 1)
+    assert(machine.cpu.pstate & 0x10000f == 0x100005)
+    let _ = machine.run(&ram, budget: 1)
+    // EC=0x0e illegal execution state, IL[25]=1.
+    assert(machine.cpu.esr == 0x3a000000 && machine.cpu.elr == memory.ram_base + 4)
+    assert(machine.run(&ram, budget: 256).kind == .timeslice)
+}
+@test func skopje_walk_pages_flags_and_permissions() {
+    var ram = test.expect_ok(memory.allocate(1048576)); var cpu = tables(&ram)
+    assert(test.expect_ok(aarch64.translate(cpu, ram, 0x321, .read)).address == memory.ram_base + 0x10321)
+    cpu.pstate = 0
+    assert(test.expect_ok(aarch64.translate(cpu, ram, 0, .write)).address == memory.ram_base + 0x10000)
+    test.expect_ok(ram.write(memory.ram_base + 0x3000, 8, (memory.ram_base + 0x10000) | fixture_page_kernel_ro))
+    // FSC permission=0x0c+level 3; AF fault=0x08+3; translation=0x04+level.
+    fault(cpu, ram, 0, .read, 15)
+    cpu.pstate = 5; fault(cpu, ram, 0, .write, 15)
+    test.expect_ok(ram.write(memory.ram_base + 0x3000, 8, (memory.ram_base + 0x10000) | fixture_page_user_no_af))
+    fault(cpu, ram, 0, .read, 11)
+    fault(cpu, ram, 0x1000, .read, 7)
+    fault(cpu, ram, 0x1000000000000, .read, 4)
+}
+@test func skopje_execute_and_hierarchical_permissions() {
+    var ram = test.expect_ok(memory.allocate(1048576)); var cpu = tables(&ram)
+    test.expect_ok(ram.write(memory.ram_base + 0x3000, 8, (memory.ram_base + 0x10000) | fixture_page_user_ro | (u64(1) << 54)))
+    cpu.pstate = 0; fault(cpu, ram, 0, .fetch, 15)
+    cpu.pstate = 5
+    let _ = test.expect_ok(aarch64.translate(cpu, ram, 0, .fetch))
+    test.expect_ok(ram.write(memory.ram_base + 0x3000, 8, (memory.ram_base + 0x10000) | fixture_page_kernel_rw))
+    // SCTLR.WXN[19] prohibits fetch from the writable privileged mapping.
+    cpu.sctlr |= 0x80000; fault(cpu, ram, 0, .fetch, 15); cpu.sctlr &= ~u64(0x80000)
+    // Table restrictions: PXNTable[59], APTable.privileged[61], APTable.RO[62].
+    test.expect_ok(ram.write(memory.ram_base + 0x2000, 8, (memory.ram_base + 0x3000) | 3 | (u64(1) << 59) | (u64(1) << 61) | (u64(1) << 62)))
+    fault(cpu, ram, 0, .fetch, 15); fault(cpu, ram, 0, .write, 15)
+    cpu.pstate = 0; fault(cpu, ram, 0, .read, 15)
+}
+@test func skopje_walk_blocks_high_addresses_and_roots() {
+    var ram = test.expect_ok(memory.allocate(1048576)); var cpu = tables(&ram)
+    test.expect_ok(ram.write(memory.ram_base + 0x1000, 8, memory.ram_base | fixture_block))
+    assert(test.expect_ok(aarch64.translate(cpu, ram, 0x123456, .read)).address == memory.ram_base + 0x123456)
+    cpu.ttbr1 = memory.ram_base; cpu.tcr = fixture_tcr_both48
+    // Final entry 511*8=0xff8 in each table maps the upper canonical VA region.
+    test.expect_ok(ram.write(memory.ram_base + 0xff8, 8, (memory.ram_base + 0x1000) | 3))
+    test.expect_ok(ram.write(memory.ram_base + 0x1ff8, 8, memory.ram_base | fixture_block))
+    assert(test.expect_ok(aarch64.translate(cpu, ram, 0xffffffffc0000321, .read)).address == memory.ram_base + 0x321)
+    cpu.ttbr0 = memory.ram_base + 0x2080; cpu.tcr = fixture_tcr_low25
+    test.expect_ok(ram.write(memory.ram_base + 0x2080, 8, memory.ram_base | fixture_block))
+    assert(test.expect_ok(aarch64.translate(cpu, ram, 0x123, .read)).address == memory.ram_base + 0x123)
+}
+@test func skopje_walk_bad_descriptor_and_address_size() {
+    var ram = test.expect_ok(memory.allocate(1048576)); var cpu = tables(&ram)
+    test.expect_ok(ram.write(memory.ram_base + 0x2000, 8, (memory.ram_base + 0x1000) | fixture_block))
+    // Block offsets come from the VA, not the descriptor's low output bits.
+    assert(test.expect_ok(aarch64.translate(cpu, ram, 0, .read)).address == memory.ram_base)
+    test.expect_ok(ram.write(memory.ram_base, 8, memory.ram_base | fixture_block)); fault(cpu, ram, 0, .read, 4)
+    // Root at 4 GiB exceeds IPS=0 (32-bit PA); T0SZ=16, EPD1=1.
+    cpu.ttbr0 = 0x100000000; cpu.tcr = 0x800010; fault(cpu, ram, 0, .read, 0)
+    test.expect_err(aarch64.validate_translation(fixture_sctlr_mmu, 0x500804010)) // TG0=01: unsupported 64 KiB granule
+    test.expect_err(aarch64.validate_translation(fixture_sctlr_mmu, 0x2500800010)) // TBI0[37]: tagged addresses unsupported
+}
+@test func skopje_cross_page_data_and_fault_writeback() {
+    var ram = test.expect_ok(memory.allocate(1048576)); let cpu = tables(&ram)
+    // Kernel instruction page: writable at EL1 only, so privileged fetch is allowed.
+    test.expect_ok(ram.write(memory.ram_base + 0x3000, 8, (memory.ram_base + 0x10000) | fixture_page_kernel_rw))
+    test.expect_ok(ram.write(memory.ram_base + 0x3008, 8, (memory.ram_base + 0x14000) | fixture_page_user_rw))
+    test.expect_ok(ram.write(memory.ram_base + 0x10000, 4, 0xf8408422)) // LDR X2,[X1],#8
+    test.expect_ok(ram.write(memory.ram_base + 0x10ffc, 4, 0x55667788))
+    test.expect_ok(ram.write(memory.ram_base + 0x14000, 4, 0x11223344))
+    var machine = aarch64.interpreter(entry: 0, stack: 0, dtb: 0); machine.cpu = cpu; machine.cpu.pc = 0
+    machine.cpu.x[1] = 0xffc
+    let _ = machine.run(&ram, budget: 1)
+    assert(machine.cpu.x[2] == 0x1122334455667788 && machine.cpu.x[1] == 0x1004)
+    test.expect_ok(ram.write(memory.ram_base + 0x3008, 8, 0))
+    machine.cpu.pc = 0; machine.cpu.x[1] = 0xffc; machine.cpu.x[2] = 67
+    let _ = machine.run(&ram, budget: 1)
+    assert(machine.cpu.x[1] == 0xffc && machine.cpu.x[2] == 67)
+    // Same-EL data abort EC=0x25, IL=1, translation FSC=7 (L3).
+    assert(machine.cpu.far == 0x1000 && machine.cpu.esr == 0x96000007 && machine.cpu.elr == 0)
+}
+
+@test func skopje_el0_irq_cannot_mask_el1_delivery() {
+    var ram = test.expect_ok(memory.allocate(1048576))
+    test.expect_ok(ram.write(memory.ram_base, 4, 0xd503201f)) // NOP
+    test.expect_ok(ram.write(memory.ram_base + 0x480, 4, 0xd503201f))
+    var machine = aarch64.interpreter(entry: memory.ram_base, stack: 0, dtb: 0)
+    machine.cpu.vbar = memory.ram_base; machine.cpu.pstate = 1 << 7 // EL0t with I set.
+    machine.set_irq(true)
+    let _ = machine.run(&ram, budget: 1)
+    assert(machine.cpu.pc == memory.ram_base + 0x484 && machine.cpu.spsr == 1 << 7)
+    machine.cpu.pc = memory.ram_base; machine.cpu.pstate = 5 | (1 << 7) // EL1h can mask IRQ.
+    let _ = machine.run(&ram, budget: 1)
+    assert(machine.cpu.pc == memory.ram_base + 4)
+}
+@test func skopje_faulting_translated_vectors_are_bounded() {
+    var ram = test.expect_ok(memory.allocate(1048576))
+    var machine = aarch64.interpreter(entry: 0, stack: 0, dtb: 0)
+    machine.cpu = tables(&ram); machine.cpu.pc = 0; machine.cpu.vbar = 0x1000
+    // The code page is privileged; UDF enters an unmapped vector page.
+    test.expect_ok(ram.write(memory.ram_base + 0x3000, 8, (memory.ram_base + 0x10000) | fixture_page_kernel_rw))
+    assert(machine.run(&ram, budget: 256).kind == .timeslice)
+    assert(machine.cpu.ticks == 256 && machine.cpu.pc == 0x1200 && machine.cpu.far == 0x1200)
+}
+@test func skopje_translated_mmio_completion_uses_physical_bus() {
+    var ram = test.expect_ok(memory.allocate(1048576)); var cpu = tables(&ram)
+    test.expect_ok(ram.write(memory.ram_base + 0x3000, 8, (memory.ram_base + 0x10000) | fixture_page_kernel_rw))
+    test.expect_ok(ram.write(memory.ram_base + 0x3008, 8, 0x09000407)) // UART, AF, AttrIndx=1 (device).
+    cpu.mair = 0xff; cpu.pc = 0
+    test.expect_ok(ram.write(memory.ram_base + 0x10000, 4, 0x39800022)) // LDRSB X2,[X1].
+    var machine = aarch64.interpreter(entry: 0, stack: 0, dtb: 0); machine.cpu = cpu; machine.cpu.x[1] = 0x1000
+    let event = machine.run(&ram, budget: 1)
+    assert(event.kind == .read && event.address == 0x09000000)
+    switch event.virtual_address { case .some(let value): assert(value == 0x1000); case .none: assert(false) }
+    test.expect_ok(machine.complete(128))
+    assert(machine.cpu.pc == 4 && machine.cpu.x[2] == 0xffffffffffffff80)
+    // VA zero is a real address, not the absence of diagnostic information.
+    test.expect_ok(ram.write(memory.ram_base + 0x3000, 8, 0x09000407))
+    test.expect_ok(ram.write(memory.ram_base + 0x3008, 8, (memory.ram_base + 0x10000) | fixture_page_kernel_rw))
+    machine.cpu.pc = 0x1000; machine.cpu.x[1] = 0
+    let zero = machine.run(&ram, budget: 1)
+    assert(zero.kind == .read && zero.address == 0x09000000)
+    switch zero.virtual_address { case .some(let value): assert(value == 0); case .none: assert(false) }
+}

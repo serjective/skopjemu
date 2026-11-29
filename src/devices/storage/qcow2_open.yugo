@@ -1,0 +1,250 @@
+import core
+import system
+import host.filelock as host_filelock
+
+func qcow_extent(_ image: inout QcowImage, _ offset: u64, _ bytes: u64, tail_padding: Bool = false) -> Result<(), StaticString> {
+    // A freshly created image may end after the last L1 entry, omitting the
+    // remainder of its allocated cluster. The actual L1 bytes were range
+    // checked before reading; still reserve the whole cluster against overlap.
+    let limit = if tail_padding { (image.file_bytes + image.cluster - 1) / image.cluster * image.cluster } else { image.file_bytes }
+    if offset % image.cluster != 0 || bytes == 0 || !image_range(offset, bytes, limit) {
+        return .err("QCOW2 metadata is unaligned or outside the file")
+    }
+    if image.metadata.count() >= image_metadata_budget / 32 { return .err("QCOW2 metadata exceeds validation budget") }
+    guard case .ok(_) = image.metadata.try_append(ImageExtent(offset: offset, bytes: bytes)) else { return .err("QCOW2 metadata allocation failed") }
+    return .ok(())
+}
+func qcow_metadata(_ image: inout QcowImage) -> Result<(), StaticString> {
+    qcow_extent(&image, 0, image.cluster)?
+    let l1_clusters = (u64(image.l1.count()) + image.cluster - 1) / image.cluster
+    qcow_extent(&image, image.l1_offset, l1_clusters * image.cluster, tail_padding: true)?
+    qcow_extent(&image, image.refs_offset, u64(image.refs.count()))?
+    for index in 0..<image.l1.count() / 8 {
+        let entry = image_be(image.l1.span(), index * 8, 8)
+        if entry == 0 { continue }
+        if entry & ~(qcow_offset_mask | qcow_copied) != 0 || entry & qcow_offset_mask == 0 {
+            return .err("QCOW2 L1 descriptor has invalid flags or offset")
+        }
+        qcow_extent(&image, entry & qcow_offset_mask, image.cluster)?
+    }
+    for index in 0..<image.refs.count() / 8 {
+        let entry = image_be(image.refs.span(), index * 8, 8)
+        if entry != 0 { qcow_extent(&image, entry, image.cluster)? }
+    }
+    image_sort_extents(&image.metadata)
+    for index in 1..<image.metadata.count() {
+        let previous = image.metadata[index - 1]
+        if previous.offset + previous.bytes > image.metadata[index].offset {
+            return .err("QCOW2 metadata overlaps or shares tables; unsupported image")
+        }
+    }
+    return .ok(())
+}
+func qcow_count(_ counts: inout core.Buffer<u8>, _ cluster: u64) -> Result<(), StaticString> {
+    if cluster >= u64(counts.count() / 2) { return .err("QCOW2 reference outside file") }
+    let position = Int(cluster) * 2
+    let old = image_be(counts.span(), position, 2)
+    if old == 65535 { return .err("QCOW2 reference count overflows") }
+    image_put_be(&counts, position, 2, old + 1)
+    return .ok(())
+}
+// Validate the complete supported graph before granting writable access. The
+// bounded count map detects v2 inconsistencies too (v2 has no dirty marker).
+// This checks only: repair always belongs to the explicitly invoked external tool.
+// Returns the highest host cluster with a nonzero reference count. With
+// `tolerate_leaks` (read-only inspection) a stored refcount above the
+// references is accepted: a leak wastes space but cannot change data.
+func qcow_validate_counts(_ image: inout QcowImage, _ tolerate_leaks: Bool) -> Result<u64, StaticString> {
+    let clusters = (image.file_bytes - 1) / image.cluster + 1
+    if clusters > u64(image_metadata_budget / 2) { return .err("QCOW2 host-cluster count exceeds 64 MiB validation budget") }
+    guard case .ok(var counts) = image_buffer(Int(clusters) * 2) else { return .err("QCOW2 validation allocation failed") }
+    for extent in image.metadata.span() {
+        for cluster in extent.offset / image.cluster..<(extent.offset + extent.bytes - 1) / image.cluster + 1 {
+            qcow_count(&counts, cluster)?
+        }
+    }
+    for index in 0..<image.l1.count() / 8 {
+        let l2 = image_be(image.l1.span(), index * 8, 8) & qcow_offset_mask
+        if l2 == 0 { continue }
+        guard case .ok(let table) = image_read(&image.file, l2, Int(image.cluster)) else { return .err("could not read QCOW2 L2 table") }
+        for slot in 0..<table.count() / 8 {
+            let entry = image_be(table.span(), slot * 8, 8)
+            if !image.valid_entry(entry) { return .err("QCOW2 data mapping is invalid or overlaps metadata") }
+            let offset = if entry & qcow_compressed != 0 { image.compressed_offset(entry) } else { entry & qcow_offset_mask }
+            let bytes = if entry & qcow_compressed != 0 { image.compressed_bytes(entry) } else { image.cluster }
+            if offset == 0 { continue }
+            for cluster in offset / image.cluster..<(offset + bytes - 1) / image.cluster + 1 { qcow_count(&counts, cluster)? }
+        }
+    }
+    let per_block = image.cluster / 2
+    for index in 0..<image.refs.count() / 8 {
+        let offset = image_be(image.refs.span(), index * 8, 8)
+        let start = u64(index) * per_block
+        if offset == 0 {
+            if start < clusters {
+                for cluster in start..<core.min(start + per_block, clusters) {
+                    if image_be(counts.span(), Int(cluster) * 2, 2) != 0 { return .err("QCOW2 reference counts need external qemu-img check/repair") }
+                }
+            }
+            continue
+        }
+        guard case .ok(let block) = image_read(&image.file, offset, Int(image.cluster)) else { return .err("could not read QCOW2 reference counts") }
+        for slot in 0..<block.count() / 2 {
+            let cluster = start + u64(slot)
+            let expected = if cluster < clusters { image_be(counts.span(), Int(cluster) * 2, 2) } else { 0 }
+            let stored = image_be(block.span(), slot * 2, 2)
+            if stored != expected && !(tolerate_leaks && stored > expected) { return .err("QCOW2 reference counts need external qemu-img check/repair") }
+        }
+    }
+    // References beyond the table's coverage must not be silently accepted.
+    let covered = u64(image.refs.count() / 8) * per_block
+    if covered < clusters {
+        for cluster in covered..<clusters {
+            if image_be(counts.span(), Int(cluster) * 2, 2) != 0 { return .err("QCOW2 reference table is too small") }
+        }
+    }
+    var last_used = clusters - 1
+    while last_used > 0 && image_be(counts.span(), Int(last_used) * 2, 2) == 0 { last_used -= 1 }
+    return .ok(last_used)
+}
+// With metadata preallocation, payload clusters over host holes
+// read as zero even when their mappings are present.
+func qcow_detect_metadata_preallocation(_ probe: borrowing host_filelock.AllocationProbe, _ last_used: u64, _ cluster: u64) -> Bool {
+    guard case .ok(let allocated) = probe.allocated_bytes() else { return false }
+    let real_clusters = allocated / cluster
+    let threshold = core.max(real_clusters * 10 / 9, real_clusters + 2)
+    return last_used > threshold
+}
+// Features that neither the runtime nor inspection can represent: their
+// metadata owns storage or snapshot state outside the supported graph.
+func qcow_reject_unrepresented(_ header: borrowing QcowHeader) -> Result<(), StaticString> {
+    if header.encryption_method() != 0 { return .err("QCOW2 encryption is not supported") }
+    if header.snapshot_count() != 0 || header.snapshots_offset() != 0 { return .err("QCOW2 internal snapshots are not supported") }
+    return .ok(())
+}
+// Runtime acceptance policy. Returns the cluster codec on success.
+// Inspection opens (read-only, never written) accept the dirty and corrupt
+// markers so skopjemu-img check can inspect them and report
+// any refcount problems.
+func qcow_header_features(_ header: borrowing QcowHeader, _ inspect: Bool) -> Result<u8, StaticString> {
+    qcow_reject_unrepresented(header)?
+    if header.version == 2 { return .ok(qcow_codec_zlib) }
+    let flags = header.incompatible_features()
+    if !inspect && flags & (qcow_dirty | qcow_corrupt) != 0 { return .err("QCOW2 is dirty or corrupt; use external qemu-img check/repair") }
+    if flags & ~(qcow_compression_type | qcow_dirty | qcow_corrupt) != 0 { return .err("QCOW2 external data, extended L2 or unknown incompatible features are not supported") }
+    if header.refcount_order() != qcow_refcount_order_16_bit { return .err("QCOW2 requires 16-bit reference counts") }
+    let codec = header.compression_type()
+    let codec_flagged = flags & qcow_compression_type != 0
+    if codec > qcow_codec_zstd || codec_flagged != (codec != qcow_codec_zlib) { return .err("unsupported or inconsistent QCOW2 compression type") }
+    return .ok(codec)
+}
+struct QcowBacking {
+    let path: Optional<core.Array<u8>>
+    // .none: the backing-format extension is absent. The runtime opens such a
+    // parent as raw; inspection reports that no format was recorded.
+    let format: Optional<Format>
+}
+func qcow_extensions(_ file: inout system.File, _ start: Int, _ cluster: Int) -> Result<QcowBacking, StaticString> {
+    guard case .ok(let bytes) = image_read(&file, 0, cluster) else { return .err("could not read QCOW2 header extensions") }
+    let backing_offset = image_be(bytes.span(), 8, 8)
+    let backing_bytes = image_be(bytes.span(), 16, 4)
+    var path: Optional<core.Array<u8>> = .none
+    var limit = cluster
+    if backing_offset != 0 {
+        // QCOW2 backing names are non-NUL-terminated, at most 1023
+        // bytes, following the extensions within the first cluster.
+        if backing_offset < u64(start + 8) || backing_bytes == 0 || backing_bytes > 1023 ||
+           !image_range(backing_offset, backing_bytes, u64(cluster)) { return .err("invalid QCOW2 backing filename extent") }
+        var name = core.buffer<u8>(capacity: Int(backing_bytes))
+        for index in 0..<Int(backing_bytes) {
+            let byte = bytes[Int(backing_offset) + index]
+            if byte == 0 { return .err("QCOW2 backing filename contains NUL") }
+            name.append(byte)
+        }
+        path = .some(core.freeze(consume name))
+        limit = Int(backing_offset)
+    } else if backing_bytes != 0 { return .err("QCOW2 backing filename has no offset") }
+    // Legacy files may omit the format extension; open_qcow2 treats those
+    // parents as raw bytes and never probes a guest-controlled raw boot sector
+    // as container metadata.
+    var format: Optional<Format> = .none
+    var format_seen = false
+    var offset = start
+    while offset <= limit - 8 {
+        let kind = image_be(bytes.span(), offset, 4)
+        let length = image_be(bytes.span(), offset + 4, 4)
+        if kind == 0 {
+            if length != 0 || (format_seen && backing_offset == 0) { return .err("invalid QCOW2 backing format extension") }
+            return .ok(QcowBacking(path: path, format: format))
+        }
+        // Bitmap/encryption/external-file extensions own storage beyond the
+        // supported graph; never discard their refcounts or silently invalidate it.
+        if kind == 0x23852875 || kind == 0x0537be77 || kind == 0x44415441 { return .err("QCOW2 bitmap, encryption or external-data extensions are not supported") }
+        if length > u64(limit - offset - 8) { return .err("QCOW2 header extension exceeds header area") }
+        if kind == 0xe2792aca { // QCOW2 header extension naming the backing image format.
+            if format_seen { return .err("duplicate QCOW2 backing format extension") }
+            format_seen = true
+            let view = bytes.span()
+            let named = parse_format(view[offset + 8..<offset + 8 + Int(length)])?
+            if named == .auto { return .err("QCOW2 backing format must be explicit") }
+            format = .some(named)
+        }
+        offset += 8 + Int((length + 7) / 8 * 8)
+    }
+    return .err("QCOW2 header extensions lack a terminator")
+}
+func open_qcow2(_ input: system.File, _ file_bytes: Int, _ mode: Mode, _ path: Optional<core.Array<u8>>,
+                _ probe: Optional<host_filelock.AllocationProbe>, _ context: inout ImageOpenContext) -> Result<OpenedImage, StaticString> {
+    let image = open_qcow2_image(consume input, file_bytes, mode, path, consume probe, &context)?
+    let capacity = image.capacity
+    return .ok(OpenedImage(image: Unique<any Image & Send>(core.unique(consume image)), capacity: Int(capacity), format: .qcow2))
+}
+// Decodes and validates a QCOW2 image as its concrete type, for the opener
+// above and for maintenance operations (resize) that work on its metadata.
+func open_qcow2_image(_ input: system.File, _ file_bytes: Int, _ mode: Mode, _ path: Optional<core.Array<u8>>,
+                      _ probe: Optional<host_filelock.AllocationProbe>, _ context: inout ImageOpenContext) -> Result<QcowImage, StaticString> {
+    var file = consume input
+    let parsed = qcow_read_header(&file)?
+    let inspect = context.inspect && mode == .read_only
+    let codec = qcow_header_features(parsed, inspect)?
+    let version = parsed.version
+    let bits = parsed.cluster_bits
+    let cluster = parsed.cluster_bytes()
+    let backing = qcow_extensions(&file, parsed.header_bytes, Int(cluster))?
+    let capacity = parsed.virtual_bytes()
+    let l1_entries = parsed.l1_entries()
+    let l1_offset = parsed.l1_offset()
+    let ref_offset = parsed.refcount_table_offset()
+    let ref_clusters = parsed.refcount_table_clusters()
+    let QcowHeader(bytes: header, version: _version, cluster_bits: _bits, header_bytes: _length) = consume parsed
+    if capacity == 0 || capacity > image_max_offset || capacity % 512 != 0 { return .err("QCOW2 capacity must contain whole 512-byte sectors") }
+    let guest_clusters = (capacity - 1) / cluster + 1
+    let needed_l1 = (guest_clusters - 1) / (cluster / 8) + 1
+    if l1_entries < needed_l1 || l1_entries > u64(qcow_max_table_bytes / 8) || ref_clusters == 0 || ref_clusters > u64(qcow_max_table_bytes) / cluster {
+        return .err("QCOW2 tables are too small or exceed the 8 MiB table limit")
+    }
+    if !image_range(l1_offset, l1_entries * 8, u64(file_bytes)) || !image_range(ref_offset, ref_clusters * cluster, u64(file_bytes)) { return .err("QCOW2 tables extend outside file") }
+    guard case .ok(let l1) = image_read(&file, l1_offset, Int(l1_entries * 8)) else { return .err("could not read QCOW2 L1 table") }
+    guard case .ok(let refs) = image_read(&file, ref_offset, Int(ref_clusters * cluster)) else { return .err("could not read QCOW2 reference table") }
+    var image = QcowImage(file: consume file, version: version, capacity: capacity, cluster: cluster,
+        cluster_bits: bits, codec: codec, writable: mode == .persistent, file_bytes: u64(file_bytes),
+        header: consume header, l1: consume l1, l1_offset: l1_offset, refs: consume refs, refs_offset: ref_offset,
+        metadata: core.buffer<ImageExtent>(capacity: 16), l2_cache: core.buffer<u8>(capacity: 0),
+        decoded_cache: core.buffer<u8>(capacity: 0))
+    qcow_metadata(&image)?
+    let last_used = qcow_validate_counts(&image, inspect)?
+    if let allocation = consume probe {
+        image.metadata_preallocated = qcow_detect_metadata_preallocation(allocation, last_used, cluster)
+        image.probe = .some(consume allocation)
+    }
+    // context.depth is this image's layer, counting the leaf as 1.
+    if context.depth > context.parent_layers { return .ok(consume image) }
+    if let name = backing.path {
+        let parent_path = image_parent_path(path, name.span())?
+        let parent = image_open_parent(parent_path, backing.format ?? .raw, &context)?
+        let OpenedImage(image: parent_image, capacity: parent_capacity, format: _parent_format,
+            geometry: _parent_geometry, data_write_guid: _parent_guid) = consume parent
+        image.backing = .some(BackingImage(image: consume parent_image, capacity: u64(parent_capacity)))
+    }
+    return .ok(consume image)
+}

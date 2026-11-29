@@ -1,0 +1,141 @@
+import core
+
+const envelope_fraction_bits: Int = 16
+const silence_attenuation: i64 = 96 << 16 // Q16 dB, modeled envelope floor.
+const attack_end: i64 = 3 << 12 // 0.1875 dB, then enter decay at exactly 0 dB.
+const waveform_phase_bits: u32 = 10 // 1024 samples per cycle; full accumulator retains 32 bits.
+const waveform_phase_mask: Int = 1023
+const quarter_cycle: Int = 256
+const half_cycle: Int = 512
+const operator_peak: i64 = 4095
+const amplitude_modulation: u8 = 1 << 7
+const frequency_modulation: u8 = 1 << 6
+const sustained_envelope: u8 = 1 << 5
+const key_scale_rate: u8 = 1 << 4
+// Multipliers in halves: code 0 selects 0.5x.
+const multiples: [u64; 16] = [1, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 20, 24, 24, 30, 30]
+// Octave-seven attenuation in 1/16 dB units; each lower octave subtracts 3 dB, clamped to zero.
+const key_scale_top: [Int; 16] = [0, 144, 192, 222, 240, 258, 270, 282, 288, 300, 306, 312, 318, 324, 330, 336]
+enum Envelope { case off; case attack; case decay; case sustain; case release }
+struct Operator {
+    var phase: u32 = 0 // Fraction of a full cycle, wrapping modulo2^32.
+    var attenuation: i64 = silence_attenuation
+    var envelope: Envelope = .off
+    var keyed: Bool = false
+    var character: u8 = 0
+    var waveform: u8 = 0
+    var frequency: Int = 0
+    var octave: Int = 0
+    var level: Int = 0 // Combined TL/KSL in 1/16-dB units.
+    var sustain: i64 = 0 // Q16 dB.
+    var attack: Int = 0 // Effective envelope rate0..63.
+    var decay: Int = 0
+    var release: Int = 0
+    var previous: i64 = 0 // Two-sample feedback history, in operator amplitude units.
+    var older: i64 = 0
+    mutating func gate(_ enabled: Bool) {
+        if enabled == self.keyed { return }
+        self.keyed = enabled
+        if enabled {
+            self.phase = 0
+            self.previous = 0
+            self.older = 0
+            self.envelope = .attack
+            // Retrigger from the current envelope; a released note need not
+            // restart at silence. Maximum attack is instantaneous on YMF262.
+            if self.attack >= 60 {
+                self.attenuation = 0
+                self.envelope = .decay
+            }
+        } else {
+            self.envelope = .release
+        }
+    }
+    mutating func envelope_step() {
+        switch self.envelope {
+        case .off: self.attenuation = silence_attenuation
+        case .attack:
+            if self.attack != 0 {
+                self.attenuation -= core.max(i64(1), self.attenuation * attack_fraction[self.attack] >> 30)
+                if self.attenuation <= attack_end {
+                    self.attenuation = 0
+                    self.envelope = .decay
+                }
+            }
+        case .decay:
+            self.attenuation += decay_step[self.decay]
+            if self.attenuation >= self.sustain {
+                self.attenuation = self.sustain
+                self.envelope = if self.character & sustained_envelope != 0 { .sustain } else { .release }
+            }
+        case .sustain:
+            if self.character & sustained_envelope == 0 { self.envelope = .release }
+        case .release: self.attenuation += decay_step[self.release]
+        }
+        if self.attenuation >= silence_attenuation {
+            self.attenuation = silence_attenuation
+            if !self.keyed { self.envelope = .off }
+        }
+    }
+    mutating func advance_phase(_ vibrato: Int, deep: Bool) {
+        var frequency = self.frequency
+        if self.character & frequency_modulation != 0 {
+            // Eight-step +/-~7/14-cent vibrato. Integer FNUM perturbation
+            // retains the small stair steps instead of using host floating point.
+            frequency += frequency * vibrato / (if deep { 256 } else { 512 })
+        }
+        // f = FNUM * 2^BLOCK * fs / 2^20. Keep fractional phase in turns/2^32.
+        let increment = (u64(frequency) << u64(self.octave + 11)) * multiples[Int(self.character & 15)]
+        self.phase &+= u32(truncating: increment)
+    }
+    func gain(_ tremolo: Int) -> i64 {
+        let modulation = if self.character & amplitude_modulation != 0 { tremolo } else { 0 }
+        let level = Int(self.attenuation >> 12) + self.level + modulation
+        if level >= 96 * 16 { return 0 }
+        return attenuation_gain[level]
+    }
+    mutating func output(_ modulation: i64, feedback: Int, tremolo: Int, forced: Optional<i64> = .none) -> i64 {
+        // Modulation spans +/-two cycles. Feedback uses the mean of the previous two outputs.
+        var offset = modulation * (i64(1) << 21)
+        if feedback > 0 { offset += (self.previous + self.older) * (i64(1) << i64(feedback + 13)) }
+        let phase = self.phase &+ u32(truncating: offset)
+        let wave = if let value = forced { value } else { waveform_sample(self.waveform, phase: phase) }
+        let sample = wave * self.gain(tremolo) >> 24
+        self.older = self.previous
+        self.previous = sample
+        return sample
+    }
+}
+func effective_rate(_ nibble: u8, note: Int, character: u8) -> Int {
+    if nibble == 0 { return 0 } // Zero rate stays zero regardless of key scaling.
+    let offset = if character & key_scale_rate != 0 { note } else { note / 4 }
+    return core.min(63, Int(nibble) * 4 + offset)
+}
+func sine(_ phase: Int) -> i64 {
+    let quarter = phase / quarter_cycle
+    let index = phase % quarter_cycle
+    switch quarter {
+    case 0: return quarter_sine[index]
+    case 1: return quarter_sine[quarter_cycle - index]
+    case 2: return -quarter_sine[index]
+    default: return -quarter_sine[quarter_cycle - index]
+    }
+}
+public func waveform_sample(_ waveform: u8, phase: u32) -> i64 {
+    let position = Int(phase >> (32 - waveform_phase_bits))
+    let positive = position < half_cycle
+    let folded = position % half_cycle
+    switch waveform & 7 {
+    case 0: return sine(position)
+    case 1: return if positive { sine(position) } else { 0 }
+    case 2: return sine(folded)
+    case 3: return if folded < quarter_cycle { sine(folded) } else { 0 }
+    case 4: return if positive { sine((position * 2) & waveform_phase_mask) } else { 0 }
+    case 5: return if positive { sine((position * 2) % half_cycle) } else { 0 }
+    case 6: return if positive { operator_peak } else { -operator_peak }
+    default:
+        let distance = if positive { position } else { waveform_phase_mask - position }
+        let sample = operator_peak * attenuation_gain[distance * 3] >> 24 // 0.1875 dB per phase step.
+        return if positive { sample } else { -sample }
+    }
+}

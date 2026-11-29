@@ -1,0 +1,140 @@
+import core
+import base.memory
+
+public const fpu_denormal: u64 = 1 << 1
+public const fpu_quiet_bit: u64 = u64(1) << 62 // Extended NaN fraction bit Q; J must also be set.
+// Numeric comparisons preserve raw 80-bit values and ignore PC/RC rounding.
+enum FpuNumericClass: core.Equatable {
+    case zero
+    case denormal
+    case finite
+    case infinity
+    case quiet_nan
+    case signaling_nan
+    case unsupported
+}
+enum FpuRelation { case greater; case less; case equal; case unordered }
+func fpu_numeric_class(_ value: FpuRegister) -> FpuNumericClass {
+    let exponent = value.sign_exponent & fpu_exponent_mask
+    if exponent == 0 {
+        // J=1 pseudo-denormals still belong to the denormal class.
+        return if value.significand == 0 { .zero } else { .denormal }
+    }
+    if value.significand & fpu_integer_bit == 0 { return .unsupported }
+    if exponent == fpu_exponent_mask {
+        if value.significand == fpu_integer_bit { return .infinity }
+        return if value.significand & fpu_quiet_bit != 0 { .quiet_nan } else { .signaling_nan }
+    }
+    return .finite
+}
+func fpu_numeric_relation(_ first: FpuRegister, _ second: FpuRegister) -> FpuRelation {
+    let first_exponent = first.sign_exponent & fpu_exponent_mask
+    let second_exponent = second.sign_exponent & fpu_exponent_mask
+    let both_zero = first_exponent == 0 && second_exponent == 0 && first.significand == 0 && second.significand == 0
+    if both_zero { return .equal } // +0 and -0 compare equal.
+    let first_negative = first.sign_exponent & fpu_sign != 0
+    let second_negative = second.sign_exponent & fpu_sign != 0
+    if first_negative != second_negative { return if first_negative { .less } else { .greater } }
+    // Denormals and pseudo-denormals have effective biased exponent 1.
+    // Lexicographic exponent/significand ordering then preserves every bit,
+    // including precision and exponent range beyond binary64.
+    let first_scale = if first_exponent == 0 { u64(1) } else { first_exponent }
+    let second_scale = if second_exponent == 0 { u64(1) } else { second_exponent }
+    let magnitude_equal = first_scale == second_scale && first.significand == second.significand
+    if magnitude_equal { return .equal }
+    let magnitude_less = first_scale < second_scale || (first_scale == second_scale && first.significand < second.significand)
+    return if magnitude_less != first_negative { .less } else { .greater }
+}
+func fpu_relation_conditions(_ relation: FpuRelation) -> u64 {
+    switch relation {
+    case .greater: return 0
+    case .less: return fpu_condition_zero
+    case .equal: return fpu_condition_three
+    case .unordered: return fpu_condition_zero | fpu_condition_two | fpu_condition_three
+    }
+}
+public func fpu_quiet_comparison(_ operation: Operation) -> Bool {
+    return operation == .compare_quiet_fpu || operation == .compare_quiet_pop_fpu || operation == .compare_quiet_pop_twice_fpu ||
+        operation == .compare_quiet_flags_fpu || operation == .compare_quiet_flags_pop_fpu
+}
+public func fpu_integer_flags_comparison(_ operation: Operation) -> Bool {
+    return operation == .compare_flags_fpu || operation == .compare_flags_pop_fpu ||
+        operation == .compare_quiet_flags_fpu || operation == .compare_quiet_flags_pop_fpu
+}
+public func fpu_compare_operation(_ operation: Operation) -> Bool {
+    return operation == .compare_fpu || operation == .compare_pop_fpu || operation == .compare_pop_twice_fpu ||
+        fpu_quiet_comparison(operation) || fpu_integer_flags_comparison(operation) || operation == .test_fpu ||
+        fpu_integer_source_comparison(operation)
+}
+public func fpu_integer_source_comparison(_ operation: Operation) -> Bool {
+    return operation == .compare_integer_fpu || operation == .compare_integer_pop_fpu
+}
+public func fpu_comparison_pops(_ operation: Operation) -> Int {
+    // Keep pop count in the operation identity, without enlarging every cached
+    // instruction for metadata used by only this small comparison family.
+    if operation == .compare_pop_twice_fpu || operation == .compare_quiet_pop_twice_fpu { return 2 }
+    let pops_once = operation == .compare_pop_fpu || operation == .compare_quiet_pop_fpu ||
+        operation == .compare_flags_pop_fpu || operation == .compare_quiet_flags_pop_fpu || operation == .compare_integer_pop_fpu
+    return if pops_once { 1 } else { 0 }
+}
+func execute_fpu_comparison(_ cpu: inout Cpu, _ ram: inout memory.Ram, _ instruction: Instruction, next: u64) -> Result<(), CpuError> {
+    if fpu_access_disabled(cpu.controls,wait: false) { return .err(.guest(GuestFault(vector: 7))) }
+    check_fpu_pending(cpu)?
+    // Memory faults precede saved pointers, flags and tags. The unresolved
+    // unmasked stack-error/address-fault combination remains diagnostic only.
+    let operand = fpu_comparison_source(&cpu,&ram,instruction,next: next)?
+    fpu_record_instruction(&cpu)
+    if instruction.source.kind == .memory {
+        cpu.fpu.data_pointer = effective_address(cpu,instruction.source.address,next_rip: next,segment: false)
+        cpu.fpu.data_selector = u64(segment_cache(cpu,selected_segment(instruction.source.address)).selector)
+    }
+    let integer_flags = fpu_integer_flags_comparison(instruction.operation)
+    // FTST/FCOM define C1=0. FUCOM defines it on underflow only; this
+    // profile also clears it on other results rather than retaining stale C1.
+    cpu.fpu.status &= ~fpu_condition_one
+    let top = fpu_physical(cpu.fpu)
+    let first = cpu.fpu.registers[top]
+    let second = operand.value
+    let first_class = fpu_numeric_class(first)
+    let second_class = fpu_numeric_class(second)
+    let empty = fpu_empty(cpu.fpu,physical: top) || operand.empty
+    let quiet_nan = first_class == .quiet_nan || second_class == .quiet_nan
+    let signaling_nan = first_class == .signaling_nan || second_class == .signaling_nan
+    let unsupported = first_class == .unsupported || second_class == .unsupported
+    let invalid = empty || signaling_nan || unsupported || (quiet_nan && !fpu_quiet_comparison(instruction.operation))
+    var relation: FpuRelation = .unordered
+    var exception: u64 = 0
+    if invalid {
+        exception = fpu_invalid
+        if empty { cpu.fpu.status |= fpu_stack_fault }
+    } else if !quiet_nan {
+        // Quiet NaNs suppress denormal detection in the other operand; unmasked DE suppresses result/pop.
+        if first_class == .denormal || second_class == .denormal || operand.denormal { exception = fpu_denormal }
+        relation = fpu_numeric_relation(first,second)
+    }
+    // Invalid/empty operands suppress DE. Unmasked errors update the environment but preserve flags and stack until the next wait.
+    cpu.fpu.status |= exception
+    if exception & ~cpu.fpu.control != 0 {
+        cpu.fpu.status |= fpu_exception_summary | fpu_busy
+        cpu.fpu.opcode = instruction.fpu_opcode
+        if integer_flags {
+            // OF/SF/AF clear even for unmasked invalid, but #NM and pending #MF precede all writes.
+            cpu.flags.set(cpu.flags.read() & ~(overflow_flag | sign_flag | auxiliary_flag))
+        }
+        return .ok(())
+    }
+    let conditions = fpu_relation_conditions(relation)
+    if integer_flags {
+        // C0/C2/C3 occupy FSW bits 8/10/14: shifting by eight places the
+        // corresponding CF/PF/ZF bits at 0/2/6. FSW's three bits stay intact.
+        cpu.flags.set((cpu.flags.read() & ~arithmetic_flags) | (conditions >> 8))
+    } else {
+        cpu.fpu.status = (cpu.fpu.status & ~fpu_conditions) | conditions
+    }
+    let pops = fpu_comparison_pops(instruction.operation)
+    for pop in 0..<pops {
+        fpu_set_tag(&cpu.fpu,physical: (top+pop)%fpu_registers,tag: fpu_tag_empty)
+    }
+    if pops != 0 { fpu_set_top(&cpu.fpu,physical: (top+pops)%fpu_registers) }
+    return .ok(())
+}

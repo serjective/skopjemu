@@ -1,0 +1,170 @@
+import base.diagnostics
+import base.memory
+import cpu.powerpc
+import cpu.powerpc.jit as powerpc_jit
+import test
+
+const entry: u32 = 0x1000
+const data: u32 = 0x4000 // Separate ordinary RAM page, outside source-code protection.
+const io_address: u32 = 0xfee00000 // Unbacked physical bytes produce a pending bus read.
+// Independent XFX encodings, all targeting r3: mfspr TBL/TBU, mftb TBL/TBU.
+const reads: [u32; 4] = [0x7c6c42a6, 0x7c6d42a6, 0x7c6c42e6, 0x7c6d42e6]
+func ram_fixture() -> memory.Ram {
+    let ranges = [memory.Range(base: 0, bytes: 65536)]
+    return test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+}
+func put(_ ram: inout memory.Ram, _ address: u32, _ word: u32) {
+    test.expect_ok(powerpc.write_big(&ram, physical: address, width: 4, value: u64(word)))
+}
+func get(_ ram: borrowing memory.Ram, _ address: u32) -> u32 {
+    return u32(test.expect_ok(powerpc.read_big(ram, physical: address, width: 4)))
+}
+func expect_cpu(_ actual: borrowing powerpc.Cpu, _ expected: borrowing powerpc.Cpu) {
+    for index in 0..<32 {
+        assert(actual.gpr[index] == expected.gpr[index])
+        assert(actual.fpr[index] == expected.fpr[index])
+    }
+    assert(actual.pc == expected.pc && actual.msr == expected.msr)
+    assert(actual.cr == expected.cr && actual.xer == expected.xer && actual.fpscr == expected.fpscr)
+    assert(actual.lr == expected.lr && actual.ctr == expected.ctr)
+    assert(actual.srr0 == expected.srr0 && actual.srr1 == expected.srr1)
+    assert(actual.dar == expected.dar && actual.dsisr == expected.dsisr)
+    assert(actual.reservation == expected.reservation)
+    assert(actual.timebase == expected.timebase && actual.decrementer == expected.decrementer)
+    assert(actual.decrementer_pending == expected.decrementer_pending)
+}
+func profile_count(_ report: borrowing diagnostics.Report, section: StaticString, name: StaticString) -> u64 {
+    for value in report.span() {
+        if value.section == section && value.name == name { return value.value }
+    }
+    test.fail("missing JIT profile field")
+}
+@test func both_timebase_aliases_read_exact_values_without_native_lowering_in_either_privilege_mode() {
+    var ram = ram_fixture()
+    for index in 0..<4 {
+        for user in [false, true] {
+            var cpu = powerpc.interpreter(entry: entry)
+            cpu.cpu.msr = if user { powerpc.msr_pr } else { 0 }
+            cpu.cpu.timebase = 0x0123456789abcdef
+            let completed = cpu.execute_fetched_with_effects(&ram, reads[index])
+            assert(completed.event.kind == .cpu_local && completed.effects == .registers)
+            assert(cpu.cpu.gpr[3] == (if index % 2 == 0 { u32(0x89abcdef) } else { 0x01234567 }))
+            assert(cpu.cpu.timebase == 0x0123456789abcdef && cpu.cpu.pc == entry + 4)
+            assert(!powerpc_jit.candidate(reads[index])) // They must observe the canonical per-instruction clock.
+        }
+    }
+}
+@test func timebase_reads_preserve_warm_ram_and_source_validation_across_helper_returns() {
+    var ram = ram_fixture()
+    for instruction in reads {
+        // lwz r5,0(r4); TB read r3; stw r5,0(r4); b entry.
+        let words: [u32; 4] = [0x80a40000, instruction, 0x90a40000, 0x4bfffff4]
+        for index in 0..<4 { put(&ram, entry + u32(index * 4), words[index]) }
+        put(&ram, data, 42)
+        var reference = powerpc.interpreter(entry: entry)
+        reference.cpu.msr = 0
+        reference.cpu.gpr[4] = data
+        reference.cpu.timebase = 0xfffffff0 // Low-half rollover occurs inside this run.
+        var jit = test.expect_ok(powerpc_jit.create(powerpc.interpreter(entry: entry), statistics: true))
+        jit.machine.cpu = reference.cpu
+        assert(reference.run(&ram, budget: 128).kind == .timeslice)
+        assert(jit.run(&ram, budget: 128).kind == .timeslice)
+        expect_cpu(jit.machine.cpu, reference.cpu)
+        assert(get(ram, data) == 42 && jit.instruction_attempts() == 128)
+        assert(jit.statistics.register_helpers == 32 && jit.statistics.fallback_instructions == 32)
+        assert(jit.statistics.native_memory == 64 && jit.statistics.memory_refills == 2 && jit.statistics.memory_exits == 0)
+        assert(jit.statistics.validation_hits > 0)
+        var report = diagnostics.report()
+        test.expect_ok(jit.capture_state(&report))
+        assert(profile_count(report, section: "powerpc.jit.windows", name: "helper") == 0)
+        assert(profile_count(report, section: "powerpc.jit.windows", name: "boundary") == 1)
+        test.expect_ok(jit.close())
+    }
+}
+@test func every_budget_and_enabled_decrementer_boundary_observes_the_same_timebase() {
+    var ram = ram_fixture()
+    // addi r7,r7,1; mfspr r3,TBL; mftb r5,TBU; stw r7,0(r4); b entry.
+    let words: [u32; 5] = [0x38e70001, 0x7c6c42a6, 0x7cad42e6, 0x90e40000, 0x4bfffff0]
+    for index in 0..<5 { put(&ram, entry + u32(index * 4), words[index]) }
+    var jit = test.expect_ok(powerpc_jit.create(powerpc.interpreter(entry: entry)))
+    for budget in 0..<42 {
+        for interrupt in [false, true] {
+            var reference = powerpc.interpreter(entry: entry)
+            reference.cpu.msr = if interrupt { powerpc.msr_ee } else { 0 }
+            reference.cpu.decrementer = 7
+            reference.cpu.timebase = 0x12fffffff8
+            reference.cpu.gpr[4] = data
+            jit.machine.cpu = reference.cpu
+            let attempts = jit.instruction_attempts()
+            put(&ram, data, 0)
+            let expected = reference.run(&ram, budget: budget)
+            let expected_word = get(ram, data)
+            put(&ram, data, 0)
+            assert(jit.run(&ram, budget: budget).kind == expected.kind)
+            expect_cpu(jit.machine.cpu, reference.cpu)
+            assert(get(ram, data) == expected_word)
+            assert(jit.instruction_attempts() - attempts == reference.instruction_attempts())
+        }
+    }
+}
+@test func pending_bus_read_after_timebase_helper_preserves_clock_and_exact_completion() {
+    var ram = ram_fixture()
+    put(&ram, entry, 0x7c6c42e6) // mftb r3,TBL
+    put(&ram, entry + 4, 0x80a40000) // lwz r5,0(r4)
+    var reference = powerpc.interpreter(entry: entry)
+    reference.cpu.msr = 0
+    reference.cpu.timebase = 123
+    reference.cpu.gpr[4] = io_address
+    var jit = test.expect_ok(powerpc_jit.create(powerpc.interpreter(entry: entry)))
+    jit.machine.cpu = reference.cpu
+    let expected = reference.run(&ram, budget: 8)
+    let actual = jit.run(&ram, budget: 8)
+    assert(actual.kind == expected.kind && actual.kind == .read && actual.address == u64(io_address))
+    expect_cpu(jit.machine.cpu, reference.cpu)
+    assert(jit.machine.cpu.gpr[3] == 124 && jit.machine.cpu.timebase == 125 && jit.instruction_attempts() == 2)
+    test.expect_ok(reference.complete(0x78563412))
+    test.expect_ok(jit.complete(0x78563412))
+    expect_cpu(jit.machine.cpu, reference.cpu)
+    assert(jit.machine.cpu.gpr[5] == 0x12345678 && jit.machine.cpu.pc == entry + 8)
+}
+@test func code_stores_after_timebase_helpers_still_invalidate_retained_source_words() {
+    var ram = ram_fixture()
+    // Enter at the addi to cache its old encoding, branch to the TB read, then
+    // overwrite that cached addi through its physical alias before using it.
+    let words: [u32; 4] = [0x7cec42e6, 0x90640000, 0x38a50001, 0x4bfffff4]
+    // mftb r7,TBL; stw r3,0(r4); addi r5,r5,1; b entry.
+    for index in 0..<4 { put(&ram, entry + u32(index * 4), words[index]) }
+    var reference = powerpc.interpreter(entry: entry + 8)
+    reference.cpu.msr = 0
+    reference.cpu.gpr[3] = 0x38a50002 // Replacement addi r5,r5,2.
+    reference.cpu.gpr[4] = entry + 8
+    var jit = test.expect_ok(powerpc_jit.create(powerpc.interpreter(entry: entry + 8)))
+    jit.machine.cpu = reference.cpu
+    assert(reference.run(&ram, budget: 42).kind == .timeslice)
+    put(&ram, entry + 8, words[2])
+    assert(jit.run(&ram, budget: 42).kind == .timeslice)
+    expect_cpu(jit.machine.cpu, reference.cpu)
+    assert(jit.machine.cpu.gpr[5] == 21 && get(ram, entry + 8) == 0x38a50002)
+    assert(jit.statistics.invalidations > 0 && jit.statistics.memory_exits == 10)
+}
+@test func invalid_reads_tracing_and_other_system_operations_keep_conservative_effects() {
+    var ram = ram_fixture()
+    for instruction in reads {
+        for trace in [false, true] {
+            var cpu = powerpc.interpreter(entry: entry)
+            cpu.cpu.msr = if trace { powerpc.msr_se } else { 0 }
+            let word = if trace { instruction } else { instruction | 1 } // Rc is reserved zero.
+            let completed = cpu.execute_fetched_with_effects(&ram, word)
+            assert(completed.event.kind == .progress && completed.effects == .memory_or_context)
+            assert(cpu.cpu.srr0 == (if trace { entry + 4 } else { entry }))
+        }
+    }
+    // mfpvr r3; mfdec r3; mtspr TBL(write alias),r3; mtmsr r3;
+    // mftb with selector zero (invalid). Their policies remain unchanged.
+    for instruction in [u32(0x7c7f42a6), 0x7c7602a6, 0x7c7c43a6, 0x7c600124, 0x7c6002e6] {
+        var cpu = powerpc.interpreter(entry: entry)
+        cpu.cpu.msr = 0
+        let completed = cpu.execute_fetched_with_effects(&ram, instruction)
+        assert(completed.effects == .memory_or_context)
+    }
+}

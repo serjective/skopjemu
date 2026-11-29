@@ -1,0 +1,225 @@
+import cpu.x86
+import raw
+import jit.ir as jit_ir
+import jit.memory as jit_memory
+
+func fpu_offset() -> Int { return raw.offset_of<x86.Cpu>("fpu") }
+func fx_load(_ program: inout jit_ir.Program, _ checked: Int, offset: Int) -> Int {
+    return program.emit(.checked_load, checked, value: u64(offset))
+}
+func fx_store(_ program: inout jit_ir.Program, _ checked: Int, offset: Int, value: Int) {
+    let _ = program.emit(.checked_store, checked, value, value: u64(offset))
+}
+struct FpuRegisterValues { var significand: Int; var sign_exponent: Int }
+func reorder_fpu_registers(_ program: inout jit_ir.Program, _ input: [FpuRegisterValues; 8], top: Int, to_logical: Bool) -> [FpuRegisterValues; 8] {
+    // Three bounded rotations map logical ST(i) to/from physical R(i).
+    // The context IR uses fixed offsets; a selection network keeps arbitrary
+    // live TOP values native without dynamic host pointers or a helper call.
+    var result = input
+    for stage in 0..<3 {
+        let selected = flag_value(&program, top, u64(stage))
+        let distance = 1 << stage
+        let previous = result
+        for index in 0..<8 {
+            let rotated = (index + (if to_logical { distance } else { 8 - distance })) % 8
+            result[index].significand = program.emit(.select, selected, previous[rotated].significand, third: previous[index].significand)
+            result[index].sign_exponent = program.emit(.select, selected, previous[rotated].sign_exponent, third: previous[index].sign_exponent)
+        }
+    }
+    return result
+}
+func abridged_fpu_tags(_ program: inout jit_ir.Program, _ tags: Int) -> Int {
+    var result = program.constant(0)
+    for physical in 0..<8 {
+        let shifted = immediate(&program, .shift_right, tags, u64(physical * 2))
+        let tag = immediate(&program, .bit_and, shifted, x86.fpu_tag_empty)
+        let empty = immediate(&program, .equal, tag, x86.fpu_tag_empty)
+        let occupied = immediate(&program, .bit_xor, empty, 1)
+        let positioned = immediate(&program, .shift_left, occupied, u64(physical))
+        result = program.emit(.bit_or, result, positioned)
+    }
+    return result
+}
+func restored_fpu_tag(_ program: inout jit_ir.Program, _ value: FpuRegisterValues, occupied: Int) -> Int {
+    let exponent = immediate(&program, .bit_and, value.sign_exponent, x86.fpu_exponent_mask)
+    let zero_exponent = immediate(&program, .equal, exponent, 0)
+    let all_ones_exponent = immediate(&program, .equal, exponent, x86.fpu_exponent_mask)
+    let integer_bit = immediate(&program, .bit_and, value.significand, x86.fpu_integer_bit)
+    let unnormal = immediate(&program, .equal, integer_bit, 0)
+    let exceptional_exponent = program.emit(.bit_or, zero_exponent, all_ones_exponent)
+    let special = program.emit(.bit_or, exceptional_exponent, unnormal)
+    let special_tag = program.constant(x86.fpu_tag_special)
+    let valid_tag = program.constant(x86.fpu_tag_valid)
+    var tag = program.emit(.select, special, special_tag, third: valid_tag)
+    let zero_significand = immediate(&program, .equal, value.significand, 0)
+    let zero = program.emit(.bit_and, zero_exponent, zero_significand)
+    let zero_tag = program.constant(x86.fpu_tag_zero)
+    tag = program.emit(.select, zero, zero_tag, third: tag)
+    let empty_tag = program.constant(x86.fpu_tag_empty)
+    return program.emit(.select, occupied, tag, third: empty_tag)
+}
+func lower_fx_save(_ program: inout jit_ir.Program, _ checked: Int, mode: x86.Mode, sse: Bool, wide_pointers: Bool) {
+    let base = fpu_offset()
+    let control = program.load(base + raw.offset_of<x86.FpuState>("control"))
+    let status = program.load(base + raw.offset_of<x86.FpuState>("status"))
+    let tags = program.load(base + raw.offset_of<x86.FpuState>("tags"))
+    let opcode = program.load(base + raw.offset_of<x86.FpuState>("opcode"))
+    var environment = mask(&program, control, width: 2)
+    let status_word = mask(&program, status, width: 2)
+    let positioned_status = immediate(&program, .shift_left, status_word, 16)
+    environment = program.emit(.bit_or, environment, positioned_status)
+    let abridged = abridged_fpu_tags(&program, tags)
+    let positioned_tags = immediate(&program, .shift_left, abridged, 32)
+    environment = program.emit(.bit_or, environment, positioned_tags)
+    let opcode_bits = immediate(&program, .bit_and, opcode, x86.fpu_opcode_mask)
+    let positioned_opcode = immediate(&program, .shift_left, opcode_bits, 48)
+    environment = program.emit(.bit_or, environment, positioned_opcode)
+    fx_store(&program, checked, offset: x86.fx_environment_offset, value: environment)
+    var instruction = program.load(base + raw.offset_of<x86.FpuState>("instruction_pointer"))
+    var data = program.load(base + raw.offset_of<x86.FpuState>("data_pointer"))
+    if !wide_pointers {
+        instruction = mask(&program, instruction, width: 4)
+        data = mask(&program, data, width: 4)
+        let fcs = program.load(base + raw.offset_of<x86.FpuState>("instruction_selector"))
+        let fds = program.load(base + raw.offset_of<x86.FpuState>("data_selector"))
+        let instruction_selector = mask(&program, fcs, width: 2)
+        let data_selector = mask(&program, fds, width: 2)
+        let positioned_fcs = immediate(&program, .shift_left, instruction_selector, 32)
+        let positioned_fds = immediate(&program, .shift_left, data_selector, 32)
+        instruction = program.emit(.bit_or, instruction, positioned_fcs)
+        data = program.emit(.bit_or, data, positioned_fds)
+    }
+    fx_store(&program, checked, offset: x86.fx_instruction_offset, value: instruction)
+    fx_store(&program, checked, offset: x86.fx_data_offset, value: data)
+    var physical: [FpuRegisterValues; 8] = [FpuRegisterValues(significand: -1, sign_exponent: -1); 8]
+    let register_base = base + raw.offset_of<x86.FpuState>("registers")
+    for index in 0..<8 {
+        let offset = register_base + index * raw.size_of<x86.FpuRegister>()
+        physical[index].significand = program.load(offset + raw.offset_of<x86.FpuRegister>("significand"))
+        let exponent = program.load(offset + raw.offset_of<x86.FpuRegister>("sign_exponent"))
+        physical[index].sign_exponent = mask(&program, exponent, width: 2)
+    }
+    let top = immediate(&program, .shift_right, status, x86.fpu_top_shift)
+    let logical = reorder_fpu_registers(&program, physical, top: top, to_logical: true)
+    for index in 0..<8 {
+        let offset = x86.fx_fpu_offset + index * x86.fx_register_stride
+        fx_store(&program, checked, offset: offset, value: logical[index].significand)
+        fx_store(&program, checked, offset: offset + 8, value: logical[index].sign_exponent)
+    }
+    if sse {
+        let current = program.load(raw.offset_of<x86.Cpu>("mxcsr"))
+        let mxcsr = immediate(&program, .bit_and, current, x86.mxcsr_valid_mask)
+        let control_word = immediate(&program, .bit_or, mxcsr, x86.mxcsr_valid_mask << 32)
+        fx_store(&program, checked, offset: x86.fx_mxcsr_offset, value: control_word)
+        for index in 0..<(if mode == .long64 { 16 } else { 8 }) {
+            let offset = x86.fx_xmm_offset + index * x86.fx_register_stride
+            let low = program.load(vector_offset(index))
+            let high = program.load(vector_offset(index) + 8)
+            fx_store(&program, checked, offset: offset, value: low)
+            fx_store(&program, checked, offset: offset + 8, value: high)
+        }
+    }
+}
+func lower_fx_restore(_ program: inout jit_ir.Program, _ initial_check: Int, linear: Int, prefix: Int, mode: x86.Mode, sse: Bool, wide_pointers: Bool) {
+    var checked = initial_check
+    var mxcsr = -1
+    if sse {
+        let control_word = fx_load(&program, checked, offset: x86.fx_mxcsr_offset)
+        mxcsr = mask(&program, control_word, width: 4)
+        let reserved = immediate(&program, .bit_and, mxcsr, ~x86.mxcsr_valid_mask)
+        let valid = immediate(&program, .equal, reserved, 0)
+        let _ = program.emit(.predicate_guard, valid, value: u64(prefix))
+        // A recovery guard expires checked-address capabilities. Renew the
+        // same full range before any state writes; never weaken that IR rule.
+        let unused_stack = program.constant(0)
+        checked = program.emit(.ram_check_read, linear, unused_stack,
+            value: jit_memory.range_descriptor(8, bytes: x86.fx_state_bytes, stack: false, prefix: prefix))
+    }
+    let environment = fx_load(&program, checked, offset: x86.fx_environment_offset)
+    let control = mask(&program, environment, width: 2)
+    let shifted_status = immediate(&program, .shift_right, environment, 16)
+    let status = mask(&program, shifted_status, width: 2)
+    let abridged = immediate(&program, .shift_right, environment, 32)
+    let shifted_opcode = immediate(&program, .shift_right, environment, 48)
+    let opcode = immediate(&program, .bit_and, shifted_opcode, x86.fpu_opcode_mask)
+    var instruction = fx_load(&program, checked, offset: x86.fx_instruction_offset)
+    var data = fx_load(&program, checked, offset: x86.fx_data_offset)
+    var instruction_selector = program.constant(0)
+    var data_selector = program.constant(0)
+    if wide_pointers {
+        // Sign-extend FIP bit 47, matching the profile's maximum linear width.
+        let shifted = immediate(&program, .shift_left, instruction, 16)
+        instruction = immediate(&program, .shift_signed, shifted, 16)
+    } else {
+        let fcs = immediate(&program, .shift_right, instruction, 32)
+        let fds = immediate(&program, .shift_right, data, 32)
+        instruction_selector = mask(&program, fcs, width: 2)
+        data_selector = mask(&program, fds, width: 2)
+        instruction = mask(&program, instruction, width: 4)
+        data = mask(&program, data, width: 4)
+    }
+    var logical: [FpuRegisterValues; 8] = [FpuRegisterValues(significand: -1, sign_exponent: -1); 8]
+    for index in 0..<8 {
+        let offset = x86.fx_fpu_offset + index * x86.fx_register_stride
+        logical[index].significand = fx_load(&program, checked, offset: offset)
+        let exponent = fx_load(&program, checked, offset: offset + 8)
+        logical[index].sign_exponent = mask(&program, exponent, width: 2)
+    }
+    let top = immediate(&program, .shift_right, status, x86.fpu_top_shift)
+    let physical = reorder_fpu_registers(&program, logical, top: top, to_logical: false)
+    var tags = program.constant(0)
+    let base = fpu_offset()
+    let register_base = base + raw.offset_of<x86.FpuState>("registers")
+    for index in 0..<8 {
+        let occupied = flag_value(&program, abridged, u64(index))
+        let tag = restored_fpu_tag(&program, physical[index], occupied: occupied)
+        let positioned = immediate(&program, .shift_left, tag, u64(index * 2))
+        tags = program.emit(.bit_or, tags, positioned)
+        let offset = register_base + index * raw.size_of<x86.FpuRegister>()
+        program.store(offset + raw.offset_of<x86.FpuRegister>("significand"), physical[index].significand)
+        program.store(offset + raw.offset_of<x86.FpuRegister>("sign_exponent"), physical[index].sign_exponent)
+    }
+    program.store(base + raw.offset_of<x86.FpuState>("control"), control)
+    program.store(base + raw.offset_of<x86.FpuState>("status"), status)
+    program.store(base + raw.offset_of<x86.FpuState>("tags"), tags)
+    program.store(base + raw.offset_of<x86.FpuState>("opcode"), opcode)
+    program.store(base + raw.offset_of<x86.FpuState>("instruction_pointer"), instruction)
+    program.store(base + raw.offset_of<x86.FpuState>("data_pointer"), data)
+    program.store(base + raw.offset_of<x86.FpuState>("instruction_selector"), instruction_selector)
+    program.store(base + raw.offset_of<x86.FpuState>("data_selector"), data_selector)
+    // All permissions and reserved MXCSR bits have already passed. Checked
+    // loads cannot fault, and guest RAM cannot alias the host CPU context;
+    // streaming the remaining XMM fields bounds native register pressure.
+    if sse {
+        program.store(raw.offset_of<x86.Cpu>("mxcsr"), mxcsr)
+        for index in 0..<(if mode == .long64 { 16 } else { 8 }) {
+            let offset = x86.fx_xmm_offset + index * x86.fx_register_stride
+            let low = fx_load(&program, checked, offset: offset)
+            let high = fx_load(&program, checked, offset: offset + 8)
+            program.store(vector_offset(index), low)
+            program.store(vector_offset(index) + 8, high)
+        }
+    }
+}
+func lower_fx_state(_ program: inout jit_ir.Program, _ instruction: x86.Instruction, next: u64, prefix: Int, mode: x86.Mode, controls: Optional<x86.ControlRegisters>) {
+    if let state = controls {
+        if state.cr0 & (x86.cr0_em | x86.cr0_ts) != 0 {
+            let denied = program.constant(0)
+            let _ = program.emit(.predicate_guard, denied, value: u64(prefix))
+        }
+    }
+    let store = instruction.operation == .save_fx_state
+    let operand = if store { instruction.destination } else { instruction.source }
+    let linear = address(&program, operand.address, next: next, bytes: x86.fx_state_bytes)
+    let misalignment = immediate(&program, .bit_and, linear, u64(x86.fx_state_alignment - 1))
+    let aligned = immediate(&program, .equal, misalignment, 0)
+    let _ = program.emit(.predicate_guard, aligned, value: u64(prefix))
+    let unused_stack = program.constant(0)
+    let checked = program.emit(if store { .ram_check_write } else { .ram_check_read }, linear, unused_stack,
+        value: jit_memory.range_descriptor(8, bytes: x86.fx_state_bytes, stack: false, prefix: prefix))
+    // One full-image check precedes every data/state write. Cross-page images
+    // recover canonically; the common single-page case needs only one window.
+    let sse = x86.fx_sse_enabled(controls)
+    if store { lower_fx_save(&program, checked, mode: mode, sse: sse, wide_pointers: instruction.wide_state_pointers) }
+    else { lower_fx_restore(&program, checked, linear: linear, prefix: prefix, mode: mode, sse: sse, wide_pointers: instruction.wide_state_pointers) }
+}

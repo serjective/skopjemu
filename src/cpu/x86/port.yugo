@@ -1,0 +1,166 @@
+import base.memory
+
+// Deferred device completion owns the progress for exactly one INS/OUTS element.
+// Keep only values: no RAM borrow or host pointer survives the port exit.
+struct PortStringProgress {
+    let address_width: Int
+    let index_register: Int
+    let next_index: u64
+    let remaining: u64
+    let repeated: Bool
+    let finished: Bool
+}
+struct PortInputDestination {
+    let owner: memory.RamIdentity
+    let access: ResolvedAccess
+}
+struct PendingPort {
+    let instruction: Instruction
+    let next: u64
+    let port: u64
+    let value: u64
+    let progress: Optional<PortStringProgress> = .none
+    let destination: Optional<PortInputDestination> = .none
+}
+public func port_operation(_ operation: Operation) -> Bool {
+    return operation == .port_read || operation == .port_write ||
+        operation == .port_string_write || operation == .port_string_read
+}
+func input_port_operation(_ operation: Operation) -> Bool {
+    return operation == .port_read || operation == .port_string_read
+}
+func scalar_port_opcode(_ opcode: u8) -> Bool {
+    // IN/OUT immediate-port and DX-port opcode ranges, respectively.
+    return (opcode >= 0xe4 && opcode <= 0xe7) || (opcode >= 0xec && opcode <= 0xef)
+}
+func decode_scalar_port(_ decoder: inout Decoder, _ bytes: ReadSpan<u8>, opcode: u8) -> Result<(), DecodeError> {
+    // Keep port decoding separate to stay within the dispatcher's borrow-analysis budget.
+    let input = opcode & 2 == 0
+    let byte_transfer = opcode & 1 == 0
+    let immediate_port = opcode < 0xe8
+    let default_width = if decoder.default32 { 4 } else { 2 }
+    let alternate_width = if decoder.default32 { 2 } else { 4 }
+    let operand_width = if decoder.operand_override { alternate_width } else { default_width }
+    let width = if byte_transfer { 1 } else { operand_width }
+    decoder.instruction.operation = if input { .port_read } else { .port_write }
+    decoder.instruction.destination = decoder.reg(accumulator,width: width)
+    if immediate_port {
+        let port = u64(decoder.byte(bytes)?)
+        decoder.instruction.source = immediate_operand(port,width: 2)
+    } else {
+        decoder.instruction.source = decoder.reg(data_register,width: 2)
+    }
+    return .ok(())
+}
+func decode_port_string(_ decoder: inout Decoder, opcode: u8) -> Result<(), DecodeError> {
+    if decoder.instruction.repeat == 0xf2 { return .err(.unsupported) }
+    let default_width = if decoder.default32 { 4 } else { 2 }
+    let alternate_width = if decoder.default32 { 2 } else { 4 }
+    let operand_width = if decoder.operand_override { alternate_width } else { default_width }
+    let width = if opcode == 0x6c || opcode == 0x6e { 1 } else { operand_width }
+    let input = opcode == 0x6c || opcode == 0x6d
+    let segment: Segment = if decoder.segment == .ordinary { .ds } else { decoder.segment }
+    decoder.instruction.operation = if input { .port_string_read } else { .port_string_write }
+    // Destination width describes the I/O data transfer, not a GPR write.
+    // DX supplies the fixed 16-bit port number at execution time.
+    if input {
+        // ES is fixed for INS; segment overrides cannot redirect the write.
+        decoder.instruction.destination = Operand(kind: .memory,width: width,
+            address: Address(base: destination_index,width: decoder.address_width,segment: .es,
+                             legacy_segments: decoder.mode != .long64))
+    } else {
+        decoder.instruction.destination = Operand(width: width)
+        decoder.instruction.source = Operand(kind: .memory,width: width,
+            address: Address(base: source_index,width: decoder.address_width,segment: segment,
+                             legacy_segments: decoder.mode != .long64))
+    }
+    decoder.instruction.second_source = decoder.reg(count_register,width: decoder.address_width)
+    return .ok(())
+}
+func prepare_port(_ cpu: inout Cpu, _ ram: inout memory.Ram, _ instruction: Instruction,
+                  next: u64) -> Result<Optional<PendingPort>, CpuError> {
+    let output_string = instruction.operation == .port_string_write
+    let input_string = instruction.operation == .port_string_read
+    let string_operation = output_string || input_string
+    let repeated = string_operation && instruction.repeat == 0xf3
+    let address_width = instruction.second_source.width
+    // Ordinary IN/OUT have no implicit count operand. Do not interpret their
+    // absent width as a register access.
+    let count = if string_operation { cpu.read_register(count_register,width: address_width) } else { 0 }
+    let port = if !string_operation && instruction.source.kind == .immediate {
+        instruction.source.immediate
+    } else { cpu.gpr[data_register] & 0xffff } // DX alone selects one of 65536 ports.
+    let width = instruction.destination.width
+    // Zero-count REP suppresses iterations, not privileged I/O admission checks.
+    check_port_permission(&cpu,&ram,port: port,width: width)?
+    if repeated && count == 0 {
+        // Once admitted, count zero skips all memory accesses and preserves
+        // the full index/count registers, including address-size-32 high halves.
+        cpu.rip = next
+        cpu.retire_instruction()
+        return .ok(.none)
+    }
+    if !string_operation {
+        return .ok(.some(PendingPort(instruction: instruction,next: next,port: port,
+            value: cpu.read_register(accumulator,width: width))))
+    }
+    // Memory validation follows I/O permission checking and must finish before
+    // the board sees an event. Translation/segment failures keep index/count
+    // progress intact; their ordinary page-table/CR2 effects still apply.
+    var value: u64 = 0
+    var destination: Optional<PortInputDestination> = .none
+    if input_string {
+        let linear = operand_address(cpu,instruction.destination,next: next,access: .write)?
+        // Preflight both fragments before consuming port input; only page-table A/D effects may survive failure.
+        let access = resolve_data_range(&cpu,&ram,linear: linear,width: width,access: .write,alignment: width)?
+        destination = .some(PortInputDestination(owner: ram.identity(),access: access))
+    } else {
+        value = read_operand(&cpu,&ram,instruction.source,next: next)?
+    }
+    let bytes = u64(width)
+    let delta = if cpu.flags.stored & direction_flag != 0 { u64(0) &- bytes } else { bytes }
+    let remaining = if repeated { count-1 } else { count }
+    let finished = !repeated || remaining == 0
+    let index_register = if input_string { destination_index } else { source_index }
+    let progress = PortStringProgress(address_width: address_width,index_register: index_register,
+        next_index: cpu.gpr[index_register] &+ delta,
+        remaining: remaining,repeated: repeated,finished: finished)
+    return .ok(.some(PendingPort(instruction: instruction,next: if finished { next } else { cpu.rip },
+        port: port,value: value,progress: .some(progress),destination: destination)))
+}
+func complete_port(_ cpu: inout Cpu, _ pending: PendingPort, value: u64) {
+    if pending.instruction.operation == .port_read {
+        cpu.write_register(accumulator,width: pending.instruction.destination.width,value: value)
+    }
+    var finished = true
+    if let progress = pending.progress {
+        cpu.write_register(progress.index_register,width: progress.address_width,value: progress.next_index)
+        if progress.repeated { cpu.write_register(count_register,width: progress.address_width,value: progress.remaining) }
+        finished = progress.finished
+    }
+    cpu.rip = pending.next
+    // One external transaction completes one REP work unit. The instruction
+    // (and its RF/SS/STI retirement effects) completes only on the final unit.
+    if finished { cpu.retire_instruction() }
+}
+func store_port_input(_ ram: inout memory.Ram, _ destination: PortInputDestination,
+                      value: u64) -> Result<(), StaticString> {
+    if !destination.owner.matches(ram) { return .err("x86 port input completion uses a different RAM owner") }
+    let access = destination.access
+    // Address translation belongs to the attempted instruction. Retain its
+    // physical destinations across device-side DMA/page-table edits, but never
+    // retain pointers. Validate all backing before committing either fragment.
+    if !ram.cpu_contains(access.first_physical,u64(access.first_bytes), access: .write) {
+        return .err("x86 port input destination is no longer backed by RAM")
+    }
+    let second_bytes = access.width-access.first_bytes
+    if second_bytes != 0 && !ram.cpu_contains(access.second_physical,u64(second_bytes), access: .write) {
+        return .err("x86 port input destination is no longer backed by RAM")
+    }
+    let masked = value & width_mask(access.width)
+    if second_bytes == 0 { return ram.cpu_write(access.first_physical,access.width,masked) }
+    for index in 0..<access.width {
+        ram.cpu_write(resolved_physical_byte(access,index),1,(masked>>u64(index*8)) & 255)?
+    }
+    return .ok(())
+}

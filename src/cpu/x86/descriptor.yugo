@@ -1,0 +1,315 @@
+import base.memory
+
+const selector_rpl: u16 = 3 // Selector bits 1:0 are the requested privilege level.
+const selector_local: u16 = 1 << 2 // TI selects the LDT instead of the GDT.
+const descriptor_bytes: u64 = 8 // Ordinary code/data descriptors are eight bytes.
+const descriptor_accessed: u64 = u64(1) << 40 // Type bit 0, in descriptor access byte 5.
+const descriptor_readable: u64 = u64(1) << 41 // Type bit 1: readable code or writable data.
+const descriptor_conforming: u64 = u64(1) << 42 // Type bit 2: conforming code or expand-down data.
+const descriptor_code: u64 = u64(1) << 43 // Code/data type bit 3 selects executable code.
+const descriptor_application: u64 = u64(1) << 44 // S=1: ordinary code or data, not a system descriptor.
+const descriptor_present: u64 = u64(1) << 47 // P flag in the access byte.
+const descriptor_long: u64 = u64(1) << 53 // CS.L selects 64-bit code while EFER.LMA=1.
+const descriptor_default32: u64 = u64(1) << 54 // D/B: code defaults, stack size, or expand-down bound.
+const descriptor_granularity: u64 = u64(1) << 55 // G scales the limit in 4-KiB pages.
+const full_legacy_limit: u64 = 0xffffffff
+
+public struct DescriptorTable {
+    public var base: u64 = 0 // Guest linear address, not a physical table pointer.
+    public var limit: u16 = 0 // Highest permitted byte offset, inclusive.
+}
+public struct SegmentCache {
+    // Flat loader-entry data cache. Later GDT writes never alter hidden state
+    // implicitly. An unusable/null selector is retained but cannot be accessed
+    // outside 64-bit mode, where data-segment attributes are ignored.
+    public var selector: u16 = 16
+    public var base: u64 = 0
+    public var limit: u64 = full_legacy_limit
+    public var privilege: u8 = 0
+    public var conforming: Bool = false
+    public var readable: Bool = true
+    public var executable: Bool = false
+    public var writable: Bool = true
+    public var expand_down: Bool = false
+    public var usable: Bool = true
+    public var long_code: Bool = false
+    public var default32: Bool = true
+}
+public const flat_code_segment: SegmentCache = SegmentCache(selector: 8, executable: true, writable: false)
+struct SegmentDescriptor {
+    let linear: u64
+    let bits: u64
+}
+struct DescriptorRegion {
+    let base: u64
+    let limit: u64 // LDT granularity can exceed GDTR's 16-bit limit.
+}
+func descriptor_region(_ cpu: borrowing Cpu, selector: u16) -> Optional<DescriptorRegion> {
+    if selector & selector_local != 0 {
+        if !cpu.ldtr.valid { return .none }
+        return .some(DescriptorRegion(base: cpu.ldtr.base,limit: cpu.ldtr.limit))
+    }
+    return .some(DescriptorRegion(base: cpu.gdtr.base,limit: u64(cpu.gdtr.limit)))
+}
+func decoded_segment(_ descriptor: u64, selector: u16) -> SegmentCache {
+    let executable = descriptor & descriptor_code != 0
+    var limit = (descriptor & 0xffff) | ((descriptor >> 32) & 0xf0000)
+    if descriptor & descriptor_granularity != 0 { limit = (limit << 12) | 4095 }
+    let base = ((descriptor >> 16) & 0xffffff) | ((descriptor >> 32) & 0xff000000)
+    return SegmentCache(selector: selector, base: base, limit: limit, privilege: u8((descriptor >> 45) & 3),
+        conforming: executable && descriptor & descriptor_conforming != 0,
+        readable: !executable || descriptor & descriptor_readable != 0,
+        executable: executable, writable: !executable && descriptor & descriptor_readable != 0,
+        expand_down: !executable && descriptor & descriptor_conforming != 0,
+        long_code: descriptor & descriptor_long != 0, default32: descriptor & descriptor_default32 != 0)
+}
+public func flat_code(_ cpu: borrowing Cpu) -> Bool {
+    return cpu.mode == .long64 || (cpu.mode == .protected32 && cpu.cs.default32 && cpu.cs.base == 0 && cpu.cs.limit == full_legacy_limit)
+}
+public func code_linear(_ cpu: borrowing Cpu, offset: u64, bytes: Int) -> Result<u64, CpuError> {
+    assert(bytes > 0)
+    let last = u64(bytes - 1)
+    if cpu.mode == .long64 {
+        if last > ~u64(0) - offset || !canonical(offset) || !canonical(offset + last) {
+            return .err(.guest(GuestFault(vector: 13, error_code: .some(0), address: .some(offset))))
+        }
+        return .ok(offset) // Long-mode CS base and limit are ignored.
+    }
+    if offset > cpu.cs.limit || last > cpu.cs.limit - offset { return .err(protection_fault()) }
+    return .ok((cpu.cs.base + offset) & full_legacy_limit)
+}
+func ia32e_active(_ cpu: borrowing Cpu) -> Bool {
+    if let controls = cpu.controls { return controls.efer & efer_lma != 0 }
+    return cpu.mode == .long64 // Synthetic long-mode fixtures still have 64-bit CS semantics.
+}
+func selector_fault(_ selector: u16, present: Bool = true) -> CpuError {
+    // Error-code EXT=IDT=0; TI/index identify the offending descriptor. RPL
+    // is not part of a segment-selector exception error code.
+    return .guest(GuestFault(vector: if present { 13 } else { 11 }, error_code: .some(u32(selector & ~selector_rpl))))
+}
+func load_descriptor_table(_ cpu: inout Cpu, _ ram: inout memory.Ram, _ instruction: Instruction, next: u64) -> Result<(), CpuError> {
+    if cpu.privilege != 0 { return .err(protection_fault()) }
+    let base_bytes = if cpu.mode == .long64 { 8 } else { 4 }
+    var extent = instruction.source
+    extent.width = base_bytes + 2
+    let linear = operand_address(cpu, extent, next: next)?
+    let limit = read_linear(&cpu.paging, &ram, linear: linear, width: 2)?
+    var base = read_linear(&cpu.paging, &ram, linear: linear + 2, width: base_bytes)?
+    if instruction.source.width == 2 { base &= 0x00ffffff } // 16-bit LGDT/LIDT use only base bits 23:0.
+    if cpu.mode == .long64 && !canonical(base) { return .err(protection_fault()) }
+    let table = DescriptorTable(base: base, limit: u16(limit))
+    // A fault anywhere in the six/ten-byte operand preserves the old table.
+    if instruction.operation == .load_gdt { cpu.gdtr = table }
+    else { cpu.idtr = table }
+    return .ok(())
+}
+func read_descriptor(_ cpu: inout Cpu, _ ram: inout memory.Ram, selector: u16,
+                     address_error_code: u32 = 0) -> Result<SegmentDescriptor, CpuError> {
+    if selector & ~selector_rpl == 0 { return .err(protection_fault()) }
+    // TI=1,index=0 is a real LDT entry, not a null selector. Only GDT slot
+    // zero is null. An invalid LDTR faults before touching descriptor memory.
+    guard let region = descriptor_region(cpu,selector: selector) else { return .err(selector_fault(selector)) }
+    let index = u64(selector & ~u16(7))
+    if index + descriptor_bytes - 1 > region.limit { return .err(selector_fault(selector)) }
+    // A segment load identifies its descriptor in #GP's error code; other
+    // implicit lookups retain their caller's address-fault convention.
+    let address_error = CpuError.guest(GuestFault(vector: 13,error_code: .some(address_error_code)))
+    if index + descriptor_bytes - 1 > ~u64(0) - region.base { return .err(address_error) }
+    let linear = region.base + index
+    let active = ia32e_active(cpu)
+    if active && (!canonical(linear) || !canonical(linear + descriptor_bytes - 1)) { return .err(address_error) }
+    if !active && linear + descriptor_bytes - 1 > full_legacy_limit {
+        return .err(.unsupported("x86 descriptor-table access across the 32-bit linear address boundary is not implemented"))
+    }
+    // Implicit descriptor accesses use supervisor paging permissions even when
+    // the executing code is ring 3. Their #PF error code must therefore have U=0.
+    let bits = read_linear(&cpu.paging, &ram, linear: linear, width: 8, user: false)?
+    return .ok(SegmentDescriptor(linear: linear, bits: bits))
+}
+func access_descriptor(_ cpu: inout Cpu, _ ram: inout memory.Ram, _ descriptor: SegmentDescriptor) -> Result<(), CpuError> {
+    if descriptor.bits & descriptor_accessed == 0 {
+        // A-bit writes can #PF under CR0.WP. Complete them before committing
+        // a segment cache, through the canonical page/code witness writer.
+        let accessed_byte = ((descriptor.bits | descriptor_accessed) >> 40) & 255
+        write_linear(&cpu.paging, &ram, linear: descriptor.linear + 5, width: 1, value: accessed_byte, user: false)?
+    }
+    return .ok(())
+}
+public func verify_segment_operation(_ operation: Operation) -> Bool {
+    return operation == .verify_read || operation == .verify_write
+}
+func verify_segment(_ cpu: inout Cpu, _ ram: inout memory.Ram, selector: u16, writing: Bool) -> Result<Bool, CpuError> {
+    // Invalid selectors clear ZF instead of faulting; TI=1/index=0 is valid.
+    if selector & ~selector_rpl == 0 { return .ok(false) }
+    guard let region = descriptor_region(cpu,selector: selector) else { return .ok(false) }
+    let index = u64(selector & ~u16(7))
+    if index + descriptor_bytes - 1 > region.limit { return .ok(false) }
+    let descriptor = read_descriptor(&cpu, &ram,selector: selector)?
+    if descriptor.bits & descriptor_application == 0 { return .ok(false) }
+    let segment = decoded_segment(descriptor.bits,selector: selector)
+    if !segment.conforming && (cpu.privilege > segment.privilege || u8(selector & selector_rpl) > segment.privilege) {
+        return .ok(false)
+    }
+    // Presence is deliberately not tested. This query does not load a cache,
+    // touch segment contents, or set the descriptor's accessed bit.
+    return .ok(if writing { segment.writable } else { segment.readable })
+}
+func execute_verify_segment(_ cpu: inout Cpu, _ ram: inout memory.Ram, _ instruction: Instruction, next: u64) -> Result<(), CpuError> {
+    if cpu.mode == .real16 || cpu.flags.read() & virtual_mode_flag != 0 { return .err(.guest(GuestFault(vector: 6))) }
+    // All protected-mode privilege levels may query descriptors, even with
+    // CR4.UMIP set. Read the explicit word before inspecting its selector.
+    let source = read_operand(&cpu, &ram,instruction.source,next: next)?
+    let allowed = verify_segment(&cpu, &ram,selector: u16(truncating: source),writing: instruction.operation == .verify_write)?
+    // Both explicit and implicit reads may fault. Materialize and replace ZF
+    // only after they finish, preserving all other deferred flag results.
+    let flags = cpu.flags.read() & ~zero_flag
+    cpu.flags.set(flags | (if allowed { zero_flag } else { 0 }))
+    return .ok(())
+}
+// Ordinary direct far CALL/JMP share descriptor validation. Keep target and
+// stack checks at the instruction site: CALL checks the stack before target
+// bounds, whereas JMP has no stack access. This helper commits no CPU state.
+func validate_far_code(_ cpu: borrowing Cpu, _ loaded: SegmentDescriptor, selector: u16) -> Result<SegmentDescriptor, CpuError> {
+    let descriptor = loaded.bits
+    let active = ia32e_active(cpu)
+    if descriptor & descriptor_application == 0 {
+        let kind = (descriptor >> 40) & 15
+        // Busy TSS types (3/11) are never valid direct CALL/JMP destinations.
+        let legacy_transfer = kind == 1 || kind == 4 || kind == 5 || kind == 9
+        if kind == 12 || (!active && legacy_transfer) {
+            return .err(.unsupported("x86 far transfers through call/task gates or TSS descriptors are not implemented"))
+        }
+        return .err(selector_fault(selector))
+    }
+    if descriptor & descriptor_code == 0 { return .err(selector_fault(selector)) }
+    let long_code = active && descriptor & descriptor_long != 0
+    let default32 = descriptor & descriptor_default32 != 0
+    if long_code && default32 { return .err(selector_fault(selector)) }
+    let privilege = u8((descriptor >> 45) & 3)
+    let conforming = descriptor & descriptor_conforming != 0
+    if conforming {
+        if privilege > cpu.privilege { return .err(selector_fault(selector)) }
+    } else if privilege != cpu.privilege || u8(selector & selector_rpl) > cpu.privilege {
+        return .err(selector_fault(selector))
+    }
+    if descriptor & descriptor_present == 0 { return .err(selector_fault(selector, present: false)) }
+    return .ok(loaded)
+}
+public func jump_segment(_ cpu: inout Cpu, _ ram: inout memory.Ram, selector: u16, offset: u64) -> Result<u64, CpuError> {
+    if cpu.mode == .real16 || virtual_8086(cpu) {
+        if offset > cpu.cs.limit { return .err(protection_fault()) }
+        cpu.cs = paragraph_code(cpu, selector: selector)
+        return .ok(offset)
+    }
+    let descriptor = read_descriptor(&cpu, &ram, selector: selector)?
+    if legacy_call_gate(cpu, descriptor.bits) {
+        let gate = resolve_call_gate(&cpu, &ram, descriptor, selector: selector, jumping: true)?
+        if gate.target > gate.code.limit { return .err(protection_fault()) }
+        access_descriptor(&cpu, &ram, gate.descriptor)?
+        cpu.cs = gate.code
+        cpu.mode = .protected32
+        return .ok(gate.target)
+    }
+    let loaded = validate_far_code(cpu, descriptor, selector: selector)?
+    let long_code = ia32e_active(cpu) && loaded.bits & descriptor_long != 0
+    let next = decoded_segment(loaded.bits, selector: (selector & ~selector_rpl) | u16(cpu.privilege))
+    if !long_code && offset > next.limit { return .err(protection_fault()) }
+    if !canonical(offset) { return .err(protection_fault()) }
+    access_descriptor(&cpu, &ram, loaded)?
+    cpu.cs = next
+    cpu.mode = if long_code { .long64 } else { .protected32 }
+    return .ok(offset)
+}
+public func segment_cache(_ cpu: borrowing Cpu, _ segment: Segment) -> SegmentCache {
+    switch segment {
+    case .cs: return cpu.cs
+    case .ss: return cpu.ss
+    case .es: return cpu.es
+    case .fs: return cpu.fs
+    case .gs: return cpu.gs
+    default: return cpu.ds
+    }
+}
+func install_segment(_ cpu: inout Cpu, _ segment: Segment, _ cache: SegmentCache) {
+    switch segment {
+    case .ss: cpu.ss = cache
+    case .es: cpu.es = cache
+    case .fs: cpu.fs = cache
+    case .gs: cpu.gs = cache
+    case .ds: cpu.ds = cache
+    default: assert(false) // CS uses far transfers, and .ordinary is not a register.
+    }
+}
+public func load_segment(_ cpu: inout Cpu, _ ram: inout memory.Ram, segment: Segment, selector: u16) -> Result<(), CpuError> {
+    if segment == .cs || segment == .ordinary { return .err(.guest(GuestFault(vector: 6))) }
+    if virtual_8086(cpu) {
+        install_segment(&cpu, segment, virtual_segment(selector: selector))
+        return .ok(())
+    }
+    if cpu.mode == .real16 {
+        let loaded = real_segment_load(segment_cache(cpu, segment), selector: selector)
+        install_segment(&cpu, segment, loaded)
+        return .ok(())
+    }
+    let stack = segment == .ss
+    if selector & ~selector_rpl == 0 {
+        if stack && (cpu.mode != .long64 || cpu.privilege == 3 || u8(selector & selector_rpl) != cpu.privilege) {
+            return .err(protection_fault())
+        }
+        // The profile clears hidden base/limit on null loads, including FS/GS.
+        // In 64-bit mode only FS/GS's base matters; other attributes are ignored.
+        install_segment(&cpu, segment, SegmentCache(selector: selector, limit: 0, usable: false, default32: false))
+        return .ok(())
+    }
+    if stack && u8(selector & selector_rpl) != cpu.privilege { return .err(selector_fault(selector)) }
+    // Noncanonical descriptor addresses report #GP(selector); explicit operands report #GP(0).
+    let loaded = read_descriptor(&cpu, &ram,selector: selector,address_error_code: u32(selector & ~selector_rpl))?
+    let cache = decoded_segment(loaded.bits, selector: selector)
+    if loaded.bits & descriptor_application == 0 { return .err(selector_fault(selector)) }
+    if stack {
+        if cache.executable || !cache.writable || cache.privilege != cpu.privilege { return .err(selector_fault(selector)) }
+    } else {
+        if !cache.readable { return .err(selector_fault(selector)) }
+        if !cache.conforming && (cpu.privilege > cache.privilege || u8(selector & selector_rpl) > cache.privilege) {
+            return .err(selector_fault(selector))
+        }
+    }
+    if loaded.bits & descriptor_present == 0 {
+        if stack { return .err(.guest(GuestFault(vector: 12, error_code: .some(u32(selector & ~selector_rpl))))) }
+        return .err(selector_fault(selector, present: false))
+    }
+    access_descriptor(&cpu, &ram, loaded)?
+    install_segment(&cpu, segment, cache)
+    return .ok(())
+}
+struct FarPointer {
+    let offset: u64
+    let selector: u16
+}
+func read_far_pointer(_ cpu: inout Cpu, _ ram: inout memory.Ram, _ source: Operand, next: u64) -> Result<FarPointer, CpuError> {
+    let width = source.width
+    var extent = source
+    extent.width = width + 2 // The offset is followed immediately by the selector word.
+    let linear = operand_address(cpu,extent,next: next)?
+    // A far pointer aligns to its offset width, not the aggregate byte count.
+    // Check both fields' pages before #AC or reading either field.
+    let resolved = resolve_data_range(&cpu,&ram,linear: linear,width: extent.width,
+        access: .read,alignment: width)?
+    let offset = read_resolved_scalar(ram,resolved_subrange(resolved,offset: 0,width: width))?
+    let selector = u16(read_resolved_scalar(ram,resolved_subrange(resolved,offset: width,width: 2))?)
+    return .ok(FarPointer(offset: offset,selector: selector))
+}
+func execute_load_far_pointer(_ cpu: inout Cpu, _ ram: inout memory.Ram, _ instruction: Instruction, next: u64) -> Result<(), CpuError> {
+    let pointer = read_far_pointer(&cpu, &ram,instruction.source,next: next)?
+    load_segment(&cpu, &ram,segment: instruction.segment_register,selector: pointer.selector)?
+    // Descriptor validation and its accessed-bit write may fault. Only then
+    // commit the infallible GPR write. The offset is data, so even a qword
+    // noncanonical value is valid until a later instruction uses it as an address.
+    cpu.write_register(instruction.destination.register,width: instruction.destination.width,value: pointer.offset)
+    return .ok(())
+}
+func execute_far_jump(_ cpu: inout Cpu, _ ram: inout memory.Ram, _ instruction: Instruction, next: u64) -> Result<u64, CpuError> {
+    var pointer = FarPointer(offset: instruction.source.immediate,selector: instruction.far_selector)
+    if instruction.source.kind == .memory { pointer = read_far_pointer(&cpu, &ram,instruction.source,next: next)? }
+    return jump_segment(&cpu, &ram,selector: pointer.selector,offset: pointer.offset)
+}

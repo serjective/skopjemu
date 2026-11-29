@@ -1,0 +1,250 @@
+import core
+import services.guest_transfer
+import sync
+
+public enum Operation: core.Equatable { case ping; case network; case info; case time_sync; case shutdown; case reboot; case transfer; case exec }
+public enum Phase: core.Equatable { case idle; case pending; case complete; case failed }
+public enum PowerPhase: core.Equatable { case idle; case requested; case delivered; case shutdown; case rebooted; case failed; case cancelled; case timed_out }
+public enum Transition: core.Equatable { case stopped; case shutdown; case reboot }
+public protocol FileClient {
+    func guest_transfer_start(_ options: guest_transfer.Options, generation: Optional<u64>) -> Bool
+    func guest_transfer_cancel() -> Bool
+}
+public const request_timeout_ns: Int = 10000000000 // ten seconds, including stream synchronization
+public const power_timeout_ns: Int = 60000000000 // sixty host seconds after delivery to observe the OS transition
+public const heartbeat_interval_ns: Int = 5000000000 // freshness probe every five host seconds
+const response_timeout_ns: Int = 5000000000 // maximum wait for one QGA response or command delivery
+public func power_operation(_ operation: Operation) -> Bool { return operation == .shutdown || operation == .reboot }
+public struct Status {
+    public var enabled: Bool = false
+    public var driver_ready: Bool = false
+    public var connected: Bool = false
+    public var ready: Bool = false
+    public var last_seen_ns: Int = 0
+    public var network_time_ns: Int = 0
+    public var interfaces: Optional<sync.Array<u8>> = .none
+    public var information: Optional<sync.Array<u8>> = .none
+    public var information_time_ns: Int = 0
+    public var file_capabilities: Optional<FileCapabilities> = .none
+    public var synced_time_ns: Optional<u64> = .none
+    public var time_sync_time_ns: Int = 0
+    public var power_phase: PowerPhase = .idle
+    public var phase: Phase = .idle
+    public var operation: Operation = .ping
+    public var generation: u64 = 0
+    public var message: StaticString = "guest agent disabled"
+    public var error: Optional<sync.Array<u8>> = .none
+    // Guest command execution was enabled at launch (--guest-exec).
+    public var exec_allowed: Bool = false
+    // Process ID of the latest guest-exec, kept after a timeout so a client
+    // can see which guest process may still be running.
+    public var exec_pid: Optional<u64> = .none
+}
+struct State {
+    var status: Status
+    var deadline: Int = 0
+    var next_id: u64 = 0
+    var exec_request: Optional<ExecRequest>
+    var exec_result: Optional<ExecResult>
+}
+public struct Channel {
+    public let transfer: guest_transfer.Channel
+    private let state: sync.Shared<Mutex<State>>
+    public func status() -> Status { return core.lock_mutex(self.state.pointee).pointee.status }
+    public func request(_ operation: Operation, now: Int) -> Bool {
+        // Transfers and commands require fresh, validated options.
+        if operation == .transfer || operation == .exec { return false }
+        let state = core.lock_mutex(self.state.pointee)
+        if !state.pointee.status.enabled || !state.pointee.status.connected || state.pointee.status.phase == .pending { return false }
+        state.pointee.status.generation += 1
+        state.pointee.status.phase = .pending
+        state.pointee.status.operation = operation
+        state.pointee.status.message = "waiting for guest agent"
+        state.pointee.status.error = .none
+        if power_operation(operation) { state.pointee.status.power_phase = .requested }
+        state.pointee.deadline = now + request_timeout_ns
+        return true
+    }
+    public func request_exec(_ request: ExecRequest, now: Int) -> Bool {
+        if case .err(_) = validate_exec(request) { return false }
+        let state = core.lock_mutex(self.state.pointee)
+        if !state.pointee.status.enabled || !state.pointee.status.exec_allowed || !state.pointee.status.connected ||
+            state.pointee.status.phase == .pending { return false }
+        state.pointee.status.generation += 1
+        state.pointee.status.phase = .pending
+        state.pointee.status.operation = .exec
+        state.pointee.status.message = "waiting for guest agent"
+        state.pointee.status.error = .none
+        state.pointee.status.exec_pid = .none
+        state.pointee.exec_request = .some(request)
+        state.pointee.exec_result = .none
+        // Synchronization and the capability check share the ordinary
+        // request budget; the command itself then has its own timeout.
+        state.pointee.deadline = now + request_timeout_ns + request.timeout_ns
+        return true
+    }
+    func exec_request(_ generation: u64) -> Optional<ExecRequest> {
+        let state = core.lock_mutex(self.state.pointee)
+        if state.pointee.status.generation != generation { return .none }
+        return state.pointee.exec_request
+    }
+    func exec_started(_ generation: u64, pid: u64) {
+        let state = core.lock_mutex(self.state.pointee)
+        if state.pointee.status.generation != generation || state.pointee.status.phase != .pending { return }
+        state.pointee.status.exec_pid = .some(pid)
+        state.pointee.status.message = "guest command started; waiting for it to exit"
+    }
+    func exec_finished(_ generation: u64, _ result: ExecResult) {
+        let state = core.lock_mutex(self.state.pointee)
+        if state.pointee.status.generation != generation || state.pointee.status.phase != .pending { return }
+        state.pointee.exec_result = .some(result)
+    }
+    // The finished command's result, retained until the next guest.exec.
+    public func exec_result() -> Optional<ExecResult> { return core.lock_mutex(self.state.pointee).pointee.exec_result }
+    public func request_transfer(_ options: guest_transfer.Options, now: Int) -> Bool {
+        let state = core.lock_mutex(self.state.pointee)
+        if !state.pointee.status.enabled || !state.pointee.status.connected || state.pointee.status.phase == .pending { return false }
+        if !self.transfer.request(options, now: now) { return false }
+        state.pointee.status.generation += 1
+        state.pointee.status.phase = .pending
+        state.pointee.status.operation = .transfer
+        state.pointee.status.message = "file transfer accepted"
+        state.pointee.status.error = .none
+        return true
+    }
+    public func expire(_ now: Int) {
+        let state = core.lock_mutex(self.state.pointee)
+        if state.pointee.status.phase == .pending && state.pointee.status.operation == .transfer {
+            self.transfer.expire(now)
+            let transfer = self.transfer.status()
+            if !guest_transfer.active(transfer.phase) {
+                state.pointee.status.phase = if transfer.phase == .complete { .complete } else { .failed }
+                state.pointee.status.message = transfer.message
+                state.pointee.status.error = transfer.error
+            }
+        } else if state.pointee.status.phase == .pending && now >= state.pointee.deadline {
+            state.pointee.status.phase = .failed
+            state.pointee.status.message = "guest agent request timed out"
+            if state.pointee.status.operation == .exec {
+                // QGA cannot terminate a guest-exec process; exec_pid names it.
+                state.pointee.status.message = "guest command did not exit before its timeout and may still be running"
+            }
+            if power_operation(state.pointee.status.operation) {
+                state.pointee.status.power_phase = .timed_out
+                state.pointee.status.message = "guest power transition was not observed before timeout; request is not retried"
+            }
+            state.pointee.status.ready = false
+        }
+        if now - state.pointee.status.last_seen_ns >= request_timeout_ns { state.pointee.status.ready = false }
+    }
+    public func reset() {
+        self.transfer.abort("guest agent disconnected or reset; destination may be incomplete")
+        let state = core.lock_mutex(self.state.pointee)
+        let old = state.pointee.status
+        // Closing the agent is normal during OS shutdown. A delivered power
+        // request survives port/device reset until the session observes the
+        // guest transition, cancels the epoch, or expires the host deadline.
+        let waiting_for_power = old.phase == .pending && old.power_phase == .delivered && power_operation(old.operation)
+        let cancelled = old.phase == .pending && !waiting_for_power
+        var message = old.message
+        if cancelled || old.phase == .idle {
+            message = if old.enabled { "guest agent disconnected or reset" } else { "guest agent disabled" }
+        }
+        state.pointee.status = Status(enabled: old.enabled,
+            power_phase: if cancelled && power_operation(old.operation) { .cancelled } else { old.power_phase },
+            phase: if cancelled { .failed } else { old.phase }, operation: old.operation, generation: old.generation,
+            message: message, error: old.error, exec_allowed: old.exec_allowed, exec_pid: old.exec_pid)
+        // IDs survive device/VM resets, so no retired response matches a new
+        // transaction even if a guest violates the port close/open ordering.
+    }
+    public func retire(_ transition: Transition, now: Int) {
+        self.transfer.abort("VM epoch ended during file transfer; destination may be incomplete")
+        self.expire(now)
+        let state = core.lock_mutex(self.state.pointee)
+        if state.pointee.status.phase != .pending { return }
+        let operation = state.pointee.status.operation
+        let delivered = state.pointee.status.power_phase == .delivered && power_operation(operation)
+        let shutdown_observed = operation == .shutdown && transition == .shutdown
+        let reboot_observed = operation == .reboot && transition == .reboot
+        let matched = delivered && (shutdown_observed || reboot_observed)
+        state.pointee.status.phase = if matched { .complete } else { .failed }
+        state.pointee.status.ready = false
+        if matched {
+            state.pointee.status.power_phase = if transition == .shutdown { .shutdown } else { .rebooted }
+            state.pointee.status.message = if transition == .shutdown { "guest shutdown observed" } else { "guest reboot observed; waiting for a new agent connection" }
+        } else {
+            if power_operation(operation) { state.pointee.status.power_phase = .cancelled }
+            state.pointee.status.message = "VM epoch ended without the requested guest transition"
+        }
+    }
+    func delivered(_ generation: u64, now: Int) {
+        let state = core.lock_mutex(self.state.pointee)
+        if state.pointee.status.generation != generation || state.pointee.status.phase != .pending { return }
+        state.pointee.status.power_phase = .delivered
+        state.pointee.status.message = "guest power request delivered; waiting for the OS transition"
+        state.pointee.deadline = now + power_timeout_ns
+    }
+    func informed(_ bytes: core.Array<u8>, _ capabilities: Capabilities, now: Int) {
+        let state = core.lock_mutex(self.state.pointee)
+        state.pointee.status.information = .some(sync.share_array(consume bytes))
+        state.pointee.status.information_time_ns = now
+        let handles = capabilities.file_open && capabilities.file_close
+        state.pointee.status.file_capabilities = .some(FileCapabilities(
+            upload: handles && capabilities.file_write && capabilities.file_flush,
+            download: handles && capabilities.file_read))
+    }
+    func synchronized_time(_ timestamp: u64, now: Int) {
+        let state = core.lock_mutex(self.state.pointee)
+        state.pointee.status.synced_time_ns = .some(timestamp)
+        state.pointee.status.time_sync_time_ns = now
+    }
+    func connection(driver_ready: Bool, open: Bool) {
+        let state = core.lock_mutex(self.state.pointee)
+        state.pointee.status.driver_ready = driver_ready
+        state.pointee.status.connected = open
+        if state.pointee.status.phase == .idle {
+            state.pointee.status.message = if open { "waiting for guest agent response" }
+                else if driver_ready { "waiting for guest agent process" } else { "waiting for guest serial driver" }
+        }
+    }
+    func identifier() -> u64 {
+        let state = core.lock_mutex(self.state.pointee)
+        state.pointee.next_id += 1
+        return state.pointee.next_id
+    }
+    func observed(_ now: Int) {
+        let state = core.lock_mutex(self.state.pointee)
+        state.pointee.status.ready = true
+        state.pointee.status.last_seen_ns = now
+        if state.pointee.status.phase == .idle { state.pointee.status.message = "guest agent responded" }
+    }
+    func lost(_ reason: StaticString) {
+        let state = core.lock_mutex(self.state.pointee)
+        state.pointee.status.ready = false
+        state.pointee.status.message = reason
+    }
+    func complete(_ generation: u64, success: Bool, message: StaticString,
+                  interfaces: Optional<core.Array<u8>>, error: Optional<core.Array<u8>>, now: Int) {
+        let state = core.lock_mutex(self.state.pointee)
+        if state.pointee.status.phase != .pending || generation != state.pointee.status.generation { return }
+        if state.pointee.status.operation == .transfer && !success { self.transfer.abort(message) }
+        state.pointee.status.phase = if success { .complete } else { .failed }
+        state.pointee.status.message = message
+        // Agent replies are copied into the status the frontends read under
+        // this mutex; they are bounded by the agent's reply limit.
+        state.pointee.status.error = switch error {
+        case .some(let text): .some(sync.share_array(consume text))
+        case .none: .none
+        }
+        if !success && power_operation(state.pointee.status.operation) { state.pointee.status.power_phase = .failed }
+        if let value = interfaces {
+            state.pointee.status.interfaces = .some(sync.share_array(consume value))
+            state.pointee.status.network_time_ns = now
+        }
+    }
+}
+public func channel(enabled: Bool, seed: u64 = 0, exec: Bool = false) -> Channel {
+    return Channel(transfer: guest_transfer.channel(), state: sync.shared(core.mutex(State(status: Status(enabled: enabled,
+        message: if enabled { "waiting for guest serial driver" } else { "guest agent disabled" }, exec_allowed: enabled && exec),
+        next_id: seed, exec_request: .none, exec_result: .none))))
+}

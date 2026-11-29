@@ -1,0 +1,154 @@
+import core
+import devices.ide_media
+import machines.powermac.boot as powerpc_boot
+import machines.powermac.session as driver
+import machines.powermac
+import ppc_boot_fixture as elf
+import test
+import writeback_fixture as image
+import sync
+
+const reset_vector: u32 = 0xfff00100
+const observer_limit_ns: Int = 10 * 1000 * 1000 * 1000 // Host observer timeout, independent of guest time.
+func start(_ words: ReadSpan<u32>, paused: Bool = true, nvram: powermac.Nvram) -> driver.Session {
+    let rom = elf.executable(words, virtual: reset_vector, physical: reset_vector, entry: reset_vector)
+    let configuration = driver.Configuration(firmware: sync.freeze(consume rom),
+        options: powerpc_boot.Options(ram_bytes: 128 * 1024 * 1024), kernel: .none,
+        clock: .fixed(0), initially_paused: paused)
+    let media = ide_media.media(primary_master: ide_media.absent(), primary_slave: ide_media.absent(),
+        secondary_master: ide_media.absent(), secondary_slave: ide_media.absent())
+    return test.expect_ok(driver.start(configuration, media: consume media, nvram: consume nvram))
+}
+func state(_ session: borrowing driver.Session, _ expected: driver.State, epoch: u64 = 1) -> driver.Snapshot {
+    let deadline = image.now() + observer_limit_ns
+    while true {
+        let snapshot = session.snapshot()
+        if snapshot.state == expected && snapshot.epoch >= epoch { return snapshot }
+        assert(image.now() < deadline)
+        image.pause()
+    }
+}
+func captured(_ session: borrowing driver.Session, _ sequence: u64) -> driver.Capture {
+    let deadline = image.now() + observer_limit_ns
+    while true {
+        let capture = session.captured_state()
+        assert(capture.sequence == sequence)
+        if capture.state != .pending {
+            assert(capture.state == .ready)
+            return capture
+        }
+        assert(image.now() < deadline)
+        image.pause()
+    }
+}
+func value(_ capture: driver.Capture, _ section: StaticString, _ name: StaticString, index: u64 = 0) -> u64 {
+    let values = test.expect_some(capture.values)
+    for field in values.span() {
+        if field.section == section && field.name == name && field.index == index { return field.value }
+    }
+    test.fail("missing PowerMac diagnostic field")
+}
+
+@test func paused_capture_and_automatic_failure_evidence_survive_epoch_release() {
+    let words: [u32; 2] = [0x3860002a, elf.stop_instruction] // li r3,42; unsupported read marker.
+    var session = start(words[0..<2], nvram: powermac.nvram())
+    let initial = state(session, .paused)
+    let sequence = test.expect_some(session.request_capture())
+    let before = captured(session, sequence)
+    assert(before.reason == .requested && before.epoch == 1)
+    assert(value(before, "powerpc.cpu", "PC") == initial.pc)
+    assert(value(before, "powerpc.cpu", "GPR", index: 3) == 0)
+    assert(value(before, "powerpc.cpu", "instruction_attempts") == 0)
+    assert(value(before, "powermac.nvram", "pending") == 0)
+    session.pause(false)
+    let stopped = state(session, .failed)
+    let failure = session.captured_state()
+    assert(failure.state == .ready && failure.reason == .failure && failure.sequence > sequence && failure.epoch == 1)
+    assert(test.expect_some(failure.failure).event.instruction == elf.stop_instruction)
+    assert(value(failure, "powerpc.cpu", "PC") == stopped.pc && stopped.instructions == 2)
+    assert(value(failure, "powerpc.cpu", "GPR", index: 3) == 42)
+    test.expect_none(session.request_capture()) // No live epoch remains after failure retirement.
+    session.stop()
+    assert(session.snapshot().finished && session.captured_state().sequence == failure.sequence)
+    // Captured arrays are immutable owners, not views of freed CPU/device storage.
+    assert(value(before, "powerpc.cpu", "GPR", index: 3) == 0)
+    assert(value(failure, "powerpc.cpu", "GPR", index: 3) == 42)
+}
+
+func store_program() -> [u32; 4] {
+    return [0x3c80ffe0, 0x3860005a, 0x9c640004, elf.stop_instruction] // lis r4,0xffe0; li r3,0x5a; stbu r3,4(r4); stop.
+}
+@test func capture_does_not_commit_a_pending_store_or_consume_durable_completion() {
+    let control = image.control(powermac.nvram_bytes)
+    let words = store_program()
+    var session = start(words[0..<4], paused: false, nvram: test.expect_ok(powermac.backed_nvram(image.image(control))))
+    image.wait_calls(control, 1)
+    session.pause(true)
+    let paused = state(session, .paused)
+    assert(paused.waiting && paused.instructions == 3)
+    let pending = captured(session, test.expect_some(session.request_capture()))
+    assert(value(pending, "powerpc.cpu", "GPR", index: 4) == 0xffe00000) // Update has not committed.
+    assert(value(pending, "powerpc.machine", "pending_physical") == 0xffe00004)
+    assert(value(pending, "powermac.nvram", "pending") == 1 && value(pending, "powermac.nvram", "durable") == 0)
+    assert(value(pending, "powermac.nvram", "detached") == 0)
+    assert(core.lock_mutex(control.pointee.state).pointee.calls.count() == 1)
+    image.allow(control, 2)
+    image.wait_calls(control, 2)
+    let deadline = image.now() + observer_limit_ns
+    while true {
+        let ready = captured(session, test.expect_some(session.request_capture()))
+        assert(value(ready, "powerpc.cpu", "GPR", index: 4) == 0xffe00000)
+        assert(session.snapshot().instructions == paused.instructions)
+        if value(ready, "powermac.nvram", "durable") == 1 { break }
+        assert(image.now() < deadline)
+    }
+    session.pause(false)
+    let stopped = state(session, .failed)
+    let after = session.captured_state()
+    assert(stopped.instructions == 4 && value(after, "powerpc.cpu", "GPR", index: 4) == 0xffe00004)
+    assert(value(after, "powerpc.machine", "pending_memory") == 0 && value(after, "powermac.nvram", "pending") == 0)
+    session.stop()
+    assert(value(pending, "powermac.nvram", "durable") == 0) // Old evidence cannot change after later sync.
+}
+
+@test func failed_write_capture_precedes_retirement_and_keeps_failure_context() {
+    let control = image.control(powermac.nvram_bytes)
+    core.lock_mutex(control.pointee.state).pointee.fail_sync = true
+    let words = store_program()
+    var session = start(words[0..<4], paused: false, nvram: test.expect_ok(powermac.backed_nvram(image.image(control))))
+    image.wait_calls(control, 1)
+    image.allow(control, 2)
+    let stopped = state(session, .failed)
+    let capture = session.captured_state()
+    assert(capture.state == .ready && capture.reason == .failure && stopped.instructions == 3)
+    let failure = test.expect_some(capture.failure)
+    assert(failure.stage == .memory && failure.event.address == 0xffe00004 && failure.event.virtual_address == .some(0xffe00004))
+    assert(value(capture, "powermac.nvram", "persistence_failed") == 1)
+    assert(value(capture, "powermac.nvram", "pending") == 1 && value(capture, "powermac.nvram", "detached") == 0)
+    assert(value(capture, "powerpc.cpu", "GPR", index: 4) == 0xffe00000)
+    assert(!session.reset())
+    session.stop()
+    assert(value(capture, "powerpc.machine", "pending_effective") == 0xffe00004)
+}
+
+@test func reset_and_resume_cancel_old_capture_requests_without_relabeling_evidence() {
+    let spin: [u32; 1] = [0x48000000] // b .; all epochs stay live until host control.
+    var session = start(spin[0..<1], nvram: powermac.nvram())
+    let _ = state(session, .paused)
+    let first = test.expect_some(session.request_capture())
+    assert(session.reset())
+    let _ = state(session, .paused, epoch: 2)
+    let old = session.captured_state()
+    // Completion may win the race with reset. Both outcomes retain epoch1;
+    // neither may publish an epoch2 report under the old request identity.
+    assert(old.sequence == first && old.epoch == 1 && (old.state == .ready || old.state == .cancelled))
+    let next = test.expect_some(session.request_capture())
+    assert(next > first && captured(session, next).epoch == 2)
+    let resume = test.expect_some(session.request_capture())
+    session.pause(false)
+    let _ = state(session, .running, epoch: 2)
+    let previous = session.captured_state()
+    assert(previous.sequence == resume && (previous.state == .ready || previous.state == .cancelled))
+    test.expect_none(session.request_capture())
+    session.stop()
+}

@@ -1,0 +1,564 @@
+import base.memory
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import x86_page_fixture as paged
+import test
+
+const code_base: u64 = 0x1230 // Paragraph-aligned, deliberately not page aligned.
+const data_base: u64 = 0x20000
+const stack_base: u64 = 0x30000
+const word_limit: u64 = 0xffff // Inclusive 64-KiB segment limit.
+const retained_esp: u64 = 0xabcdf000 // SP16 must preserve the high ESP word.
+
+func fixture() -> memory.Ram {
+    let ranges = [memory.Range(base: 0, bytes: 0x40000)] // Four 64-KiB regions, through the entire stack segment.
+    return test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+}
+func machine(_ variant: Int = 0) -> x86.Interpreter {
+    // Valid installed-cache states: real address, protected16, and VM86.
+    // Exception/descriptor entry itself has independent transition fixtures.
+    var engine = x86.interpreter(mode: .real16)
+    engine.cpu.cs.selector = u16(code_base / 16)
+    engine.cpu.cs.base = code_base
+    engine.cpu.ds.base = data_base
+    engine.cpu.ss.base = stack_base
+    engine.cpu.gpr[4] = retained_esp
+    if variant != 0 {
+        engine.cpu.mode = .protected32
+        engine.cpu.controls = .some(x86.protected_controls)
+    }
+    if variant == 2 {
+        engine.cpu.privilege = 3
+        engine.cpu.flags.set(x86.virtual_mode_flag | x86.iopl_flags | x86.reserved_flag)
+        engine.cpu.cs.privilege = 3
+        engine.cpu.cs.writable = true
+        engine.cpu.ds.privilege = 3
+        engine.cpu.ss.privilege = 3
+    }
+    return consume engine
+}
+
+@test func native_register_loop_uses_cs_defaults_overrides_and_preserves_word_upper_halves() {
+    // MOV EAX,12340000; MOV AX,FFFE; ADD AX,1; MOV CX,3;
+    // INC AX; LOOP INC; ADD EAX,1; LEA DX,[BX+SI]. Both 66 and 16-bit EA wrap.
+    let bytes: [u8;24] = [0x66,0xb8,0,0,0x34,0x12, 0xb8,0xfe,0xff, 0x83,0xc0,1,
+        0xb9,3,0, 0x40,0xe2,0xfd, 0x66,0x83,0xc0,1, 0x8d,0x10]
+    for variant in 0..<3 {
+        for stack32 in [false, true] {
+            var ram = fixture()
+            test.expect_ok(ram.copy(bytes[0..<24], at: code_base))
+            var cpu = machine(variant)
+            cpu.cpu.ss.default32 = stack32
+            cpu.cpu.gpr[3] = 0xfff0
+            cpu.cpu.gpr[6] = 0x30
+            cpu.cpu.gpr[1] = 0xabcd0000
+            var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+            assert(jit.run(&ram, budget: 12).kind == .timeslice)
+            assert(jit.machine.cpu.gpr[0] == 0x12340003 && jit.machine.cpu.gpr[2] == 0x20)
+            assert(jit.machine.cpu.gpr[1] == 0xabcd0000 && jit.machine.cpu.gpr[4] == retained_esp)
+            assert(jit.machine.cpu.rip == 24 && jit.machine.cpu.retired == 12)
+            assert(jit.statistics.native_instructions == 12 && jit.statistics.fallback_instructions == 0)
+        }
+    }
+}
+
+@test func ip_wrap_and_cached_unreal_cs_defaults_are_independent_of_pe() {
+    for wide in [false, true] {
+        var ram = fixture()
+        var cpu = machine()
+        cpu.cpu.cs.default32 = wide
+        cpu.cpu.cs.limit = if wide { 0xffffffff } else { word_limit }
+        cpu.cpu.rip = word_limit
+        test.expect_ok(ram.write(code_base + word_limit, 1, 0x90)) // NOP at last IP16.
+        let next = if wide { word_limit + 1 } else { u64(0) }
+        let bytes: [u8;5] = [0xb8,0x34,0x12,0x78,0x56] // MOV AX/EAX, immediate.
+        test.expect_ok(ram.copy(bytes[0..<5], at: code_base + next))
+        var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+        assert(jit.run(&ram, budget: 2).kind == .timeslice)
+        assert(jit.machine.cpu.rip == next + (if wide { 5 } else { 3 }))
+        assert(jit.machine.cpu.gpr[0] == (if wide { 0x56781234 } else { 0x1234 }))
+        assert(jit.statistics.native_instructions == 2)
+    }
+}
+
+@test func code_base_default_and_limit_changes_cannot_reuse_stale_blocks() {
+    var ram = fixture()
+    let first: [u8;5] = [0xb8,0x34,0x12,0x78,0x56]
+    let other: [u8;5] = [0xb8,0xcd,0xab,0x90,0x90]
+    test.expect_ok(ram.copy(first[0..<5], at: code_base))
+    test.expect_ok(ram.copy(other[0..<5], at: data_base))
+    var jit = test.expect_ok(x86_jit.create(machine(1), fallback: .error))
+    assert(jit.run(&ram, budget: 1).kind == .timeslice && jit.machine.cpu.gpr[0] == 0x1234)
+    jit.machine.cpu.rip = 0
+    jit.machine.cpu.cs.base = data_base
+    assert(jit.run(&ram, budget: 1).kind == .timeslice && jit.machine.cpu.gpr[0] == 0xabcd)
+    jit.machine.cpu.rip = 0
+    jit.machine.cpu.cs.base = code_base
+    jit.machine.cpu.cs.default32 = true
+    assert(jit.run(&ram, budget: 1).kind == .timeslice && jit.machine.cpu.gpr[0] == 0x56781234)
+    jit.machine.cpu.rip = 0
+    jit.machine.cpu.cs.limit = 1 // MOV's immediate now straddles the inclusive CS limit.
+    let fault = jit.run(&ram, budget: 1)
+    assert(fault.kind == .guest_trap && fault.value == 13 && jit.machine.cpu.rip == 0)
+    assert(jit.machine.cpu.retired == 3 && jit.statistics.native_instructions == 3)
+}
+
+@test func taken_branch_limit_fault_preserves_prefix_count_and_flags() {
+    // INC AX; JNZ/LOOP +127. The destination lies beyond the shortened CS.
+    // An untaken transfer can retire; a taken LOOP must not decrement CX.
+    for opcode in [u8(0x75), 0xe2] {
+        for taken in [false, true] {
+            var ram = fixture()
+            let bytes = [u8(0x40), opcode, u8(0x7f)]
+            test.expect_ok(ram.copy(bytes[0..<3], at: code_base))
+            var cpu = machine(1)
+            cpu.cpu.cs.limit = 3
+            cpu.cpu.gpr[0] = if taken { 0 } else { word_limit }
+            cpu.cpu.gpr[1] = if taken { 2 } else { 1 }
+            var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+            let event = jit.run(&ram, budget: 2)
+            if taken {
+                assert(event.kind == .guest_trap && event.value == 13)
+                assert(jit.machine.cpu.rip == 1 && jit.machine.cpu.retired == 1)
+                assert(jit.machine.cpu.gpr[0] == 1 && jit.machine.cpu.gpr[1] == 2)
+                assert(jit.statistics.predicate_helpers == 1 && jit.machine.counter() == 2)
+            } else {
+                assert(event.kind == .timeslice && jit.machine.cpu.rip == 3)
+                assert(jit.machine.cpu.gpr[0] == 0 && jit.machine.cpu.retired == 2)
+                assert(jit.machine.cpu.gpr[1] == (if opcode == 0xe2 { 0 } else { 1 }))
+                assert(jit.machine.cpu.flags.read() & x86.zero_flag != 0)
+            }
+        }
+    }
+}
+
+@test func indirect_jump_and_operand_override_validate_truncated_target_before_retirement() {
+    for indirect in [false, true] {
+        var ram = fixture()
+        // JMP AX (target 100h) or 66 JMP rel32 +10000h: both exceed CS.limit.
+        let bytes: [u8;6] = if indirect { [0xff,0xe0,0,0,0,0] } else { [0x66,0xe9,0,0,1,0] }
+        test.expect_ok(ram.copy(bytes[0..<6], at: code_base))
+        var cpu = machine(1)
+        cpu.cpu.cs.limit = 0xff
+        cpu.cpu.gpr[0] = 0xabcd0100
+        var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+        let fault = jit.run(&ram, budget: 1)
+        assert(fault.kind == .guest_trap && fault.value == 13 && jit.machine.cpu.rip == 0)
+        assert(jit.machine.cpu.retired == 0 && jit.machine.cpu.gpr[0] == 0xabcd0100)
+    }
+}
+
+@test func segmented_memory_and_stack_execute_natively_with_exact_budget() {
+    // MOV AX,1234; MOV DS:[20],AX; PUSH AX; XOR AX,AX; POP AX; INC AX.
+    let bytes: [u8;11] = [0xb8,0x34,0x12, 0xa3,0x20,0, 0x50,0x31,0xc0,0x58,0x40]
+    for variant in 0..<3 {
+        for budget in 1..<7 {
+            var ram = fixture()
+            test.expect_ok(ram.copy(bytes[0..<11], at: code_base))
+            var reference = machine(variant)
+            var jit = test.expect_ok(x86_jit.create(machine(variant), fallback: .error))
+            let expected = reference.run(&ram, budget: budget)
+            let actual = jit.run(&ram, budget: budget)
+            assert(actual.kind == expected.kind && jit.machine.cpu.rip == reference.cpu.rip)
+            assert(jit.machine.cpu.gpr[0] == reference.cpu.gpr[0] && jit.machine.cpu.gpr[4] == retained_esp - (if budget == 3 || budget == 4 { 2 } else { 0 }))
+            assert(jit.machine.cpu.flags.read() == reference.cpu.flags.read())
+            assert(jit.machine.cpu.retired == u64(budget) && jit.machine.counter() == u64(budget))
+            if budget == 6 {
+                assert(jit.machine.cpu.gpr[0] == 0x1235 && jit.statistics.native_instructions == 6)
+                assert(jit.statistics.fallback_instructions == 0 && jit.statistics.native_memory == 3)
+                assert(test.expect_ok(ram.read(data_base + 0x20, 2)) == 0x1234)
+                assert(test.expect_ok(ram.read(stack_base + 0xeffe, 2)) == 0x1234)
+            }
+        }
+    }
+}
+
+@test func segmented_faults_recover_in_strict_mode_before_memory_or_stack_commit() {
+    for stack in [false, true] {
+        var ram = fixture()
+        // INC AX; MOV DS:[FFFF],AX / PUSH AX. Each access crosses a limit.
+        let bytes: [u8;4] = if stack { [0x40,0x50,0x90,0x90] } else { [0x40,0xa3,0xff,0xff] }
+        test.expect_ok(ram.copy(bytes[0..<4], at: code_base))
+        var cpu = machine(1)
+        cpu.cpu.gpr[4] = 0xabcd0001 // PUSH subtracts two -> FFFF, extent crosses SS.
+        var jit = test.expect_ok(x86_jit.create(consume cpu))
+        let fault = jit.run(&ram, budget: 2)
+        assert(fault.kind == .guest_trap && fault.value == (if stack { 12 } else { 13 }))
+        assert(jit.machine.cpu.rip == 1 && jit.machine.cpu.gpr[0] == 1 && jit.machine.cpu.gpr[4] == 0xabcd0001)
+        assert(jit.machine.cpu.retired == 1 && jit.statistics.native_instructions == 1)
+        var strict = test.expect_ok(x86_jit.create(machine(1), fallback: .error))
+        strict.machine.cpu.gpr[4] = 0xabcd0001
+        let recovered = strict.run(&ram, budget: 2)
+        assert(recovered.kind == .guest_trap && recovered.value == fault.value)
+        assert(strict.machine.cpu.rip == 1 && strict.machine.counter() == 2)
+    }
+}
+
+@test func paragraph_code_page_boundary_and_watched_patch_force_fresh_fetch() {
+    const boundary: u64 = 0x2000 // Linear 4-KiB page boundary, not a CS-offset boundary.
+    var ram = fixture()
+    test.expect_ok(ram.write(boundary - 1, 1, 0x90)) // NOP ends exactly at the page edge.
+    let bytes: [u8;3] = [0xb8,0x34,0x12]
+    test.expect_ok(ram.copy(bytes[0..<3], at: boundary))
+    var cpu = machine(1)
+    cpu.cpu.rip = boundary - code_base - 1
+    var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+    assert(jit.run(&ram, budget: 2).kind == .timeslice && jit.machine.cpu.gpr[0] == 0x1234)
+    assert(jit.statistics.compilations == 2) // No speculative next-page decode in the NOP block.
+    test.expect_ok(ram.write(boundary + 1, 2, 0xabcd)) // Stopped-owner DMA/self-modifying-code equivalent.
+    jit.machine.cpu.rip = boundary - code_base
+    assert(jit.run(&ram, budget: 1).kind == .timeslice && jit.machine.cpu.gpr[0] == 0xabcd)
+}
+
+@test func paged_lookahead_uses_linear_pages_and_reports_fault_after_native_prefix() {
+    for mode in [x86.PagingMode.legacy32, .pae32] {
+        var ram = paged.ram()
+        var cpu = paged.engine(&ram, mode)
+        const paragraph_offset: u64 = 0x230 // Misalign IP pages relative to linear pages.
+        cpu.cpu.cs.base = paged.code_linear + paragraph_offset
+        cpu.cpu.cs.default32 = false
+        cpu.cpu.cs.limit = word_limit
+        cpu.cpu.rip = paged.page_bytes - paragraph_offset - 1
+        test.expect_ok(ram.write(paged.code_physical + paged.page_bytes - 1, 1, 0x90))
+        // RAM after the physical frame is backed and contains an INC, but its
+        // linear successor has no PTE. Lookahead must not execute this byte.
+        test.expect_ok(ram.write(paged.code_physical + paged.page_bytes, 1, 0x40))
+        var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+        let fault = jit.run(&ram, budget: 2)
+        assert(fault.kind == .guest_trap && fault.value == 14)
+        assert(jit.machine.cpu.rip == paged.page_bytes - paragraph_offset)
+        assert(jit.machine.cpu.paging.cr2 == paged.code_linear + paged.page_bytes)
+        assert(jit.machine.cpu.gpr[0] == 0 && jit.machine.cpu.retired == 1)
+        assert(jit.statistics.native_instructions == 1 && jit.machine.counter() == 2)
+    }
+}
+
+@test func physical_address_masking_falls_back_then_resumes_native_after_unmasking() {
+    const a20: u64 = 1 << 20 // PC gate clears physical address bit20, not segment arithmetic.
+    let ranges = [memory.Range(base: 0, bytes: 2 * a20)]
+    var ram = test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+    let low: [u8;3] = [0xb8,1,0] // MOV AX,1 at the aliased physical source.
+    let high: [u8;3] = [0xb8,2,0] // MOV AX,2 at the unmasked physical source.
+    test.expect_ok(ram.copy(low[0..<3], at: 0))
+    test.expect_ok(ram.copy(high[0..<3], at: a20))
+    var cpu = machine()
+    cpu.cpu.cs.base = a20
+    var jit = test.expect_ok(x86_jit.create(consume cpu))
+    assert(jit.run(&ram, budget: 1).kind == .timeslice && jit.machine.cpu.gpr[0] == 2)
+    ram.mask_cpu_addresses(~a20)
+    jit.machine.cpu.rip = 0
+    assert(jit.run(&ram, budget: 1).kind == .timeslice && jit.machine.cpu.gpr[0] == 1)
+    assert(jit.statistics.native_instructions == 1 && jit.statistics.fallback_instructions == 1)
+    ram.mask_cpu_addresses(~u64(0))
+    jit.machine.cpu.rip = 0
+    assert(jit.run(&ram, budget: 1).kind == .timeslice && jit.machine.cpu.gpr[0] == 2)
+    assert(jit.statistics.native_instructions == 2 && jit.machine.cpu.retired == 3)
+}
+
+@test func native_word_loop_links_with_bounded_budgets_and_address_override_selects_ecx() {
+    for variant in 0..<3 {
+        var ram = fixture()
+        let loop: [u8;3] = [0x40,0xeb,0xfd] // INC AX; JMP back to INC.
+        test.expect_ok(ram.copy(loop[0..<3], at: code_base))
+        var jit = test.expect_ok(x86_jit.create(machine(variant), fallback: .error))
+        const budget: Int = 10001 // Odd count exercises the one-instruction tail block.
+        assert(jit.run(&ram, budget: budget).kind == .timeslice)
+        assert(jit.machine.cpu.gpr[0] == 5001 && jit.machine.cpu.rip == 1)
+        assert(jit.machine.counter() == u64(budget) && jit.statistics.native_instructions == u64(budget))
+        assert(jit.statistics.linked_blocks > 0 && jit.statistics.fallback_instructions == 0)
+        let count_branch: [u8;3] = [0x67,0xe2,0xfd] // LOOP with ECX, still a 16-bit target.
+        test.expect_ok(ram.copy(count_branch[0..<3], at: code_base))
+        jit.machine.cpu.rip = 0
+        jit.machine.cpu.gpr[1] = 0x10001
+        assert(jit.run(&ram, budget: 1).kind == .timeslice)
+        assert(jit.machine.cpu.gpr[1] == 0x10000 && jit.machine.cpu.rip == 0)
+    }
+}
+
+@test func live_segment_bases_limits_and_rights_are_checked_even_with_warm_native_ram() {
+    var ram = fixture()
+    let load: [u8;2] = [0x8b,0x07] // MOV AX,DS:[BX].
+    test.expect_ok(ram.copy(load[0..<2], at: code_base))
+    test.expect_ok(ram.write(data_base + 0x20, 2, 0x1234))
+    test.expect_ok(ram.write(stack_base + 0x20, 2, 0xabcd))
+    var cpu = machine(1)
+    cpu.cpu.gpr[3] = 0x20
+    var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+    assert(jit.run(&ram, budget: 1).kind == .timeslice && jit.machine.cpu.gpr[0] == 0x1234)
+    let compiled = jit.statistics.compilations
+    jit.machine.cpu.rip = 0
+    jit.machine.cpu.ds.base = stack_base
+    assert(jit.run(&ram, budget: 1).kind == .timeslice && jit.machine.cpu.gpr[0] == 0xabcd)
+    assert(jit.statistics.compilations == compiled) // Base is a live load, not a compilation key.
+    for denied in 0..<3 {
+        jit.machine.cpu.rip = 0
+        jit.machine.cpu.ds.limit = if denied == 0 { 0x20 } else { word_limit }
+        jit.machine.cpu.ds.readable = denied != 1
+        jit.machine.cpu.ds.usable = denied != 2
+        let event = jit.run(&ram, budget: 1)
+        assert(event.kind == .guest_trap && event.value == 13 && jit.machine.cpu.rip == 0)
+        assert(jit.machine.cpu.gpr[0] == 0xabcd && jit.machine.cpu.retired == 2)
+        assert(jit.statistics.compilations == compiled && jit.statistics.fallback_instructions == 0)
+    }
+}
+
+@test func read_only_segment_reads_are_native_but_rmw_checks_write_rights_before_data() {
+    let operations: [u8;3] = [0x8b,0x01,0xd1] // MOV AX,[BX]; ADD [BX],AX; SHL [BX],1 (ModRM below).
+    for opcode in operations {
+        var ram = fixture()
+        let modrm: u8 = if opcode == 0xd1 { 0x27 } else { 0x07 }
+        let bytes = [opcode, modrm]
+        test.expect_ok(ram.copy(bytes[0..<2], at: code_base))
+        test.expect_ok(ram.write(data_base + 0x20, 2, 0x1234))
+        var cpu = machine(1)
+        cpu.cpu.ds.writable = false
+        cpu.cpu.gpr[3] = 0x20
+        cpu.cpu.gpr[0] = 0x5678
+        cpu.cpu.flags.set(x86.carry_flag | x86.reserved_flag)
+        var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+        let event = jit.run(&ram, budget: 1)
+        if opcode == 0x8b {
+            assert(event.kind == .timeslice && jit.machine.cpu.gpr[0] == 0x1234)
+            assert(jit.statistics.native_instructions == 1 && jit.statistics.native_memory == 1)
+        } else {
+            assert(event.kind == .guest_trap && event.value == 13 && jit.machine.cpu.retired == 0)
+            assert(jit.statistics.native_memory == 0 && jit.machine.cpu.gpr[0] == 0x5678)
+        }
+        assert(test.expect_ok(ram.read(data_base + 0x20, 2)) == 0x1234)
+        assert(jit.machine.cpu.flags.read() == x86.carry_flag | x86.reserved_flag)
+    }
+}
+
+@test func paragraph_memory_handles_all_overrides_and_real_cs_stores_ignore_type_rights() {
+    let prefixes: [u8;6] = [0x26,0x2e,0x36,0x3e,0x64,0x65] // ES, CS, SS, DS, FS, GS.
+    for variant in 0..<3 {
+        for prefix in prefixes {
+            var ram = fixture()
+            let bytes = [prefix,u8(0x89),u8(0x07)] // MOV segment:[BX],AX.
+            test.expect_ok(ram.copy(bytes[0..<3], at: code_base))
+            var cpu = machine(variant)
+            cpu.cpu.es.base = data_base
+            cpu.cpu.fs.base = data_base
+            cpu.cpu.gs.base = data_base
+            cpu.cpu.gpr[0] = 0x1234
+            cpu.cpu.gpr[3] = 0x4000 // Separate physical page from compiled code, even for CS.
+            let base = if prefix == 0x2e { code_base } else { if prefix == 0x36 { stack_base } else { data_base } }
+            var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+            let event = jit.run(&ram, budget: 1)
+            if variant == 1 && prefix == 0x2e {
+                assert(event.kind == .guest_trap && event.value == 13)
+                assert(test.expect_ok(ram.read(base + 0x4000, 2)) == 0)
+            } else {
+                assert(event.kind == .timeslice && jit.statistics.native_instructions == 1)
+                assert(test.expect_ok(ram.read(base + 0x4000, 2)) == 0x1234)
+            }
+            assert(jit.statistics.fallback_instructions == 0)
+        }
+    }
+}
+
+@test func effective_offsets_wrap_before_segment_bases_and_linear_wrap_cannot_hide_limits() {
+    for address32 in [false, true] {
+        var ram = fixture()
+        let bytes: [u8;4] = if address32 { [0x67,0x89,0x04,0x33] } else { [0x89,0x00,0x90,0x90] }
+        // MOV [EBX+ESI],AX / MOV [BX+SI],AX.
+        test.expect_ok(ram.copy(bytes[0..<4], at: code_base))
+        var cpu = machine()
+        cpu.cpu.gpr[3] = if address32 { 0xffffffff } else { word_limit }
+        cpu.cpu.gpr[6] = 2
+        cpu.cpu.gpr[0] = 0xabcd
+        var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+        assert(jit.run(&ram, budget: 1).kind == .timeslice)
+        assert(test.expect_ok(ram.read(data_base + 1, 2)) == 0xabcd && jit.statistics.native_instructions == 1)
+    }
+    for limited in [false, true] {
+        var ram = fixture()
+        let load: [u8;2] = [0x8b,0x07]
+        test.expect_ok(ram.copy(load[0..<2], at: code_base))
+        test.expect_ok(ram.write(0x10, 2, 0x1234))
+        var cpu = machine(1)
+        cpu.cpu.ds.base = 0xfffffff0 // Adding offset20h wraps the 32-bit linear address to10h.
+        cpu.cpu.ds.limit = if limited { 0x10 } else { word_limit }
+        cpu.cpu.gpr[3] = 0x20
+        var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+        let event = jit.run(&ram, budget: 1)
+        if limited { assert(event.kind == .guest_trap && event.value == 13 && jit.machine.cpu.retired == 0) }
+        else { assert(event.kind == .timeslice && jit.machine.cpu.gpr[0] == 0x1234 && jit.statistics.native_instructions == 1) }
+    }
+}
+
+@test func expand_down_accesses_use_exclusive_lower_and_independent_upper_bounds() {
+    for address32 in [false, true] {
+        for valid in [false, true] {
+            var ram = fixture()
+            let load: [u8;2] = [0x8b,0x07] // MOV AX,[BX].
+            test.expect_ok(ram.copy(load[0..<2], at: code_base))
+            test.expect_ok(ram.write(data_base + 0x102, 2, 0xabcd))
+            var cpu = machine(1)
+            cpu.cpu.ds.expand_down = true
+            cpu.cpu.ds.default32 = address32
+            cpu.cpu.ds.limit = 0x100
+            cpu.cpu.gpr[3] = if valid { 0x102 } else { 0x100 }
+            var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+            let event = jit.run(&ram, budget: 1)
+            if valid { assert(event.kind == .timeslice && jit.machine.cpu.gpr[0] == 0xabcd && jit.statistics.native_instructions == 1) }
+            else { assert(event.kind == .guest_trap && event.value == 13 && jit.machine.cpu.retired == 0) }
+        }
+    }
+}
+
+@test func native_near_calls_and_returns_use_segmented_stack_and_preserve_high_sp() {
+    // CALL6; INC AX; JMP8; INC BX; RET. Four attempts return to offset4.
+    let bytes: [u8;9] = [0xe8,3,0, 0x40,0xeb,2, 0x43,0xc3,0x90]
+    for variant in 0..<3 {
+        for stack32 in [false, true] {
+            var ram = fixture()
+            test.expect_ok(ram.copy(bytes[0..<9], at: code_base))
+            var cpu = machine(variant)
+            cpu.cpu.ss.default32 = stack32
+            let pointer = if stack32 { u64(0xf000) } else { retained_esp }
+            cpu.cpu.gpr[4] = pointer
+            var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+            assert(jit.run(&ram, budget: 4).kind == .timeslice)
+            assert(jit.machine.cpu.rip == 4 && jit.machine.cpu.gpr[0] == 1 && jit.machine.cpu.gpr[3] == 1)
+            assert(jit.machine.cpu.gpr[4] == pointer && test.expect_ok(ram.read(stack_base + 0xeffe, 2)) == 3)
+            assert(jit.statistics.native_instructions == 4 && jit.statistics.fallback_instructions == 0)
+        }
+    }
+}
+
+@test func call_target_fault_precedes_stack_and_return_fault_preserves_pointer() {
+    for returning in [false, true] {
+        var ram = fixture()
+        let bytes: [u8;3] = if returning { [0xc3,0x90,0x90] } else { [0xe8,0x7f,0] }
+        test.expect_ok(ram.copy(bytes[0..<3], at: code_base))
+        var cpu = machine(1)
+        cpu.cpu.cs.limit = 3
+        if !returning { cpu.cpu.ss.usable = false }
+        test.expect_ok(ram.write(stack_base + 0xf000, 2, 0x100))
+        var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+        let event = jit.run(&ram, budget: 1)
+        assert(event.kind == .guest_trap && event.value == 13 && jit.machine.cpu.rip == 0)
+        assert(jit.machine.cpu.gpr[4] == retained_esp && jit.machine.cpu.retired == 0)
+        assert(test.expect_ok(ram.read(stack_base + 0xeffe, 2)) == 0)
+    }
+}
+
+@test func pop_memory_resolves_default_ss_before_post_increment_addressing() {
+    var ram = fixture()
+    let bytes: [u8;4] = [0x67,0x8f,0x04,0x24] // POP word [ESP], using incremented ESP and default SS.
+    test.expect_ok(ram.copy(bytes[0..<4], at: code_base))
+    test.expect_ok(ram.write(stack_base + 0x200, 2, 0x1234))
+    var cpu = machine(1)
+    cpu.cpu.ss.default32 = true
+    cpu.cpu.gpr[4] = 0x200
+    var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+    assert(jit.run(&ram, budget: 1).kind == .timeslice && jit.machine.cpu.gpr[4] == 0x202)
+    assert(test.expect_ok(ram.read(stack_base + 0x202, 2)) == 0x1234)
+    assert(test.expect_ok(ram.read(data_base + 0x202, 2)) == 0)
+    assert(jit.statistics.native_instructions == 1 && jit.statistics.fallback_instructions == 0)
+}
+
+@test func segmented_rep_resumes_at_budgets_and_faults_with_only_completed_elements() {
+    for faulting in [false, true] {
+        var ram = fixture()
+        let bytes: [u8;2] = [0xf3,0xa5] // REP MOVSW, DS:SI -> ES:DI.
+        test.expect_ok(ram.copy(bytes[0..<2], at: code_base))
+        for index in 0..<3 { test.expect_ok(ram.write(data_base + 0x20 + u64(index * 2), 2, u64(index + 1))) }
+        var cpu = machine(2)
+        cpu.cpu.es.base = stack_base
+        cpu.cpu.es.limit = if faulting { 0x43 } else { word_limit }
+        cpu.cpu.gpr[6] = 0xabcd0020
+        cpu.cpu.gpr[7] = 0x12340040
+        cpu.cpu.gpr[1] = 3
+        var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+        assert(jit.run(&ram, budget: 1).kind == .timeslice && jit.machine.cpu.rip == 0)
+        assert(jit.machine.cpu.gpr[1] == 2 && jit.machine.cpu.retired == 0)
+        let event = jit.run(&ram, budget: 2)
+        if faulting {
+            assert(event.kind == .guest_trap && event.value == 13 && jit.machine.cpu.rip == 0)
+            assert(jit.machine.cpu.gpr[1] == 1 && jit.machine.cpu.retired == 0)
+            assert(jit.machine.cpu.gpr[6] == 0xabcd0024 && jit.machine.cpu.gpr[7] == 0x12340044)
+        } else {
+            assert(event.kind == .timeslice && jit.machine.cpu.rip == 2)
+            assert(jit.machine.cpu.gpr[1] == 0 && jit.machine.cpu.retired == 1)
+            assert(jit.machine.cpu.gpr[6] == 0xabcd0026 && jit.machine.cpu.gpr[7] == 0x12340046)
+        }
+        assert(test.expect_ok(ram.read(stack_base + 0x40, 2)) == 1 && test.expect_ok(ram.read(stack_base + 0x42, 2)) == 2)
+        assert(test.expect_ok(ram.read(stack_base + 0x44, 2)) == (if faulting { 0 } else { 3 }))
+        assert(jit.statistics.native_string_iterations == (if faulting { 2 } else { 3 }) && jit.machine.counter() == 3)
+        assert(jit.statistics.fallback_instructions == 0)
+    }
+}
+
+@test func zero_count_rep_skips_invalid_segments_and_vm86_pushf_checks_iopl_first() {
+    var ram = fixture()
+    test.expect_ok(ram.write(code_base, 2, 0xa5f3)) // REP MOVSW.
+    var cpu = machine(2)
+    cpu.cpu.ds.usable = false
+    cpu.cpu.es.usable = false
+    var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+    assert(jit.run(&ram, budget: 1).kind == .timeslice && jit.machine.cpu.retired == 1)
+    assert(jit.statistics.native_memory == 0 && jit.statistics.predicate_helpers == 1)
+    test.expect_ok(ram.write(code_base + 2, 1, 0x9c)) // PUSHF at VM86 IOPL0 with an invalid SS.
+    jit.machine.cpu.flags.set(x86.virtual_mode_flag | x86.reserved_flag)
+    jit.machine.cpu.ss.usable = false
+    let fault = jit.run(&ram, budget: 1)
+    assert(fault.kind == .guest_trap && fault.value == 13 && jit.machine.cpu.rip == 2)
+    assert(jit.machine.cpu.gpr[4] == retained_esp && jit.statistics.native_memory == 0)
+}
+
+@test func cs_store_invalidates_compiled_successor_before_its_immediate_is_read() {
+    var ram = fixture()
+    let bytes: [u8;9] = [0x2e,0xc6,0x06,7,0,0x7b, 0xb8,0x11,0] // MOV CS:[7],7Bh; MOV AX,11h.
+    test.expect_ok(ram.copy(bytes[0..<9], at: code_base))
+    var jit = test.expect_ok(x86_jit.create(machine(), fallback: .error))
+    assert(jit.run(&ram, budget: 2).kind == .timeslice && jit.machine.cpu.gpr[0] == 0x7b)
+    assert(jit.machine.cpu.retired == 2 && jit.statistics.memory_helpers == 1)
+    assert(jit.statistics.fallback_instructions == 0)
+}
+
+@test func segmented_cpl3_faults_check_segment_before_paging_and_preserve_cr2_on_gp() {
+    for limited in [false, true] {
+        var ram = paged.ram()
+        var cpu = paged.engine(&ram, .legacy32)
+        cpu.cpu.cs.base = paged.code_linear
+        cpu.cpu.cs.default32 = false
+        cpu.cpu.cs.limit = word_limit
+        cpu.cpu.cs.privilege = 3
+        cpu.cpu.privilege = 3
+        cpu.cpu.rip = 0
+        cpu.cpu.ds.base = paged.data_linear
+        cpu.cpu.ds.limit = if limited { 0x20 } else { word_limit }
+        cpu.cpu.gpr[3] = 0x20
+        cpu.cpu.paging.cr2 = 0x55 // Diagnostic witness: segment failure must not update CR2.
+        let bytes: [u8;2] = [0x8b,0x07] // MOV AX,[BX]; word extent ends at21h.
+        test.expect_ok(ram.copy(bytes[0..<2], at: paged.code_physical))
+        paged.map(&ram, .legacy32, linear: paged.data_linear, physical: paged.data_physical, flags: 0)
+        var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+        let event = jit.run(&ram, budget: 1)
+        assert(event.kind == .guest_trap && event.value == (if limited { 13 } else { 14 }))
+        assert(event.argument2 == (if limited { 0 } else { 4 })) // #PF: not present, read, user.
+        assert(jit.machine.cpu.paging.cr2 == (if limited { 0x55 } else { paged.data_linear + 0x20 }))
+        assert(jit.machine.cpu.retired == 0 && jit.machine.cpu.rip == 0 && jit.statistics.native_memory == 0)
+    }
+}
+
+@test func segmented_device_write_exits_with_physical_address_and_commits_only_on_completion() {
+    const device_base: u64 = 0xa0000 // Legacy VGA aperture, outside this RAM fixture.
+    var ram = fixture()
+    let bytes: [u8;5] = [0x40,0xa3,0x20,0,0x43] // INC AX; MOV DS:[20],AX; INC BX.
+    test.expect_ok(ram.copy(bytes[0..<5], at: code_base))
+    var cpu = machine()
+    cpu.device_memory = true
+    cpu.cpu.ds.base = device_base
+    var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+    let event = jit.run(&ram, budget: 3)
+    assert(event.kind == .write && event.address == device_base + 0x20 && event.width == 2 && event.value == 1)
+    assert(event.virtual_address == .some(device_base + 0x20))
+    assert(jit.machine.cpu.rip == 1 && jit.machine.cpu.retired == 1 && jit.machine.cpu.gpr[3] == 0)
+    test.expect_ok(jit.complete(0))
+    assert(jit.machine.cpu.rip == 4 && jit.machine.cpu.retired == 2)
+    assert(jit.run(&ram, budget: 1).kind == .timeslice && jit.machine.cpu.gpr[3] == 1)
+    assert(jit.machine.cpu.retired == 3 && jit.statistics.fallback_instructions == 0)
+}

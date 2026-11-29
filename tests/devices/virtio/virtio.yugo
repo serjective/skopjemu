@@ -1,0 +1,527 @@
+import core
+import test
+import dma_fixture
+import base.memory
+import devices.virtio
+import devices.storage
+import sync
+
+const base: u64 = 0x40000000
+const descriptors: u64 = base + 0x1000
+const available: u64 = base + 0x2000
+const used: u64 = base + 0x3000
+const header: u64 = base + 0x4000
+const payload: u64 = base + 0x5000
+const status: u64 = base + 0x6000
+struct State {
+    var bytes: core.Buffer<u8>
+    var submits: Int = 0
+    var writes: Int = 0
+    var flushes: Int = 0
+    var resets: Int = 0
+    var stable: Bool = false
+    var fail: Bool = false
+    var hold: Bool = false
+}
+struct FakeDisk: storage.Backend {
+    let state: sync.Shared<Mutex<State>>
+    let readonly: Bool
+    var completion: Optional<storage.Completion>
+    func capacity_bytes() -> u64 { return u64(core.lock_mutex(self.state.pointee).pointee.bytes.count()) }
+    func read_only() -> Bool { return self.readonly }
+    mutating func reset() {
+        core.lock_mutex(self.state.pointee).pointee.resets += 1
+        self.completion = .none
+    }
+    mutating func submit(_ request: storage.Request) -> Bool {
+        let state = core.lock_mutex(self.state.pointee)
+        state.pointee.submits += 1
+        var bytes = core.buffer<u8>(capacity: request.count)
+        if !state.pointee.fail {
+            if request.operation == .read {
+                for i in 0..<request.count { bytes.append(state.pointee.bytes[Int(request.offset) + i]) }
+            } else if request.operation == .write {
+                state.pointee.writes += 1
+                state.pointee.stable = request.stable
+                for i in 0..<request.count { state.pointee.bytes[Int(request.offset) + i] = request.bytes[i] }
+            } else { state.pointee.flushes += 1 }
+        }
+        self.completion = .some(storage.Completion(success: !state.pointee.fail, bytes: sync.freeze(consume bytes)))
+        return true
+    }
+    mutating func poll() -> Optional<storage.Completion> {
+        if core.lock_mutex(self.state.pointee).pointee.hold { return .none }
+        let result = self.completion
+        self.completion = .none
+        return result
+    }
+}
+func device(_ state: sync.Shared<Mutex<State>>, readonly: Bool = false) -> virtio.Mmio {
+    let disk = FakeDisk(state: state, readonly: readonly, completion: .none)
+    let block = virtio.block(Unique<any storage.Backend>(core.unique(consume disk)))
+    return virtio.mmio(Unique<any virtio.Device>(core.unique(consume block)))
+}
+func put(_ ram: inout memory.DevicePort, _ address: u64, _ width: Int, _ value: u64) { test.expect_ok(ram.write(address, width, value)) }
+func get(_ ram: borrowing memory.DevicePort, _ address: u64, _ width: Int) -> u64 { return test.expect_ok(ram.read(address, width)) }
+func wr(_ device: inout virtio.Mmio, _ ram: borrowing memory.DevicePort, _ offset: u64, _ value: u64) { let _ = test.expect_ok(device.access(offset, 4, true, value, memory.dma(ram).pointee)) }
+func rd(_ device: inout virtio.Mmio, _ ram: borrowing memory.DevicePort, _ offset: u64) -> u64 { return test.expect_ok(device.access(offset, 4, false, 0, memory.dma(ram).pointee)) }
+func descriptor(_ ram: inout memory.DevicePort, _ index: Int, _ address: u64, _ length: u64, _ flags: u64, _ next: u64 = 0) {
+    let entry = descriptors + u64(index * 16)
+    put(&ram, entry, 8, address)
+    put(&ram, entry + 8, 4, length)
+    put(&ram, entry + 12, 2, flags) // NEXT=1, WRITE=2, INDIRECT=4
+    put(&ram, entry + 14, 2, next)
+}
+func setup(_ device: inout virtio.Mmio, _ ram: borrowing memory.DevicePort, flush: Bool = true) {
+    wr(&device, ram, 0x70, 0) // reset
+    wr(&device, ram, 0x70, 1) // ACKNOWLEDGE
+    wr(&device, ram, 0x70, 3) // DRIVER
+    wr(&device, ram, 0x24, 1) // driver feature page 1
+    wr(&device, ram, 0x20, 1) // VIRTIO_F_VERSION_1 (bit 32)
+    wr(&device, ram, 0x24, 0)
+    wr(&device, ram, 0x20, if flush { 1 << 9 } else { 0 })
+    wr(&device, ram, 0x70, 11) // FEATURES_OK
+    assert(rd(&device, ram, 0x70) == 11)
+    wr(&device, ram, 0x30, 0)
+    wr(&device, ram, 0x38, 8) // small queue tests wrapping slots
+    wr(&device, ram, 0x80, descriptors)
+    wr(&device, ram, 0x90, available)
+    wr(&device, ram, 0xa0, used)
+    wr(&device, ram, 0x44, 1)
+    wr(&device, ram, 0x70, 15) // DRIVER_OK
+}
+func request(_ ram: inout memory.DevicePort, _ kind: u64, _ sector: u64, _ count: u64 = 512) {
+    put(&ram, header, 4, kind)
+    put(&ram, header + 8, 8, sector)
+    put(&ram, status, 1, 255) // poison completion marker
+    descriptor(&ram, 0, header, 16, 1, 1)
+    descriptor(&ram, 1, payload, count, if kind == 1 { 1 } else { 3 }, 2)
+    descriptor(&ram, 2, status, 1, 2)
+    put(&ram, available + 4, 2, 0)
+    put(&ram, available + 2, 2, 1)
+}
+@test func discovery_negotiation_and_reset() {
+    var ram = memory.into_concurrent(test.expect_ok(memory.allocate(1024 * 1024))).device_port()
+    let state = sync.shared(core.mutex(State(bytes: core.buffer_repeating<u8>(0, count: 4096))))
+    var dev = device(state, readonly: true)
+    assert(rd(&dev, ram, 0) == 0x74726976 && rd(&dev, ram, 4) == 2 && rd(&dev, ram, 8) == 2)
+    wr(&dev, ram, 0x14, 0)
+    assert(rd(&dev, ram, 0x10) == 0x666) // SIZE_MAX | SEG_MAX | RO | BLK_SIZE | FLUSH | TOPOLOGY
+    wr(&dev, ram, 0x14, 1)
+    assert(rd(&dev, ram, 0x10) == 1)
+    wr(&dev, ram, 0x14, 99)
+    assert(rd(&dev, ram, 0x10) == 0)
+    assert(rd(&dev, ram, 0x100) == 8 && rd(&dev, ram, 0x104) == 0)
+    assert(rd(&dev, ram, 0x108) == 4096 && rd(&dev, ram, 0x10c) == 126)
+    test.expect_err(dev.access(0, 8, false, 0, memory.dma(ram).pointee))
+    wr(&dev, ram, 0x30, 9)
+    assert(rd(&dev, ram, 0x34) == 0 && rd(&dev, ram, 0x44) == 0)
+    wr(&dev, ram, 0x70, 3)
+    wr(&dev, ram, 0x70, 11) // missing VERSION_1: FEATURES_OK must be rejected
+    assert(rd(&dev, ram, 0x70) == 3)
+    setup(&dev, ram)
+    request(&ram, 0, 0)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    wr(&dev, ram, 0x70, 0) // discard pending completion
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(get(ram, status, 1) == 255 && get(ram, used + 2, 2) == 0)
+    assert(rd(&dev, ram, 0x70) == 0 && rd(&dev, ram, 0x44) == 0 && !dev.irq())
+}
+func pattern(_ state: sync.Shared<Mutex<State>>) {
+    let s = core.lock_mutex(state.pointee)
+    for i in 0..<512 { s.pointee.bytes[i] = u8(truncating: i) }
+}
+func check_pattern(_ ram: borrowing memory.DevicePort) {
+    for i in 0..<512 { assert(get(ram, payload + u64(i), 1) == u64(i % 256)) }
+}
+@test func read_scatter_used_length_and_interrupt_ack() {
+    var ram = memory.into_concurrent(test.expect_ok(memory.allocate(1024 * 1024))).device_port()
+    let state = sync.shared(core.mutex(State(bytes: core.buffer_repeating<u8>(0, count: 4096))))
+    pattern(state)
+    var dev = device(state)
+    setup(&dev, ram)
+    request(&ram, 0, 0)
+    // Split the header (8+8) and combine payload+status in one writable buffer.
+    descriptor(&ram, 0, header, 8, 1, 1)
+    descriptor(&ram, 1, header + 8, 8, 1, 2)
+    descriptor(&ram, 2, payload, 513, 2)
+    put(&ram, payload + 512, 1, 255)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(get(ram, used + 2, 2) == 0)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(get(ram, used + 2, 2) == 1 && get(ram, used + 4, 4) == 0 && get(ram, used + 8, 4) == 513)
+    check_pattern(ram)
+    assert(get(ram, payload + 512, 1) == 0 && dev.irq())
+    wr(&dev, ram, 0x64, 2) // acknowledging config must not clear used notification
+    assert(dev.irq())
+    wr(&dev, ram, 0x64, 1)
+    assert(!dev.irq())
+}
+@test func writes_flush_and_write_through() {
+    write_case(false)
+    write_case(true)
+}
+func check_write(_ state: sync.Shared<Mutex<State>>, _ flush: Bool) {
+    let s = core.lock_mutex(state.pointee)
+    assert(s.pointee.writes == 1)
+    assert(s.pointee.bytes[1024] == 239)
+    assert(s.pointee.stable == !flush)
+}
+func write_case(_ flush: Bool) {
+    var ram = memory.into_concurrent(test.expect_ok(memory.allocate(1024 * 1024))).device_port()
+    let state = sync.shared(core.mutex(State(bytes: core.buffer_repeating<u8>(0, count: 4096))))
+    var dev = device(state)
+    setup(&dev, ram, flush: flush)
+    request(&ram, 1, 2)
+    put(&ram, payload, 8, 0x0123456789abcdef)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(get(ram, status, 1) == 0 && get(ram, used + 8, 4) == 1)
+    check_write(state, flush)
+    flush_case(&dev, &ram, state, flush)
+}
+func flush_case(_ dev: inout virtio.Mmio, _ ram: inout memory.DevicePort, _ state: sync.Shared<Mutex<State>>, _ flush: Bool) {
+    // Second request is FLUSH: a header followed directly by the status.
+    put(&ram, header, 4, 4)
+    put(&ram, header + 8, 8, 0)
+    descriptor(&ram, 0, header, 16, 1, 2)
+    put(&ram, available + 6, 2, 0)
+    put(&ram, available + 2, 2, 2)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(get(ram, status, 1) == (if flush { 0 } else { 2 }))
+    assert(core.lock_mutex(state.pointee).pointee.flushes == (if flush { 1 } else { 0 }))
+}
+@test func readonly_capacity_unknown_and_io_failure() {
+    for scenario in 0..<5 { failure_case(scenario) }
+}
+func failure_case(_ scenario: Int) {
+    var ram = memory.into_concurrent(test.expect_ok(memory.allocate(1024 * 1024))).device_port()
+    let state = sync.shared(core.mutex(State(bytes: core.buffer_repeating<u8>(0, count: 4096))))
+    var dev = device(state, readonly: scenario == 0)
+    setup(&dev, ram)
+    request(&ram, if scenario == 0 { 1 } else { 0 }, if scenario == 1 { 8 } else { 0 })
+    if scenario == 2 { put(&ram, header + 8, 8, 0xffffffffffffffff) }
+    if scenario == 3 { put(&ram, header, 4, 0x80000000) } // unknown opcode, not silently treated as OUT
+    if scenario == 4 { core.lock_mutex(state.pointee).pointee.fail = true }
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(get(ram, status, 1) == (if scenario == 3 { 2 } else { 1 }))
+    assert(get(ram, used + 2, 2) == 1 && core.lock_mutex(state.pointee).pointee.writes == 0)
+    if scenario != 4 { assert(core.lock_mutex(state.pointee).pointee.submits == 0) }
+    // Failed reads only write the trailing status; initialized prefix is zero.
+    assert(get(ram, used + 8, 4) == (if scenario == 0 { 1 } else { 0 }))
+}
+@test func malformed_chain_never_touches_storage_or_status() {
+    for scenario in 0..<9 { malformed_case(scenario) }
+}
+func malformed_case(_ scenario: Int) {
+    var ram = memory.into_concurrent(test.expect_ok(memory.allocate(1024 * 1024))).device_port()
+    let state = sync.shared(core.mutex(State(bytes: core.buffer_repeating<u8>(0, count: 4096))))
+    var dev = device(state)
+    setup(&dev, ram)
+    request(&ram, 1, 0)
+    switch scenario {
+    case 0: descriptor(&ram, 1, payload, 512, 1, 1) // cycle
+    case 1: descriptor(&ram, 1, payload, 512, 1, 8) // out-of-range next
+    case 2: descriptor(&ram, 1, 0xffffffffffffffff, 512, 1, 2) // overflowing GPA
+    case 3: descriptor(&ram, 1, used, 512, 1, 2) // alias device ring
+    case 4: descriptor(&ram, 1, payload, 512, 5, 2) // unnegotiated INDIRECT
+    case 5: descriptor(&ram, 2, header, 1, 2) // writable status overlaps read-only request header
+    case 6: put(&ram, available + 2, 2, 9) // producer overran an 8-entry ring
+    case 7: descriptor(&ram, 0, header, 16, 3, 1) // readable follows writable
+    default:
+        request(&ram, 0, 0)
+        descriptor(&ram, 2, payload + 511, 1, 2) // two writable buffers overlap
+    }
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert((rd(&dev, ram, 0x70) & 64) != 0 && rd(&dev, ram, 0x60) == 2)
+    assert(get(ram, status, 1) == 255 && get(ram, used + 2, 2) == 0)
+    assert(core.lock_mutex(state.pointee).pointee.submits == 0)
+    wr(&dev, ram, 0x70, 0)
+    assert(!dev.irq())
+}
+@test func disk_writes_accept_repeated_and_overlapping_read_only_pages() {
+    var ram = memory.into_concurrent(test.expect_ok(memory.allocate(1024 * 1024))).device_port()
+    let untouched: u8 = 165 // detect writes outside the requested disk range
+    let state = sync.shared(core.mutex(State(bytes: core.buffer_repeating<u8>(untouched, count: 12288))))
+    var dev = device(state)
+    setup(&dev, ram)
+    request(&ram, 1, 1) // OUT starting at sector 1, preserving the preceding sector
+    let page_bytes: u64 = 4096 // Linux ZERO_PAGE fallback repeats one physical page
+    for offset in 0..<Int(page_bytes) { put(&ram, payload + u64(offset), 1, u64(offset % 251)) }
+    // Reusing a nonzero pattern proves gathering respects descriptor order;
+    // substituting a zero-filled allocation would not satisfy this fixture.
+    descriptor(&ram, 1, payload, page_bytes, 1, 2)
+    descriptor(&ram, 2, payload, page_bytes, 1, 3)
+    descriptor(&ram, 3, payload + 512, 512, 1, 4) // partial read/read alias is also safe
+    descriptor(&ram, 4, status, 1, 2)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(rd(&dev, ram, 0x70) == 15 && get(ram, status, 1) == 0)
+    assert(get(ram, used + 2, 2) == 1 && get(ram, used + 8, 4) == 1)
+    let disk = core.lock_mutex(state.pointee)
+    assert(disk.pointee.writes == 1)
+    for offset in 0..<512 { assert(disk.pointee.bytes[offset] == untouched) }
+    for offset in 0..<8192 { assert(disk.pointee.bytes[512 + offset] == u8((offset % 4096) % 251)) }
+    for offset in 0..<512 { assert(disk.pointee.bytes[8704 + offset] == u8((512 + offset) % 251)) }
+    for offset in 9216..<12288 { assert(disk.pointee.bytes[offset] == untouched) }
+}
+@test func queue_alignment_bounds_and_ready_gate() {
+    for scenario in 0..<4 { alignment_case(scenario) }
+}
+func alignment_case(_ scenario: Int) {
+    var ram = memory.into_concurrent(test.expect_ok(memory.allocate(1024 * 1024))).device_port()
+    let state = sync.shared(core.mutex(State(bytes: core.buffer_repeating<u8>(0, count: 4096))))
+    var dev = device(state)
+    setup(&dev, ram)
+    wr(&dev, ram, 0x44, 0)
+    request(&ram, 1, 0)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(core.lock_mutex(state.pointee).pointee.submits == 0)
+    switch scenario {
+    case 0: wr(&dev, ram, 0x38, 3) // not a power of two
+    case 1: wr(&dev, ram, 0x80, descriptors + 1)
+    case 2: wr(&dev, ram, 0x94, 1) // physical address above RAM
+    default: wr(&dev, ram, 0xa0, available) // overlapping ring areas
+    }
+    wr(&dev, ram, 0x44, 1)
+    assert((rd(&dev, ram, 0x70) & 64) != 0)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(core.lock_mutex(state.pointee).pointee.submits == 0)
+}
+@test func ring_index_wrap_and_notification_suppression() {
+    var ram = memory.into_concurrent(test.expect_ok(memory.allocate(1024 * 1024))).device_port()
+    var queue = virtio.queue()
+    queue.size = 8; queue.ready = true
+    queue.descriptors = descriptors; queue.available = available; queue.used = used
+    queue.last_available = 65535; queue.next_used = 65535
+    request(&ram, 0, 0)
+    put(&ram, available, 2, 1) // NO_INTERRUPT
+    put(&ram, available + 2, 2, 0) // wraps past 65535
+    put(&ram, available + 4 + 7 * 2, 2, 0)
+    test.expect_ok(queue.take(memory.dma(ram).pointee))
+    assert(!test.expect_ok(queue.complete(&memory.dma_mut(&ram).pointee, 0, 513)))
+    assert(queue.last_available == 0 && queue.next_used == 0 && get(ram, used + 2, 2) == 0)
+    assert(get(ram, used + 4 + 7 * 8 + 4, 4) == 513)
+}
+
+@test func pending_dma_uses_snapshot_and_queue_stop_discards_it() {
+    var ram = memory.into_concurrent(test.expect_ok(memory.allocate(1024 * 1024))).device_port()
+    let state = sync.shared(core.mutex(State(bytes: core.buffer_repeating<u8>(0, count: 4096))))
+    var dev = device(state)
+    setup(&dev, ram)
+    request(&ram, 0, 0)
+    core.lock_mutex(state.pointee).pointee.hold = true
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    // This hostile rewrite occurs after submission. Neither a reread of the
+    // header nor a second descriptor walk may redirect the pending DMA.
+    descriptor(&ram, 1, 0xffffffffffffffff, 512, 3, 2)
+    put(&ram, header, 4, 1)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(get(ram, status, 1) == 255)
+    core.lock_mutex(state.pointee).pointee.hold = false
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(get(ram, status, 1) == 0 && core.lock_mutex(state.pointee).pointee.writes == 0)
+    assert(get(ram, used + 8, 4) == 513)
+    request(&ram, 0, 0)
+    put(&ram, available + 6, 2, 0)
+    put(&ram, available + 2, 2, 2)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    wr(&dev, ram, 0x44, 0)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(rd(&dev, ram, 0x44) == 0 && get(ram, status, 1) == 255 && get(ram, used + 2, 2) == 1)
+}
+struct ProbeState { var generation: u32 = 0; var queues_seen: u32 = 0 }
+struct ProbeDevice: virtio.Device {
+    let state: sync.Shared<Mutex<ProbeState>>
+    func device_id() -> u32 { return 4 }
+    func features() -> u64 { return 0 }
+    func queue_count() -> Int { return 2 }
+    func config_generation() -> u32 { return core.lock_mutex(self.state.pointee).pointee.generation }
+    func config_read(_ offset: u64, _ width: Int) -> Result<u64, StaticString> { return .ok(67) }
+    mutating func config_write(_ offset: u64, _ width: Int, _ value: u64) -> Result<(), StaticString> { return .err("read only") }
+    mutating func reset() {}
+    mutating func stop_queue(_ queue: Int) {}
+    mutating func process(_ queue: Int, _ chain: borrowing virtio.Chain, _ ram: inout any memory.Dma, _ features: u64) -> Result<Optional<u32>, StaticString> {
+        core.lock_mutex(self.state.pointee).pointee.queues_seen |= u32(1) << u32(queue)
+        let bytes: [u8; 1] = [u8(queue + 67)]
+        chain.scatter(&ram, 0, bytes[0..<1])?
+        return .ok(.some(1))
+    }
+}
+@test func generic_device_multiple_queues_and_config_interrupt() {
+    var ram = memory.into_concurrent(test.expect_ok(memory.allocate(1024 * 1024))).device_port()
+    let state = sync.shared(core.mutex(ProbeState()))
+    var dev = virtio.mmio(Unique<any virtio.Device>(core.unique(ProbeDevice(state: state))))
+    assert(rd(&dev, ram, 8) == 4)
+    setup(&dev, ram, flush: false)
+    descriptor(&ram, 0, payload, 1, 2)
+    put(&ram, available + 2, 2, 1)
+    second_queue(&dev, &ram)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(get(ram, payload, 1) == 67 && get(ram, status, 1) == 68)
+    assert(core.lock_mutex(state.pointee).pointee.queues_seen == 3)
+    wr(&dev, ram, 0x64, 1)
+    core.lock_mutex(state.pointee).pointee.generation = 1
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(rd(&dev, ram, 0xfc) == 1 && rd(&dev, ram, 0x60) == 2)
+}
+func second_queue(_ dev: inout virtio.Mmio, _ ram: inout memory.DevicePort) {
+    // Three new metadata regions, each 4 KiB apart, and a distinct output byte.
+    let second_desc = base + 0x7000
+    let second_avail = base + 0x8000
+    let second_used = base + 0x9000
+    wr(&dev, ram, 0x30, 1)
+    assert(rd(&dev, ram, 0x34) == 128)
+    wr(&dev, ram, 0x38, 8)
+    wr(&dev, ram, 0x80, second_desc)
+    wr(&dev, ram, 0x90, second_avail)
+    wr(&dev, ram, 0xa0, second_used)
+    wr(&dev, ram, 0x44, 1)
+    put(&ram, second_desc, 8, status)
+    put(&ram, second_desc + 8, 4, 1)
+    put(&ram, second_desc + 12, 2, 2) // WRITE, no NEXT
+    put(&ram, second_avail + 2, 2, 1)
+}
+
+@test func status_gate_and_unoffered_features() {
+    var ram = memory.into_concurrent(test.expect_ok(memory.allocate(1024 * 1024))).device_port()
+    let state = sync.shared(core.mutex(State(bytes: core.buffer_repeating<u8>(0, count: 4096))))
+    var dev = device(state)
+    request(&ram, 1, 0)
+    wr(&dev, ram, 0x38, 8)
+    wr(&dev, ram, 0x80, descriptors)
+    wr(&dev, ram, 0x90, available)
+    wr(&dev, ram, 0xa0, used)
+    wr(&dev, ram, 0x44, 1)
+    dev.poll(&memory.dma_mut(&ram).pointee) // QueueReady alone does not authorize DMA.
+    assert(core.lock_mutex(state.pointee).pointee.submits == 0)
+    wr(&dev, ram, 0x70, 3)
+    wr(&dev, ram, 0x24, 1)
+    wr(&dev, ram, 0x20, 1)
+    wr(&dev, ram, 0x24, 0)
+    wr(&dev, ram, 0x20, 1 << 28) // INDIRECT_DESC is not offered
+    wr(&dev, ram, 0x70, 11)
+    assert(rd(&dev, ram, 0x70) == 3)
+    wr(&dev, ram, 0x70, 15) // rejected negotiation cannot become DRIVER_OK
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert((rd(&dev, ram, 0x70) & 64) != 0 && core.lock_mutex(state.pointee).pointee.submits == 0)
+}
+
+@test func device_id_string_and_invalid_transfer_length() {
+    var ram = memory.into_concurrent(test.expect_ok(memory.allocate(1024 * 1024))).device_port()
+    let state = sync.shared(core.mutex(State(bytes: core.buffer_repeating<u8>(0, count: 4096))))
+    var dev = device(state)
+    setup(&dev, ram)
+    request(&ram, 8, 0, 20) // GET_ID has exactly 20 bytes of incoming ASCII
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    let expected = core.string_bytes("skopjemu-disk0")
+    for i in 0..<expected.count { assert(get(ram, payload + u64(i), 1) == u64(expected[i])) }
+    for i in expected.count..<20 { assert(get(ram, payload + u64(i), 1) == 0) }
+    assert(get(ram, status, 1) == 0 && get(ram, used + 8, 4) == 21)
+    // IN length 511 violates the 512-byte sector contract. Complete IOERR
+    // without calling storage, and leave the caller's data buffer unchanged.
+    request(&ram, 0, 0, 511)
+    put(&ram, available + 6, 2, 0)
+    put(&ram, available + 2, 2, 2)
+    put(&ram, payload, 1, 123)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(get(ram, status, 1) == 1 && get(ram, payload, 1) == 123)
+    assert(core.lock_mutex(state.pointee).pointee.submits == 0)
+}
+
+// Firmware intentionally does not negotiate SIZE_MAX and submits a single
+// large data descriptor. The final status lives beyond that buffer, avoiding
+// the small-request fixture's fixed 0x6000 status location.
+const large_count: u64 = 1024 * 1024 + 512
+const large_status: u64 = base + 3 * 1024 * 1024
+func large_request(_ ram: inout memory.DevicePort, _ write: Bool) {
+    put(&ram, header, 4, if write { 1 } else { 0 })
+    put(&ram, header + 8, 8, 0)
+    put(&ram, large_status, 1, 255)
+    descriptor(&ram, 0, header, 16, 1, 1)
+    descriptor(&ram, 1, payload, large_count, if write { 1 } else { 3 }, 2)
+    descriptor(&ram, 2, large_status, 1, 2)
+    put(&ram, available + 4, 2, 0)
+    put(&ram, available + 2, 2, 1)
+}
+@test func large_firmware_read_is_chunked_before_publishing_used_ring() {
+    var ram = memory.into_concurrent(test.expect_ok(memory.allocate(4 * 1024 * 1024))).device_port()
+    let state = sync.shared(core.mutex(State(bytes: core.buffer_repeating<u8>(0x5a, count: 2 * 1024 * 1024))))
+    var dev = device(state)
+    setup(&dev, ram)
+    large_request(&ram, false)
+    dev.poll(&memory.dma_mut(&ram).pointee) // submit first MiB
+    dev.poll(&memory.dma_mut(&ram).pointee) // publish first chunk, submit remaining sector
+    assert(get(ram, payload + 1024 * 1024 - 1, 1) == 0x5a)
+    assert(get(ram, payload + 1024 * 1024, 1) == 0)
+    assert(get(ram, large_status, 1) == 255 && get(ram, used + 2, 2) == 0)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(get(ram, payload + large_count - 1, 1) == 0x5a)
+    assert(get(ram, large_status, 1) == 0 && get(ram, used + 8, 4) == large_count + 1)
+    assert(core.lock_mutex(state.pointee).pointee.submits == 2)
+}
+@test func large_read_failure_reports_only_completed_prefix() {
+    var ram = memory.into_concurrent(test.expect_ok(memory.allocate(4 * 1024 * 1024))).device_port()
+    let state = sync.shared(core.mutex(State(bytes: core.buffer_repeating<u8>(0x5a, count: 2 * 1024 * 1024))))
+    var dev = device(state)
+    setup(&dev, ram)
+    large_request(&ram, false)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    core.lock_mutex(state.pointee).pointee.fail = true // fail second host chunk
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(get(ram, large_status, 1) == 1) // IOERR
+    assert(get(ram, used + 8, 4) == 1024 * 1024) // initialized prefix only
+    assert(get(ram, payload + 1024 * 1024, 1) == 0)
+}
+@test func large_write_and_reset_keep_bounded_backend_ownership() {
+    var ram = memory.into_concurrent(test.expect_ok(memory.allocate(4 * 1024 * 1024))).device_port()
+    let state = sync.shared(core.mutex(State(bytes: core.buffer_repeating<u8>(0, count: 2 * 1024 * 1024))))
+    var dev = device(state)
+    setup(&dev, ram, flush: false) // all host write chunks must be stable
+    put(&ram, payload, 1, 0x61)
+    put(&ram, payload + large_count - 1, 1, 0x62)
+    large_request(&ram, true)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(get(ram, large_status, 1) == 0 && get(ram, used + 8, 4) == 1)
+    {
+        let result = core.lock_mutex(state.pointee)
+        assert(result.pointee.writes == 2 && result.pointee.stable)
+        assert(result.pointee.bytes[0] == 0x61 && result.pointee.bytes[Int(large_count) - 1] == 0x62)
+    }
+    // Whole-device reset with an in-flight large read discards its completion.
+    setup(&dev, ram)
+    put(&ram, used + 2, 2, 0)
+    large_request(&ram, false)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    wr(&dev, ram, 0x70, 0)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(get(ram, large_status, 1) == 255 && get(ram, used + 2, 2) == 0)
+}
+
+@test func descriptor_capture_cannot_be_replaced_before_validation() {
+    var ram = memory.into_concurrent(test.expect_ok(memory.allocate(1024 * 1024))).device_port()
+    descriptor(&ram, 0, payload, 64, 0)
+    let hostile = dma_fixture.RewriteAfterCapture(port: ram, target: descriptors,
+        changed: descriptors + 8, width: 4, value: 0xffffffff) // invalid replacement length
+    var queue = virtio.queue()
+    queue.size = 8
+    queue.descriptors = descriptors
+    queue.available = available
+    queue.used = used
+    let chain = test.expect_ok(queue.chain(memory.dma(hostile).pointee, 0))
+    assert(chain.readable == 64 && chain.segments[0].length == 64)
+    assert(get(ram, descriptors + 8, 4) == 0xffffffff) // capture hook really ran
+}
+
+// Verification regression: a direct caller need not have enabled the queue.
+@test func unchecked_queue_size_cannot_index_outside_descriptor_marks() {
+    let ram = test.expect_ok(memory.allocate(1024 * 1024))
+    var unchecked = virtio.queue()
+    unchecked.size = 256 // Beyond the supported 128 descriptors.
+    test.expect_err(unchecked.chain(memory.dma(ram).pointee, 128))
+}

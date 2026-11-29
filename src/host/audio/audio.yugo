@@ -1,0 +1,225 @@
+import core
+import sync
+import system
+import devices.audio
+import base.lifecycle
+import nativeaudio
+import host.diagnostic_output
+
+const worker_sleep_ns: Int = 1000000 // 1 ms; below one 10-ms host block
+const retry_ns: Int = 1000000000 // output-loss/default-route retry interval
+const startup_ns: Int = 5 * retry_ns // finite host-open deadline
+const report_interval_ns: Int = 1000000000 // coalesce playback-loss reports to once per second
+public struct Output: audio.Backend {
+    private var port: audio.Port
+    private var threads: core.Buffer<Thread<Int>>
+    deinit {
+        self.port.begin_retirement()
+        // Normally retirement joins the completed owner. On a deadline, dropping
+        // an ordinary Thread detaches it (runtime/thread.cpp); that owner retains
+        // its channel and all SDK buffers until synchronous disposal completes.
+        // No detached owner holds guest memory, a Session or a borrowed object.
+    }
+    public mutating func submit(_ pcm: core.Array<u8>) { self.port.submit(pcm) }
+    public func status() -> audio.Status { return self.port.status() }
+    public mutating func stream(_ enabled: Bool) { self.port.stream(enabled) }
+    public mutating func pause(_ paused: Bool) { self.port.pause(paused) }
+    public mutating func begin_retirement() { self.port.begin_retirement() }
+    public mutating func poll_retirement() -> Result<lifecycle.Retirement, StaticString> {
+        let result = self.port.poll_retirement()?
+        if result == .retired {
+            while let thread = self.threads.pop() { let _ = core.join(consume thread) }
+        }
+        return .ok(result)
+    }
+}
+struct Driver {
+    var context: *mut Void
+    var generation: u64 = 0
+    var playing: Bool = false
+    var paused: Bool = false
+    var pending: core.Array<u8>
+    var next_route_ns: Int = 0
+    var timeline_deadline_ns: Int = 0
+    var timeline_ready: Bool = false
+    var next_report_ns: Int = 0
+    var reported_underruns: u64 = 0
+    var reported_overflows: u64 = 0
+}
+func wait_tick() { unsafe { let _ = system.os_clock().sleep(seconds: 0, nanoseconds: worker_sleep_ns) } }
+func empty() -> core.Array<u8> { return core.freeze(core.buffer<u8>(capacity: 0)) }
+func now() -> Int { unsafe { return sync.monotonic_nanoseconds() } }
+
+// All SDK operations, including potentially slow open/stop/dispose, stay on
+// this thread. The VM only touches the portable bounded channel.
+func worker(_ input: audio.Port) -> Int {
+    let port = input
+    var driver = Driver(context: nil, pending: empty())
+    let opened = open_driver(&driver)
+    port.ready(opened)
+    if !opened { close_driver(&driver); port.finish(); return 1 }
+    driver.generation = port.control().generation
+    while !port.control().stop {
+        let stamp = now()
+        if driver.context == nil {
+            if stamp >= driver.next_route_ns {
+                let recovered = open_driver(&driver)
+                driver.next_route_ns = stamp + retry_ns
+                if recovered {
+                    port.output_available(true)
+                    driver.generation = port.control().generation
+                    driver.playing = false
+                    driver.paused = false
+                    diagnostic_output.line("audio: default output recovered")
+                } else { close_driver(&driver) }
+            }
+        } else {
+            var healthy = true
+            if stamp >= driver.next_route_ns {
+                unsafe { healthy = nativeaudio.sk_audio_route_current(driver.context) != 0 }
+                driver.next_route_ns = stamp + retry_ns
+            }
+            if healthy { healthy = service(&driver, port) }
+            if !healthy {
+                port.output_available(false)
+                driver.pending = empty()
+                diagnostic_output.line("audio: output unavailable; retrying default output")
+                close_driver(&driver)
+                driver.next_route_ns = now() + retry_ns
+            }
+        }
+        report_playback_loss(&driver, port, stamp)
+        wait_tick()
+    }
+    close_driver(&driver)
+    port.finish()
+    return 0
+}
+func report_playback_loss(_ driver: inout Driver, _ port: audio.Port, _ stamp: Int) {
+    if stamp < driver.next_report_ns { return }
+    driver.next_report_ns = stamp + report_interval_ns
+    let status = port.status()
+    // These counters exclude normal stream/alternate/reset invalidations.
+    // Log on the host owner, never in a callback or on the VM worker. Silence
+    // in an automated guest test otherwise hides real output discontinuities.
+    if status.underruns != driver.reported_underruns {
+        diagnostic_output.line("audio: playback underrun or timeline gap; re-priming output")
+        driver.reported_underruns = status.underruns
+    }
+    if status.overflows != driver.reported_overflows {
+        diagnostic_output.line("audio: PCM queue overflow; dropped the oldest buffered audio")
+        driver.reported_overflows = status.overflows
+    }
+}
+func open_driver(_ driver: inout Driver) -> Bool {
+    unsafe {
+        driver.context = nativeaudio.sk_audio_create()
+        return driver.context != nil && nativeaudio.sk_audio_open(driver.context) == 0
+    }
+}
+func close_driver(_ driver: inout Driver) {
+    if driver.context == nil { return }
+    // A failed disposal must retain callback-owned memory. Retry on its owner;
+    // VM retirement remains bounded and can leave this independent owner alive.
+    while true {
+        var closed = false
+        unsafe { closed = nativeaudio.sk_audio_close(driver.context) == 0 }
+        if closed { break }
+        unsafe { let _ = system.os_clock().sleep(seconds: 1, nanoseconds: 0) }
+    }
+    driver.context = nil
+    driver.playing = false
+    driver.paused = false
+    driver.timeline_ready = false
+    driver.pending = empty()
+}
+func service(_ driver: inout Driver, _ port: audio.Port) -> Bool {
+    let control = port.control()
+    unsafe {
+        if driver.generation != control.generation {
+            if nativeaudio.sk_audio_clear(driver.context) != 0 { return false }
+            driver.generation = control.generation
+            driver.pending = empty()
+            driver.playing = false
+            driver.paused = false
+            driver.timeline_ready = false
+        }
+        if control.paused && !driver.paused {
+            if driver.playing && nativeaudio.sk_audio_pause(driver.context) != 0 { return false }
+            driver.paused = true
+            driver.timeline_ready = false
+        }
+        if !control.streaming { return true }
+        var observation = nativeaudio.sk_audio_observation(submitted_frames: 0, played_frames: 0, discontinuity: 0)
+        let observed = nativeaudio.sk_audio_observe(driver.context, &observation)
+        if observed < 0 { return false }
+        if observed > 0 { return now() < driver.timeline_deadline_ns }
+        let queued = Int(observation.submitted_frames - observation.played_frames)
+        port.progress(control.generation, queued_frames: queued + driver.pending.count() / audio.frame_bytes,
+            played_frames: observation.played_frames, running: driver.playing && !driver.paused)
+        // AudioQueuePause can consume more samples before it returns. Observe
+        // its frozen timeline even while paused, so feedback and resume see the
+        // actual remaining reserve, not the last pre-pause estimate.
+        if control.paused { return true }
+        let resuming = driver.paused && driver.playing
+        if resuming {
+            let reserve = queued + driver.pending.count() / audio.frame_bytes + control.pending_frames
+            if reserve < audio.target_frames { return true }
+        }
+        if driver.playing && !driver.paused && ((driver.timeline_ready && observation.discontinuity != 0) || queued == 0) {
+            // An exhausted Audio Queue produces silence. Count one underrun,
+            // reset its timeline and prime a fresh stream; never replay backlog.
+            port.underrun(control.generation)
+            port.reprime(control.generation)
+            return true
+        }
+        if driver.playing && !driver.paused { driver.timeline_ready = true }
+        // Starting the SDK with a small submission must not also mean starting
+        // playback with a small total reserve. Re-prime fully after every gap;
+        // rate feedback can correct clock drift, but cannot quickly refill it.
+        if !driver.playing && control.pending_frames < audio.target_frames { return true }
+        let submission_target = if driver.playing { audio.target_frames } else { audio.initial_host_frames }
+        var queued_now = queued
+        while queued_now < submission_target {
+            if driver.pending.count() == 0 { driver.pending = port.take(control.generation) }
+            if driver.pending.count() == 0 { break }
+            let bytes = driver.pending.span()
+            let accepted = nativeaudio.sk_audio_enqueue(driver.context, &bytes[0], i32(bytes.count))
+            if accepted < 0 { return false }
+            if accepted == 0 { break }
+            driver.pending = empty()
+            queued_now += audio.block_frames
+        }
+        // Resume preserves the queued PCM, but refills the same reserve as a
+        // fresh start. Immediately restarting a drained pause queue left the
+        // next ordinary scheduling gap able to exhaust it.
+        if resuming || (!driver.playing && queued_now >= audio.initial_host_frames) {
+            if nativeaudio.sk_audio_start(driver.context) != 0 { return false }
+            driver.playing = true
+            driver.paused = false
+            driver.timeline_deadline_ns = now() + retry_ns
+        }
+    }
+    return true
+}
+public func open() -> Result<Output, StaticString> {
+    let port = audio.port()
+    var threads = core.buffer<Thread<Int>>(capacity: 1)
+    switch core.try_spawn(worker, port) {
+    case .err(_): return .err("could not create audio owner")
+    case .ok(let thread): threads.append(consume thread)
+    }
+    var output = Output(port: port, threads: consume threads)
+    // Startup has a finite deadline; the independent owner retains its storage
+    // if Core Audio itself stalls. No CPU has started using this endpoint yet.
+    let deadline = now() + startup_ns
+    while now() < deadline {
+        if port.initialized() {
+            if port.status().available { return .ok(consume output) }
+            return .err("could not open the default host audio output")
+        }
+        wait_tick()
+    }
+    output.begin_retirement()
+    return .err("host audio startup exceeded five seconds")
+}

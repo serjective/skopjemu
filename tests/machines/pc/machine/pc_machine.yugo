@@ -1,0 +1,291 @@
+import core
+import base.diagnostics
+import services.guest_agent
+import machines.pc.machine as pc_machine
+import pc_boot_fixture as fixture
+import devices.ide_media
+import test
+import sync
+
+func media() -> ide_media.Media {
+    return ide_media.media(primary_master: ide_media.absent(), primary_slave: ide_media.absent(),
+        secondary_master: ide_media.empty_optical(), secondary_slave: ide_media.absent())
+}
+func images() -> pc_machine.Images {
+    var kernel = fixture.image()
+    // MOV DX,404h; MOV AX,3400h; OUT DX,AX; UD2.
+    // The S5 instruction must complete and stop before the deliberate #UD.
+    let code: [u8; 11] = [0x66, 0xba, 4, 4, 0x66, 0xb8, 0, 0x34, 0x66, 0xef, 0x0f]
+    for index in 0..<11 { kernel[2560 + index] = code[index] }
+    kernel[2571] = 0x0b
+    return pc_machine.Images(kernel: sync.freeze(consume kernel),
+        initrd: sync.freeze(core.buffer<u8>(capacity: 0)), command: sync.freeze(core.buffer<u8>(capacity: 0)))
+}
+func firmware_images() -> pc_machine.Images {
+    var bios = core.buffer_repeating<u8>(0, count: 65536) // 64-KiB PC system ROM.
+    let reset: [u8; 5] = [0xea, 0, 0, 0, 0xf0] // JMP FAR F000:0 at RESET offset FFF0h.
+    for index in 0..<5 { bios[0xfff0 + index] = reset[index] }
+    // MOV DX,402h; MOV AL,'R'; OUT DX,AL; CLI; HLT.
+    let code: [u8; 8] = [0xba, 2, 4, 0xb0, b'R', 0xee, 0xfa, 0xf4]
+    for index in 0..<8 { bios[index] = code[index] }
+    let empty = core.freeze(core.buffer<u8>(capacity: 0))
+    return pc_machine.Images(kernel: sync.share_array(empty), initrd: sync.share_array(empty), command: sync.share_array(empty), bios: .some(sync.freeze(consume bios)))
+}
+@test func firmware_epoch_uses_reset_entry_and_backpressures_diagnostics_separately() {
+    for native in [false, true] {
+        var media = media()
+        var epoch = test.expect_ok(pc_machine.create(firmware_images(),
+            options: pc_machine.Options(ram_mib: 16, engine: if native { .jit } else { .interp }), media: &media))
+        assert(epoch.pc() == 0xfff0 && epoch.instructions() == 0)
+        test.expect_ok(epoch.step(host_nanoseconds: 0))
+        assert(epoch.pc() == 6 && epoch.instructions() == 4)
+        assert(epoch.take_output() == .none) // Debugcon must never become UART stdout.
+        guard case .idle(_) = test.expect_ok(epoch.step(host_nanoseconds: 0)) else { assert(false); return }
+        assert(epoch.instructions() == 4) // Pending output stops CPU progress until consumed.
+        assert(epoch.take_firmware_output() == .some(b'R'))
+        assert(epoch.take_firmware_output() == .none)
+        guard case .idle(_) = test.expect_ok(epoch.step(host_nanoseconds: 0)) else { assert(false); return }
+        assert(epoch.pc() == 8 && epoch.instructions() == 6)
+        epoch.begin_retirement()
+        assert(test.expect_ok(epoch.poll_retirement()) == .retired)
+    }
+}
+@test func firmware_entry_accepts_native_engine_but_rejects_mixed_boot_inputs() {
+    test.expect_ok(pc_machine.validate_images(firmware_images(), options: pc_machine.Options(engine: .jit)))
+    let bios = firmware_images()
+    let linux = images()
+    let mixed = pc_machine.Images(kernel: linux.kernel, initrd: linux.initrd, command: linux.command, bios: bios.bios)
+    test.expect_err(pc_machine.validate_images(mixed, options: pc_machine.Options()))
+}
+@test func firmware_out_publishes_shadow_routing_before_the_next_instruction() {
+    for native in [false, true] {
+        var bios = core.buffer_repeating<u8>(0, count: 65536)
+        // Near JMP from RESET wraps IP to zero while retaining the high CS base.
+        bios[0xfff0] = 0xe9
+        bios[0xfff1] = 0x0d
+        bios[0xfff2] = 0
+        // CLI; MOV DX,CF8; MOV EAX,80000058; OUT DX,EAX; MOV DX,CFD;
+        // MOV AL,30; OUT DX,AL; MOV AX,F000; MOV ES,AX; XOR DI,DI;
+        // MOV byte ES:[DI],F4; JMP FAR F000:0. The final HLT is shadow RAM.
+        const code_bytes: Int = 34
+        let code: [u8; code_bytes] = [0xfa, 0xba, 0xf8, 0x0c, 0x66, 0xb8, 0x58, 0, 0, 0x80,
+            0x66, 0xef, 0xba, 0xfd, 0x0c, 0xb0, 0x30, 0xee, 0xb8, 0, 0xf0,
+            0x8e, 0xc0, 0x31, 0xff, 0x26, 0xc6, 0x05, 0xf4, 0xea, 0, 0, 0, 0xf0]
+        for index in 0..<code_bytes { bios[index] = code[index] }
+        let empty = core.freeze(core.buffer<u8>(capacity: 0))
+        let images = pc_machine.Images(kernel: sync.share_array(empty), initrd: sync.share_array(empty), command: sync.share_array(empty),
+            bios: .some(sync.freeze(consume bios)))
+        var media = media()
+        var epoch = test.expect_ok(pc_machine.create(images, options: pc_machine.Options(ram_mib: 16, engine: if native { .jit } else { .interp }), media: &media))
+        for _ in 0..<4 { test.expect_ok(epoch.step(host_nanoseconds: 0)) }
+        assert(epoch.pc() == 1 && epoch.instructions() == 14)
+        guard case .idle(_) = test.expect_ok(epoch.step(host_nanoseconds: 0)) else { assert(false); return }
+        epoch.begin_retirement()
+        assert(test.expect_ok(epoch.poll_retirement()) == .retired)
+    }
+}
+@test func production_pc_epoch_completes_poweroff_once_in_both_engines() {
+    let images = images()
+    for native in [false, true] {
+        for step_ns in [u64(1), u64(100), u64(1000)] {
+            var media = media()
+            var epoch = test.expect_ok(pc_machine.create(images,
+                options: pc_machine.Options(ram_mib: 16, engine: if native { .jit } else { .interp }, fallback: .error,
+                    clock: .deterministic, deterministic_step_ns: step_ns),
+                media: &media))
+            let step = test.expect_ok(epoch.step(host_nanoseconds: 0))
+            guard case .transition(let request) = step else { assert(false); return }
+            assert(request == .power_off && epoch.pc() == 0x10000a && epoch.instructions() == 3)
+            assert(epoch.nanoseconds() == 3 * step_ns)
+            let repeated = test.expect_ok(epoch.step(host_nanoseconds: 0))
+            guard case .transition(_) = repeated else { assert(false); return }
+            assert(epoch.instructions() == 3 && epoch.nanoseconds() == 3 * step_ns)
+            epoch.begin_retirement()
+            assert(test.expect_ok(epoch.poll_retirement()) == .retired)
+            test.expect_err(epoch.step(host_nanoseconds: 0))
+        }
+    }
+}
+@test func invalid_pc_clock_scale_is_rejected_before_epoch_creation() {
+    let images = images()
+    for step_ns in [u64(0), u64(1001)] {
+        var media = media()
+        test.expect_err(pc_machine.create(images, options: pc_machine.Options(ram_mib: 16,
+            clock: .deterministic, deterministic_step_ns: step_ns), media: &media))
+    }
+    var media = media()
+    test.expect_err(pc_machine.create(images, options: pc_machine.Options(ram_mib: 16,
+        deterministic_step_ns: 100), media: &media))
+    test.expect_err(pc_machine.Options(cpu_max_mips: 1001).validate_timing())
+    test.expect_err(pc_machine.Options(clock: .deterministic, cpu_max_mips: 100).validate_timing())
+}
+@test func realtime_cpu_pacing_preserves_guest_time_and_pause_in_both_engines() {
+    var kernel = fixture.image()
+    const payload_offset: Int = 2560 // Five 512-byte Linux setup sectors.
+    let code: [u8; 4] = [0xfa, 0x90, 0xeb, 0xfd] // CLI; NOP; JMP back to NOP.
+    for index in 0..<4 { kernel[payload_offset + index] = code[index] }
+    let empty = core.freeze(core.buffer<u8>(capacity: 0))
+    let images = pc_machine.Images(kernel: sync.freeze(consume kernel), initrd: sync.share_array(empty), command: sync.share_array(empty))
+    for native in [false, true] {
+        var media = media()
+        var epoch = test.expect_ok(pc_machine.create(images,
+            options: pc_machine.Options(ram_mib: 16, engine: if native { .jit } else { .interp },
+                cpu_max_mips: 100), media: &media, host_nanoseconds: 1000))
+        // At 100 MIPS one full slice lasts 40,960 ns. The limiter lets the
+        // CPU run up to one slice ahead of that rate before the owner waits.
+        let slice = u64(pc_machine.maximum_slice_instructions)
+        let slice_ns = slice * 10
+        test.expect_ok(epoch.step(host_nanoseconds: 1000))
+        assert(epoch.instructions() == slice && epoch.nanoseconds() == 0)
+        test.expect_ok(epoch.step(host_nanoseconds: 1010)) // One slice ahead: still within the burst.
+        assert(epoch.instructions() == 2 * slice && epoch.nanoseconds() == 10)
+        guard case .idle(let deadline) = test.expect_ok(epoch.step(host_nanoseconds: 1020)) else {
+            assert(false); return
+        }
+        assert(deadline == .some(2 * slice_ns) && epoch.instructions() == 2 * slice && epoch.nanoseconds() == 20)
+        test.expect_ok(epoch.pause(true, host_nanoseconds: 1025))
+        test.expect_ok(epoch.step(host_nanoseconds: 9000))
+        assert(epoch.instructions() == 2 * slice && epoch.nanoseconds() == 25)
+        test.expect_ok(epoch.pause(false, host_nanoseconds: 10000))
+        // Paused host time did not count: 25 + 40,000 ns still leaves more than one slice owed.
+        guard case .idle(_) = test.expect_ok(epoch.step(host_nanoseconds: 50000)) else { assert(false); return }
+        assert(epoch.instructions() == 2 * slice && epoch.nanoseconds() == 40025)
+        test.expect_ok(epoch.step(host_nanoseconds: 10000 + slice_ns - 25)) // Exactly one slice owed again.
+        assert(epoch.instructions() == 3 * slice && epoch.nanoseconds() == slice_ns)
+        epoch.begin_retirement()
+        assert(test.expect_ok(epoch.poll_retirement()) == .retired)
+    }
+}
+@test func cpu_pacing_never_defers_completed_poweroff_or_runs_its_successor() {
+    for native in [false, true] {
+        var media = media()
+        var epoch = test.expect_ok(pc_machine.create(images(),
+            options: pc_machine.Options(ram_mib: 16, engine: if native { .jit } else { .interp },
+                cpu_max_mips: 1), media: &media))
+        guard case .transition(let request) = test.expect_ok(epoch.step(host_nanoseconds: 0)) else { assert(false); return }
+        assert(request == .power_off && epoch.instructions() == 3 && epoch.nanoseconds() == 0)
+        guard case .transition(_) = test.expect_ok(epoch.step(host_nanoseconds: 0)) else { assert(false); return }
+        assert(epoch.instructions() == 3)
+        epoch.begin_retirement()
+        assert(test.expect_ok(epoch.poll_retirement()) == .retired)
+    }
+}
+@test func pacing_services_earlier_device_deadlines_without_running_the_cpu() {
+    var kernel = fixture.image()
+    const payload_offset: Int = 2560 // Five 512-byte Linux setup sectors.
+    // CLI; program PIT channel0, LSB/MSB, rate generator, count 1193 (~1 ms);
+    // then NOP/JMP. Interrupts remain masked so only device service can advance.
+    let code: [u8; 16] = [0xfa, 0xb0, 0x34, 0xe6, 0x43, 0xb0, 0xa9, 0xe6, 0x40,
+        0xb0, 4, 0xe6, 0x40, 0x90, 0xeb, 0xfd]
+    for index in 0..<16 { kernel[payload_offset + index] = code[index] }
+    let empty = core.freeze(core.buffer<u8>(capacity: 0))
+    let images = pc_machine.Images(kernel: sync.freeze(consume kernel), initrd: sync.share_array(empty), command: sync.share_array(empty))
+    for native in [false, true] {
+        var media = media()
+        var epoch = test.expect_ok(pc_machine.create(images,
+            options: pc_machine.Options(ram_mib: 16, engine: if native { .jit } else { .interp },
+                cpu_max_mips: 1), media: &media))
+        for stamp in [u64(0), 3000, 5000] { test.expect_ok(epoch.step(host_nanoseconds: stamp)) }
+        assert(epoch.instructions() == 7)
+        const loop_start_ns: u64 = 7000 // The seven setup work units have paid their pacing interval.
+        // At 1 MIPS a slice lasts 4.096 ms, and the CPU may run one slice ahead.
+        test.expect_ok(epoch.step(host_nanoseconds: loop_start_ns))
+        test.expect_ok(epoch.step(host_nanoseconds: loop_start_ns))
+        let completed = epoch.instructions()
+        assert(completed == 7 + 2 * u64(pc_machine.maximum_slice_instructions))
+        let ready_ns = loop_start_ns + 2 * u64(pc_machine.maximum_slice_instructions) * 1000
+        guard case .idle(let first) = test.expect_ok(epoch.step(host_nanoseconds: loop_start_ns)),
+              let first_deadline = first else { assert(false); return }
+        assert(first_deadline > loop_start_ns && first_deadline < ready_ns)
+        guard case .idle(let second) = test.expect_ok(epoch.step(host_nanoseconds: first_deadline)),
+              let second_deadline = second else { assert(false); return }
+        assert(second_deadline > first_deadline && second_deadline <= ready_ns)
+        assert(epoch.instructions() == completed && epoch.nanoseconds() == first_deadline)
+        epoch.begin_retirement()
+        assert(test.expect_ok(epoch.poll_retirement()) == .retired)
+    }
+}
+func service_counts(_ epoch: inout pc_machine.Epoch) -> (u64, u64) {
+    var report = diagnostics.report()
+    test.expect_ok(epoch.capture_state(&report))
+    var services: u64 = 0
+    var deferred: u64 = 0
+    for value in report.span() {
+        if value.section == "pc.machine" && value.name == "board_services" { services = value.value }
+        if value.section == "pc.machine" && value.name == "deferred_board_services" { deferred = value.value }
+    }
+    return (services, deferred)
+}
+@test func realtime_port_exits_leave_board_service_to_the_next_cycle_entry() {
+    var kernel = fixture.image()
+    const payload_offset: Int = 2560 // Five 512-byte Linux setup sectors.
+    // CLI; IN AL,61h (system control port B); JMP back to the IN.
+    let code: [u8; 5] = [0xfa, 0xe4, 0x61, 0xeb, 0xfc]
+    for index in 0..<5 { kernel[payload_offset + index] = code[index] }
+    let empty = core.freeze(core.buffer<u8>(capacity: 0))
+    let images = pc_machine.Images(kernel: sync.freeze(consume kernel), initrd: sync.share_array(empty), command: sync.share_array(empty))
+    const steps: u64 = 8 // Each step runs one slice that ends at the port read.
+    for native in [false, true] {
+        var progress: [u64; 2] = [0; 2]
+        for deterministic in [false, true] {
+            var media = media()
+            var epoch = test.expect_ok(pc_machine.create(images,
+                options: pc_machine.Options(ram_mib: 16, engine: if native { .jit } else { .interp },
+                    clock: if deterministic { .deterministic } else { .realtime }), media: &media))
+            for stamp in 0..<steps { test.expect_ok(epoch.step(host_nanoseconds: stamp * 1000)) }
+            let counts = service_counts(&epoch)
+            if deterministic {
+                // The slice's work advanced device time: service before and after it.
+                assert(counts.0 == 2 * steps && counts.1 == 0)
+            } else {
+                // One entry service per cycle; the post-slice one is left to it.
+                assert(counts.0 == steps && counts.1 == steps)
+            }
+            progress[if deterministic { 1 } else { 0 }] = epoch.instructions()
+            epoch.begin_retirement()
+            assert(test.expect_ok(epoch.poll_retirement()) == .retired)
+        }
+        assert(progress[0] == progress[1] && progress[0] == 2 * steps) // CLI or JMP, then each IN.
+    }
+}
+@test func production_pc_pause_freezes_host_time_and_prevents_cpu_progress() {
+    let images = images()
+    var media = media()
+    var epoch = test.expect_ok(pc_machine.create(images, options: pc_machine.Options(ram_mib: 16), media: &media, host_nanoseconds: 100))
+    test.expect_ok(epoch.pause(true, host_nanoseconds: 200))
+    test.expect_ok(epoch.step(host_nanoseconds: 1000))
+    assert(epoch.nanoseconds() == 100 && epoch.instructions() == 0)
+    test.expect_ok(epoch.pause(false, host_nanoseconds: 2000))
+    test.expect_ok(epoch.step(host_nanoseconds: 2100))
+    assert(epoch.nanoseconds() == 200 && epoch.instructions() == 3)
+    epoch.begin_retirement()
+    assert(test.expect_ok(epoch.poll_retirement()) == .retired)
+}
+
+@test func optical_boot_selection_requires_firmware_entry() {
+    test.expect_err(pc_machine.validate_images(images(),options: pc_machine.Options(boot_device: .cdrom)))
+    test.expect_ok(pc_machine.validate_images(firmware_images(),options: pc_machine.Options(boot_device: .cdrom)))
+}
+
+@test func guest_serial_attachment_is_optional_and_has_a_stable_pci_identity() {
+    for enabled in [false, true] {
+        let channel = guest_agent.channel(enabled: enabled, seed: 100)
+        var disks = media()
+        var epoch = test.expect_ok(pc_machine.create(images(), options: pc_machine.Options(ram_mib: 16),
+            media: &disks, agent: if enabled { .some(channel) } else { .none }))
+        var report = diagnostics.report()
+        test.expect_ok(epoch.capture_state(&report))
+        var found = false
+        for value in report.span() {
+            if value.section == "virtio" && value.instance == 9 << 3 && value.name == "device_id" {
+                assert(value.value == 3) // Virtio console device, PCI bus0/slot9/function0.
+                found = true
+            }
+        }
+        assert(found == enabled)
+        assert(!channel.status().driver_ready && !channel.status().connected)
+        epoch.begin_retirement()
+        assert(test.expect_ok(epoch.poll_retirement()) == .retired)
+        assert(!channel.status().ready && !channel.request(.ping, now: 0))
+    }
+}

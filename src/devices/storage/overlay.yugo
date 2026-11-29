@@ -1,0 +1,125 @@
+import core
+import system
+
+// Private in-session layout, not an on-disk image format. Chunk data uses the
+// guest byte offset in a sparse temporary file; only this bitmap makes it valid.
+// Rewriting an allocated chunk reuses its range instead of growing an append log.
+const overlay_chunk_bytes: Int = 64 * 1024
+const chunks_per_map_byte: Int = 8 // one validity bit per chunk
+// 1 TiB needs at most 2 MiB of validity bits plus one 64 KiB staging chunk.
+// Bound metadata before allocation; persistent/read-only images keep their limits.
+public const maximum_overlay_bytes: Int = 1024 * 1024 * 1024 * 1024
+
+public struct Overlay: Image {
+    private var base: Unique<any Image & Send>
+    private var changes: Unique<any Image & Send>
+    private let capacity: Int
+    private var present: core.Buffer<u8>
+    private var staging: core.Buffer<u8>
+
+    func contains(_ chunk: Int) -> Bool {
+        let bit = u8(1) << u8(chunk % chunks_per_map_byte)
+        return self.present[chunk / chunks_per_map_byte] & bit != 0
+    }
+    mutating func publish(_ chunk: Int) {
+        let bit = u8(1) << u8(chunk % chunks_per_map_byte)
+        self.present[chunk / chunks_per_map_byte] |= bit
+    }
+    func valid_range(_ offset: Int, _ count: Int) -> Bool {
+        return offset >= 0 && count >= 0 && offset <= self.capacity && count <= self.capacity - offset
+    }
+    // Limit each operation to one chunk. The outer request loop handles partial
+    // transfers, including a clean/dirty boundary or the short final image chunk.
+    func fragment_count(_ offset: Int, _ count: Int) -> Int {
+        let remaining = overlay_chunk_bytes - offset % overlay_chunk_bytes
+        return if count < remaining { count } else { remaining }
+    }
+    public mutating func read_at(_ destination: WriteSpan<u8>, offset: Int) -> Result<Int, system.Error> {
+        if !self.valid_range(offset, destination.count) { return .err(image_error(.invalid)) }
+        if destination.count == 0 { return .ok(0) }
+        let count = self.fragment_count(offset, destination.count)
+        if self.contains(offset / overlay_chunk_bytes) {
+            return self.changes.pointee.read_at(inout destination[0..<count], offset: offset)
+        }
+        return self.base.pointee.read_at(inout destination[0..<count], offset: offset)
+    }
+    mutating func copy_base_chunk(_ start: Int, _ count: Int) -> Result<(), system.Error> {
+        var done = 0
+        let staging = self.staging.mutable_span()
+        while done < count {
+            switch self.base.pointee.read_at(inout staging[done..<count], offset: start + done) {
+            case .err(let error):
+                if error.kind == .interrupted { continue }
+                return .err(error)
+            case .ok(let amount):
+                if amount <= 0 || amount > count - done { return .err(image_error(.other)) }
+                done += amount
+            }
+        }
+        return .ok(())
+    }
+    mutating func store_new_chunk(_ start: Int, _ count: Int) -> Result<(), system.Error> {
+        var done = 0
+        let staging = self.staging.span()
+        while done < count {
+            switch self.changes.pointee.write_at(staging[done..<count], offset: start + done) {
+            case .err(let error):
+                if error.kind == .interrupted { continue }
+                return .err(error)
+            case .ok(let amount):
+                if amount <= 0 || amount > count - done { return .err(image_error(.other)) }
+                done += amount
+            }
+        }
+        return .ok(())
+    }
+    public mutating func write_at(_ source: ReadSpan<u8>, offset: Int) -> Result<Int, system.Error> {
+        if !self.valid_range(offset, source.count) { return .err(image_error(.invalid)) }
+        if source.count == 0 { return .ok(0) }
+        let chunk = offset / overlay_chunk_bytes
+        let count = self.fragment_count(offset, source.count)
+        if self.contains(chunk) {
+            return self.changes.pointee.write_at(source[0..<count], offset: offset)
+        }
+        let start = chunk * overlay_chunk_bytes
+        let chunk_count = if self.capacity - start < overlay_chunk_bytes { self.capacity - start } else { overlay_chunk_bytes }
+        // First write preserves every untouched byte, including partial sectors.
+        // Even an all-zero write must shadow the corresponding nonzero base data.
+        if offset != start || count != chunk_count { self.copy_base_chunk(start, chunk_count)? }
+        // A complete overwrite initializes every valid byte directly; it needs
+        // neither a base read nor preservation of bytes beyond the image tail.
+        for i in 0..<count { self.staging[offset - start + i] = source[i] }
+        self.store_new_chunk(start, chunk_count)?
+        // Commit validity only after the whole chunk is initialized. A failed or
+        // short write leaves this chunk reading from base; retry recopies it.
+        // Earlier chunks in a failed multi-chunk request may already be modified,
+        // as with ordinary raw disk I/O; requests are not atomic transactions.
+        self.publish(chunk)
+        return .ok(count)
+    }
+    public mutating func sync() -> Result<(), system.Error> {
+        // Guest FLUSH and write-through sync the temporary file only. They do not
+        // commit to the base, and cannot make an ephemeral session recoverable.
+        return self.changes.pointee.sync()
+    }
+}
+func image_error(_ kind: system.ErrorKind) -> system.Error {
+    return system.Error(kind: kind, native_code: 0)
+}
+public func overlay(_ base: Unique<any Image & Send>, _ changes: Unique<any Image & Send>,
+                    capacity: Int) -> Result<Overlay, StaticString> {
+    if capacity <= 0 || capacity > maximum_overlay_bytes {
+        return .err("ephemeral disk size must be between one byte and 1 TiB")
+    }
+    let chunks = (capacity - 1) / overlay_chunk_bytes + 1
+    let map_bytes = (chunks - 1) / chunks_per_map_byte + 1
+    let allocator = core.allocator()
+    guard case .some(let present) = core.try_buffer_repeating<u8>(0, count: map_bytes, allocator: allocator) else {
+        return .err("could not allocate overlay chunk map")
+    }
+    guard case .some(let staging) = core.try_buffer_repeating<u8>(0, count: overlay_chunk_bytes, allocator: allocator) else {
+        return .err("could not allocate overlay staging chunk")
+    }
+    return .ok(Overlay(base: consume base, changes: consume changes, capacity: capacity,
+        present: consume present, staging: consume staging))
+}

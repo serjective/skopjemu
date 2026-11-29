@@ -1,0 +1,170 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import base.diagnostics
+import base.memory
+import test
+import x86_exception_fixture as fixture
+import x86_task_fixture as task
+import x86_syscall_fixture as syscall
+
+const page_bytes: u64 = 4096 // Source watches track 4-KiB physical pages.
+const flat_ram_bytes: u64 = 65536 // A multiple of every supported host page size (16 KiB on Apple silicon).
+
+func report_value(_ report: borrowing diagnostics.Report, section: StaticString, name: StaticString) -> Optional<u64> {
+    for value in report.span() {
+        if value.section == section && value.name == name { return .some(value.value) }
+    }
+    return .none
+}
+func flat_loops() -> memory.Ram {
+    let ranges = [memory.Range(base: 0, bytes: flat_ram_bytes)]
+    var ram = test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+    // Page 0 and page 1 each hold ADD EAX,1 (83 C0 01); JMP back (EB FB).
+    // The second page's block needs a new source watch when it first runs.
+    let loop: [u8; 5] = [0x83, 0xc0, 1, 0xeb, 0xfb]
+    test.expect_ok(ram.copy(loop[0..<5], at: 0))
+    test.expect_ok(ram.copy(loop[0..<5], at: page_bytes))
+    return consume ram
+}
+
+@test func capture_reports_every_counter_under_the_x86_jit_group() {
+    var ram = flat_loops()
+    var jit = test.expect_ok(x86_jit.create(x86.interpreter(mode: .protected32), fallback: .error))
+    jit.profile = true
+    assert(jit.run(&ram, budget: 40).kind == .timeslice)
+    var report = diagnostics.report()
+    test.expect_ok(jit.capture_state(&report))
+    // Spot-check names against the public fields they report.
+    let statistics = jit.statistics
+    assert(report_value(report, section: "x86.jit", name: "native_instructions") == .some(statistics.native_instructions))
+    assert(report_value(report, section: "x86.jit", name: "compilations") == .some(statistics.compilations))
+    assert(report_value(report, section: "x86.jit", name: "linked_blocks") == .some(statistics.linked_blocks))
+    assert(report_value(report, section: "x86.jit", name: "published_bytes") == .some(statistics.published_bytes))
+    assert(statistics.native_instructions == 40 && statistics.published_bytes > 0)
+    // Native code ran until its budget ended; nothing else returned.
+    assert(report_value(report, section: "x86.jit.native_returns", name: "budget") == .some(statistics.native_entries))
+    assert(report_value(report, section: "x86.jit.native_returns", name: "memory") == .some(0))
+}
+
+@test func interpreter_owner_reports_no_native_statistics() {
+    var ram = flat_loops()
+    var jit = test.expect_ok(x86_jit.create(x86.interpreter(mode: .protected32), engine: .interp))
+    assert(jit.run(&ram, budget: 10).kind == .timeslice)
+    var report = diagnostics.report()
+    test.expect_ok(jit.capture_state(&report))
+    for value in report.span() { assert(value.section != "x86.jit" && value.section != "x86.jit.native_returns") }
+}
+
+@test func classification_is_off_unless_profiling_is_requested() {
+    var ram = flat_loops()
+    var jit = test.expect_ok(x86_jit.create(x86.interpreter(mode: .protected32), fallback: .error))
+    assert(jit.run(&ram, budget: 40).kind == .timeslice)
+    assert(jit.statistics.native_entries > 0)
+    var total: u64 = 0
+    for count in jit.statistics.native_returns.counts { total += count }
+    assert(total == 0)
+}
+
+@test func a_new_code_page_registration_is_renewed_not_retired_but_code_writes_retire() {
+    var ram = flat_loops()
+    var jit = test.expect_ok(x86_jit.create(x86.interpreter(mode: .protected32), fallback: .error))
+    assert(jit.run(&ram, budget: 20).kind == .timeslice)
+    // The first native entry has no earlier dependency observation.
+    assert(jit.statistics.retirements_unobserved >= 1 && jit.statistics.retirements_dependency == 0)
+    let renewed = jit.statistics.registrations_renewed
+    let unobserved = jit.statistics.retirements_unobserved
+    jit.machine.cpu.rip = page_bytes
+    assert(jit.run(&ram, budget: 20).kind == .timeslice)
+    // Watching the second page's source changes only the registration
+    // revision: the JIT protects the page and renews its observation, so the
+    // first page's links and windows survive.
+    assert(jit.statistics.registrations_renewed > renewed && jit.statistics.retirements_registration == 0)
+    assert(jit.statistics.retirements_unobserved == unobserved && jit.statistics.retirements_dependency == 0)
+    // A store into watched source is a dependency write.
+    test.expect_ok(ram.write(page_bytes + 2, 1, 2)) // ADD EAX,2: same instruction length.
+    assert(jit.run(&ram, budget: 20).kind == .timeslice)
+    assert(jit.statistics.retirements_dependency >= 1)
+}
+
+@test func steady_syscall_round_trips_resume_context_banks_without_retiring() {
+    var ram = fixture.ram()
+    var cpu = x86.interpreter(exceptions: .deliver)
+    cpu.cpu = syscall.user(&ram)
+    // User: SYSCALL; JMP back to it. Kernel: SYSRETQ.
+    let user = [u8(0x0f), 0x05, 0xeb, 0xfc]
+    let kernel = [u8(0x48), 0x0f, 0x07]
+    test.expect_ok(ram.copy(user[0..<4], at: fixture.entry))
+    test.expect_ok(ram.copy(kernel[0..<3], at: fixture.handler))
+    for page in [fixture.gdt, fixture.idt, task.tss, fixture.handler] {
+        fixture.page(&ram, mode: .long64, linear: page, flags: 3) // P|R/W, supervisor-only.
+    }
+    var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+    const round_trips: Int = 10
+    // Warm up: compiling and watching both sides' code registers new
+    // watches, which invalidates saved banks until every page is watched.
+    assert(jit.run(&ram, budget: 3 * round_trips).kind == .timeslice)
+    assert(jit.machine.cpu.privilege == 3)
+    let retired = jit.statistics.retirements_context
+    let resumed = jit.statistics.bank_resumes
+    assert(jit.run(&ram, budget: 3 * round_trips).kind == .timeslice)
+    // SYSCALL and SYSRET are not barriers (x86.native_context_barrier). Each
+    // changes CPL; in steady state each change resumes the other side's bank.
+    assert(jit.statistics.retirements_barrier == 0)
+    assert(jit.statistics.retirements_context == retired)
+    assert(jit.statistics.bank_resumes == resumed + u64(2 * round_trips))
+}
+
+@test func interrupt_delivery_is_counted_without_retiring_links() {
+    var ram = fixture.ram()
+    var cpu = x86.interpreter(exceptions: .deliver)
+    cpu.device_memory = true
+    cpu.cpu = fixture.cpu(&ram, mode: .protected32)
+    fixture.gate(&ram, mode: .protected32, vector: 0x20)
+    var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+    jit.machine.cpu.flags.set((1 << 9) | 2) // EFLAGS.IF and the reserved one bit.
+    jit.set_irq(true)
+    assert(jit.run(&ram, budget: 10).kind == .interrupt_acknowledge)
+    jit.set_irq(false)
+    let entries = jit.statistics.interrupt_entries
+    let retired = jit.statistics.retirements_interrupt
+    test.expect_ok(jit.complete_interrupt(&ram, vector: 0x20))
+    // Delivery itself never retires; a context it changes is retired by the
+    // check before the next native entry.
+    assert(jit.statistics.interrupt_entries == entries + 1)
+    assert(jit.statistics.retirements_interrupt == retired && retired == 0)
+}
+
+@test func a_saved_context_bank_is_never_resumed_after_its_code_changes() {
+    // User: ADD EAX,imm8; SYSCALL; JMP back to ADD. Kernel: INC the ADD's
+    // immediate byte; SYSRETQ. Every round trip changes watched user code
+    // while the user bank is saved, so it must not be resumed: EAX must
+    // match the interpreter, adding 1, 2, 3... (a stale bank would keep 1).
+    // MOD/RM 04 with SIB 25 is an absolute disp32 address in long mode.
+    let user = [u8(0x83), 0xc0, 0x01, 0x0f, 0x05, 0xeb, 0xf9]
+    let immediate = fixture.entry + 2
+    let kernel = [u8(0xfe), 0x04, 0x25, u8(truncating: immediate), u8(truncating: immediate >> 8), 0x00, 0x00,
+                  0x48, 0x0f, 0x07]
+    var native_ram = fixture.ram()
+    var reference_ram = fixture.ram()
+    var native = x86.interpreter(exceptions: .deliver)
+    var reference = x86.interpreter(exceptions: .deliver)
+    native.cpu = syscall.user(&native_ram)
+    reference.cpu = syscall.user(&reference_ram)
+    test.expect_ok(native_ram.copy(user[0..<7], at: fixture.entry))
+    test.expect_ok(native_ram.copy(kernel[0..<10], at: fixture.handler))
+    test.expect_ok(reference_ram.copy(user[0..<7], at: fixture.entry))
+    test.expect_ok(reference_ram.copy(kernel[0..<10], at: fixture.handler))
+    var jit = test.expect_ok(x86_jit.create(consume native, fallback: .error))
+    const round_trips: Int = 8
+    const instructions_per_trip: Int = 5 // ADD, SYSCALL, INC, SYSRETQ, JMP.
+    assert(reference.run(&reference_ram, budget: round_trips * instructions_per_trip).kind == .timeslice)
+    assert(jit.run(&native_ram, budget: round_trips * instructions_per_trip).kind == .timeslice)
+    // Trip k adds k: the first ADD runs before any kernel increment.
+    assert(reference.cpu.gpr[0] & 0xffffffff == u64(round_trips * (round_trips + 1) / 2))
+    assert(jit.machine.cpu.gpr[0] == reference.cpu.gpr[0] && jit.machine.cpu.rip == reference.cpu.rip)
+    // Each kernel store writes the user bank's code page, so the user bank is
+    // never resumable and every SYSRETQ recycles a bank. The kernel bank's
+    // links never depend on that page: it absorbs the write when left and is
+    // resumed by every SYSCALL after the first.
+    assert(jit.statistics.native_instructions > 0 && jit.statistics.bank_resumes == u64(round_trips - 1))
+}

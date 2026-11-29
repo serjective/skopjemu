@@ -1,0 +1,83 @@
+import base.memory
+
+const tss_privilege_stack: u64 = 4 // ESP0/RSP0 at byte 4; levels 1/2 have an eight-byte stride.
+const tss_stack_stride: u64 = 8
+const tss_first_ist: u64 = 36 // IST1 at byte 36; seven eight-byte pointers, IST0 means disabled.
+const tss16_privilege_stack: u64 = 2 // SP0 at byte 2, SS0 at byte 4.
+const tss16_stack_stride: u64 = 4
+const task_fault_vector: u64 = 10 // #TS: invalid task/stack selection during exception entry.
+
+struct ExceptionStack {
+    let segment: SegmentCache
+    let mode: Mode // Frame accesses use the handler's mode before CPU state commits.
+    var pointer: u64
+    let privilege: u8 // Paging checks use the destination CPL, not the interrupted one.
+    let descriptor: Optional<SegmentDescriptor> = .none
+}
+func task_fault(_ selector: u16) -> CpuError {
+    return .guest(GuestFault(vector: task_fault_vector, error_code: .some(u32(selector & ~selector_rpl))))
+}
+func stack_selector_fault(_ selector: u16) -> CpuError {
+    return .guest(GuestFault(vector: stack_fault_vector, error_code: .some(u32(selector & ~selector_rpl))))
+}
+func task_field_linear(_ cpu: borrowing Cpu, offset: u64, bytes: u64) -> Result<u64, CpuError> {
+    if !cpu.tr.valid || offset + bytes - 1 > cpu.tr.limit { return .err(task_fault(cpu.tr.selector)) }
+    // A noncanonical TSS field address is #TS(TR); the stack pointer read from it has a separate #SS check.
+    if offset + bytes - 1 > ~u64(0) - cpu.tr.base { return .err(task_fault(cpu.tr.selector)) }
+    let linear = cpu.tr.base + offset
+    if ia32e_active(cpu) {
+        if !canonical(linear) || !canonical(linear + bytes - 1) { return .err(task_fault(cpu.tr.selector)) }
+    } else if linear + bytes - 1 > full_legacy_limit {
+        return .err(.unsupported("x86 TSS access across the 32-bit linear boundary is not implemented"))
+    }
+    return .ok(linear)
+}
+func exception_stack(_ cpu: inout Cpu, _ ram: inout memory.Ram, privilege: u8, ist: u8) -> Result<ExceptionStack, CpuError> {
+    assert(privilege < 4 && ist < 8)
+    if ia32e_active(cpu) {
+        let offset = if ist == 0 { tss_privilege_stack + u64(privilege) * tss_stack_stride }
+                     else { tss_first_ist + u64(ist - 1) * tss_stack_stride }
+        let linear = task_field_linear(cpu, offset: offset, bytes: 8)?
+        let pointer = read_linear(&cpu.paging, &ram, linear: linear, width: 8, user: false)?
+        // Both a privilege switch and an IST switch install a null SS with
+        // RPL=new CPL. Long-mode stack accesses ignore its unusable cache.
+        let stack = SegmentCache(selector: u16(privilege), limit: 0, privilege: privilege,
+                                 usable: false, default32: false)
+        return .ok(ExceptionStack(segment: stack, mode: .long64, pointer: pointer, privilege: privilege))
+    }
+    let pointer_bytes = if cpu.tr.is_16_bit { 2 } else { 4 }
+    let first_stack = if cpu.tr.is_16_bit { tss16_privilege_stack } else { tss_privilege_stack }
+    let stride = if cpu.tr.is_16_bit { tss16_stack_stride } else { tss_stack_stride }
+    let offset = first_stack + u64(privilege) * stride
+    let linear = task_field_linear(cpu, offset: offset, bytes: u64(pointer_bytes + 2))?
+    // INT reads SS before SP/ESP. Both are implicit
+    // supervisor accesses, including when a ring-3 instruction caused entry.
+    let selector = u16(read_linear(&cpu.paging, &ram, linear: linear + u64(pointer_bytes), width: 2, user: false)?)
+    let pointer = read_linear(&cpu.paging, &ram, linear: linear, width: pointer_bytes, user: false)?
+    if selector & ~selector_rpl == 0 { return .err(task_fault(0)) }
+    if u8(selector & selector_rpl) != privilege { return .err(task_fault(selector)) }
+    // TSS-selected stack failures use #TS, including an invalid LDTR or an
+    // out-of-bounds local descriptor. Later page faults retain their own vector.
+    guard let region = descriptor_region(cpu,selector: selector) else { return .err(task_fault(selector)) }
+    let index = u64(selector & ~u16(7))
+    if index + descriptor_bytes - 1 > region.limit { return .err(task_fault(selector)) }
+    let loaded = read_descriptor(&cpu, &ram, selector: selector)?
+    let stack = decoded_segment(loaded.bits, selector: selector)
+    if loaded.bits & descriptor_application == 0 || stack.executable || !stack.writable || stack.privilege != privilege {
+        return .err(task_fault(selector))
+    }
+    if loaded.bits & descriptor_present == 0 { return .err(stack_selector_fault(selector)) }
+    return .ok(ExceptionStack(segment: stack, mode: .protected32, pointer: pointer, privilege: privilege, descriptor: .some(loaded)))
+}
+func frame_push(_ cpu: inout Cpu, _ ram: inout memory.Ram, _ stack: inout ExceptionStack,
+                value: u64, width: Int) -> Result<(), CpuError> {
+    let pointer_bytes = if stack.mode == .long64 { 8 } else { if stack.segment.default32 { 4 } else { 2 } }
+    let offset = (stack.pointer &- u64(width)) & width_mask(pointer_bytes)
+    let linear = cached_segment_linear(stack.segment, mode: stack.mode, segment: .ss,
+                                       offset: offset, bytes: width, access: .write)?
+    let alignment = if stack.privilege == 3 { data_alignment(cpu,width) } else { 1 }
+    write_linear(&cpu.paging, &ram, linear: linear, width: width, value: value & width_mask(width),
+        user: stack.privilege == 3,alignment: alignment)?
+    stack.pointer = offset
+    return .ok(())
+}

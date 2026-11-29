@@ -1,0 +1,238 @@
+import core
+import devices.ide_media
+import frontend.input
+import machines.powermac.boot as powerpc_boot
+import machines.powermac.session as driver
+import machines.powermac
+import ppc_boot_fixture as elf
+import test
+import writeback_fixture as observer
+import sync
+
+// Independent guest wire encodings, deliberately not imported from OHCI/USB.
+// The synthetic ROM enumerates both root ports, submits real little-endian DMA
+// descriptors and exports received reports through the PowerMac SCC.
+const reset_vector: u32 = 0xfff00100
+const pci_selector: u32 = 0xf2800000
+const pci_data: u32 = 0xf2c00000
+const macio_base: u32 = 0x80000000
+const ohci_base: u32 = 0x80100000
+const serial_control: u32 = macio_base + 0x13020 // SCC A control, data sixteen bytes later.
+const endpoint: u32 = 0x100 // HCCA at GPA0 occupies 256 bytes.
+const setup_td: u32 = 0x200
+const status_td: u32 = 0x210
+const tail_td: u32 = 0x220 // Software-owned sentinel, never executed.
+const setup_bytes: u32 = 0x3000
+const report_bytes: u32 = 0x4000
+const packet64: u32 = 64 << 16 // ED.MPS[26:16].
+const td_setup: u32 = 0xf2000000 // CC=not accessed, explicit DATA0, DP=SETUP, DI=0.
+const td_input: u32 = 0xf3140000 // DATA1, DP=IN, short-packet rounding enabled.
+const instruction_bytes: Int = 4
+const host_deadline_ns: Int = 10 * 1000 * 1000 * 1000 // Observer bound, not a guest speed assertion.
+
+func little_endian_word(_ word: u32) -> u32 {
+    // CPU stores big-endian bytes; PCI registers and USB DMA words are LE.
+    return ((word & 255) << 24) | ((word & 0xff00) << 8) | ((word >> 8) & 0xff00) | (word >> 24)
+}
+struct Rom {
+    var words: core.Buffer<u32>
+    mutating func constant(_ register: u32, _ value: u32) {
+        self.words.append(0x3c000000 | (register << 21) | (value >> 16)) // lis rD,high16.
+        self.words.append(0x60000000 | (register << 21) | (register << 16) | (value & 0xffff)) // ori rA,rS,low16.
+    }
+    mutating func write(_ address: u32, _ value: u32, byte: Bool = false) {
+        self.constant(4, address)
+        self.constant(5, if byte { value } else { little_endian_word(value) })
+        self.words.append(if byte { 0x98a40000 } else { 0x90a40000 }) // stb/stw r5,0(r4).
+    }
+    mutating func pci(_ slot: u32, _ register: u32, _ value: u32) {
+        self.write(pci_selector, 0x80000000 | (slot << 11) | register) // CFA enable, bus0/function0.
+        self.write(pci_data, value)
+    }
+    mutating func bytes_to_console(_ address: u32, _ count: Int) {
+        self.constant(4, address)
+        self.constant(6, serial_control + 16)
+        for index in 0..<count {
+            self.words.append(0x88a40000 | u32(index)) // lbz r5,index(r4).
+            self.words.append(0x98a60000) // stb r5,0(r6).
+        }
+    }
+    mutating func branch(_ target: Int) {
+        let displacement = (target - self.words.count()) * instruction_bytes
+        self.words.append(0x48000000 | (u32(truncating: displacement) & 0x03fffffc)) // b: signed LI[25:2], relative.
+    }
+    mutating func wait_for_done() {
+        self.constant(4, ohci_base + 0x0c) // HcInterruptStatus.WDH bit1.
+        // Big-endian lwz sees the LE low byte in bits31:24.
+        self.words.append(0x80a40000) // lwz r5,0(r4).
+        self.words.append(0x74a50200) // andis. r5,r5,0x0200.
+        self.words.append(0x4182fff8) // beq -8: wait without inventing completion.
+        self.write(ohci_base + 0x0c, 2) // W1C WDH permits publication of the next done list.
+    }
+    mutating func descriptor(_ address: u32, _ flags: u32, _ start: u32, _ next: u32, _ end: u32) {
+        self.write(address, flags)
+        self.write(address + 4, start)
+        self.write(address + 8, next)
+        self.write(address + 12, end)
+    }
+    mutating func submit(_ device: u32, report: Bool = false) {
+        let endpoint_number: u32 = if report { 1 << 7 } else { 0 } // ED.EN[10:7].
+        self.descriptor(endpoint, packet64 | endpoint_number | device, tail_td, setup_td, 0)
+        self.write(ohci_base + 8, 2) // ControlListFilled; controller follows EP address/direction.
+        self.wait_for_done()
+    }
+    mutating func control(_ request: u32, _ value: u32, address: u32) {
+        self.write(setup_bytes, (value << 16) | (request << 8))
+        self.write(setup_bytes + 4, 0)
+        self.descriptor(setup_td, td_setup, setup_bytes, status_td, setup_bytes + 7)
+        self.descriptor(status_td, td_input, 0, tail_td, 0)
+        self.submit(address)
+    }
+    mutating func report(_ address: u32, bytes: Int) {
+        self.descriptor(setup_td, td_input, report_bytes, tail_td, report_bytes + u32(bytes - 1))
+        self.submit(address, report: true)
+        self.bytes_to_console(report_bytes, bytes)
+    }
+}
+func empty_media() -> ide_media.Media {
+    return ide_media.media(primary_master: ide_media.absent(), primary_slave: ide_media.absent(),
+        secondary_master: ide_media.absent(), secondary_slave: ide_media.absent())
+}
+func start(_ words: ReadSpan<u32>, _ mode: input.PointerMode) -> driver.Session {
+    let image = elf.executable(words, virtual: reset_vector, physical: reset_vector, entry: reset_vector)
+    let configuration = driver.Configuration(firmware: sync.freeze(consume image),
+        options: powerpc_boot.Options(ram_bytes: 128 * 1024 * 1024), kernel: .none,
+        clock: .fixed(0), inputs: .usb(mode))
+    return test.expect_ok(driver.start(configuration, media: empty_media(), nvram: powermac.nvram()))
+}
+func guest(_ mode: input.PointerMode) -> core.Buffer<u32> {
+    var rom = Rom(words: core.buffer<u32>(capacity: 800))
+    rom.pci(12, 0x10, macio_base)
+    rom.pci(12, 4, 2) // PCI Command: memory decode.
+    for value in [u32(4), u32(0x44), u32(3), u32(0xc1), u32(5), u32(0xea)] {
+        // SCC WR4 async/x16/one stop, WR3 RX8 enabled, WR5 TX8 enabled/RTS/DTR.
+        rom.write(serial_control, value, byte: true)
+    }
+    rom.pci(13, 0x10, ohci_base)
+    rom.pci(13, 4, 6) // Memory and bus master enabled.
+    rom.write(ohci_base + 0x20, endpoint) // HcControlHeadED.
+    rom.write(ohci_base + 4, 0x90) // HCFS=operational | CLE.
+    for port in 1..<3 {
+        rom.write(ohci_base + 0x50 + u32(port * 4), 0x10) // Root-port reset makes just this new function addressable at0.
+        rom.control(5, u32(port), address: 0) // SET_ADDRESS, applied at status completion.
+        rom.control(9, 1, address: u32(port)) // SET_CONFIGURATION(1).
+    }
+    let loop = rom.words.count()
+    rom.report(1, bytes: 8) // Keyboard boot/report payload has eight bytes.
+    rom.report(2, bytes: if mode == .absolute { 7 } else { 5 }) // Shared HID report protocol.
+    rom.write(serial_control + 16, u32(b'R'), byte: true)
+    rom.branch(loop)
+    let Rom(words: words) = consume rom
+    return consume words
+}
+func state(_ session: borrowing driver.Session, _ expected: driver.State, epoch: u64 = 1) {
+    let deadline = observer.now() + host_deadline_ns
+    while true {
+        let snapshot = session.snapshot()
+        if snapshot.state == expected && snapshot.epoch >= epoch { return }
+        assert(snapshot.state != .failed && observer.now() < deadline)
+        observer.pause()
+    }
+}
+func output(_ session: borrowing driver.Session, _ expected: ReadSpan<u8>) {
+    let deadline = observer.now() + host_deadline_ns
+    var count = 0
+    while count < expected.count {
+        let bytes = session.output()
+        for byte in bytes.span() {
+            assert(byte.channel == .a && count < expected.count && byte.value == expected[count])
+            count += 1
+        }
+        assert(session.snapshot().state != .failed && observer.now() < deadline)
+        observer.pause()
+    }
+}
+func released(_ session: borrowing driver.Session, _ mode: input.PointerMode) {
+    var expected = core.buffer_repeating<u8>(0, count: if mode == .absolute { 15 } else { 13 })
+    expected.append(b'R')
+    output(session, expected.span())
+}
+func exercise_reports(_ mode: input.PointerMode) {
+    let words = guest(mode)
+    var session = start(words.span(), mode)
+    released(session, mode)
+    let first = session.input_state()
+    assert(first.enabled && first.mode == mode)
+    assert(session.submit(.key(.a, true), generation: first.generation) == .accepted)
+    let motion = if mode == .absolute { input.Event.absolute(1234, 2345) } else { input.Event.relative(11, -7) }
+    assert(session.submit(motion, generation: first.generation) == .accepted)
+    let key: [u8; 8] = [0, 0, 4, 0, 0, 0, 0, 0] // HID usage4 = A, with no modifiers.
+    var expected = core.buffer<u8>(capacity: 16)
+    for byte in key { expected.append(byte) }
+    if mode == .absolute {
+        for byte in [u8(0), u8(0xd2), u8(4), u8(0x29), u8(9), u8(0), u8(0)] { expected.append(byte) }
+    } else {
+        for byte in [u8(0), u8(11), u8(0xf9), u8(0), u8(0)] { expected.append(byte) }
+    }
+    expected.append(b'R')
+    output(session, expected.span())
+    // The frontend already discarded its pre-capture native queue. Releasing
+    // guest holds must not invalidate that producer's new capture or serial
+    // generation. Device queues still deliver a release barrier before new input.
+    assert(session.submit(.release_all, generation: first.generation) == .accepted)
+    assert(session.input_state().generation == first.generation)
+    if mode == .absolute {
+        for index in 0..<8 { expected[index] = 0 }
+        output(session, expected.span())
+        for index in 0..<8 { expected[index] = key[index] }
+    } else { released(session, mode) }
+    assert(session.submit(.key(.a, true), generation: first.generation) == .accepted)
+    // Absolute release retained the last position; an identical position is
+    // correctly coalesced by HID. Move one unit so a fresh report is observable.
+    let after_release = if mode == .absolute { input.Event.absolute(1235, 2345) } else { motion }
+    if mode == .absolute { expected[9] = 0xd3 } // Low byte of the new X coordinate, 1235.
+    assert(session.submit(after_release, generation: first.generation) == .accepted)
+    output(session, expected.span())
+    session.pause(true)
+    state(session, .paused)
+    assert(session.submit(.key(.a, false), generation: first.generation) == .inactive)
+    session.pause(false)
+    // Absolute HID release preserves position; relative release discards motion.
+    if mode == .absolute {
+        for index in 0..<8 { expected[index] = 0 }
+        output(session, expected.span())
+    } else { released(session, mode) }
+    session.pause(true)
+    state(session, .paused)
+    assert(session.reset())
+    state(session, .paused, epoch: 2)
+    session.pause(false)
+    released(session, mode) // Fresh enumeration/address/configuration, zero position and no held key.
+    assert(session.submit(motion, generation: first.generation) == .inactive)
+    session.stop()
+    assert(session.snapshot().finished && session.snapshot().state == .stopped)
+}
+@test func full_speed_keyboard_and_relative_pointer_reach_guest_dma_and_reset() { exercise_reports(.relative) }
+@test func full_speed_keyboard_and_absolute_pointer_reach_guest_dma_and_reset() { exercise_reports(.absolute) }
+
+@test func usb_input_routing_modes_and_overflow_invalidate_the_whole_frontend() {
+    let spin: [u32; 1] = [0x48000000] // b .; never enables OHCI, so no mailbox consumer races this bound check.
+    for mode in [input.PointerMode.relative, input.PointerMode.absolute] {
+        var session = start(spin[0..<1], mode)
+        state(session, .running)
+        let first = session.input_state()
+        let incompatible = if mode == .relative { input.Event.absolute(1, 2) } else { input.Event.relative(1, 2) }
+        assert(session.submit(incompatible, generation: first.generation) == .inactive)
+        for _ in 0..<input.queue_limit { assert(session.submit(.key(.a, true), generation: first.generation) == .accepted) }
+        // Keyboard and pointer have independent bounded queues.
+        assert(session.submit(.button(.left, true), generation: first.generation) == .accepted)
+        assert(session.submit(.key(.a, false), generation: first.generation) == .overflow)
+        assert(session.submit(.button(.left, false), generation: first.generation) == .inactive)
+        let next = session.input_state()
+        assert(next.enabled && next.generation != first.generation)
+        for _ in 0..<input.queue_limit { assert(session.submit(.scroll(1, 2), generation: next.generation) == .accepted) }
+        assert(session.submit(.scroll(1, 2), generation: next.generation) == .overflow)
+        assert(session.submit(.release_all, generation: session.input_state().generation) == .accepted)
+        session.stop()
+    }
+}

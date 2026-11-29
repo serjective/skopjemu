@@ -1,0 +1,293 @@
+import core
+import net
+import raw
+import system
+import nativefilelock
+
+public enum Kind: core.Equatable {
+    case stream   // ordered bytes: consoles and named ports
+    case datagram // one Ethernet frame per datagram: user networking
+}
+// Outcome of one nonblocking transfer.
+public enum Transfer {
+    case bytes(Int)
+    case would_block
+    case closed // the peer closed its end (read returned zero or EPIPE)
+    case failed
+}
+public struct Owned {
+    private let descriptor: i32
+    private let owner: system.OwnedDescriptor
+    // The native owner retains this socket descriptor for the lifetime of this value.
+    public func lend() -> i32 { return self.descriptor }
+
+    func read_wait() -> Result<ReadWait, system.Error> {
+        unsafe {
+            provide system.Clock = system.os_clock() {
+                var set = system.wait_set(capacity: 1, allocator: core.allocator())?
+                let descriptor = self.owner.borrow_descriptor()?
+                let token = set.register_descriptor(descriptor.value(), readable: true, writable: false)?
+                return .ok(ReadWait(set: consume set, token: token))
+            }
+        }
+    }
+    public func read(_ destination: WriteSpan<u8>) -> Transfer {
+        if destination.count == 0 { return .bytes(0) }
+        unsafe {
+            while true {
+                let count = nativefilelock.read(self.descriptor, raw.erase(&destination[0]), UInt(destination.count))
+                if count > 0 { return .bytes(count) }
+                if count == 0 { return .closed }
+                let error = nativefilelock.__error().pointee
+                if error == nativefilelock.EINTR { continue }
+                if error == nativefilelock.EAGAIN { return .would_block }
+                if error == nativefilelock.ECONNRESET { return .closed }
+                return .failed
+            }
+        }
+    }
+    // A datagram write sends the whole span as one frame or nothing.
+    public func write(_ source: ReadSpan<u8>) -> Transfer {
+        if source.count == 0 { return .bytes(0) }
+        unsafe {
+            while true {
+                let count = nativefilelock.write(self.descriptor, raw.cast_const<u8, Void>(&source[0]), UInt(source.count))
+                if count >= 0 { return .bytes(count) }
+                let error = nativefilelock.__error().pointee
+                if error == nativefilelock.EINTR { continue }
+                // ENOBUFS also reports a full datagram receive queue on Darwin.
+                if error == nativefilelock.EAGAIN || error == nativefilelock.ENOBUFS { return .would_block }
+                if error == nativefilelock.EPIPE || error == nativefilelock.ECONNRESET { return .closed }
+                return .failed
+            }
+        }
+    }
+    // Discard bytes or datagrams already queued for this end. Used between
+    // machine instances so nothing written for one instance reaches the next.
+    // The guest end is blocking (VZ reads it), so each read waits for
+    // readiness first and never blocks on an empty socket.
+    public func drain() {
+        var scratch: [u8; 4096] = [0; 4096]
+        let descriptors: [i32; 1] = [self.descriptor]
+        while true {
+            guard case .ok(let ready) = wait(descriptors[0..<1], timeout_ms: 0) else { return }
+            if ready == 0 { return }
+            switch self.read(inout scratch[0..<4096]) {
+            case .bytes(_): continue
+            default: return
+            }
+        }
+    }
+}
+// `host` is nonblocking and stays with Yugolang; `guest` is lent to the native
+// attachment, which duplicates it. Both ends stay open while any machine
+// instance may use them, so neither side ever writes to a closed peer.
+public struct Pair {
+    public let host: Owned
+    public let guest: Owned
+}
+// Datagram buffer sizes for a VZFileHandleNetworkDeviceAttachment socket.
+// VZFileHandleNetworkDeviceAttachment.maximumTransmissionUnit documents that
+// SO_RCVBUF should be at least twice SO_SNDBUF and ideally four times. The
+// send buffer holds several 1514-byte frames (1500-byte MTU plus Ethernet
+// header); both values are bytes.
+const datagram_send_buffer_bytes: i32 = 64 * 1024
+const datagram_receive_buffer_bytes: i32 = 4 * datagram_send_buffer_bytes
+func configure_datagram(_ socket: inout net.Socket, _ receive_buffer_bytes: i32)
+    -> Result<(), system.Error> {
+    let _ = socket.set_buffer_size(.send, bytes: Int(datagram_send_buffer_bytes))?
+    let _ = socket.set_buffer_size(.receive, bytes: Int(receive_buffer_bytes))?
+    return .ok(())
+}
+
+func socket_owner(_ socket: net.Socket) -> Result<Owned, system.Error> {
+    // The adapter shares the raw descriptor with native peers. Retain it independently
+    // of the mutable socket backend after applying the socket's configuration.
+    let source = socket.borrow_descriptor()?
+    let owner = source.duplicate()?
+    let descriptor: i32
+    {
+        let borrowed = owner.borrow_descriptor()?
+        unsafe { descriptor = i32(borrowed.value()) }
+    }
+    return .ok(Owned(descriptor: descriptor, owner: consume owner))
+}
+
+func make_pair(_ kind: Kind, guest_blocking: Bool, receive_buffer_bytes: i32)
+    -> Result<Pair, StaticString> {
+    let socket_type: net.SocketType = if kind == .stream { .stream } else { .datagram }
+    unsafe {
+        guard case .ok(var sockets) = net.os_network().pair(
+            kind: socket_type, allocator: core.allocator()) else {
+            return .err("could not create a host socket pair")
+        }
+        if kind == .datagram {
+            guard case .ok(_) = configure_datagram(&sockets.first, receive_buffer_bytes),
+                  case .ok(_) = configure_datagram(&sockets.second, receive_buffer_bytes) else {
+                return .err("could not size a datagram socket")
+            }
+        }
+        let net.SocketPair(first: first, second: second) = consume sockets
+        guard case .ok(let host) = socket_owner(consume first),
+              case .ok(let guest) = socket_owner(consume second) else {
+            return .err("could not borrow host socket descriptors")
+        }
+        // Virtualization.framework uses a blocking guest end. Local pairs stay nonblocking.
+        if guest_blocking {
+            let fd = guest.lend()
+            let flags = nativefilelock.fcntl(fd, nativefilelock.F_GETFL)
+            if flags < 0 ||
+               nativefilelock.fcntl(fd, nativefilelock.F_SETFL, flags & ~nativefilelock.O_NONBLOCK) != 0 {
+                return .err("could not make a guest socket blocking")
+            }
+        }
+        return .ok(Pair(host: consume host, guest: consume guest))
+    }
+}
+
+public func socket_pair(_ kind: Kind) -> Result<Pair, StaticString> {
+    return make_pair(kind, guest_blocking: true, receive_buffer_bytes: datagram_receive_buffer_bytes)
+}
+
+public func local_pair(_ kind: Kind, receive_buffer_bytes: i32 = datagram_receive_buffer_bytes)
+    -> Result<Pair, StaticString> {
+    return make_pair(kind, guest_blocking: false, receive_buffer_bytes: receive_buffer_bytes)
+}
+
+public struct ReadWait {
+    private var set: system.WaitSet
+    private var token: system.WaitToken
+
+    public mutating func wait(timeout_nanoseconds: Int) -> Result<(), system.Error> {
+        var events: [system.WaitEvent; 1] = [system.WaitEvent(); 1]
+        switch self.set.wait(inout events[0..<1], timeout_nanoseconds: timeout_nanoseconds) {
+        case .err(let error):
+            if error.kind != .interrupted { return .err(error) }
+        case .ok(let count):
+            if count > 0 {
+                self.token = self.set.rearm(self.token, readable: true, writable: false)?
+            }
+        }
+        return .ok(())
+    }
+}
+// Ring a doorbell end: make the other end readable. A full doorbell is
+// already readable, so a refused byte loses nothing.
+public func ring(_ end: borrowing Owned) {
+    let bell: [u8; 1] = [1]
+    let _ = end.write(bell[0..<1])
+}
+public func clear(_ end: borrowing Owned) {
+    var scratch: [u8; 64] = [0; 64]
+    while true {
+        guard case .bytes(_) = end.read(inout scratch[0..<64]) else { return }
+    }
+}
+
+// Up to this many descriptors per wait; a readiness mask bit per index.
+public const maximum_wait_descriptors: Int = 16
+// Wait until any descriptor is readable, at end of file or in error, or the
+// timeout elapses. Returns the mask of ready indices; an interrupted wait
+// returns zero so the caller simply polls again.
+public func wait(_ descriptors: ReadSpan<i32>, timeout_ms: Int) -> Result<u64, StaticString> {
+    if descriptors.count > maximum_wait_descriptors || timeout_ms < 0 { return .err("invalid descriptor wait") }
+    var entries = core.buffer<nativefilelock.pollfd>(capacity: maximum_wait_descriptors)
+    for descriptor in descriptors {
+        entries.append(nativefilelock.pollfd(fd: descriptor, events: i16(nativefilelock.POLLIN), revents: 0))
+    }
+    unsafe {
+        if entries.count() == 0 {
+            // poll(2) with no descriptors is a bounded sleep.
+            let _ = nativefilelock.poll(nil, 0, i32(timeout_ms))
+            return .ok(0)
+        }
+        let result = nativefilelock.poll(&entries[0], u32(entries.count()), i32(timeout_ms))
+        if result < 0 {
+            if nativefilelock.__error().pointee == nativefilelock.EINTR { return .ok(0) }
+            return .err("could not wait for host descriptors")
+        }
+    }
+    let ready_events = i16(nativefilelock.POLLIN | nativefilelock.POLLHUP | nativefilelock.POLLERR | nativefilelock.POLLNVAL)
+    var mask: u64 = 0
+    for index in 0..<entries.count() {
+        if entries[index].revents & ready_events != 0 { mask |= u64(1) << u64(index) }
+    }
+    return .ok(mask)
+}
+// The same readiness as wait(), with a microsecond timeout, for the idle
+// machine worker: it waits for network frames without overshooting a device
+// deadline shorter than poll(2)'s millisecond. One kqueue lives as long as the
+// worker, so each wait is a single kevent(2) call that also brings the
+// registrations up to date: EVFILT_READ is added for new descriptors and
+// deleted for ones no longer waited on, which must not wake the worker.
+// A closed descriptor leaves the kqueue by itself (kqueue(2)), so a number
+// reused for a new socket is simply added again.
+public struct Waiter {
+    private let queue: i32
+    private var registered: core.Buffer<i32>
+    deinit { unsafe { let _ = nativefilelock.close(self.queue) } }
+    public mutating func wait(_ descriptors: ReadSpan<i32>, timeout_us: Int) -> Result<u64, StaticString> {
+        if descriptors.count == 0 || descriptors.count > maximum_wait_descriptors || timeout_us < 0 {
+            return .err("invalid descriptor wait")
+        }
+        let microseconds_per_second = 1000000
+        let nanoseconds_per_microsecond = 1000
+        var changes = core.buffer<nativefilelock.c_record_kevent>(capacity: 2 * maximum_wait_descriptors)
+        for descriptor in self.registered.span() {
+            if !contains(descriptors, descriptor) { changes.append(change(descriptor, nativefilelock.EV_DELETE)) }
+        }
+        for descriptor in descriptors {
+            if !contains(self.registered.span(), descriptor) { changes.append(change(descriptor, nativefilelock.EV_ADD)) }
+        }
+        var events = core.buffer<nativefilelock.c_record_kevent>(capacity: maximum_wait_descriptors)
+        for descriptor in descriptors { events.append(change(descriptor, 0)) }
+        let timeout = nativefilelock.timespec(tv_sec: timeout_us / microseconds_per_second,
+            tv_nsec: timeout_us % microseconds_per_second * nanoseconds_per_microsecond)
+        var mask: u64 = 0
+        unsafe {
+            // A change list may be empty; kevent then only waits.
+            let count = if changes.count() == 0 {
+                nativefilelock.kevent(self.queue, nil, 0, &events[0], i32(events.count()), &timeout)
+            } else {
+                nativefilelock.kevent(self.queue, raw.as_const(&changes[0]), i32(changes.count()), &events[0],
+                    i32(events.count()), &timeout)
+            }
+            if count < 0 {
+                // A failed change (for example deleting a descriptor that was
+                // closed) leaves the set unknown: start again from nothing.
+                self.registered.clear()
+                if nativefilelock.__error().pointee == nativefilelock.EINTR { return .ok(0) }
+                return .err("could not wait for host descriptors")
+            }
+            for index in 0..<Int(count) {
+                let ready = events[index].ident
+                for position in 0..<descriptors.count {
+                    if UInt(descriptors[position]) == ready { mask |= u64(1) << u64(position) }
+                }
+            }
+        }
+        self.registered.clear()
+        for descriptor in descriptors { self.registered.append(descriptor) }
+        return .ok(mask)
+    }
+}
+public func waiter() -> Result<Waiter, StaticString> {
+    unsafe {
+        let queue = nativefilelock.kqueue()
+        if queue < 0 { return .err("could not create a host descriptor wait") }
+        if nativefilelock.fcntl(queue, nativefilelock.F_SETFD, nativefilelock.FD_CLOEXEC) != 0 {
+            let _ = nativefilelock.close(queue)
+            return .err("could not mark a host descriptor wait close-on-exec")
+        }
+        return .ok(Waiter(queue: queue, registered: core.buffer<i32>(capacity: maximum_wait_descriptors)))
+    }
+}
+func contains(_ descriptors: ReadSpan<i32>, _ value: i32) -> Bool {
+    for descriptor in descriptors { if descriptor == value { return true } }
+    return false
+}
+// One EVFILT_READ change for `descriptor`; flags zero describes an output slot.
+func change(_ descriptor: i32, _ flags: i32) -> nativefilelock.c_record_kevent {
+    return nativefilelock.c_record_kevent(ident: UInt(descriptor), filter: i16(nativefilelock.EVFILT_READ),
+        flags: u16(flags), fflags: 0, data: 0, udata: nil)
+}

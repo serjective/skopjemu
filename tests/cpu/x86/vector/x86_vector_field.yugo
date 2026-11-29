@@ -1,0 +1,202 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import base.memory
+import test
+
+const old_low: u64 = 0x85aaf00ff055aa81 // Mixed edge/alternating bits expose routing and masking.
+const old_high: u64 = 0xdeadbeef01234567
+const input_low: u64 = 0xfedcba9876543210
+const sticky_mxcsr: u64 = 0xffbf // Every status bit plus valid non-default controls; no numeric operation.
+struct Encoding { var bytes: [u8;7] = [0;7]; var length: Int = 0 }
+func encoded(insert: Bool, immediate: Bool, destination: Int = 0, source: Int = 1, control: u64 = 0, extended: Bool = false) -> Encoding {
+    var code = Encoding()
+    code.bytes[0] = if insert { 0xf2 } else { 0x66 }
+    var offset = 1
+    let group_form = !insert && immediate
+    let reg = if group_form { 0 } else { destination }
+    let rm = if group_form { destination } else { source }
+    if extended {
+        // W ignored; R/B extend only actual register selectors, never /0.
+        code.bytes[offset] = 0x48 | (if reg >= 8 { 4 } else { 0 }) | (if rm >= 8 { 1 } else { 0 })
+        offset += 1
+    }
+    code.bytes[offset] = 0x0f
+    code.bytes[offset+1] = if immediate { 0x78 } else { 0x79 }
+    code.bytes[offset+2] = 0xc0 | u8((reg%8)*8 + rm%8)
+    code.length = offset+3
+    if immediate {
+        code.bytes[code.length] = u8(truncating: control)
+        code.bytes[code.length+1] = u8(truncating: control>>8)
+        code.length += 2
+    }
+    return code
+}
+func ram() -> memory.Ram {
+    let ranges = [memory.Range(base: 0,bytes: 16384)]
+    return test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+}
+func seed(_ cpu: inout x86.Cpu, destination: Int, source: Int, control: u64, insert: Bool, immediate: Bool) {
+    if let saved = cpu.controls {
+        var controls = saved
+        controls.cr4 |= x86.cr4_osfxsr
+        cpu.controls = .some(controls)
+    }
+    cpu.xmm[destination] = x86.Xmm(low: old_low,high: old_high)
+    if !immediate || insert {
+        cpu.xmm[source] = x86.Xmm(low: if insert { input_low } else { control },high: if insert { control } else { old_high })
+    }
+    cpu.mxcsr = sticky_mxcsr
+    cpu.flags.defer_arithmetic(x86.flags_subtract,width: 4,left: 0,right: 1,result: 0xffffffff)
+}
+func expected(old: u64, source: u64, control: u64, insert: Bool) -> u64 {
+    // Overlong fields have undefined results; this oracle checks the profile's truncation at bit 63.
+    let encoded_length = Int(control & 63)
+    let length = if encoded_length == 0 { 64 } else { encoded_length }
+    let index = Int((control>>8)&63)
+    var result: u64 = 0
+    for bit in 0..<64 {
+        var value: u64 = 0
+        if insert {
+            value = if bit >= index && bit < index+length { (source>>u64(bit-index))&1 } else { (old>>u64(bit))&1 }
+        } else if bit < length && index+bit < 64 { value = (old>>u64(index+bit))&1 }
+        result |= value<<u64(bit)
+    }
+    return result
+}
+@test func vector_field_decode_rejects_memory_and_reserved_groups_without_consuming_a_fake_address() {
+    for insert in [false,true] {
+        for immediate in [false,true] {
+            let code = encoded(insert: insert,immediate: immediate,destination: 15,source: 8,control: 0xbec1,extended: true)
+            let instruction = test.expect_ok(x86.decode(code.bytes[0..<code.length]))
+            assert(instruction.operation == (if insert { .vector_insert_field } else { .vector_extract_field }))
+            assert(instruction.destination.register == 15 && instruction.destination.width == 16)
+            if immediate { assert(instruction.second_source.immediate == 0xbec1) }
+            else { assert(instruction.second_source.register == 8 && instruction.second_source.vector_byte_offset == (if insert { 8 } else { 0 })) }
+            for length in 0..<code.length { assert(test.expect_err(x86.decode(code.bytes[0..<length])) == .need_byte) }
+            var invalid = code
+            invalid.bytes[4] &= 63 // Mod=00: memory is forbidden, irrespective of following displacement bytes.
+            assert(test.expect_err(x86.decode(invalid.bytes[0..<invalid.length])) == .invalid)
+            invalid = code
+            invalid.bytes[0] = 0xf3 // No SSE4a form has F3.
+            assert(test.expect_err(x86.decode(invalid.bytes[0..<invalid.length])) == .unsupported)
+        }
+    }
+    for group in 1..<8 {
+        let invalid: [u8;6] = [0x66,0x0f,0x78,0xc0 | u8(group*8),1,0]
+        assert(test.expect_err(x86.decode(invalid[0..<6])) == .invalid)
+    }
+    // REX.R is ignored by the immediate /0 opcode group; REX.B selects XMM8.
+    let grouped: [u8;7] = [0x66,0x4d,0x0f,0x78,0xc0,1,0]
+    assert(test.expect_ok(x86.decode(grouped[0..<7])).destination.register == 8)
+    let locked: [u8;5] = [0xf0,0xf2,0x0f,0x79,0xc1]
+    assert(test.expect_err(x86.decode(locked[0..<5])) == .invalid)
+}
+@test func vector_field_register_controls_cover_every_length_index_with_native_cache_reuse() {
+    for mode in [x86.Mode.protected32,.long64] {
+        for insert in [false,true] {
+            var memory = ram()
+            let code = encoded(insert: insert,immediate: false)
+            test.expect_ok(memory.copy(code.bytes[0..<code.length],at: 0))
+            var jit = test.expect_ok(x86_jit.create(x86.interpreter(mode: mode),fallback: .error))
+            for length in 0..<64 {
+                for index in 0..<64 {
+                    // Poison all ignored control bits, including both byte high bits.
+                    let control = 0xa5f00f55ffffc0c0 | u64(length) | (u64(index)<<8)
+                    var cpu = x86.interpreter(mode: mode)
+                    seed(&cpu.cpu,destination: 0,source: 1,control: control,insert: insert,immediate: false)
+                    jit.machine.cpu = cpu.cpu
+                    let want = expected(old: old_low,source: input_low,control: control,insert: insert)
+                    assert(cpu.run(&memory,budget: 1).kind == .timeslice)
+                    assert(jit.run(&memory,budget: 1).kind == .timeslice)
+                    for actual in [cpu.cpu,jit.machine.cpu] {
+                        assert(actual.xmm[0].low == want && actual.xmm[0].high == old_high)
+                        assert(actual.mxcsr == sticky_mxcsr && actual.flags.operation == x86.flags_subtract && actual.flags.read() == 0x97)
+                        assert(actual.retired == 1 && actual.rip == u64(code.length))
+                    }
+                }
+            }
+            assert(jit.statistics.compilations == 1 && jit.statistics.native_instructions == 4096 && jit.statistics.fallback_instructions == 0)
+        }
+    }
+}
+@test func vector_field_immediate_controls_aliases_and_extended_registers_keep_snapshots() {
+    for mode in [x86.Mode.protected32,.long64] {
+        for insert in [false,true] {
+            for immediate in [false,true] {
+                for alias in [false,true] {
+                    for control in [u64(0),0xc0c0,0x3f01,0x013f,0x0120,0x2020,0xffc1,0x080f,0x0001,0x3f00,0xffff] {
+                        var memory = ram()
+                        let destination = if mode == .long64 { 15 } else { 0 }
+                        let source = if alias { destination } else { if mode == .long64 { 8 } else { 1 } }
+                        let code = encoded(insert: insert,immediate: immediate,destination: destination,source: source,control: control,extended: mode == .long64)
+                        test.expect_ok(memory.copy(code.bytes[0..<code.length],at: 0))
+                        var cpu = x86.interpreter(mode: mode)
+                        seed(&cpu.cpu,destination: destination,source: source,control: control,insert: insert,immediate: immediate)
+                        let old = cpu.cpu.xmm[destination]
+                        let input = cpu.cpu.xmm[source]
+                        let want = expected(old: old.low,source: input.low,control: control,insert: insert)
+                        var jit = test.expect_ok(x86_jit.create(x86.interpreter(),fallback: .error))
+                        jit.machine.cpu = cpu.cpu
+                        assert(cpu.run(&memory,budget: 1).kind == .timeslice && jit.run(&memory,budget: 1).kind == .timeslice)
+                        for actual in [cpu.cpu,jit.machine.cpu] {
+                            assert(actual.xmm[destination].low == want && actual.xmm[destination].high == old.high)
+                            if !alias { assert(actual.xmm[source].low == input.low && actual.xmm[source].high == input.high) }
+                            assert(actual.mxcsr == sticky_mxcsr && actual.flags.operation == x86.flags_subtract)
+                        }
+                        assert(jit.statistics.native_instructions == 1 && jit.statistics.fallback_instructions == 0)
+                    }
+                }
+            }
+        }
+    }
+}
+@test func vector_field_cached_simd_controls_fault_before_both_registers_change() {
+    for insert in [false,true] {
+        for immediate in [false,true] {
+            var memory = ram()
+            let code = encoded(insert: insert,immediate: immediate,control: 0x080f)
+            test.expect_ok(memory.copy(code.bytes[0..<code.length],at: 0))
+            var cpu = x86.interpreter(mode: .protected32)
+            seed(&cpu.cpu,destination: 0,source: 1,control: 0x080f,insert: insert,immediate: immediate)
+            var jit = test.expect_ok(x86_jit.create(consume cpu,fallback: .error))
+            assert(jit.run(&memory,budget: 1).kind == .timeslice)
+            for stage in 0..<3 {
+                jit.machine.cpu.rip = 0
+                jit.machine.cpu.xmm[0] = x86.Xmm(low: old_low,high: old_high)
+                var controls = test.expect_some(jit.machine.cpu.controls)
+                controls.cr0 |= x86.cr0_ts
+                if stage == 0 { controls.cr0 |= x86.cr0_em } else { controls.cr0 &= ~x86.cr0_em }
+                if stage == 1 { controls.cr4 &= ~x86.cr4_osfxsr } else { controls.cr4 |= x86.cr4_osfxsr }
+                jit.machine.cpu.controls = .some(controls)
+                let event = jit.run(&memory,budget: 1)
+                assert(event.kind == .guest_trap && event.value == (if stage < 2 { 6 } else { 7 }))
+                assert(jit.machine.cpu.xmm[0].low == old_low && jit.machine.cpu.xmm[0].high == old_high)
+                assert(jit.machine.cpu.retired == 1 && jit.machine.cpu.rip == 0 && jit.machine.cpu.mxcsr == sticky_mxcsr)
+            }
+            assert(jit.statistics.fallback_instructions == 0)
+        }
+    }
+}
+@test func vector_field_dense_mixed_forms_preserve_live_flags_and_fit_native_blocks() {
+    var memory = ram()
+    var position = 0
+    var result = old_low
+    let control: u64 = 0x080f
+    for step in 0..<96 {
+        let insert = step%2 == 0
+        let immediate = step%3 == 0
+        let code = encoded(insert: insert,immediate: immediate,source: if insert { 1 } else { 2 },control: control)
+        test.expect_ok(memory.copy(code.bytes[0..<code.length],at: u64(position)))
+        position += code.length
+        result = expected(old: result,source: input_low,control: control,insert: insert)
+    }
+    var cpu = x86.interpreter()
+    seed(&cpu.cpu,destination: 0,source: 1,control: control,insert: true,immediate: false)
+    cpu.cpu.xmm[2] = x86.Xmm(low: control,high: old_high)
+    var jit = test.expect_ok(x86_jit.create(consume cpu,fallback: .error))
+    for budget in [1,17,33,45] { assert(jit.run(&memory,budget: budget).kind == .timeslice) }
+    assert(jit.machine.cpu.retired == 96 && jit.machine.cpu.rip == u64(position))
+    assert(jit.machine.cpu.xmm[0].low == result && jit.machine.cpu.xmm[0].high == old_high)
+    assert(jit.machine.cpu.flags.operation == x86.flags_subtract && jit.machine.cpu.mxcsr == sticky_mxcsr)
+    assert(jit.statistics.native_instructions == 96 && jit.statistics.fallback_instructions == 0 && jit.statistics.compilations > 1)
+}

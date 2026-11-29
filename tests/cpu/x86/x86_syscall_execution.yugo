@@ -1,0 +1,156 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import base.memory
+import x86_exception_fixture as fixture
+import x86_task_fixture as task
+import x86_syscall_fixture as syscall
+import test
+
+func machine(_ ram: inout memory.Ram, user: Bool = true) -> x86.Interpreter {
+    var result = x86.interpreter(exceptions: .deliver)
+    result.cpu = if user { syscall.user(&ram) } else { syscall.kernel(&ram) }
+    return consume result
+}
+func install_roundtrip(_ ram: inout memory.Ram) {
+    // User: SYSCALL; ADD EAX,2; MOV EBX,GS:[RDI]; JMP self.
+    let user = [u8(0x0f), 0x05, 0x83, 0xc0, 2, 0x65, 0x8b, 0x1f, 0xeb, 0xfe]
+    // Kernel: SWAPGS; MOV EDX,GS:[RDI]; ADD EAX,1; SWAPGS; SYSRETQ.
+    let kernel = [u8(0x0f), 0x01, 0xf8, 0x65, 0x8b, 0x17, 0x83, 0xc0, 1, 0x0f, 0x01, 0xf8, 0x48, 0x0f, 0x07]
+    test.expect_ok(ram.copy(user[0..<10], at: fixture.entry))
+    test.expect_ok(ram.copy(kernel[0..<15], at: fixture.handler))
+    test.expect_ok(ram.write(syscall.user_gs, 4, 7))
+    test.expect_ok(ram.write(syscall.kernel_gs, 4, 41))
+    for page in [fixture.gdt, fixture.idt, task.tss, fixture.handler, syscall.kernel_gs] {
+        fixture.page(&ram, mode: .long64, linear: page, flags: 3) // P|R/W, supervisor-only.
+    }
+}
+func compare(_ actual: borrowing x86.Interpreter, _ expected: borrowing x86.Interpreter) {
+    assert(actual.counter() == expected.counter() && actual.cpu.retired == expected.cpu.retired)
+    assert(actual.cpu.rip == expected.cpu.rip && actual.cpu.privilege == expected.cpu.privilege)
+    assert(actual.cpu.cs.selector == expected.cpu.cs.selector && actual.cpu.ss.selector == expected.cpu.ss.selector)
+    assert(actual.cpu.flags.read() == expected.cpu.flags.read() && actual.cpu.gs.base == expected.cpu.gs.base)
+    assert(actual.cpu.syscall.kernel_gs_base == expected.cpu.syscall.kernel_gs_base)
+    for index in 0..<16 { assert(actual.cpu.gpr[index] == expected.cpu.gpr[index]) }
+}
+@test func strict_jit_syscall_swapgs_sysret_roundtrip_matches_every_budget_and_restored_rf() {
+    for resumed in [false, true] {
+        for budget in 0..<20 {
+            var reference_ram = fixture.ram()
+            var native_ram = fixture.ram()
+            var reference = machine(&reference_ram)
+            var native = machine(&native_ram)
+            if resumed {
+                reference.cpu.flags.set(0x10002) // RF restored by an earlier IRET.
+                native.cpu.flags.set(0x10002)
+            }
+            install_roundtrip(&reference_ram)
+            install_roundtrip(&native_ram)
+            var jit = test.expect_ok(x86_jit.create(consume native, fallback: .error))
+            assert(reference.run(&reference_ram, budget: budget).kind == .timeslice)
+            assert(jit.run(&native_ram, budget: budget).kind == .timeslice)
+            compare(jit.machine, reference)
+            assert(jit.machine.counter() == u64(budget) && jit.statistics.fallback_instructions == 0)
+            if budget >= 8 {
+                assert(jit.machine.cpu.privilege == 3 && jit.machine.cpu.gpr[0] == 3)
+                assert(jit.machine.cpu.gpr[3] == 7 && jit.machine.cpu.gpr[2] == 41 && jit.machine.cpu.gpr[4] == task.user_stack)
+                assert(jit.machine.cpu.gpr[11] == 2)
+                // First-touch A bits and short budget tails may use canonical
+                // memory completion. A full post-return block must run natively.
+                if budget >= 9 { assert(jit.statistics.native_instructions >= 2) }
+                assert(jit.statistics.system_helpers == (if resumed { 3 } else { 4 }))
+            }
+        }
+    }
+}
+@test func repeated_swapgs_at_same_pc_uses_current_base_with_retained_native_loads() {
+    var ram = fixture.ram()
+    let cpu = machine(&ram, user: false)
+    // MOV EAX,GS:[RDI]; SWAPGS; JMP back. Load bytes stay unchanged as the base alternates.
+    let code = [u8(0x65), 0x8b, 0x07, 0x0f, 0x01, 0xf8, 0xeb, 0xf8]
+    test.expect_ok(ram.copy(code[0..<8], at: fixture.entry))
+    test.expect_ok(ram.write(syscall.user_gs, 4, 7))
+    test.expect_ok(ram.write(syscall.kernel_gs, 4, 41))
+    var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+    for index in 0..<12 {
+        assert(jit.run(&ram, budget: 1).kind == .timeslice)
+        assert(jit.machine.cpu.gpr[0] == (if index % 2 == 0 { 7 } else { 41 }))
+        assert(jit.run(&ram, budget: 2).kind == .timeslice)
+    }
+    // The first read of each page may set A through a helper; later alternating
+    // GS reads must execute natively despite repeated context barriers.
+    assert(jit.statistics.native_memory >= 10 && jit.statistics.system_helpers == 12 && jit.statistics.fallback_instructions == 0)
+}
+@test func sysret_revokes_a_prewarmed_supervisor_window_before_user_reuses_the_same_pc() {
+    var ram = fixture.ram()
+    var cpu = machine(&ram, user: false)
+    cpu.exception_policy = .exit
+    let load = [u8(0x8b), 0x06, 0xeb, 0xfe] // MOV EAX,[RSI]; JMP self.
+    let ret = [u8(0x48), 0x0f, 0x07] // SYSRETQ.
+    test.expect_ok(ram.copy(load[0..<4], at: fixture.entry))
+    test.expect_ok(ram.copy(ret[0..<3], at: fixture.handler))
+    test.expect_ok(ram.write(syscall.kernel_gs, 4, 41))
+    fixture.page(&ram, mode: .long64, linear: syscall.kernel_gs, flags: 3)
+    cpu.cpu.gpr[6] = syscall.kernel_gs
+    var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+    assert(jit.run(&ram, budget: 1).kind == .timeslice && jit.machine.cpu.gpr[0] == 41)
+    jit.machine.cpu.rip = fixture.handler
+    jit.machine.cpu.gpr[1] = fixture.entry
+    jit.machine.cpu.gpr[11] = 2
+    assert(jit.run(&ram, budget: 1).kind == .timeslice && jit.machine.cpu.privilege == 3)
+    jit.machine.cpu.gpr[0] = 73
+    let event = jit.run(&ram, budget: 1)
+    assert(event.kind == .guest_trap && event.value == 14 && event.argument2 == 5)
+    assert(jit.machine.cpu.gpr[0] == 73 && jit.machine.cpu.paging.cr2 == syscall.kernel_gs && jit.machine.cpu.rip == fixture.entry)
+    assert(jit.statistics.fallback_instructions == 0)
+}
+@test func failed_sysret_is_repaired_through_kernel_ist_then_retried_without_fallback() {
+    var ram = fixture.ram()
+    var cpu = machine(&ram, user: false)
+    cpu.cpu.gpr[1] = 0x0000800000000000 // Invalid RCX; fault must happen before CPL changes.
+    cpu.cpu.gpr[4] = 0x0000800000000000 // A #GP handler needs IST because the old RSP is unusable.
+    cpu.cpu.gpr[11] = 2
+    fixture.gate(&ram, mode: .long64, vector: 13, ist: 1)
+    test.expect_ok(ram.write(task.tss + 36, 8, task.alternate_stack)) // TSS.IST1.
+    let ret = [u8(0x48), 0x0f, 0x07]
+    // MOV ECX,target; ADD RSP,8; IRETQ. Drop #GP's error code, preserving the saved SYSRET PC.
+    let repair = [u8(0xb9), 0, 0, 0, 0, 0x48, 0x83, 0xc4, 8, 0x48, 0xcf]
+    let resumed = [u8(0x83), 0xc0, 1, 0xeb, 0xfe] // ADD EAX,1; JMP self, no stack access.
+    let target = fixture.entry + 16
+    test.expect_ok(ram.copy(ret[0..<3], at: fixture.entry))
+    test.expect_ok(ram.copy(repair[0..<11], at: fixture.handler))
+    test.expect_ok(ram.write(fixture.handler + 1, 4, target))
+    test.expect_ok(ram.copy(resumed[0..<5], at: target))
+    var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+    assert(jit.run(&ram, budget: 1).kind == .timeslice)
+    assert(jit.machine.cpu.privilege == 0 && jit.machine.cpu.rip == fixture.handler && jit.machine.cpu.retired == 0)
+    assert(jit.machine.cpu.gpr[4] == task.alternate_stack - 48)
+    assert(test.expect_ok(ram.read(jit.machine.cpu.gpr[4], 8)) == 0) // #GP(0), not a selector fault.
+    assert(jit.run(&ram, budget: 5).kind == .timeslice)
+    assert(jit.machine.cpu.privilege == 3 && jit.machine.cpu.gpr[0] == 1 && jit.machine.cpu.retired == 5)
+    assert(jit.machine.counter() == 6 && jit.machine.exception_entries == 1)
+    assert(jit.statistics.resume_helpers == 1 && jit.statistics.fallback_instructions == 0)
+}
+@test func syscall_and_sysret_commit_before_the_target_instruction_fetch_faults() {
+    for returning in [false, true] {
+        var ram = fixture.ram()
+        var cpu = machine(&ram, user: !returning)
+        cpu.exception_policy = .exit
+        let absent = fixture.handler + fixture.page_bytes
+        fixture.page(&ram, mode: .long64, linear: absent, flags: 0)
+        let code: [u8; 3] = if returning { [0x48, 0x0f, 0x07] } else { [0x0f, 0x05, 0x90] }
+        test.expect_ok(ram.copy(code[0..<3], at: fixture.entry))
+        if returning {
+            cpu.cpu.gpr[1] = absent
+            cpu.cpu.gpr[11] = 2
+        } else { cpu.cpu.syscall.lstar = absent }
+        let retired = cpu.cpu.retired
+        var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+        assert(jit.run(&ram, budget: 1).kind == .timeslice)
+        assert(jit.machine.cpu.rip == absent && jit.machine.cpu.retired == retired + 1)
+        assert(jit.machine.cpu.privilege == (if returning { 3 } else { 0 }))
+        let event = jit.run(&ram, budget: 1)
+        assert(event.kind == .guest_trap && event.value == 14 && event.pc == absent)
+        assert(event.argument2 & 4 == (if returning { 4 } else { 0 })) // PF.U/S follows the new CPL.
+        assert(jit.machine.cpu.retired == retired + 1 && jit.machine.cpu.paging.cr2 == absent)
+    }
+}

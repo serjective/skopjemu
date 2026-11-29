@@ -1,0 +1,334 @@
+import core
+import test
+import system
+import base.memory
+import base.checkpoint
+import devices.virtio
+import sync
+
+const ram_base: u64 = 0x40000000
+const descriptors: u64 = ram_base + 0x1000
+const available: u64 = ram_base + 0x2000
+const used: u64 = ram_base + 0x3000
+const payload: u64 = ram_base + 0x4000
+const tail: u64 = ram_base + 0x5000
+const status_register: u64 = 0x70
+const needs_reset: u64 = 1 << 6
+const descriptor_next: u64 = 1
+const descriptor_write: u64 = 2
+const poison: u64 = 0xa5 // detects unwritten bytes and partial failure commits
+struct SourceState {
+    var calls: Int = 0
+    var cursor: Int = 0
+    var fail: Bool = false
+}
+// Predictable bytes belong ONLY in this test fixture, never a production source.
+struct FixtureEntropy: system.Entropy {
+    let state: sync.Shared<Mutex<SourceState>>
+    public mutating func fill(_ destination: WriteSpan<u8>) -> Result<(), system.Error> {
+        let state = core.lock_mutex(self.state.pointee)
+        state.pointee.calls += 1
+        // Deliberately modify scratch before failing: no part may reach RAM.
+        if state.pointee.fail {
+            destination[0] = 0xff
+            return .err(system.Error(kind: .unsupported, native_code: 0))
+        }
+        for i in 0..<destination.count {
+            destination[i] = u8(truncating: state.pointee.cursor)
+            state.pointee.cursor += 1
+        }
+        return .ok(())
+    }
+    public mutating func split() -> Unique<any system.Entropy & Send> {
+        return Unique<any system.Entropy & Send>(core.unique(FixtureEntropy(state: self.state)))
+    }
+}
+func device(_ state: sync.Shared<Mutex<SourceState>>) -> virtio.Mmio {
+    let source = Unique<any system.Entropy & Send>(core.unique(FixtureEntropy(state: state)))
+    let rng = virtio.rng(consume source)
+    return virtio.mmio(Unique<any virtio.Device>(core.unique(consume rng)))
+}
+func put(_ ram: inout memory.Ram, _ address: u64, _ width: Int, _ value: u64) {
+    test.expect_ok(ram.write(address, width, value))
+}
+func get(_ ram: borrowing memory.Ram, _ address: u64, _ width: Int) -> u64 {
+    return test.expect_ok(ram.read(address, width))
+}
+func wr(_ dev: inout virtio.Mmio, _ ram: borrowing memory.Ram, _ offset: u64, _ value: u64) {
+    let _ = test.expect_ok(dev.access(offset, 4, true, value, memory.dma(ram).pointee))
+}
+func rd(_ dev: inout virtio.Mmio, _ ram: borrowing memory.Ram, _ offset: u64) -> u64 {
+    return test.expect_ok(dev.access(offset, 4, false, 0, memory.dma(ram).pointee))
+}
+func descriptor(_ ram: inout memory.Ram, _ index: u64, _ address: u64, _ length: u64, _ flags: u64, _ next: u64 = 0) {
+    let entry = descriptors + index * 16 // addr:u64, len:u32, flags:u16, next:u16
+    put(&ram, entry, 8, address)
+    put(&ram, entry + 8, 4, length)
+    put(&ram, entry + 12, 2, flags)
+    put(&ram, entry + 14, 2, next)
+}
+func setup(_ dev: inout virtio.Mmio, _ ram: inout memory.Ram) {
+    wr(&dev, ram, status_register, 0)
+    wr(&dev, ram, status_register, 3) // ACKNOWLEDGE | DRIVER
+    wr(&dev, ram, 0x24, 1) // driver feature page 1
+    wr(&dev, ram, 0x20, 1) // VERSION_1, bit 32
+    wr(&dev, ram, status_register, 11) // plus FEATURES_OK
+    wr(&dev, ram, 0x30, 0) // requestq
+    wr(&dev, ram, 0x38, 8) // eight direct descriptors
+    wr(&dev, ram, 0x80, descriptors)
+    wr(&dev, ram, 0x90, available)
+    wr(&dev, ram, 0xa0, used)
+    put(&ram, available, 4, 0) // flags/idx reset belongs to the driver
+    put(&ram, used, 4, 0)
+    wr(&dev, ram, 0x44, 1) // QueueReady
+    wr(&dev, ram, status_register, 15) // plus DRIVER_OK
+}
+func request(_ ram: inout memory.Ram, _ count: u64) {
+    descriptor(&ram, 0, payload, count, descriptor_write)
+    put(&ram, available + 4, 2, 0) // ring[0] = descriptor head 0
+    put(&ram, available + 2, 2, 1) // available.idx
+}
+func fill_poison(_ ram: inout memory.Ram, _ address: u64, _ count: Int) {
+    for i in 0..<count { put(&ram, address + u64(i), 1, poison) }
+}
+@test func rng_discovery_and_negotiation() {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    let state = sync.shared(core.mutex(SourceState()))
+    var dev = device(state)
+    assert(rd(&dev, ram, 8) == 4 && rd(&dev, ram, 4) == 2) // entropy, modern MMIO
+    assert(rd(&dev, ram, 0x10) == 0) // no device-specific features
+    wr(&dev, ram, 0x14, 1)
+    assert(rd(&dev, ram, 0x10) == 1) // VERSION_1 only
+    wr(&dev, ram, 0x30, 1)
+    assert(rd(&dev, ram, 0x34) == 0) // no second queue
+    test.expect_err(dev.access(0x100, 4, false, 0, memory.dma(ram).pointee))
+    test.expect_err(dev.access(0x100, 4, true, 0, memory.dma(ram).pointee))
+    request(&ram, 32)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(core.lock_mutex(state.pointee).pointee.calls == 0)
+    // Device-specific bit 0 is unoffered; FEATURES_OK must not stick.
+    wr(&dev, ram, status_register, 3)
+    wr(&dev, ram, 0x24, 1)
+    wr(&dev, ram, 0x20, 1)
+    wr(&dev, ram, 0x24, 0)
+    wr(&dev, ram, 0x20, 1)
+    wr(&dev, ram, status_register, 11)
+    assert(rd(&dev, ram, status_register) == 3)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(core.lock_mutex(state.pointee).pointee.calls == 0)
+}
+@test func rng_scatter_writes_only_initialized_prefix() {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    let state = sync.shared(core.mutex(SourceState()))
+    var dev = device(state)
+    setup(&dev, &ram)
+    request(&ram, 13)
+    descriptor(&ram, 0, payload, 13, descriptor_write | descriptor_next, 1)
+    descriptor(&ram, 1, tail, 19, descriptor_write)
+    fill_poison(&ram, payload, 14)
+    fill_poison(&ram, tail, 20)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    for i in 0..<13 { assert(get(ram, payload + u64(i), 1) == u64(i)) }
+    for i in 0..<19 { assert(get(ram, tail + u64(i), 1) == u64(i + 13)) }
+    assert(get(ram, payload + 13, 1) == poison && get(ram, tail + 19, 1) == poison)
+    assert(get(ram, used + 2, 2) == 1 && get(ram, used + 4, 4) == 0 && get(ram, used + 8, 4) == 32)
+    assert(rd(&dev, ram, 0x60) == 1)
+    wr(&dev, ram, 0x64, 1) // used interrupt ACK
+    assert(!dev.irq())
+}
+func bounded_request(_ count: Int) {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    let state = sync.shared(core.mutex(SourceState()))
+    var dev = device(state)
+    setup(&dev, &ram)
+    request(&ram, u64(count))
+    fill_poison(&ram, payload, count + 1)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    // Independent expected bound, not imported from the production module.
+    let completed = if count < 256 { count } else { 256 }
+    assert(get(ram, used + 8, 4) == u64(completed))
+    for i in 0..<completed { assert(get(ram, payload + u64(i), 1) == u64(i)) }
+    for i in completed..<count + 1 { assert(get(ram, payload + u64(i), 1) == poison) }
+    assert(core.lock_mutex(state.pointee).pointee.cursor == completed)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(core.lock_mutex(state.pointee).pointee.calls == 1) // no duplicate completion
+}
+@test func rng_short_completions_bound_host_work() {
+    for size in [1, 256, 257, 1024] { bounded_request(size) }
+}
+func invalid_request(_ scenario: Int) {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    let state = sync.shared(core.mutex(SourceState()))
+    var dev = device(state)
+    setup(&dev, &ram)
+    request(&ram, 32)
+    put(&ram, payload, 1, poison)
+    switch scenario {
+    case 0: descriptor(&ram, 0, payload, 0, descriptor_write) // cannot produce a nonzero used length
+    case 1: descriptor(&ram, 0, payload, 32, 0) // device-readable buffer
+    case 2:
+        descriptor(&ram, 0, payload, 0, descriptor_next, 1) // readable even though zero-length
+        descriptor(&ram, 1, tail, 32, descriptor_write)
+    case 3:
+        let ram_end = ram_base + ram.size
+        descriptor(&ram, 0, ram_end, 1, descriptor_write) // out of RAM
+    case 4: descriptor(&ram, 0, payload, 32, descriptor_write | descriptor_next, 0) // cycle
+    case 5: descriptor(&ram, 0, used, 32, descriptor_write) // would corrupt completion metadata
+    default: assert(false)
+    }
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert((rd(&dev, ram, status_register) & needs_reset) != 0 && rd(&dev, ram, 0x60) == 2)
+    assert(get(ram, used + 2, 2) == 0 && get(ram, payload, 1) == poison)
+    assert(core.lock_mutex(state.pointee).pointee.calls == 0)
+}
+@test func rng_invalid_chains_never_draw_host_entropy() {
+    for scenario in 0..<6 { invalid_request(scenario) }
+}
+@test func rng_partial_host_failure_commits_nothing() {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    let state = sync.shared(core.mutex(SourceState(fail: true)))
+    var dev = device(state)
+    setup(&dev, &ram)
+    request(&ram, 32)
+    fill_poison(&ram, payload, 33)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    for i in 0..<33 { assert(get(ram, payload + u64(i), 1) == poison) }
+    assert(get(ram, used + 2, 2) == 0 && (rd(&dev, ram, status_register) & needs_reset) != 0)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(core.lock_mutex(state.pointee).pointee.calls == 1) // stopped until guest resets
+    core.lock_mutex(state.pointee).pointee.fail = false
+    setup(&dev, &ram)
+    request(&ram, 32)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(get(ram, used + 2, 2) == 1 && get(ram, used + 8, 4) == 32)
+}
+@test func rng_queue_stop_and_reset_do_not_replay_source() {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    let state = sync.shared(core.mutex(SourceState()))
+    var dev = device(state)
+    setup(&dev, &ram)
+    request(&ram, 32)
+    wr(&dev, ram, 0x44, 0) // stop queue with request waiting
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(core.lock_mutex(state.pointee).pointee.calls == 0)
+    wr(&dev, ram, 0x44, 1)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(get(ram, payload, 1) == 0 && core.lock_mutex(state.pointee).pointee.calls == 1)
+    setup(&dev, &ram) // device reset, source cursor must not rewind
+    request(&ram, 32)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(get(ram, payload, 1) == 32 && core.lock_mutex(state.pointee).pointee.calls == 2)
+    wr(&dev, ram, status_register, 0)
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(!dev.irq() && rd(&dev, ram, 0x44) == 0 && core.lock_mutex(state.pointee).pointee.calls == 2)
+}
+@test func rng_zero_length_writable_segment_and_suppressed_irq() {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    let state = sync.shared(core.mutex(SourceState()))
+    var dev = device(state)
+    setup(&dev, &ram)
+    request(&ram, 32)
+    descriptor(&ram, 0, payload, 0, descriptor_write | descriptor_next, 1)
+    descriptor(&ram, 1, tail, 32, descriptor_write)
+    put(&ram, available, 2, 1) // VIRTQ_AVAIL_F_NO_INTERRUPT
+    dev.poll(&memory.dma_mut(&ram).pointee)
+    assert(get(ram, used + 2, 2) == 1 && get(ram, used + 8, 4) == 32 && !dev.irq())
+    for i in 0..<32 { assert(get(ram, tail + u64(i), 1) == u64(i)) }
+}
+
+// Compare saves around one register write to locate fields independently of
+// preceding layout; InterruptStatus is the MMIO transport's final field.
+const status_acknowledge: u64 = 1
+const status_driver: u64 = 2
+const status_driver_ok: u64 = 4
+const status_features_ok: u64 = 8
+const feature_version_1: u64 = 1 << 32
+@test func checkpoints_restore_only_reachable_negotiation_and_interrupts() {
+    let ram = test.expect_ok(memory.allocate(1024 * 1024))
+    let state = sync.shared(core.mutex(SourceState()))
+    var fresh = device(state)
+    let initial = saved(&fresh)
+    var acknowledged = device(state)
+    wr(&acknowledged, ram, 0x70, status_acknowledge)
+    let status_offset = first_difference(initial, saved(&acknowledged))
+    var featured = device(state)
+    wr(&featured, ram, 0x24, 0) // DriverFeaturesSel: page 0
+    wr(&featured, ram, 0x20, 0x5a5a5a5a)
+    let features_offset = first_difference(initial, saved(&featured))
+    let interrupts_offset = initial.count() - 4
+    assert(features_offset < status_offset && status_offset < interrupts_offset)
+    // A running device: ACKNOWLEDGE, DRIVER, FEATURES_OK and DRIVER_OK with
+    // VERSION_1 negotiated (virtio-rng offers no other feature), and both
+    // InterruptStatus bits pending.
+    let running = status_acknowledge | status_driver | status_features_ok | status_driver_ok
+    var good = patched(initial, features_offset, 8, feature_version_1)
+    good = patched(good, status_offset, 4, running)
+    test.expect_ok(restored(state, patched(good, interrupts_offset, 4, 3)))
+    let negotiating = status_acknowledge | status_driver | status_features_ok
+    let unreachable: [(u64, u64); 6] = [
+        (status_driver_ok, 0), // DRIVER_OK before FEATURES_OK
+        (status_driver, 0), // DRIVER without ACKNOWLEDGE
+        (negotiating, 0), // FEATURES_OK without VERSION_1
+        (negotiating, feature_version_1 | (1 << 40)), // FEATURES_OK with an unoffered feature
+        (status_acknowledge | status_features_ok, feature_version_1), // FEATURES_OK without DRIVER
+        (0x30, 0), // reserved status bits 4 and 5
+    ]
+    for (status_value, features) in unreachable {
+        let bytes = patched(patched(initial, features_offset, 8, features), status_offset, 4, status_value)
+        test.expect_err(restored(state, bytes))
+    }
+    // InterruptStatus has only the used-buffer (0) and configuration (1) bits.
+    test.expect_err(restored(state, patched(initial, interrupts_offset, 4, 4)))
+    test.expect_err(restored(state, patched(initial, interrupts_offset, 4, 0xffffffff)))
+}
+func saved(_ dev: inout virtio.Mmio) -> core.Array<u8> {
+    var archive = checkpoint.saving()
+    test.expect_ok(dev.checkpoint(&archive))
+    return test.expect_ok(archive.finish())
+}
+func restored(_ state: sync.Shared<Mutex<SourceState>>, _ bytes: core.Array<u8>) -> Result<(), StaticString> {
+    var dev = device(state)
+    var archive = checkpoint.restoring(bytes)?
+    dev.checkpoint(&archive)?
+    let _ = archive.finish()?
+    return .ok(())
+}
+func first_difference(_ left: core.Array<u8>, _ right: core.Array<u8>) -> Int {
+    assert(left.count() == right.count())
+    for index in 0..<left.count() { if left[index] != right[index] { return index } }
+    assert(false)
+    return 0
+}
+// Replace `bytes` little-endian bytes at `offset` with `value`.
+func patched(_ encoded: core.Array<u8>, _ offset: Int, _ bytes: Int, _ value: u64) -> core.Array<u8> {
+    var result = core.buffer<u8>(capacity: encoded.count())
+    for byte in encoded { result.append(byte) }
+    for index in 0..<bytes { result[offset + index] = u8(truncating: value >> u64(8 * index)) }
+    return core.freeze(consume result)
+}
+// ISR precedes the BAR byte and three configuration-window words, placing
+// it fourteen bytes from the archive end.
+@test func pci_checkpoints_restore_only_defined_isr_bits() {
+    let state = sync.shared(core.mutex(SourceState()))
+    var transport = pci_device(state)
+    var archive = checkpoint.saving()
+    test.expect_ok(transport.checkpoint(&archive))
+    let initial = test.expect_ok(archive.finish())
+    let isr_offset = initial.count() - 14
+    assert(initial[isr_offset] == 0)
+    test.expect_ok(restored_pci(state, patched(initial, isr_offset, 1, 3)))
+    test.expect_err(restored_pci(state, patched(initial, isr_offset, 1, 4)))
+    test.expect_err(restored_pci(state, patched(initial, isr_offset, 1, 0x80)))
+}
+func pci_device(_ state: sync.Shared<Mutex<SourceState>>) -> virtio.Pci {
+    let source = Unique<any system.Entropy & Send>(core.unique(FixtureEntropy(state: state)))
+    let rng = virtio.rng(consume source)
+    return virtio.pci_transport(Unique<any virtio.Device>(core.unique(consume rng)))
+}
+func restored_pci(_ state: sync.Shared<Mutex<SourceState>>, _ bytes: core.Array<u8>) -> Result<(), StaticString> {
+    var transport = pci_device(state)
+    var archive = checkpoint.restoring(bytes)?
+    transport.checkpoint(&archive)?
+    let _ = archive.finish()?
+    return .ok(())
+}

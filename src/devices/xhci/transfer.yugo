@@ -1,0 +1,215 @@
+import core
+import base.memory
+import devices.usb
+
+const maximum_td_trbs: Int = 256 // bounds ring walks and completion storage per worker checkpoint
+const maximum_td_bytes: Int = 1024 * 1024 // owned scratch bound; no guest-sized unbounded allocations
+struct Descriptor {
+    var trbs: core.Buffer<Trb>
+    var after: Ring
+    var control: Bool
+    var incoming: Bool
+    var setup: u64 = 0
+    var bytes: Int = 0
+    var error: u32 = 0
+    var work: Bool = false // No-op/Event Data TRBs alone never transact on USB
+    var isochronous: Bool = false
+}
+func descriptor(_ endpoint: Endpoint, _ ram: borrowing any memory.Dma) -> Result<Optional<Descriptor>, StaticString> {
+    var result = Descriptor(trbs: core.buffer<Trb>(capacity: 8), after: endpoint.ring,
+        control: endpoint.kind == control_type, incoming: endpoint.kind == bulk_in_type || endpoint.kind == interrupt_in_type || endpoint.kind == isochronous_in_type,
+        isochronous: is_isochronous(endpoint.kind))
+    var saw_setup = false
+    var saw_data = false
+    var saw_status = false
+    for _ in 0..<maximum_td_trbs {
+        if let trb = result.after.next(ram)? {
+            let kind = trb.kind()
+            result.trbs.append(trb)
+            if trb.status >> 22 != 0 { result.error = completion_parameter_error; break } // only interrupter0
+            // Validate the optional Event Data tail before committing USB state or DMA.
+            if saw_status && kind != trb_event_data { result.error = completion_trb_error; break }
+            if kind == trb_setup {
+                if !result.control || saw_setup || trb.length() != 8 || trb.control & trb_immediate == 0 { result.error = completion_trb_error; break }
+                saw_setup = true
+                result.work = true
+                result.setup = trb.parameter
+                let setup = usb.setup(trb.parameter)
+                result.incoming = setup.input()
+                let transfer_type = (trb.control >> 16) & 3 // TRT:0=no data,2=OUT,3=IN
+                let expected: u32 = if setup.length == 0 { 0 } else if setup.input() { 3 } else { 2 }
+                if transfer_type != expected { result.error = completion_trb_error; break }
+            } else if kind == trb_status {
+                if !result.control || !saw_setup || trb.length() != 0 { result.error = completion_trb_error; break }
+                let setup = usb.setup(result.setup)
+                let status_input = trb.control & trb_direction_in != 0
+                if status_input != (setup.length == 0 || !setup.input()) || result.bytes != Int(setup.length) { result.error = completion_trb_error; break }
+                saw_status = true
+                if trb.control & trb_chain == 0 { return .ok(.some(consume result)) }
+            } else if kind == trb_data || kind == trb_normal || kind == trb_isochronous {
+                if result.control {
+                    // Normal TRBs may continue control data; Isoch TRBs remain invalid on EP0.
+                    if kind == trb_isochronous {
+                        result.error = completion_trb_error
+                        break
+                    }
+                    if !saw_setup || (kind == trb_data && saw_data) || (!saw_data && kind != trb_data) { result.error = completion_trb_error; break }
+                    if kind == trb_data && (trb.control & trb_direction_in != 0) != result.incoming { result.error = completion_trb_error; break }
+                } else if result.isochronous {
+                    if (!saw_data && kind != trb_isochronous) || (saw_data && kind != trb_normal) { result.error = completion_trb_error; break }
+                    // No immediate payload or SuperSpeed burst fields in this
+                    // USB2 single-transaction profile. FrameID/SIA remain valid.
+                    if trb.control & trb_immediate != 0 || (kind == trb_isochronous && trb.control & ((3 << 7) | (15 << 16)) != 0) { result.error = completion_trb_error; break }
+                } else if kind != trb_normal { result.error = completion_trb_error; break }
+                saw_data = true
+                result.work = true
+                let length = trb.length()
+                if length > 65536 || length > maximum_td_bytes - result.bytes { result.error = completion_resource_error; break }
+                if trb.control & trb_immediate != 0 {
+                    if result.incoming || length > 8 { result.error = completion_trb_error; break }
+                } else if length != 0 && !ram.contains(trb.parameter, u64(length)) {
+                    result.error = completion_buffer_error
+                    break
+                }
+                // xHCI software should split buffers at 64 KiB boundaries.
+                // EDK II stable202302 XhciCreateUrb instead splits by length,
+                // including unaligned buffers. Our contiguous RAM DMA has no
+                // physical burst restriction: accept those spans after checking
+                // the entire range, without relaxing the per-TRB length bound.
+                result.bytes += length
+                if result.isochronous && result.bytes > endpoint.maximum_payload { result.error = completion_trb_error; break }
+            } else if kind == trb_event_data {
+                if result.isochronous && (!saw_data || trb.control & trb_chain != 0) { result.error = completion_trb_error; break }
+                // Control Data and Status TDs may each carry a completion
+                // cookie. It is opaque guest data, not a physical DMA address.
+                if result.control {
+                    if saw_status {
+                        if trb.control & trb_chain != 0 { result.error = completion_trb_error; break }
+                        return .ok(.some(consume result))
+                    }
+                    if !saw_data { result.error = completion_trb_error; break }
+                }
+            } else if kind != trb_transfer_noop || result.control || result.isochronous {
+                result.error = completion_trb_error
+                break
+            }
+            if !result.control && trb.control & trb_chain == 0 { return .ok(.some(consume result)) }
+        } else {
+            // An incomplete TD remains wholly owned by the guest; no USB state
+            // or payload DMA is committed until every chained TRB is present.
+            return .ok(.none)
+        }
+    }
+    if result.error == 0 { result.error = completion_resource_error }
+    return .ok(.some(consume result))
+}
+func transfer(_ controller: inout Controller, _ slot: Int, _ endpoint_index: Int, _ ram: inout any memory.Dma) -> Result<(), StaticString> {
+    let endpoint = controller.slots[slot].endpoints[endpoint_index]
+    if endpoint.state != endpoint_running { return .ok(()) }
+    if controller.now_us < endpoint.next_service_us { return .ok(()) }
+    let port = controller.slots[slot].port - 1
+    if port < 0 || port >= controller.ports.count() { return .err("xHCI scheduled endpoint has no root port") }
+    if !controller.slot_connected(slot) || controller.ports[port].blocked { return .ok(()) }
+    let port_status = controller.ports[port].status
+    if port_status & (port_enabled | port_power) != port_enabled | port_power || port_status & port_link_mask != 0 { return .ok(()) }
+    if let td = descriptor(endpoint, ram)? {
+        // Output context and every input/output payload range are checked
+        // before executing a potentially destructive USB class operation.
+        if !ram.contains(controller.slots[slot].context, device_context_bytes) { return .err("xHCI output context outside RAM") }
+        if td.error != 0 {
+            let bad = td.trbs[td.trbs.count() - 1]
+            transfer_failure(&controller, slot, endpoint_index, bad.address, td.error, &ram)?
+            return .ok(())
+        }
+        var output = core.buffer<u8>(capacity: if td.incoming { 0 } else { td.bytes })
+        if !td.incoming {
+            for trb in borrow td.trbs {
+                if trb.pointee.kind() != trb_data && trb.pointee.kind() != trb_normal { continue }
+                if trb.pointee.control & trb_immediate != 0 {
+                    for byte in 0..<trb.pointee.length() { output.append(u8(truncating: trb.pointee.parameter >> u64(byte * 8))) }
+                } else { ram.append_bytes(trb.pointee.parameter, count: trb.pointee.length(), to: &output)? }
+            }
+        }
+        let bytes = core.freeze(consume output)
+        let address = u8(endpoint_index / 2) | (if td.incoming { usb.direction_in } else { 0 })
+        var reply: usb.Transfer = .nak
+        if !td.work { reply = .ack }
+        else if td.control { reply = controller.ports[port].peripheral.control(usb.setup(td.setup), bytes.span()) }
+        else { reply = controller.ports[port].peripheral.transfer(address, bytes.span(), maximum: td.bytes) }
+        // A host failure cannot be published as a guest USB completion.
+        if let reason = controller.ports[port].peripheral.diagnostic() { return .err(reason) }
+        controller.slots[slot].endpoints[endpoint_index].next_service_us = controller.now_us + endpoint.interval_us
+        switch reply {
+        case .nak:
+            controller.slots[slot].endpoints[endpoint_index].pending_transfer = .some(td.trbs[0])
+            return .ok(()) // preserve ring cursor and async device generation
+        case .stall:
+            transfer_failure(&controller, slot, endpoint_index, td.trbs[0].address, completion_stall, &ram)?
+            return .ok(())
+        case .ack: complete_transfer(&controller, slot, endpoint_index, td, if td.incoming { 0 } else { td.bytes })
+        case .data(let input):
+            if !td.incoming || input.count() > td.bytes { return .err("USB device returned an invalid transfer length/direction") }
+            var cursor = 0
+            let input_bytes = input.span()
+            for trb in borrow td.trbs {
+                if trb.pointee.kind() != trb_data && trb.pointee.kind() != trb_normal { continue }
+                let available = input.count() - cursor
+                let count = if available < trb.pointee.length() { available } else { trb.pointee.length() }
+                if count != 0 { ram.copy(input_bytes[cursor..<cursor + count], at: trb.pointee.parameter)? }
+                cursor += count
+            }
+            complete_transfer(&controller, slot, endpoint_index, td, input.count())
+        }
+        controller.slots[slot].endpoints[endpoint_index].pending_transfer = .none
+        controller.slots[slot].endpoints[endpoint_index].ring = td.after
+        store_endpoint(controller, slot, endpoint_index, &ram)?
+    }
+    return .ok(())
+}
+func transfer_failure(_ controller: inout Controller, _ slot: Int, _ endpoint: Int, _ address: u64, _ code: u32, _ ram: inout any memory.Dma) -> Result<(), StaticString> {
+    controller.slots[slot].endpoints[endpoint].state = endpoint_halted
+    controller.slots[slot].endpoints[endpoint].scheduled = false
+    controller.slots[slot].endpoints[endpoint].pending_transfer = .none
+    controller.events.append(transfer_event(address, 0, code, slot, endpoint))
+    return store_endpoint(controller, slot, endpoint, &ram)
+}
+func complete_transfer(_ controller: inout Controller, _ slot: Int, _ endpoint: Int, _ td: borrowing Descriptor, _ actual: Int) {
+    var remaining = actual
+    var short = false
+    var short_residue = 0
+    var transferred = 0 // Event Data reports actual bytes since the last Event Data TRB
+    for trb in borrow td.trbs {
+        let kind = trb.pointee.kind()
+        if kind == trb_status {
+            // Data and Status are separate TDs: a short IN stage contributes neither
+            // bytes nor short status to the successful zero-byte Status stage.
+            transferred = 0
+            short = false
+            short_residue = 0
+        }
+        // These TRBs carry BEI; failed transfers always request an interrupt.
+        let notify = (kind != trb_normal && kind != trb_event_data && kind != trb_isochronous) || trb.pointee.control & trb_block_event_interrupt == 0
+        if kind == trb_normal || kind == trb_data || kind == trb_isochronous {
+            let count = if remaining < trb.pointee.length() { remaining } else { trb.pointee.length() }
+            transferred += count
+            remaining -= count
+            if !short && count < trb.pointee.length() {
+                short = true
+                short_residue = trb.pointee.length() - count
+                if trb.pointee.control & (trb_short_interrupt | trb_completion_interrupt) != 0 {
+                    controller.events.append(transfer_event(trb.pointee.address, short_residue, completion_short, slot, endpoint, interrupt: notify))
+                    continue
+                }
+            }
+        }
+        if trb.pointee.control & trb_completion_interrupt != 0 {
+            if kind == trb_event_data {
+                controller.events.append(transfer_event(trb.pointee.parameter, transferred, if short { completion_short } else { completion_success }, slot, endpoint, data: true, interrupt: notify))
+                transferred = 0
+            } else {
+                controller.events.append(transfer_event(trb.pointee.address, if short { short_residue } else { 0 },
+                    if short { completion_short } else { completion_success }, slot, endpoint, interrupt: notify))
+            }
+        }
+    }
+}

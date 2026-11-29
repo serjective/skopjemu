@@ -1,0 +1,226 @@
+import core
+import system
+import base.memory
+import base.checkpoint
+import host.filelock as host_filelock
+import host.digest as host_digest
+import host.bytes as host_bytes
+import sync
+
+// Separate from diagnostic capture: a complete save is consumed before the
+// first restored guest instruction. The RAM file is sparse; each 1-MiB chunk
+// and the complete metadata payload have independent SHA-256 checksums.
+const magic: StaticString = "skopjemu-suspend-v1\n"
+const writing: u8 = 0
+const ready: u8 = 1
+const consumed: u8 = 2
+const chunk_bytes: Int = 1024 * 1024
+const private_permissions: Int = 384 // POSIX 0600
+public enum Commit: core.Equatable { case durable; case uncertain }
+public struct Cancellation {
+    private let stopped: sync.Shared<Mutex<Bool>>
+    public func cancel() { core.lock_mutex(self.stopped.pointee).pointee = true }
+    public func check() -> Result<(), StaticString> {
+        if core.lock_mutex(self.stopped.pointee).pointee { return .err("suspend cancelled") }
+        return .ok(())
+    }
+}
+public func cancellation() -> Cancellation { return Cancellation(stopped: sync.shared(core.mutex(false))) }
+struct Region: checkpoint.Record {
+    let base: u64
+    let bytes: u64
+}
+struct Payload: checkpoint.Record {
+    let regions: core.Array<Region>
+    let hashes: core.Array<[u8; 32]>
+    let state: core.Array<u8>
+}
+func path(_ prefix: ReadSpan<u8>, _ suffix: StaticString) -> core.Array<u8> {
+    var result = core.buffer<u8>(capacity: prefix.count + 16)
+    for byte in prefix { result.append(byte) }
+    for byte in core.string_bytes(suffix) { result.append(byte) }
+    return core.freeze(consume result)
+}
+func create(_ path: ReadSpan<u8>) -> Result<system.File, StaticString> {
+    unsafe {
+        let options = system.OpenOptions(access: .read_write, creation: .create_new, permissions: private_permissions)
+        guard case .ok(let descriptor) = system.open_with(path, options: options, allocator: core.allocator()) else {
+            return .err("suspend output prefix must be unused with an existing parent directory")
+        }
+        return .ok(system.adopt_descriptor(descriptor))
+    }
+}
+func write_at(_ file: inout system.File, _ bytes: ReadSpan<u8>, _ offset: Int) -> Result<(), StaticString> {
+    var done = 0
+    while done < bytes.count {
+        guard case .ok(let count) = file.write_at(bytes[done..<bytes.count], offset: offset + done) else {
+            return .err("checkpoint write failed")
+        }
+        if count <= 0 || count > bytes.count - done { return .err("checkpoint write made no progress") }
+        done += count
+    }
+    return .ok(())
+}
+func read_at(_ file: inout system.File, _ bytes: WriteSpan<u8>, _ offset: Int) -> Result<(), StaticString> {
+    var done = 0
+    while done < bytes.count {
+        guard case .ok(let count) = file.read_at(inout bytes[done..<bytes.count], offset: offset + done) else {
+            return .err("checkpoint read failed")
+        }
+        if count <= 0 || count > bytes.count - done { return .err("truncated checkpoint file") }
+        done += count
+    }
+    return .ok(())
+}
+public func save(_ prefix: ReadSpan<u8>, _ state: core.Array<u8>, _ ram: borrowing any memory.Dma,
+                 _ ranges: ReadSpan<memory.Range>, _ cancel: Cancellation) -> Result<Commit, StaticString> {
+    cancel.check()?
+    let state_path = path(prefix, ".save")
+    let ram_path = path(prefix, ".ram")
+    var file = create(state_path.span())?
+    var image = create(ram_path.span())?
+    var regions = core.buffer<Region>(capacity: ranges.count)
+    var hashes = core.buffer<[u8; 32]>(capacity: 0)
+    var chunk = core.buffer_repeating<u8>(0, count: chunk_bytes)
+    let zero = core.buffer_repeating<u8>(0, count: chunk_bytes)
+    var offset: Int = 0
+    for range in ranges {
+        regions.append(Region(base: range.base, bytes: range.bytes))
+        var cursor: u64 = 0
+        while cursor < range.bytes {
+            cancel.check()?
+            let count = Int(core.min(u64(chunk_bytes), range.bytes - cursor))
+            {
+                let destination = chunk.mutable_span()
+                ram.read_into(range.base + cursor, inout destination[0..<count])?
+            }
+            let bytes = chunk.span()
+            let zeros = zero.span()
+            hashes.append(host_digest.sha256(bytes[0..<count])?)
+            if !host_bytes.equal(bytes[0..<count], zeros[0..<count]) { write_at(&image, bytes[0..<count], offset)? }
+            cursor += u64(count)
+            offset += count
+        }
+    }
+    guard case .ok(_) = image.resize(size: offset) else { return .err("checkpoint RAM resize failed") }
+    guard case .ok(_) = image.sync() else { return .err("checkpoint RAM sync failed") }
+    let payload = Payload(regions: core.freeze(consume regions), hashes: core.freeze(consume hashes), state: state)
+    var encoded = checkpoint.writer()
+    checkpoint.encode(payload, &encoded)?
+    let bytes = encoded.finish()
+    let digest = host_digest.sha256(bytes.span())?
+    var header = checkpoint.writer()
+    header.data(core.string_bytes(magic))?
+    header.integer(u64(writing), width: 1)?
+    header.integer(u64(bytes.count()), width: 8)?
+    header.integer(u64(offset), width: 8)?
+    checkpoint.encode(digest, &header)?
+    let header_bytes = header.finish()
+    cancel.check()?
+    write_at(&file, header_bytes.span(), 0)?
+    write_at(&file, bytes.span(), header_bytes.count())?
+    guard case .ok(_) = file.sync() else { return .err("checkpoint metadata sync failed") }
+    cancel.check()?
+    // After this byte might be visible, the source MUST terminate, even if the
+    // final sync fails. Resuming it could race a reader of a usable save.
+    let marker: [u8; 1] = [ready]
+    if case .err(_) = write_at(&file, marker[0..<1], core.string_bytes(magic).count) { return .ok(.uncertain) }
+    if case .err(_) = file.sync() { return .ok(.uncertain) }
+    return .ok(.durable)
+}
+public struct Saved {
+    private var file: system.File
+    private var image: system.File
+    private let payload: Payload
+    private let ram_bytes: Int
+    public func state() -> core.Array<u8> { return self.payload.state }
+    public mutating func restore_ram(_ ram: inout any memory.Dma, _ ranges: ReadSpan<memory.Range>,
+                                    _ cancel: Cancellation) -> Result<(), StaticString> {
+        if self.payload.regions.count() != ranges.count { return .err("checkpoint RAM region count mismatch") }
+        var chunk = core.buffer_repeating<u8>(0, count: chunk_bytes)
+        var offset: Int = 0
+        var index: Int = 0
+        for region in 0..<ranges.count {
+            let range = ranges[region]
+            let saved = self.payload.regions[region]
+            if saved.base != range.base || saved.bytes != range.bytes { return .err("checkpoint RAM layout mismatch") }
+            var cursor: u64 = 0
+            while cursor < range.bytes {
+                cancel.check()?
+                let count = Int(core.min(u64(chunk_bytes), range.bytes - cursor))
+                {
+                    let destination = chunk.mutable_span()
+                    read_at(&self.image, inout destination[0..<count], offset)?
+                }
+                let bytes = chunk.span()
+                if index >= self.payload.hashes.count() || host_digest.sha256(bytes[0..<count])? != self.payload.hashes[index] {
+                    return .err("checkpoint RAM checksum mismatch")
+                }
+                ram.copy(bytes[0..<count], at: range.base + cursor)?
+                offset += count
+                cursor += u64(count)
+                index += 1
+            }
+        }
+        if offset != self.ram_bytes || index != self.payload.hashes.count() { return .err("checkpoint RAM extent mismatch") }
+        return .ok(())
+    }
+    public mutating func consume_image() -> Result<(), StaticString> {
+        // The exclusive file lock stays held through validation and this durable
+        // transition. A crash afterward may lose availability, never replay I/O.
+        let marker: [u8; 1] = [consumed]
+        write_at(&self.file, marker[0..<1], core.string_bytes(magic).count)?
+        guard case .ok(_) = self.file.sync() else { return .err("could not durably consume checkpoint; guest remains stopped") }
+        return .ok(())
+    }
+}
+func preflight(_ path: ReadSpan<u8>) -> Result<(), StaticString> {
+    // Avoid blocking in open on an ordinary FIFO/device path. As with raw disks,
+    // descriptor metadata remains authoritative after the advisory lock is held.
+    unsafe {
+        let allocator = core.allocator()
+        guard case .ok(let directory) = system.os_files().directory(core.string_bytes("."), allocator: allocator) else {
+            return .err("could not inspect checkpoint directory")
+        }
+        guard case .ok(let info) = directory.info(path, follow_links: true, allocator: allocator) else {
+            return .err("could not inspect checkpoint file")
+        }
+        if info.kind != .regular { return .err("checkpoint must be a regular file") }
+    }
+    return .ok(())
+}
+public func open(_ prefix: ReadSpan<u8>) -> Result<Saved, StaticString> {
+    let state_path = path(prefix, ".save")
+    let ram_path = path(prefix, ".ram")
+    preflight(state_path.span())?
+    preflight(ram_path.span())?
+    var file = host_filelock.open(state_path.span(), writable: true)?
+    let header_bytes = core.string_bytes(magic).count + 1 + 8 + 8 + 32
+    var header = core.buffer_repeating<u8>(0, count: header_bytes)
+    read_at(&file, header.mutable_span(), 0)?
+    let data = header.span()
+    if !host_bytes.equal(data[0..<core.string_bytes(magic).count], core.string_bytes(magic)) {
+        return .err("not a supported Skopjemu suspend image")
+    }
+    if header[core.string_bytes(magic).count] != ready { return .err("checkpoint is incomplete or already consumed") }
+    var decoder = checkpoint.reader(core.freeze(consume header))?
+    let _ = decoder.data(core.string_bytes(magic).count + 1)?
+    let size = decoder.integer(width: 8)?
+    let ram_size = decoder.integer(width: 8)?
+    let digest = checkpoint.decode<[u8; 32]>(&decoder)?
+    if size > u64(checkpoint.maximum_state_bytes) || ram_size > u64(8) * 1024 * 1024 * 1024 {
+        return .err("checkpoint file exceeds supported bounds")
+    }
+    guard case .ok(let info) = file.info() else { return .err("could not inspect checkpoint metadata") }
+    if info.kind != .regular || info.size != header_bytes + Int(size) { return .err("checkpoint metadata length mismatch") }
+    var body = core.buffer_repeating<u8>(0, count: Int(size))
+    read_at(&file, body.mutable_span(), header_bytes)?
+    if host_digest.sha256(body.span())? != digest { return .err("checkpoint metadata checksum mismatch") }
+    var input = checkpoint.reader(core.freeze(consume body))?
+    let payload = checkpoint.decode<Payload>(&input)?
+    input.end()?
+    let image = host_filelock.open(ram_path.span(), writable: false)?
+    guard case .ok(let image_info) = image.info() else { return .err("could not inspect checkpoint RAM") }
+    if image_info.kind != .regular || image_info.size != Int(ram_size) { return .err("checkpoint RAM length mismatch") }
+    return .ok(Saved(file: consume file, image: consume image, payload: payload, ram_bytes: Int(ram_size)))
+}

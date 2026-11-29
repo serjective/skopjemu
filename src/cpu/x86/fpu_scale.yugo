@@ -1,0 +1,145 @@
+// FSCALE ignores PC; unmasked range errors publish a biased result, while invalid/denormal suppress it.
+public const fpu_overflow: u64 = 1 << 3 // OE in FSW, OM in FCW.
+public const fpu_underflow: u64 = 1 << 4 // UE in FSW, UM in FCW.
+const fpu_exception_scale_bias: Int = 24576 // 3*2^13 exponent adjustment for unmasked register O/U.
+public const fpu_scale_limit: Int = 65536 // Larger integral scales exceed even the biased exponent range.
+public const fpu_scale_limit_exponent: u64 = fpu_exponent_bias + 16 // 2^16 is enough to classify massive O/U.
+struct FpuScaleResult {
+    var value: FpuRegister
+    var exceptions: u64 = 0
+    var increased: Bool = false
+}
+func fpu_scale_amount(_ value: FpuRegister) -> Int {
+    let biased = value.sign_exponent & fpu_exponent_mask
+    if biased < fpu_exponent_bias { return 0 } // Truncate toward zero without raising PE.
+    let magnitude = if biased >= fpu_scale_limit_exponent { fpu_scale_limit }
+        else { Int(value.significand >> (fpu_integral_exponent-biased)) }
+    return if value.sign_exponent & fpu_sign != 0 { -magnitude } else { magnitude }
+}
+func fpu_scale_finite(_ value: FpuRegister, amount: Int, control: u64) -> FpuScaleResult {
+    let sign = value.sign_exponent & fpu_sign
+    let biased = value.sign_exponent & fpu_exponent_mask
+    var significand = value.significand
+    var exponent = Int(if biased == 0 { u64(1) } else { biased })
+    // The caller excludes zero. Normalize subnormals before changing their
+    // exponent; a pseudo-denormal already has J=1 and needs no shift.
+    while significand & fpu_integer_bit == 0 {
+        significand <<= 1
+        exponent -= 1
+    }
+    exponent += amount
+    var exceptions: u64 = 0
+    let rounding = (control >> fpu_rounding_shift) & 3
+    let away = rounding == (if sign != 0 { float_round_negative } else { float_round_positive })
+    if exponent >= Int(fpu_exponent_mask) {
+        exceptions |= fpu_overflow
+        let unmasked = control & fpu_overflow == 0
+        if unmasked { exponent -= fpu_exception_scale_bias }
+        if exponent >= Int(fpu_exponent_mask) {
+            // Massive unmasked overflow always returns signed infinity.
+            // Masked overflow chooses infinity or the greatest finite value.
+            let infinity = unmasked || rounding == float_round_nearest || away
+            return FpuScaleResult(value: FpuRegister(significand: if infinity { fpu_integer_bit } else { ~u64(0) },
+                sign_exponent: sign | (if infinity { fpu_exponent_mask } else { fpu_exponent_mask-1 })),
+                exceptions: exceptions | fpu_precision,increased: infinity)
+        }
+    }
+    if exponent <= 0 {
+        if control & fpu_underflow == 0 {
+            exceptions |= fpu_underflow
+            exponent += fpu_exception_scale_bias
+            if exponent <= 0 {
+                // Massive unmasked underflow produces signed zero even when rounding away from zero.
+                return FpuScaleResult(value: FpuRegister(sign_exponent: sign),exceptions: exceptions | fpu_precision)
+            }
+        } else {
+            let distance = 1-exponent
+            var truncated: u64 = 0
+            var remainder = significand
+            var nearest_increment = false
+            if distance < 64 {
+                truncated = significand >> u64(distance)
+                let unit = u64(1) << u64(distance)
+                remainder = significand & (unit-1)
+                let half = unit>>1
+                nearest_increment = remainder > half || (remainder == half && truncated & 1 != 0)
+            } else if distance == 64 {
+                nearest_increment = significand > fpu_integer_bit // Exact half ties to even zero.
+            }
+            let inexact = remainder != 0
+            let increased = inexact && (if rounding == float_round_nearest { nearest_increment } else { away })
+            let rounded = truncated + (if increased { 1 } else { 0 })
+            let result_exponent: u64 = if rounded & fpu_integer_bit != 0 { 1 } else { 0 }
+            // Exact denormal results do not raise masked UE. Inexact tiny
+            // results raise UE/PE, even when final rounding reaches minimum normal.
+            return FpuScaleResult(value: FpuRegister(significand: rounded,sign_exponent: sign | result_exponent),
+                exceptions: if inexact { fpu_underflow | fpu_precision } else { 0 },increased: increased)
+        }
+    }
+    return FpuScaleResult(value: FpuRegister(significand: significand,sign_exponent: sign | u64(exponent)),exceptions: exceptions)
+}
+func fpu_scale_nan(_ first: FpuRegister, _ second: FpuRegister, first_kind: FpuNumericClass, second_kind: FpuNumericClass) -> FpuRegister {
+    // QNaN wins over SNaN, then the larger significand wins; equal payloads retain the first sign deterministically.
+    let first_nan = first_kind == .quiet_nan || first_kind == .signaling_nan
+    let second_nan = second_kind == .quiet_nan || second_kind == .signaling_nan
+    var result = first
+    if !first_nan || (second_nan && (second_kind == .quiet_nan && first_kind != .quiet_nan)) {
+        result = second
+    } else if second_nan && first_kind == second_kind && second.significand > first.significand {
+        result = second
+    }
+    result.significand |= fpu_quiet_bit
+    return result
+}
+func execute_fpu_scale(_ cpu: inout Cpu, _ instruction: Instruction) -> Result<(), CpuError> {
+    if fpu_access_disabled(cpu.controls,wait: false) { return .err(.guest(GuestFault(vector: 7))) }
+    check_fpu_pending(cpu)?
+    fpu_record_instruction(&cpu)
+    cpu.fpu.status &= ~fpu_condition_one // Preserve undefined C0/C2/C3.
+    let top = fpu_physical(cpu.fpu)
+    let other = fpu_physical(cpu.fpu,logical: 1)
+    let first = cpu.fpu.registers[top]
+    let second = cpu.fpu.registers[other]
+    let first_kind = fpu_numeric_class(first)
+    let second_kind = fpu_numeric_class(second)
+    let empty = fpu_empty(cpu.fpu,physical: top) || fpu_empty(cpu.fpu,physical: other)
+    let unsupported = first_kind == .unsupported || second_kind == .unsupported
+    let signaling = first_kind == .signaling_nan || second_kind == .signaling_nan
+    let nan = signaling || first_kind == .quiet_nan || second_kind == .quiet_nan
+    let negative_scale = second.sign_exponent & fpu_sign != 0
+    let invalid_infinity = second_kind == .infinity &&
+        (if negative_scale { first_kind == .infinity } else { first_kind == .zero })
+    var result = FpuScaleResult(value: first)
+    if empty || unsupported || signaling || invalid_infinity {
+        result.exceptions = fpu_invalid
+        if empty { cpu.fpu.status |= fpu_stack_fault }
+        result.value = if empty || unsupported || invalid_infinity { fpu_indefinite }
+            else { fpu_scale_nan(first,second,first_kind: first_kind,second_kind: second_kind) }
+    } else if nan {
+        result.value = fpu_scale_nan(first,second,first_kind: first_kind,second_kind: second_kind)
+    } else {
+        if first_kind == .denormal || second_kind == .denormal { result.exceptions = fpu_denormal }
+        // An unmasked denormal must suppress all scaling, including potential
+        // later O/U/PE. The source and both physical tags remain unchanged.
+        if result.exceptions & ~cpu.fpu.control == 0 {
+            if second_kind == .infinity {
+                result.value = if negative_scale { FpuRegister(sign_exponent: first.sign_exponent & fpu_sign) }
+                    else { FpuRegister(significand: fpu_integer_bit,sign_exponent: (first.sign_exponent & fpu_sign) | fpu_exponent_mask) }
+            } else if first_kind != .zero && first_kind != .infinity {
+                let denormal = result.exceptions
+                result = fpu_scale_finite(first,amount: fpu_scale_amount(second),control: cpu.fpu.control)
+                result.exceptions |= denormal
+            }
+        }
+    }
+    cpu.fpu.status |= result.exceptions
+    if result.increased { cpu.fpu.status |= fpu_condition_one }
+    let unmasked = result.exceptions & ~cpu.fpu.control
+    if unmasked != 0 {
+        cpu.fpu.status |= fpu_exception_summary | fpu_busy
+        cpu.fpu.opcode = instruction.fpu_opcode
+        if unmasked & (fpu_invalid | fpu_denormal) != 0 { return .ok(()) }
+    }
+    fpu_write_register(&cpu.fpu,physical: top,value: result.value)
+    return .ok(())
+}

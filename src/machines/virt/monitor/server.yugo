@@ -1,0 +1,428 @@
+import core
+import services.monitor.reply as monitor_reply
+import services.monitor.connection as monitor_connection
+import net
+import sync
+import system
+import host.platform
+import machines.virt.session
+import host.monitor as host_monitor
+import services.monitor.wire as monitor_wire
+import services.monitor.schema as monitor_schema
+import services.agent_monitor
+import services.clipboard_monitor
+import services.shared_fs_monitor
+import devices.power_button
+
+const client_limit: Int = 4
+const commands_per_poll: Int = 4 // per client; network parsing never monopolizes the frontend
+const stalled_nanoseconds: Int = 10 * 1000 * 1000 * 1000
+const quit_grace_nanoseconds: Int = 1000 * 1000 * 1000
+const final_flush_retry_nanoseconds: Int = 1000 * 1000 // one millisecond between bounded socket flush attempts
+func now() -> Int { unsafe { return sync.monotonic_nanoseconds() } }
+func retryable(_ failure: system.Error) -> Bool { return failure.kind == .would_block || failure.kind == .interrupted }
+struct Pending {
+    let client: u64 // connection incarnation; zero is a terminal shortcut
+    let id: u64
+    let change: Change
+    let epoch: Int
+    let generation: u64
+    let began: Int
+    var adapter: Int = 0 // network adapter index, for a network change
+}
+// Separate lanes allow pause/reset/quit during slow USB I/O or a capture. A new
+// lifecycle command explicitly supersedes the previous lifecycle request.
+const lifecycle_lane: Int = 0
+const usb_lane: Int = 1
+const capture_lane: Int = 2
+const optical_lane: Int = 3
+const powerdown_lane: Int = 4
+const guest_lane: Int = 5
+const network_lane: Int = 6
+const suspend_lane: Int = 7
+const pending_lanes: Int = 8 // lifecycle, USB disk, capture, optical media, power button, guest agent, network
+public struct Server {
+    private var endpoint: Optional<host_monitor.Endpoint>
+    private var clients: core.Buffer<Optional<monitor_connection.Client>>
+    private var next_token: u64 = 1
+    private var pending: [Optional<Pending>; pending_lanes] = [.none; pending_lanes]
+    private var state: session.State = .starting
+    private var epoch: Int = 0
+    private var media_revision: u64 = 0
+    private var optical_revision: u64 = 0
+    // Eight PCI functions followed by the optional USB Ethernet adapter.
+    private var network_revisions: [u64; 9] = [0; 9]
+    private var suspend_generation: u64 = 0
+    private var suspend_state: session.CaptureState = .idle
+    private var capture_generation: u64 = 0
+    private var capture_state: session.CaptureState = .idle
+    private var powerdown_generation: u64 = 0
+    private var powerdown_phase: power_button.Phase = .idle
+    private var quitting: Bool = false
+    private var quit_client: u64 = 0
+    private var quit_deadline: Int = 0
+    private var accept_failed: Bool = false
+    private var agent: agent_monitor.Controls
+    private var debug: DebugLane
+    private var gdb: GdbLane
+    mutating func send(_ token: u64, _ bytes: core.Array<u8>) {
+        for index in 0..<self.clients.count() {
+            if let client = inout self.clients[index] {
+                if token == 0 || client.pointee.token == token { client.pointee.enqueue(bytes) }
+            }
+        }
+    }
+    mutating func complete(_ operation: Pending, _ success: Bool, _ reason: StaticString) {
+        if operation.client != 0 { self.send(operation.client, monitor_reply.completed(operation.id, success, reason)) }
+    }
+    // The run loop passes every byte it writes to stdout, in order.
+    public mutating func record_serial(_ bytes: ReadSpan<u8>) { self.agent.record_serial(bytes) }
+    public func paused(_ machine: borrowing session.Session) -> Bool {
+        if let pending = self.pending[lifecycle_lane] {
+            if pending.change == .pause { return true }
+            if pending.change == .resume || pending.change == .reset { return false }
+        }
+        if let _ = self.pending[capture_lane] { return true }
+        if let _ = self.pending[suspend_lane] { return true }
+        return machine.snapshot().state == .paused
+    }
+    public mutating func request(_ command: Command, _ machine: borrowing session.Session, client: u64 = 0, id: u64 = 0) -> Result<Change, StaticString> {
+        if self.quitting { return .err("monitor is stopping the VM") }
+        var lane = lifecycle_lane
+        switch command {
+        case .usb_attach(_), .usb_eject: lane = usb_lane
+        case .capture(_): lane = capture_lane
+        case .suspend(_): lane = suspend_lane
+        case .cdrom_insert(_), .cdrom_eject: lane = optical_lane
+        case .powerdown: lane = powerdown_lane
+        case .net_change(_, _): lane = network_lane
+        case .guest_transfer(_), .guest_ping, .guest_network, .guest_info, .guest_time_sync, .guest_shutdown, .guest_reboot, .guest_exec(_): lane = guest_lane
+        default: {}
+        }
+        if lane != lifecycle_lane {
+            if let _ = self.pending[lane] { return .err("an operation of this kind is already pending") }
+        }
+        let before = machine.snapshot()
+        // perform() resolves the same id; a failed lookup is reported there.
+        var adapter = 0
+        if case .net_change(let id, _) = command {
+            if case .ok(let index) = network_adapter(id, machine) { adapter = index }
+        }
+        let change = perform(command, machine)?
+        if change == .none { return .ok(change) }
+        if change == .quit {
+            self.quitting = true
+            self.quit_client = client
+            self.quit_deadline = now() + quit_grace_nanoseconds
+            return .ok(change)
+        }
+        if let previous = self.pending[lane] { self.complete(previous, false, "superseded by a later lifecycle command") }
+        if change == .capture || change == .suspend {
+            if let previous = self.pending[lifecycle_lane] {
+                self.complete(previous, false, "superseded by state-save pause")
+                self.pending[lifecycle_lane] = .none
+            }
+        }
+        // Media lanes complete from their own phase. Capture, power-button and
+        // guest-agent/network generations distinguish accepted work from later requests.
+        let generation = if change == .capture { machine.capture_status().generation }
+            else if change == .suspend { machine.suspend_status().generation }
+            else if change == .powerdown { machine.powerdown_status().generation }
+            else if change == .guest { machine.guest_status().generation }
+            else if change == .network { machine.network_adapter(adapter).status.generation } else { u64(0) }
+        self.pending[lane] = .some(Pending(client: client, id: id, change: change,
+            epoch: before.epoch, generation: generation, began: now(), adapter: adapter))
+        return .ok(change)
+    }
+    mutating func dispatch(_ token: u64, _ bytes: core.Array<u8>, _ machine: borrowing session.Session) {
+        var request = monitor_wire.Request(command: monitor_wire.empty())
+        switch monitor_wire.parse(bytes) {
+        case .err(let reason):
+            self.send(token, monitor_reply.error(0, "invalid-request", reason))
+            return
+        case .ok(let value): request = value
+        }
+        for index in 0..<self.clients.count() {
+            if let client = inout self.clients[index] {
+                if client.pointee.token != token { continue }
+                if request.id <= client.pointee.last_id {
+                    client.pointee.enqueue(monitor_reply.error(request.id, "invalid-id", "IDs must increase on each connection"))
+                    return
+                }
+                client.pointee.last_id = request.id
+            }
+        }
+        switch monitor_schema.preflight(request, .arm) {
+        case .reply(let reply):
+            self.send(token, reply)
+            return
+        case .proceed: {}
+        }
+        if let reply = agent_monitor.dispatch(&self.agent, request, machine, client: token) {
+            self.send(token, reply)
+            return
+        }
+        if let reply = self.debug.dispatch(request, machine, client: token, blocked: self.gdb.inspecting()) {
+            self.send(token, reply)
+            return
+        }
+        if let reply = clipboard_monitor.dispatch(request, machine) {
+            self.send(token, reply)
+            return
+        }
+        if let reply = shared_fs_monitor.dispatch(request, machine) {
+            self.send(token, reply)
+            return
+        }
+        var command = Command.status
+        switch decode(request) {
+        case .err(let reason):
+            self.send(token, monitor_reply.error(request.id, "invalid-command", reason))
+            return
+        case .ok(let value): command = value
+        }
+        switch self.request(command, machine, client: token, id: request.id) {
+        case .err(let reason): self.send(token, monitor_reply.error(request.id, "unavailable", reason))
+        case .ok(let change):
+            if change == .none {
+                // net.status may name the adapter its `network` object shows.
+                var adapter = 0
+                if case .net_status(let id) = command {
+                    switch network_adapter(id, machine) {
+                    case .ok(let index): adapter = index
+                    case .err(let reason):
+                        self.send(token, monitor_reply.error(request.id, "unavailable", reason))
+                        return
+                    }
+                }
+                self.send(token, status_message(request.id, machine, adapter: adapter))
+            }
+            else { self.send(token, monitor_reply.accepted(request.id)) }
+        }
+    }
+    mutating func progress(_ machine: borrowing session.Session) {
+        agent_monitor.progress(&self.agent, machine)
+        let messages = self.agent.take_outgoing()
+        for index in 0..<messages.count() { self.send(messages[index].client, messages[index].bytes) }
+        self.debug.progress(machine)
+        let debug_messages = self.debug.take_outgoing()
+        for index in 0..<debug_messages.count() {
+            let message = debug_messages[index]
+            // Client zero means every connection (send).
+            self.send(message.client, message.bytes)
+        }
+        // After the JSON lane has consumed any result of its own, so the two
+        // lanes never supersede each other's unread request in the session.
+        self.gdb.service(machine, other_inspection: self.debug.inspecting())
+        if let command = self.gdb.take_command() {
+            // Failures need no reply here: the GDB lane observes the VM state.
+            let _ = self.request(command, machine)
+        }
+        let state = machine.snapshot()
+        let media = machine.usb_disk_status()
+        let optical = machine.cdrom_status()
+        let capture = machine.capture_status()
+        let suspended = machine.suspend_status()
+        let powerdown = machine.powerdown_status()
+        let guest = machine.guest_status()
+        for lane in 0..<pending_lanes {
+            guard let pending = self.pending[lane] else { continue }
+            var done = false
+            var success = true
+            var reason: StaticString = "completed"
+            switch pending.change {
+            case .pause: done = state.state == .paused
+            case .resume: done = state.state == .running
+            case .reset: done = state.epoch > pending.epoch && state.state == .running
+            case .network:
+                let network = machine.network_adapter(pending.adapter).status
+                done = network.phase != .pending || network.generation != pending.generation
+                success = network.phase == .complete && network.generation == pending.generation
+                reason = network.message
+            case .guest:
+                done = guest.phase != .pending || guest.generation != pending.generation
+                success = guest.phase == .complete && guest.generation == pending.generation
+                reason = guest.message
+                // The worker publishes the observed transition before its VM
+                // snapshot. Wait for that publication too: a reboot result
+                // must belong to the new epoch, and shutdown must
+                // return the stopped state rather than a stale running one.
+                if done && success && guest.operation == .shutdown { done = state.state == .stopped }
+                if done && success && guest.operation == .reboot { done = state.epoch > pending.epoch }
+            case .powerdown:
+                done = powerdown.phase != .requested || powerdown.generation != pending.generation
+                success = powerdown.generation == pending.generation &&
+                    (powerdown.phase == .delivered || powerdown.phase == .acknowledged || powerdown.phase == .shutdown)
+                reason = powerdown.message
+            case .usb:
+                done = media.phase == .idle || media.phase == .failed
+                success = media.phase != .failed
+                reason = media.message
+            case .cdrom:
+                done = optical.phase == .idle || optical.phase == .failed
+                success = optical.phase != .failed
+                reason = optical.message
+            case .suspend:
+                done = state.state == .suspended || suspended.state == .failed || suspended.generation != pending.generation
+                success = state.state == .suspended && suspended.generation == pending.generation
+                reason = suspended.message
+            case .capture:
+                done = capture.state == .complete || capture.state == .failed || capture.generation != pending.generation
+                success = capture.state == .complete && capture.generation == pending.generation
+                reason = capture.message
+            default: done = true
+            }
+            let observed_powerdown = pending.change == .powerdown && done && success
+            let observed_agent_shutdown = pending.change == .guest && done && success &&
+                guest.operation == .shutdown && guest.power_phase == .shutdown
+            if (state.state == .failed || state.state == .stopped || (state.state == .suspended && pending.change != .suspend)) && !observed_powerdown && !observed_agent_shutdown {
+                done = true
+                success = false
+                reason = "VM stopped before operation completion"
+            }
+            if lane == lifecycle_lane && !done && now() - pending.began > stalled_nanoseconds {
+                done = true
+                success = false
+                reason = "lifecycle completion was not observed; query status"
+            }
+            if done {
+                if pending.change == .guest && success && guest.operation == .exec && pending.client != 0 {
+                    if let result = machine.guest_exec_result() { self.send(pending.client, monitor_reply.exec_result(pending.id, result)) }
+                    else { self.complete(pending, false, "guest command result is unavailable") }
+                } else if (pending.change == .guest || pending.change == .network) && success && pending.client != 0 {
+                    self.send(pending.client, status_message(pending.id, machine, adapter: if pending.change == .network { pending.adapter } else { 0 }))
+                } else { self.complete(pending, success, reason) }
+                self.pending[lane] = .none
+            }
+        }
+        let suspend_changed = suspended.generation != self.suspend_generation || suspended.state != self.suspend_state
+        let capture_changed = capture.generation != self.capture_generation || capture.state != self.capture_state
+        let powerdown_changed = powerdown.generation != self.powerdown_generation || powerdown.phase != self.powerdown_phase
+        var network_changed = false
+        for index in 0..<machine.network_adapter_count() {
+            if machine.network_adapter(index).status.revision != self.network_revisions[index] { network_changed = true }
+        }
+        if state.state != self.state || state.epoch != self.epoch || media.revision != self.media_revision || optical.revision != self.optical_revision || network_changed || capture_changed || suspend_changed || powerdown_changed {
+            self.state = state.state
+            self.epoch = state.epoch
+            self.media_revision = media.revision
+            self.optical_revision = optical.revision
+            for index in 0..<machine.network_adapter_count() {
+                self.network_revisions[index] = machine.network_adapter(index).status.revision
+            }
+            self.suspend_generation = suspended.generation
+            self.suspend_state = suspended.state
+            self.capture_generation = capture.generation
+            self.capture_state = capture.state
+            self.powerdown_generation = powerdown.generation
+            self.powerdown_phase = powerdown.phase
+            self.send(0, status_message(0, machine))
+        }
+    }
+    // Called after session.stop() has joined owners. Send the final reason
+    // before EOF without accepting more commands or waiting on a slow reader.
+    // A local client's bounded queue normally fits in one socket write.
+    public mutating func finish(_ machine: borrowing session.Session) {
+        agent_monitor.finish(&self.agent)
+        self.progress(machine)
+        let deadline = now() + quit_grace_nanoseconds
+        while true {
+            self.gdb.flush(machine)
+            var waiting = self.gdb.has_output()
+            for index in 0..<self.clients.count() {
+                if let client = inout self.clients[index] {
+                    if client.pointee.live {
+                        client.pointee.flush()
+                        if client.pointee.live && client.pointee.has_output() { waiting = true }
+                    }
+                }
+            }
+            if !waiting || now() >= deadline { return }
+            unsafe { let _ = system.os_clock().sleep(seconds: 0, nanoseconds: final_flush_retry_nanoseconds) }
+        }
+    }
+    // One nonblocking checkpoint. A disconnected/slow client never stops the
+    // VM, owns no device state, and cannot make the frontend wait for output.
+    public mutating func poll(_ machine: borrowing session.Session) -> Bool {
+        if !self.quitting { self.gdb.receive() }
+        for index in 0..<self.clients.count() {
+            for _ in 0..<commands_per_poll {
+                var line: Optional<core.Array<u8>> = .none
+                var token: u64 = 0
+                if let client = inout self.clients[index] {
+                    if client.pointee.live && !self.quitting { line = client.pointee.line() }
+                    token = client.pointee.token
+                }
+                guard let bytes = line else { break }
+                self.dispatch(token, bytes, machine)
+            }
+        }
+        self.progress(machine)
+        self.gdb.flush(machine)
+        var quit_waiting = false
+        for index in 0..<self.clients.count() {
+            var live = true
+            if let client = inout self.clients[index] {
+                client.pointee.flush()
+                live = client.pointee.live
+                if live && client.pointee.token == self.quit_client && client.pointee.has_output() { quit_waiting = true }
+            }
+            if !live {
+                var token: u64 = 0
+                if let client = borrow self.clients[index] { token = client.pointee.token }
+                self.clients[index] = .none
+                agent_monitor.disconnected(&self.agent, client: token, machine)
+                self.debug.disconnected(token)
+            }
+        }
+        // Reap EOF/disconnected clients before admitting new peers. Otherwise a
+        // reconnect at the four-client bound can be rejected by obsolete slots.
+        if !self.quitting {
+            if let endpoint = inout self.endpoint {
+                switch endpoint.pointee.accept() {
+                case .ok(let accepted):
+                    self.accept_failed = false
+                    var slot = -1
+                    for index in 0..<self.clients.count() {
+                        if case .none = borrow self.clients[index] {
+                            slot = index
+                            break
+                        }
+                    }
+                    if slot >= 0 {
+                        let net.AcceptedStream(stream: stream, peer: _) = consume accepted
+                        var client = monitor_connection.client(consume stream, token: self.next_token)
+                        self.next_token &+= 1
+                        client.enqueue(monitor_schema.greeting(.arm))
+                        client.enqueue(status_message(0, machine))
+                        self.clients[slot] = .some(consume client)
+                    }
+                    // At the client bound the accepted stream is simply closed.
+                case .err(let failure):
+                    // Keep the guest alive, but report an unexpected host error
+                    // once until a successful accept establishes recovery.
+                    if !retryable(failure) && !self.accept_failed {
+                        platform.message("monitor: could not accept a client; will retry")
+                        self.accept_failed = true
+                    }
+                }
+                if let attempt = endpoint.pointee.accept_debugger() {
+                    if case .ok(let accepted) = consume attempt {
+                        let net.AcceptedStream(stream: stream, peer: _) = consume accepted
+                        // One debugger at a time: a second connection is closed at once.
+                        if !self.gdb.connected() { self.gdb.attach(consume stream) }
+                    }
+                }
+            }
+        }
+        return self.quitting && (!quit_waiting || now() >= self.quit_deadline)
+    }
+}
+public func server(_ directory: core.Array<u8>, gdb: Bool = false) -> Result<Server, StaticString> {
+    var endpoint: Optional<host_monitor.Endpoint> = .none
+    if directory.count() != 0 { endpoint = .some(host_monitor.open(directory, debugger: gdb)?) }
+    var clients = core.buffer<Optional<monitor_connection.Client>>(capacity: client_limit)
+    for _ in 0..<client_limit { clients.append(.none) }
+    let monitored = directory.count() != 0
+    return .ok(Server(endpoint: consume endpoint, clients: consume clients, agent: agent_monitor.controls(monitored: monitored), debug: lane(), gdb: gdb_lane()))
+}

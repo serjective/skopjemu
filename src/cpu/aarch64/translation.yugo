@@ -1,0 +1,178 @@
+import core
+import base.memory
+
+public enum AccessKind: core.Equatable { case fetch; case read; case write }
+public struct MemoryFault { public let address: u64; public let status: Int }
+public enum TranslationError { case abort(MemoryFault); case unsupported(StaticString) }
+public struct Translation { public let address: u64; public let device: Bool }
+// A cached translation depends on every descriptor page read, including roots
+// and intermediate tables. The uncached interpreter specializes a no-op observer.
+public protocol TableObserver { mutating func record(_ physical_address: u64) }
+struct IgnoreTables: TableObserver {
+    public mutating func record(_ physical_address: u64) {}
+}
+public struct TranslationTables: TableObserver {
+    public var pages: [u64; 4] = [0; 4] // at most L0..L3 for the supported regime
+    public var count: Int = 0
+    public mutating func record(_ physical_address: u64) {
+        assert(self.count < 4)
+        self.pages[self.count] = physical_address >> 12
+        self.count += 1
+    }
+}
+func abort_at(_ address: u64, _ status: Int) -> TranslationError {
+    return .abort(MemoryFault(address: address, status: status))
+}
+public func validate_translation(_ sctlr: u64, _ tcr: u64) -> Result<(), StaticString> {
+    // EE/E0E, optional controls, and unsupported TCR extensions are never ignored.
+    if sctlr & sctlr_endian != 0 { return .err("big-endian execution is not supported") }
+    if sctlr & ~sctlr_supported != 0 { return .err("unsupported SCTLR_EL1 controls") }
+    if sctlr & sctlr_m == 0 { return .ok(()) }
+    // TCR.IPS[34:32] encodes PA size; only 0..5 (32..48 bits) are supported.
+    // T0SZ[5:0]/T1SZ[21:16] encode 64-VA_bits, hence 16..39 for our profile.
+    if tcr & ~tcr_base_fields != 0 || (tcr >> 32) & 7 > 5 { return .err("unsupported TCR_EL1 extension or physical address size") }
+    if tcr & tcr_epd0 == 0 {
+        let size = tcr & 63
+        if size < 16 || size > 39 || tcr & tcr_tg0_mask != 0 { return .err("TTBR0 requires 4 KiB granules and 25-48 VA bits") }
+    }
+    if tcr & tcr_epd1 == 0 {
+        let size = (tcr >> 16) & 63
+        if size < 16 || size > 39 || tcr & tcr_tg1_mask != tcr_tg1_4k { return .err("TTBR1 requires 4 KiB granules and 25-48 VA bits") }
+    }
+    return .ok(())
+}
+func physical_bits(_ tcr: u64) -> Int {
+    switch (tcr >> 32) & 7 { case 0: return 32; case 1: return 36; case 2: return 40; case 3: return 42; case 4: return 44; default: return 48 }
+}
+struct Walk {
+    var table: u64
+    let bits: Int
+    let start: Int
+    var deny_user: Bool = false
+    var readonly: Bool = false
+    var pxn: Bool = false
+    var uxn: Bool = false
+}
+func root(_ cpu: Cpu, _ va: u64) -> Result<Walk, TranslationError> {
+    let low = Int(cpu.tcr & 63); let high = Int((cpu.tcr >> 16) & 63)
+    var size = low; var ttbr = cpu.ttbr0; var disabled = cpu.tcr & tcr_epd0 != 0
+    if low >= 16 && low <= 39 && va <= mask(64 - low) {} else {
+        if high < 16 || high > 39 || va < ~mask(64 - high) { return .err(abort_at(va, fsc_translation)) }
+        size = high; ttbr = cpu.ttbr1; disabled = cpu.tcr & tcr_epd1 != 0
+    }
+    // A 4 KiB table holds 512 eight-byte entries: 9 VA bits per level.
+    // L0/L1/L2/L3 use VA shifts 39/30/21/12, with a possibly shorter root.
+    let bits = 64 - size
+    let start = if bits > 39 { 0 } else { if bits > 30 { 1 } else { 2 } }
+    if disabled { return .err(abort_at(va, fsc_translation + start)) }
+    if ttbr & 1 != 0 { return .err(.unsupported("TTBR CnP is not supported")) }
+    // Root alignment: log2(8-byte descriptor) + number of root index bits.
+    // TTBR[47:alignment] is the base; ASID above bit 47 is not an address.
+    let alignment = 3 + bits - (39 - start * 9)
+    let table = ttbr & physical_address_mask & ~mask(alignment)
+    if table & ~mask(physical_bits(cpu.tcr)) != 0 { return .err(abort_at(va, start)) }
+    return .ok(Walk(table: table, bits: bits, start: start))
+}
+func leaf(_ cpu: Cpu, _ walk: Walk, _ desc: u64, _ va: u64, _ access: AccessKind, _ level: Int, _ executed: Bool) -> Result<Translation, TranslationError> {
+    let shift = 39 - level * 9
+    let output = desc & descriptor_address_mask
+    if output & ~mask(physical_bits(cpu.tcr)) != 0 { return .err(abort_at(va, level)) }
+    let physical = (output & ~mask(shift)) | (va & mask(shift))
+    // An accelerator has already fetched the trapped instruction. This path
+    // resolves its backing bytes only; it cannot authorize a new guest access.
+    if executed { return .ok(Translation(address: physical, device: false)) }
+    if desc & descriptor_af == 0 { return .err(abort_at(va, fsc_access_flag + level)) }
+    let user = !walk.deny_user && desc & descriptor_user != 0
+    let readonly = walk.readonly || desc & descriptor_readonly != 0
+    var denied = cpu.user() && !user
+    if access == .write && readonly { denied = true }
+    if access == .fetch {
+        if cpu.user() { if walk.uxn || desc & descriptor_uxn != 0 { denied = true } }
+        else {
+            // EL1 cannot execute a mapping that permits writes at EL0.
+            if walk.pxn || desc & descriptor_pxn != 0 || (user && !readonly) { denied = true }
+        }
+        if cpu.sctlr & sctlr_wxn != 0 && !readonly { denied = true }
+    }
+    // AttrIndx[4:2] selects one of eight MAIR bytes. An upper nibble of
+    // zero identifies device attributes in this baseline, which cannot execute.
+    let attribute = (cpu.mair >> (((desc >> 2) & 7) * 8)) & 255
+    let device = attribute & 0xf0 == 0
+    if access == .fetch && device { denied = true }
+    if denied { return .err(abort_at(va, fsc_permission + level)) }
+    return .ok(Translation(address: physical, device: device))
+}
+public func translate(_ cpu: Cpu, _ ram: borrowing memory.Ram, _ va: u64, _ access: AccessKind) -> Result<Translation, TranslationError> {
+    if cpu.user_environment {
+        let kind: memory.Access = if access == .fetch { .execute } else { if access == .write { .write } else { .read } }
+        switch ram.authorize(va, count: if access == .fetch { 4 } else { 1 }, access: kind) {
+        case .ok(_): return .ok(Translation(address: va, device: false))
+        case .err(let denial): return .err(abort_at(va, if denial == .permission { fsc_permission + 3 } else { fsc_translation + 3 }))
+        }
+    }
+    var ignored = IgnoreTables()
+    return walk_translation(cpu, ram, va, access, false, &ignored)
+}
+public func translate_observed(_ cpu: Cpu, _ ram: borrowing memory.Ram, _ va: u64, _ access: AccessKind, _ tables: inout TranslationTables) -> Result<Translation, TranslationError> {
+    tables.count = 0
+    if cpu.user_environment { return translate(cpu, ram, va, access) }
+    return walk_translation(cpu, ram, va, access, false, &tables)
+}
+func walk_translation<M: memory.Dma, O: TableObserver>(_ cpu: Cpu, _ ram: borrowing M, _ va: u64, _ access: AccessKind, _ executed: Bool, _ observer: inout O) -> Result<Translation, TranslationError> {
+    if cpu.sctlr & sctlr_m == 0 { return .ok(Translation(address: va, device: access != .fetch)) }
+    switch validate_translation(cpu.sctlr, cpu.tcr) { case .err(let detail): return .err(.unsupported(detail)); case .ok(_): {} }
+    var walk = root(cpu, va)?
+    for level in walk.start..<4 {
+        let shift = 39 - level * 9
+        let index_bits = if level == walk.start { walk.bits - shift } else { 9 }
+        // Descriptor addresses are physical: index * sizeof(u64), not a VA.
+        let at = walk.table | (((va >> u64(shift)) & mask(index_bits)) << 3)
+        observer.record(at)
+        var desc: u64 = 0
+        switch ram.read(at, 8) {
+        case .err(_): return .err(.unsupported("translation table outside physical RAM"))
+        case .ok(let value): desc = value
+        }
+        if desc & descriptor_valid == 0 || (level == 3 && desc & descriptor_table == 0) { return .err(abort_at(va, fsc_translation + level)) }
+        if level != 3 && desc & descriptor_table != 0 {
+            walk.table = desc & descriptor_address_mask
+            if walk.table & ~mask(physical_bits(cpu.tcr)) != 0 { return .err(abort_at(va, level)) }
+            walk.deny_user = walk.deny_user || desc & table_privileged != 0
+            walk.readonly = walk.readonly || desc & table_readonly != 0
+            walk.pxn = walk.pxn || desc & table_pxn != 0
+            walk.uxn = walk.uxn || desc & table_uxn != 0
+        } else {
+            if level == 0 { return .err(abort_at(va, fsc_translation)) }
+            return leaf(cpu, walk, desc, va, access, level, executed)
+        }
+    }
+    return .err(abort_at(va, fsc_translation + 3))
+}
+
+// Read only after every native CPU is quiescent. Hardware has already checked
+// instruction-fetch permissions; software resolves the PC using current tables.
+// As with the interpreter, guests must maintain coherent code/page tables/TLBs.
+// This is NOT a general translator or an alternative permission check for MMIO.
+public func fetched_instruction<M: memory.Dma>(_ snapshot: Cpu, _ ram: borrowing M) -> Result<u32, StaticString> {
+    if snapshot.pc & 3 != 0 { return .err("unaligned trapped instruction PC") }
+    if snapshot.sctlr & sctlr_endian != 0 { return .err("big-endian trapped instruction is unsupported") }
+    var cpu = snapshot
+    if cpu.sctlr & sctlr_m != 0 {
+        // ASID width and hierarchical-permission controls do not change output addresses; hardware checked permissions.
+        let address_neutral: u64 = (1 << 36) | (3 << 41)
+        if cpu.tcr & ~(tcr_base_fields | address_neutral) != 0 {
+            return .err("unsupported trapped instruction translation controls")
+        }
+        cpu.tcr &= ~address_neutral
+    }
+    // Only M and endianness affect this address-only walk; privilege, alignment,
+    // cache, trap, and execution-permission controls were enforced by hardware.
+    cpu.sctlr = sctlr_res1 | (cpu.sctlr & sctlr_m)
+    var address: u64 = 0
+    var ignored = IgnoreTables()
+    switch walk_translation(cpu, ram, cpu.pc, .fetch, true, &ignored) {
+    case .err(_): return .err("cannot resolve trapped instruction in guest RAM")
+    case .ok(let result): address = result.address
+    }
+    return .ok(u32(truncating: ram.read(address, 4)?))
+}

@@ -1,0 +1,405 @@
+import core
+import jit.memory as jit_memory
+import jit.float as jit_float
+import jit.vector as jit_vector
+import jit.vector.route as jit_vector_route
+import jit.vector.table as jit_vector_table
+import jit.vector.shift as jit_vector_shift
+
+// Bound compilation work and allocator scratch independently of guest bytes.
+// A frontend ends a block early when another instruction would exceed this.
+public const maximum_nodes: Int = 1024
+// Bound cold-exit metadata independently of executable nodes. Context promotion
+// falls back to eager commits if another snapshot would exceed this budget.
+public const maximum_recovery_values: Int = 4096
+
+public func operands(_ operation: Operation) -> Int {
+    if operation == .constant || context_load(operation) || operation == .completed_work || operation == .fp_guard || operation == .fp_status || operation == .fp_reset_status { return 0 }
+    if context_store(operation) || operation == .leading_zero || operation == .reverse_bits || operation == .reverse_bytes ||
+       operation == .fp_from_bits || operation == .fp_to_bits || operation == .checked_load || operation == .checked_fp_load ||
+       operation == .predicate_guard || operation == .fp_begin_operation || operation == .fp_square_root || operation == .fp_round ||
+       operation == .fp_from_integer || operation == .fp_to_integer || operation == .fp_convert ||
+       operation == .vector_low || operation == .vector_high { return 1 }
+    return if operation == .select || ram_write(operation) || operation == .checked_store_if ||
+        operation == .fp_fused || operation == .vector_accumulate || operation == .vector_lookup_extend { 3 } else { 2 }
+}
+public func context_load(_ operation: Operation) -> Bool { return operation == .load || operation == .load32 || operation == .load16 || operation == .load8 }
+public func context_store(_ operation: Operation) -> Bool { return operation == .store || operation == .store32 }
+public func context_width(_ operation: Operation) -> Int {
+    if operation == .load8 { return 1 }
+    if operation == .load16 { return 2 }
+    if operation == .load32 || operation == .store32 { return 4 }
+    return if operation == .load || operation == .store { 8 } else { 0 }
+}
+public func floating_memory(_ operation: Operation) -> Bool {
+    return operation == .ram_fp_load || operation == .ram_fp_store || operation == .checked_fp_load || operation == .checked_fp_store
+}
+public func ram_write(_ operation: Operation) -> Bool { return operation == .ram_store || operation == .ram_fp_store }
+public func checked_range(_ operation: Operation) -> Bool { return operation == .ram_check_read || operation == .ram_check_write }
+public func checked_write(_ operation: Operation) -> Bool {
+    return operation == .checked_store || operation == .checked_fp_store || operation == .checked_store_if
+}
+public func checked_transfer(_ operation: Operation) -> Bool {
+    return operation == .checked_load || operation == .checked_fp_load || checked_write(operation)
+}
+public func ram_access(_ operation: Operation) -> Bool {
+    return operation == .ram_load || ram_write(operation) || operation == .ram_fp_load || checked_range(operation)
+}
+public func recoverable_guard(_ operation: Operation) -> Bool { return ram_access(operation) || operation == .predicate_guard }
+public func guard_exit(_ operation: Operation) -> Bool { return recoverable_guard(operation) || operation == .fp_guard }
+public func floating_result(_ operation: Operation) -> Bool {
+    return operation == .fp_from_bits || operation == .fp_binary || operation == .fp_square_root ||
+        operation == .fp_fused || operation == .fp_round || operation == .fp_from_integer || operation == .fp_convert ||
+        operation == .ram_fp_load || operation == .checked_fp_load
+}
+public func vector_result(_ operation: Operation) -> Bool {
+    return operation == .vector_pack || operation == .vector_binary || operation == .vector_accumulate ||
+        operation == .vector_route || operation == .vector_lookup || operation == .vector_lookup_extend || operation == .vector_shift
+}
+public func observable(_ operation: Operation) -> Bool {
+    // Numerical operations can raise cumulative FP flags even with dead results.
+    // Status reads observe prior FP operations; CSE cannot reuse them across
+    // arithmetic or a per-operation reset, even when their operands match.
+    return context_store(operation) || guard_exit(operation) || checked_transfer(operation) || operation == .fp_binary ||
+        operation == .fp_begin_operation || operation == .fp_reset_status || operation == .fp_status ||
+        operation == .fp_square_root || operation == .fp_compare || operation == .fp_fused || operation == .fp_round ||
+        operation == .fp_from_integer || operation == .fp_to_integer || operation == .fp_convert ||
+        operation == .vector_binary || operation == .vector_accumulate || operation == .vector_shift
+}
+func no_result(_ operation: Operation) -> Bool {
+    return context_store(operation) || ram_write(operation) || checked_write(operation) || operation == .fp_guard || operation == .predicate_guard || operation == .fp_begin_operation || operation == .fp_reset_status
+}
+
+// A block-local integer/scalar/vector IR. Integer values are unsigned bit patterns;
+// signed operations explicitly reinterpret them. Integer arithmetic wraps, shifts use the low six bits,
+// integer comparisons produce 0/1. Guest flags are ordinary values assembled by the
+// guest frontend. Context offsets are byte offsets; RAM operands separately
+// carry guest VAs and guard descriptors, never embedded host RAM pointers.
+public enum Operation: core.Equatable {
+    case constant; case load; case store
+    // Work committed by preceding blocks in this native invocation, excluding
+    // the current block. Requires linked dispatch. Immutable within one block,
+    // so CSE/DCE are safe; each linked reentry samples the updated counter.
+    // This is a work count, not host time or necessarily guest retirement.
+    case completed_work
+    // Native context fields, independent of guest memory byte order. Loads
+    // zero-extend and stores truncate; adjacent 32-bit fields are untouched.
+    case load32; case store32
+    // Read a narrow architectural field without reading adjacent fields or
+    // struct padding. There is no narrow context store or recovery slot yet.
+    case load16; case load8
+    // Guarded RAM access: left=VA, load right=SP, store right=value/third=SP.
+    // The frontend describes canonical pre-instruction state before each guard;
+    // context promotion may move those stores into its recovery snapshot.
+    case ram_load; case ram_store
+    // Same address/stack operands, but values use the scalar register class.
+    // Width is four/eight bytes; loads zero-extend to the full 64-bit scalar.
+    case ram_fp_load; case ram_fp_store
+    // Whole-range guard: left=guest VA, right=SP, value=range descriptor.
+    // Its result is an opaque checked address, not an integer. Only matching
+    // checked transfers may consume it, before the next guard; it cannot be
+    // converted, stored in context, or passed to another block.
+    case ram_check_read; case ram_check_write
+    // left=checked address, store right=value, value=constant byte offset.
+    // Element width comes from the guard; no additional failure edge exists.
+    // Integer loads zero-extend to 64 bits; signed extension is separate IR.
+    case checked_load; case checked_store
+    // Same checked integer store, with third!=0 enabling the actual transfer.
+    // The range guard still runs unconditionally. False performs no host data
+    // access and does not increment memory/store counters; no read/merge occurs.
+    case checked_store_if
+    case checked_fp_load; case checked_fp_store
+    // Scalar values have their own register class. Bridges reinterpret all
+    // 64 bits, without rounding or flags. fp_binary uses jit_float's descriptor;
+    // fp_guard checks access and starts the numerical environment, value=prefix.
+    case fp_guard; case fp_from_bits; case fp_to_bits; case fp_binary
+    // One scalar operand, value=0 for binary32 or jit_float.double_precision.
+    // Raises numerical status even when its result is unused; requires fp_guard.
+    case fp_square_root
+    // Two scalar operands; integer result contains jit_float's portable
+    // relation bits. Descriptor selects precision and NaN signaling policy.
+    // Comparison can raise status even with a dead result; requires fp_guard.
+    case fp_compare
+    // Three scalar operands: left*right+third, with one rounding step.
+    // value=0 for binary32 or jit_float.double_precision. Requires fp_guard;
+    // numerical status remains observable even when the scalar result is dead.
+    case fp_fused
+    // One scalar input and scalar integral-valued output, with the same precision.
+    // value=jit_float.integral_rounding_descriptor. Requires fp_guard; status
+    // remains observable even when the rounded result is unused.
+    case fp_round
+    // Numeric integer/scalar conversions, unlike the exact fp_from/to_bits
+    // bridges. Both require fp_guard and retain status with dead results.
+    // From-integer converts signed/unsigned 32/64-bit input divided by 2^fbits
+    // using the installed rounding mode, with a scalar S/D result.
+    case fp_from_integer
+    // To-integer rounds input*2^fbits with the descriptor's mode. Out-of-range
+    // results saturate to the integer range and NaNs produce zero, raising
+    // invalid. Other inexact results raise inexact. The integer result is
+    // zero-extended for width 32. Fixed-point forms currently require toward-zero.
+    case fp_to_integer
+    // One scalar input/result with different H/S/D formats. Uses the installed
+    // rounding, flushing, default-NaN and alternative-half controls. Requires
+    // fp_guard; all unused result bits clear and dead results retain status.
+    case fp_convert
+    // Exact bridges between two integer qwords and one 128-bit vector value.
+    // pack left=low/right=high; projections return integer qwords, preserving
+    // all bits. Vector and scalar values are distinct IR classes even though
+    // host allocation shares the same physical SIMD register bank.
+    case vector_pack; case vector_low; case vector_high
+    // Whole-vector operations described by jit_vector.Shape. Both require
+    // fp_guard and retain cumulative FPSR (including saturation QC) when dead.
+    // Accumulate uses third as the old destination; binary has no accumulator.
+    case vector_binary; case vector_accumulate
+    // Pure full-vector lane routing, described by jit_vector_route.Shape.
+    // Two vector operands; DUP repeats its source, INS uses old destination as
+    // left and source as right. It can CSE/DCE without removing the frontend's
+    // observable guest access guard, and needs no installed FP environment.
+    case vector_route
+    // Pure byte lookup in one 16-byte table slice (jit_vector_table.Shape).
+    // left=table, right=unsigned byte indices; extension uses third as fallback
+    // for indices outside this slice. Ordinary lookup returns zero there.
+    // No numerical flags or FP environment; frontend access guards stay observable.
+    case vector_lookup; case vector_lookup_extend
+    // Same-width shifts (jit_vector_shift.Shape). left=source; right=counts for
+    // variable shifts, old destination for insertion/accumulation, else source.
+    // Requires fp_guard; saturation QC remains observable with a dead result.
+    case vector_shift
+    // Requires fp_guard. Begin sets jit_float's portable rounding mode from
+    // left[1:0], disables flushing/default-NaN/traps and clears numerical status.
+    // Status returns jit_float's portable status bits as an integer SSA value.
+    // Frontends using these own per-instruction guest status commits.
+    case fp_begin_operation; case fp_status
+    // Requires fp_guard. Clear numerical status without changing rounding or
+    // other controls. An optimizer may use this for a repeated begin with the
+    // same SSA rounding value and no intervening environment replacement.
+    case fp_reset_status
+    // left!=0 continues; zero recovers pre-instruction context and returns with
+    // Frame.predicate_exit set. value is the retired prefix (0..63), not an
+    // exception vector: the guest frontend completes the instruction precisely.
+    case predicate_guard
+    case add; case subtract; case multiply; case bit_and; case bit_or; case bit_xor
+    case shift_left; case shift_right; case shift_signed; case rotate_right
+    case equal; case less_unsigned; case less_signed; case select
+    // Zero divisors yield zero; signed MIN/-1 yields MIN. Frontends must guard
+    // guest traps before committing outputs.
+    case divide_unsigned; case divide_signed; case high_unsigned; case high_signed
+    case leading_zero; case reverse_bits; case reverse_bytes
+}
+public struct Node {
+    public let operation: Operation
+    public let left: Int = 0
+    public let right: Int = 0
+    public let third: Int = 0
+    public let value: u64 = 0
+}
+// A flat, guard-ordered snapshot table avoids a large per-node inline array.
+// Values are ordinary integer SSA bit patterns, including fp_to_bits results;
+// they must survive until the guard and never replay a guest-memory read.
+public struct RecoveryValue {
+    public let guard_node: Int
+    public let offset: Int
+    public let bytes: Int
+    public let source: Int
+}
+public struct Program {
+    public var nodes: core.Buffer<Node>
+    public var recovery: core.Buffer<RecoveryValue>
+    public mutating func emit(_ operation: Operation, _ left: Int = 0, _ right: Int = 0, third: Int = 0, value: u64 = 0) -> Int {
+        let index = self.nodes.count()
+        self.nodes.append(Node(operation: operation, left: left, right: right, third: third, value: value))
+        return index
+    }
+    public mutating func constant(_ value: u64) -> Int { return self.emit(.constant, value: value) }
+    public mutating func load(_ offset: Int) -> Int { return self.emit(.load, value: u64(offset)) }
+    public mutating func store(_ offset: Int, _ value: Int) { let _ = self.emit(.store, value, value: u64(offset)) }
+    public mutating func load32(_ offset: Int) -> Int { return self.emit(.load32, value: u64(offset)) }
+    public mutating func load16(_ offset: Int) -> Int { return self.emit(.load16, value: u64(offset)) }
+    public mutating func load8(_ offset: Int) -> Int { return self.emit(.load8, value: u64(offset)) }
+    public mutating func store32(_ offset: Int, _ value: Int) { let _ = self.emit(.store32, value, value: u64(offset)) }
+}
+// Frontends start small; transformation passes can reserve their known bounds.
+// Reservation is allocation policy only: validate still enforces the IR limits.
+public func program(node_capacity: Int = 32, recovery_capacity: Int = 0) -> Program {
+    return Program(nodes: core.buffer<Node>(capacity: node_capacity),
+        recovery: core.buffer<RecoveryValue>(capacity: recovery_capacity))
+}
+// Validation belongs to this exact owned IR and context layout. Private fields
+// prevent construction without checking; read-only borrowing cannot invalidate
+// the certificate between optimization and emission.
+public struct ValidatedProgram {
+    private let program_: Program
+    private let state_bytes_: Int
+    public func program() -> Ref<Program> from self { return borrow self.program_ }
+    public func state_bytes() -> Int { return self.state_bytes_ }
+}
+public func validate_owned(_ program: Program, state_bytes: Int) -> Result<ValidatedProgram, StaticString> {
+    validate(program, state_bytes: state_bytes)?
+    return .ok(ValidatedProgram(program_: consume program, state_bytes_: state_bytes))
+}
+// Consuming the certificate requires the next consumer to validate again.
+// Whole-record destructuring avoids unsupported partial moves.
+public func into_program(_ validated: ValidatedProgram) -> Program {
+    let ValidatedProgram(program_: program, state_bytes_: _) = consume validated
+    return consume program
+}
+// Validate before executable publication, including values which are dead in
+// the final result. A malformed frontend must never become unchecked host code.
+public func validate(_ program: borrowing Program, state_bytes: Int) -> Result<(), StaticString> {
+    // One checked view keeps storage metadata stable across repeated operand reads.
+    let nodes = program.nodes.span()
+    if state_bytes < 0 { return .err("invalid JIT IR context size") }
+    if nodes.count == 0 || nodes.count > maximum_nodes { return .err("invalid JIT IR block size") }
+    if program.recovery.count() > maximum_recovery_values { return .err("JIT recovery table exceeds budget") }
+    var previous_guard = -1
+    for index in 0..<program.recovery.count() {
+        let entry = program.recovery[index]
+        if entry.guard_node < previous_guard || entry.guard_node < 0 || entry.guard_node >= nodes.count {
+            return .err("JIT recovery guards are invalid or unordered")
+        }
+        // The first experiment retains eager commits at FP permission guards.
+        if !recoverable_guard(nodes[entry.guard_node].operation) { return .err("JIT recovery requires a recoverable guard") }
+        if entry.source < 0 || entry.source >= entry.guard_node { return .err("JIT recovery use before definition") }
+        let source = nodes[entry.source].operation
+        if no_result(source) || floating_result(source) || vector_result(source) || checked_range(source) { return .err("invalid JIT recovery value class") }
+        if (entry.bytes != 4 && entry.bytes != 8) || entry.offset < 0 || entry.offset % entry.bytes != 0 ||
+           entry.offset > state_bytes || state_bytes - entry.offset < entry.bytes {
+            return .err("JIT recovery state access outside context")
+        }
+        // A snapshot describes disjoint fields, not a sequence of aliasing writes.
+        var prior = index - 1
+        while prior >= 0 && program.recovery[prior].guard_node == entry.guard_node {
+            let other = program.recovery[prior]
+            if entry.offset < other.offset + other.bytes && other.offset < entry.offset + entry.bytes {
+                return .err("overlapping JIT recovery fields")
+            }
+            prior -= 1
+        }
+        previous_guard = entry.guard_node
+    }
+    var guarded_fp = false
+    var active_range = -1
+    for index in 0..<nodes.count {
+        let node = nodes[index]
+        if guard_exit(node.operation) { active_range = if checked_range(node.operation) { index } else { -1 } }
+        if node.operation == .predicate_guard && node.value >= 64 { return .err("invalid JIT predicate recovery count") }
+        if node.operation == .fp_guard {
+            if node.value >= 64 { return .err("invalid JIT FP recovery count") }
+            guarded_fp = true
+        }
+        if node.operation == .fp_binary && (!guarded_fp || !jit_float.valid_descriptor(node.value)) {
+            return .err("invalid or unguarded JIT FP arithmetic")
+        }
+        if node.operation == .fp_square_root && (!guarded_fp || !jit_float.valid_square_root_descriptor(node.value)) {
+            return .err("invalid or unguarded JIT FP square root")
+        }
+        if node.operation == .fp_compare && (!guarded_fp || !jit_float.valid_comparison_descriptor(node.value)) {
+            return .err("invalid or unguarded JIT FP comparison")
+        }
+        if node.operation == .fp_fused && (!guarded_fp || !jit_float.valid_fused_descriptor(node.value)) {
+            return .err("invalid or unguarded JIT fused FP operation")
+        }
+        if node.operation == .fp_round && (!guarded_fp || !jit_float.valid_integral_rounding_descriptor(node.value)) {
+            return .err("invalid or unguarded JIT FP integral rounding")
+        }
+        if node.operation == .fp_from_integer && (!guarded_fp || !jit_float.valid_from_integer_descriptor(node.value)) {
+            return .err("invalid or unguarded JIT integer-to-FP conversion")
+        }
+        if node.operation == .fp_to_integer && (!guarded_fp || !jit_float.valid_to_integer_descriptor(node.value)) {
+            return .err("invalid or unguarded JIT FP-to-integer conversion")
+        }
+        if node.operation == .fp_convert && (!guarded_fp || !jit_float.valid_precision_conversion_descriptor(node.value)) {
+            return .err("invalid or unguarded JIT FP precision conversion")
+        }
+        if node.operation == .vector_route {
+            guard let _ = jit_vector_route.decode(node.value) else { return .err("invalid JIT lane routing descriptor") }
+        }
+        if node.operation == .vector_lookup || node.operation == .vector_lookup_extend {
+            guard let _ = jit_vector_table.decode(node.value) else { return .err("invalid JIT vector table descriptor") }
+        }
+        if node.operation == .vector_shift {
+            guard let _ = jit_vector_shift.decode(node.value) else { return .err("invalid JIT vector shift descriptor") }
+            if !guarded_fp { return .err("unguarded JIT vector shift") }
+        }
+        if node.operation == .vector_binary || node.operation == .vector_accumulate {
+            guard let shape = jit_vector.decode(node.value) else { return .err("invalid JIT vector descriptor") }
+            if !guarded_fp || jit_vector.accumulating(shape.operation) != (node.operation == .vector_accumulate) {
+                return .err("unguarded JIT vector operation or invalid accumulator")
+            }
+        }
+        if (node.operation == .fp_begin_operation || node.operation == .fp_reset_status || node.operation == .fp_status) && !guarded_fp {
+            return .err("unguarded JIT per-operation FP environment")
+        }
+        if ram_access(node.operation) {
+            let width = jit_memory.width(node.value)
+            if (width != 1 && width != 2 && width != 4 && width != 8) || jit_memory.prefix(node.value) >= 64 {
+                return .err("invalid JIT RAM access descriptor")
+            }
+            if floating_memory(node.operation) && (!guarded_fp || (width != 4 && width != 8)) {
+                return .err("invalid or unguarded JIT scalar FP memory access")
+            }
+            let span = jit_memory.span_bytes(node.value)
+            let alignment = jit_memory.alignment_bytes(node.value)
+            if alignment != 1 && alignment != 2 && alignment != 4 && alignment != 8 && alignment != 16 {
+                return .err("invalid JIT RAM alignment")
+            }
+            if checked_range(node.operation) {
+                // Bound transfers by their actual element width. Architectural
+                // alignment is independent: x87 m80 uses ten bytes aligned to
+                // eight; implicit x86 descriptor reads may be byte-aligned.
+                if span < width || span > jit_memory.maximum_span_bytes || span % width != 0 { return .err("invalid JIT RAM span") }
+            } else if span != width || alignment != width { return .err("scalar JIT RAM access has a span or alignment override") }
+        }
+        let context_bytes = context_width(node.operation)
+        if context_bytes != 0 {
+            if node.value % u64(context_bytes) != 0 || node.value > u64(state_bytes) || u64(state_bytes) - node.value < u64(context_bytes) {
+                return .err("JIT IR state access outside context")
+            }
+        }
+        let count = operands(node.operation)
+        if count == 0 { continue }
+        if node.left < 0 || node.left >= index { return .err("JIT IR use before definition") }
+        if no_result(nodes[node.left].operation) { return .err("JIT IR store has no result value") }
+        if checked_transfer(node.operation) {
+            let range = nodes[node.left]
+            let required = if checked_write(node.operation) { Operation.ram_check_write } else { Operation.ram_check_read }
+            if range.operation != required || active_range != node.left { return .err("JIT checked address is invalid or expired") }
+            let width = jit_memory.width(range.value)
+            let span = jit_memory.span_bytes(range.value)
+            if floating_memory(node.operation) && (!guarded_fp || (width != 4 && width != 8)) {
+                return .err("invalid or unguarded JIT checked FP transfer")
+            }
+            // Check the offset before subtraction; malformed unsigned values
+            // cannot wrap an out-of-range access back into the checked span.
+            if node.value > u64(span - width) || node.value % u64(width) != 0 { return .err("JIT transfer outside checked span") }
+        } else if checked_range(nodes[node.left].operation) { return .err("JIT checked address escapes its transfer") }
+        let floating_left = node.operation == .fp_binary || node.operation == .fp_to_bits ||
+            node.operation == .fp_square_root || node.operation == .fp_compare || node.operation == .fp_fused ||
+            node.operation == .fp_round || node.operation == .fp_to_integer || node.operation == .fp_convert
+        if floating_result(nodes[node.left].operation) != floating_left { return .err("JIT IR operand register class mismatch") }
+        let vector_left = node.operation == .vector_low || node.operation == .vector_high ||
+            node.operation == .vector_binary || node.operation == .vector_accumulate || node.operation == .vector_route ||
+            node.operation == .vector_lookup || node.operation == .vector_lookup_extend || node.operation == .vector_shift
+        if vector_result(nodes[node.left].operation) != vector_left { return .err("JIT IR vector operand class mismatch") }
+        if count == 1 { continue }
+        if node.right < 0 || node.right >= index { return .err("JIT IR use before definition") }
+        if no_result(nodes[node.right].operation) { return .err("JIT IR store has no result value") }
+        if checked_range(nodes[node.right].operation) { return .err("JIT checked address escapes its transfer") }
+        let floating_right = node.operation == .fp_binary || node.operation == .ram_fp_store || node.operation == .checked_fp_store || node.operation == .fp_compare || node.operation == .fp_fused
+        if floating_result(nodes[node.right].operation) != floating_right { return .err("JIT IR operand register class mismatch") }
+        let vector_right = node.operation == .vector_binary || node.operation == .vector_accumulate || node.operation == .vector_route ||
+            node.operation == .vector_lookup || node.operation == .vector_lookup_extend || node.operation == .vector_shift
+        if vector_result(nodes[node.right].operation) != vector_right { return .err("JIT IR vector operand class mismatch") }
+        if count == 3 {
+            if node.third < 0 || node.third >= index { return .err("JIT IR use before definition") }
+            if no_result(nodes[node.third].operation) { return .err("JIT IR store has no result value") }
+            if checked_range(nodes[node.third].operation) { return .err("JIT checked address escapes its transfer") }
+            let floating_third = node.operation == .fp_fused
+            if floating_result(nodes[node.third].operation) != floating_third { return .err("JIT IR operand register class mismatch") }
+            if vector_result(nodes[node.third].operation) != (node.operation == .vector_accumulate || node.operation == .vector_lookup_extend) {
+                return .err("JIT IR vector operand class mismatch")
+            }
+        }
+    }
+    return .ok(())
+}

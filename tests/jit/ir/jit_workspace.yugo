@@ -1,0 +1,145 @@
+import core
+import raw
+import jit.ir as jit_ir
+import jit.ir.optimize as jit_ir_optimize
+import jit.aarch64 as jit_aarch64
+import jit.dispatch as jit_dispatch
+import jit.host as host_jit
+import test
+
+const word_bytes: Int = 8 // One u64 context field.
+const context_words: Int = 4
+const context_bytes: Int = context_words * word_bytes
+
+func same_program(_ left: borrowing jit_ir.Program, _ right: borrowing jit_ir.Program) {
+    assert(left.nodes.count() == right.nodes.count())
+    for index in 0..<left.nodes.count() {
+        let a = left.nodes[index]
+        let b = right.nodes[index]
+        assert(a.operation == b.operation && a.left == b.left && a.right == b.right &&
+            a.third == b.third && a.value == b.value)
+    }
+    assert(left.recovery.count() == right.recovery.count())
+    for index in 0..<left.recovery.count() {
+        let a = left.recovery[index]
+        let b = right.recovery[index]
+        assert(a.guard_node == b.guard_node && a.offset == b.offset && a.bytes == b.bytes && a.source == b.source)
+    }
+}
+func same_words(_ left: borrowing core.Buffer<u32>, _ right: borrowing core.Buffer<u32>) {
+    assert(left.count() == right.count())
+    for index in 0..<left.count() { assert(left[index] == right[index]) }
+}
+func fixture(_ groups: Int, seed: u64, constant_input: Bool) -> jit_ir.Program {
+    var program = jit_ir.program()
+    var value = if constant_input { program.constant(seed) } else { program.load(0) }
+    program.store(word_bytes, value)
+    // Three nodes per group reach 902 nodes at the largest test size. A later
+    // invocation puts loads where earlier invocations had known constants.
+    for index in 0..<groups {
+        let increment = program.constant(seed + u64(index))
+        value = program.emit(.add, value, increment)
+        program.store(word_bytes, value)
+    }
+    return consume program
+}
+func compare_fresh(_ workspace: inout jit_ir_optimize.Workspace, _ program: borrowing jit_ir.Program,
+                   cache_state: Bool, recover_state: Bool = true, linked: Bool = false) {
+    let reused = test.expect_ok(workspace.optimize_validated(program, state_bytes: context_bytes,
+        cache_state: cache_state, recover_state: recover_state))
+    let fresh = test.expect_ok(jit_ir_optimize.optimize_validated(program, state_bytes: context_bytes,
+        cache_state: cache_state, recover_state: recover_state))
+    same_program(reused.program().pointee, fresh.program().pointee)
+    let descriptor: Optional<jit_dispatch.Block> = if linked {
+        .some(jit_dispatch.Block(instructions: 2, key_offset: 0))
+    } else { .none }
+    let reused_words = test.expect_ok(jit_aarch64.emit_validated(reused, link: descriptor))
+    let fresh_words = test.expect_ok(jit_aarch64.emit_validated(fresh, link: descriptor))
+    same_words(reused_words, fresh_words)
+}
+
+@test func workspace_reuse_matches_fresh_storage_across_sizes_and_passes() {
+    var workspace = jit_ir_optimize.workspace()
+    // Deliberately return to a large block after using only a small prefix.
+    let sizes: [Int; 7] = [300, 1, 0, 220, 2, 32, 300]
+    let sizes_view = core.read_span(sizes)
+    for pass in 0..<sizes_view.count {
+        for cache_state in [false, true] {
+            let program = fixture(sizes[pass], seed: u64(pass + 7), constant_input: pass % 2 == 0)
+            compare_fresh(&workspace, program, cache_state: cache_state)
+        }
+    }
+}
+
+@test func failed_optimizations_do_not_poison_reused_scratch() {
+    var workspace = jit_ir_optimize.workspace()
+    let valid = fixture(12, seed: 13, constant_input: false)
+    compare_fresh(&workspace, valid, cache_state: false)
+    var dead = jit_ir.program()
+    for index in 0..<jit_ir.maximum_nodes { let _ = dead.constant(u64(index)) }
+    // Fails final validation after filling the expression table: all nodes die.
+    test.expect_err(workspace.optimize_validated(dead, state_bytes: context_bytes))
+    compare_fresh(&workspace, valid, cache_state: false)
+
+    var expanded = jit_ir.program()
+    let value = expanded.constant(42)
+    for _ in 1..<jit_ir.maximum_nodes { expanded.store32(0, value) }
+    // Fails after context scratch has been used, before value scratch is reset.
+    test.expect_err(workspace.optimize_validated(expanded, state_bytes: context_bytes, cache_state: true))
+    compare_fresh(&workspace, valid, cache_state: true)
+    test.expect_err(workspace.optimize_validated(valid, state_bytes: -1))
+    compare_fresh(&workspace, valid, cache_state: false)
+}
+
+@test func context_slot_reuse_preserves_overlapping_widths_and_clean_loads() {
+    var workspace = jit_ir_optimize.workspace()
+    var dirty = jit_ir.program()
+    let old = dirty.constant(99)
+    dirty.store(0, old)
+    dirty.store(word_bytes, old)
+    let _ = test.expect_ok(workspace.optimize_validated(dirty, state_bytes: context_bytes, cache_state: true))
+
+    var program = jit_ir.program()
+    let replacement = program.constant(0x55667788) // Replace only the low dword of field zero.
+    program.store32(0, replacement)
+    let wide = program.load(0) // Flush the overlapping dword before this qword read.
+    program.store(word_bytes, wide)
+    let byte = program.emit(.load8, value: 1) // Second little-endian byte, 0x77.
+    program.store(2 * word_bytes, byte)
+    let checked = test.expect_ok(workspace.optimize_validated(program, state_bytes: context_bytes, cache_state: true))
+    let words = test.expect_ok(jit_aarch64.emit_validated(checked))
+    var code = test.expect_ok(host_jit.allocate())
+    let entry = test.expect_ok(code.publish(words.span()))
+    var state: [u64; context_words] = [0x11223344aabbccdd, 0, 0, 0]
+    unsafe { code.execute(entry, state: raw.erase(&state)) }
+    assert(state[0] == 0x1122334455667788 && state[1] == state[0] && state[2] == 0x77)
+    // Reuse previously dirty slots for loads only. No stale store may appear.
+    var load_only = jit_ir.program()
+    let loaded = load_only.load(0)
+    load_only.store(word_bytes, loaded)
+    compare_fresh(&workspace, load_only, cache_state: true)
+}
+
+@test func recovery_and_returned_programs_are_independent_of_workspace_storage() {
+    var workspace = jit_ir_optimize.workspace()
+    var program = jit_ir.program()
+    let first = program.constant(17)
+    program.store(word_bytes, first)
+    let condition = program.load(2 * word_bytes)
+    let _ = program.emit(.predicate_guard, condition, value: 1)
+    let last = program.constant(23)
+    program.store(word_bytes, last)
+    let retained = test.expect_ok(workspace.optimize_validated(program, state_bytes: context_bytes, cache_state: true))
+    let reference = test.expect_ok(jit_ir_optimize.optimize_validated(program, state_bytes: context_bytes, cache_state: true))
+    assert(retained.program().pointee.recovery.count() != 0)
+    for recover in [false, true, false, true] {
+        compare_fresh(&workspace, program, cache_state: true, recover_state: recover, linked: true)
+        // Already-promoted input follows the value-only path, even with caching
+        // requested. Reuse must not carry context slots into that path.
+        compare_fresh(&workspace, retained.program().pointee, cache_state: true, linked: true)
+        same_program(retained.program().pointee, reference.program().pointee)
+    }
+    // Dropping/replacing the workspace cannot invalidate an owned result.
+    workspace = jit_ir_optimize.workspace()
+    same_program(retained.program().pointee, reference.program().pointee)
+}

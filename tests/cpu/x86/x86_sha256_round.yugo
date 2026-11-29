@@ -1,0 +1,274 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import x86_mmx_fixture as state
+import x86_sha_fixture as sha
+import x86_page_fixture as paged
+import test
+
+const data_address: u64 = 0x3000 // Aligned complete m128 source, separate from code.
+const input_low: u64 = 0x0123456789abcdef
+const input_high: u64 = 0xfedcba9876543210 // Mixed input words exercise rotations and carries.
+func fixture(_ mode: x86.Mode) -> x86.Cpu {
+    var cpu = state.fixture(mode,top: 5)
+    cpu.controls = .some(x86.ControlRegisters(cr0: x86.cr0_pe | x86.cr0_et | x86.cr0_ne,cr4: x86.cr4_osfxsr))
+    cpu.fpu.control &= ~u64(1)
+    cpu.fpu.status |= 0x8081 // Pending unmasked x87 invalid must not affect SHA.
+    cpu.mxcsr = 0x8041 // Unmasked IE and DAZ/FZ remain unchanged.
+    return cpu
+}
+@test func sha256_round_decode_uses_np_xmm_and_ignores_rex_width() {
+    for destination in 0..<16 {
+        for source in 0..<16 {
+            for wide in [false,true] {
+                // NP 0F38 CB /r; REX.R/B extend selectors and W is ignored.
+                let rex = u8(0x40+(destination/8)*4+source/8+(if wide { 8 } else { 0 }))
+                let code: [u8;5] = [rex,0x0f,0x38,0xcb,u8(0xc0+(destination%8)*8+source%8)]
+                let decoded = test.expect_ok(x86.decode(code[0..<5]))
+                assert(decoded.operation == .vector_sha256_rounds)
+                assert(decoded.destination.kind == .vector_register && decoded.destination.register == destination)
+                assert(decoded.source.kind == .vector_register && decoded.source.register == source)
+                assert(decoded.source.width == 16 && decoded.memory_alignment == 16)
+                for length in 0..<5 { assert(test.expect_err(x86.decode(code[0..<length])) == .need_byte) }
+            }
+        }
+    }
+    for prefix in [u8(0x66),0xf2,0xf3,0xf0] {
+        let outside: [u8;5] = [prefix,0x0f,0x38,0xcb,0xca]
+        assert(test.expect_err(x86.decode(outside[0..<5])) == (if prefix == 0xf0 { x86.DecodeError.invalid } else { .unsupported }))
+    }
+}
+@test func sha256_round_basis_bits_carries_and_all_implicit_aliases_use_old_state() {
+    for mode in [x86.Mode.protected32,.long64] {
+        for form in 0..<7 {
+            // Separate registers; destination=0; source=0; all=0; explicit
+            // alias; memory; memory with destination=0. Long mode also uses
+            // XMM8/15, while the implicit round-word register stays XMM0.
+            let regular_destination = if mode == .long64 { 8 } else { 1 }
+            let regular_source = if mode == .long64 { 15 } else { 2 }
+            let destination = if form == 1 || form == 3 || form == 6 { 0 } else { regular_destination }
+            let source = if form == 2 || form == 3 { 0 } else { if form == 4 { destination } else { regular_source } }
+            let memory = form >= 5
+            let rex = u8(0x40+(destination/8)*4+(if memory { 1 } else { source/8 }))
+            let modrm = u8((destination%8)*8+(if memory { 3 } else { 0xc0+source%8 }))
+            let code: [u8;5] = [rex,0x0f,0x38,0xcb,modrm]
+            var ram = state.ram()
+            if mode == .long64 { test.expect_ok(ram.copy(code[0..<5],at: 0)) }
+            else { test.expect_ok(ram.copy(code[1..<5],at: 0)) }
+            var jit = test.expect_ok(x86_jit.create(x86.interpreter(mode: mode),fallback: .error))
+            for input in 0..<3 {
+                for bit in 0..<128 {
+                    let basis = if bit < 64 { x86.Xmm(low: u64(1)<<u64(bit)) } else { x86.Xmm(high: u64(1)<<u64(bit-64)) }
+                    let all = x86.Xmm(low: ~u64(0),high: ~u64(0))
+                    var cpu = x86.interpreter(mode: mode)
+                    cpu.cpu = fixture(mode)
+                    cpu.cpu.xmm[destination] = if input == 0 { basis } else { all }
+                    let operand = if input == 1 { basis } else { all }
+                    if !memory { cpu.cpu.xmm[source] = operand }
+                    cpu.cpu.xmm[0] = if input == 2 { basis } else { all }
+                    cpu.cpu.gpr[if mode == .long64 { 11 } else { 3 }] = data_address
+                    test.expect_ok(ram.write(data_address,8,operand.low))
+                    test.expect_ok(ram.write(data_address+8,8,operand.high))
+                    var expected = cpu.cpu
+                    let actual_source = if memory { operand } else { cpu.cpu.xmm[source] }
+                    expected.xmm[destination] = sha.rounds(cpu.cpu.xmm[destination],actual_source,cpu.cpu.xmm[0].low)
+                    jit.machine.cpu = cpu.cpu
+                    assert(cpu.run(&ram,budget: 1).kind == .timeslice && jit.run(&ram,budget: 1).kind == .timeslice)
+                    state.same_state(cpu.cpu,expected)
+                    state.same_state(jit.machine.cpu,expected)
+                    assert(jit.machine.cpu.retired == 1 && jit.machine.cpu.rip == (if mode == .long64 { 5 } else { 4 }))
+                    assert(test.expect_ok(ram.read(data_address,8)) == operand.low && test.expect_ok(ram.read(data_address+8,8)) == operand.high)
+                }
+            }
+            assert(jit.statistics.compilations == 1 && jit.statistics.native_instructions == 384)
+            assert(jit.statistics.fallback_instructions == 0 && jit.statistics.predicate_helpers == 0 && jit.statistics.memory_helpers == 0 && jit.statistics.native_float == 0)
+        }
+    }
+}
+@test func sha256_round_guest_computes_complete_abc_digest() {
+    let schedule = sha.abc_schedule()
+    let initial = sha.initial_hash
+    let digest: [u64;8] = [0xba7816bf,0x8f01cfea,0x414140de,0x5dae2223,
+        0xb00361a3,0x96177a9c,0xb410ff61,0xf20015ad]
+    for mode in [x86.Mode.protected32,.long64] {
+        var ram = state.ram()
+        var cpu = x86.interpreter(mode: mode)
+        cpu.cpu = fixture(mode)
+        cpu.cpu.xmm[1] = sha.vector([initial[7],initial[6],initial[3],initial[2]]) // H,G,D,C.
+        cpu.cpu.xmm[2] = sha.vector([initial[5],initial[4],initial[1],initial[0]]) // F,E,B,A.
+        cpu.cpu.xmm[3] = cpu.cpu.xmm[1] // Retain initial words for guest PADDD feed-forward.
+        cpu.cpu.xmm[4] = cpu.cpu.xmm[2]
+        var jit = test.expect_ok(x86_jit.create(x86.interpreter(mode: mode),fallback: .error))
+        jit.machine.cpu = cpu.cpu
+        for pair in 0..<32 {
+            let destination = 1+pair%2
+            let source = 2-pair%2
+            let first = (schedule[pair*2]+sha.round_constants[pair*2]) & 0xffffffff
+            let second = (schedule[pair*2+1]+sha.round_constants[pair*2+1]) & 0xffffffff
+            let address = data_address+u64(pair*16)
+            test.expect_ok(ram.write(address,8,first | (second<<32)))
+            test.expect_ok(ram.write(address+8,8,input_high)) // Ignored XMM0 high words are nonzero.
+            // MOVDQA XMM0,[EBX/RBX]; SHA256RNDS2 alternates the two state halves.
+            let code: [u8;8] = [0x66,0x0f,0x6f,3,0x0f,0x38,0xcb,u8(0xc0+destination*8+source)]
+            test.expect_ok(ram.copy(code[0..<8],at: u64(pair*8)))
+            cpu.cpu.gpr[3] = address
+            jit.machine.cpu.gpr[3] = address
+            var expected = cpu.cpu
+            expected.xmm[0] = x86.Xmm(low: first | (second<<32),high: input_high)
+            expected.xmm[destination] = sha.rounds(expected.xmm[destination],expected.xmm[source],expected.xmm[0].low)
+            assert(cpu.run(&ram,budget: 2).kind == .timeslice && jit.run(&ram,budget: 2).kind == .timeslice)
+            state.same_state(cpu.cpu,expected)
+            state.same_state(jit.machine.cpu,expected)
+        }
+        // PADDD XMM1,XMM3; PADDD XMM2,XMM4 completes feed-forward.
+        let feed_forward: [u8;8] = [0x66,0x0f,0xfe,0xcb,0x66,0x0f,0xfe,0xd4]
+        test.expect_ok(ram.copy(feed_forward[0..<8],at: 256))
+        assert(cpu.run(&ram,budget: 2).kind == .timeslice && jit.run(&ram,budget: 2).kind == .timeslice)
+        for native in [false,true] {
+            let finished = if native { jit.machine.cpu } else { cpu.cpu }
+            let cdgh = sha.words(finished.xmm[1])
+            let abef = sha.words(finished.xmm[2])
+            let working = [abef[3],abef[2],cdgh[3],cdgh[2],abef[1],abef[0],cdgh[1],cdgh[0]]
+            for lane in 0..<8 { assert(working[lane] == digest[lane]) }
+            assert(finished.retired == 66 && finished.rip == 264)
+        }
+        assert(jit.statistics.native_instructions == 66 && jit.statistics.fallback_instructions == 0)
+    }
+}
+@test func sha256_round_faults_preflight_all_source_words_before_commit() {
+    for paging in [x86.PagingMode.legacy32,.pae32,.long64] {
+        for native in [false,true] {
+            var ram = paged.ram()
+            var cpu = paged.engine(&ram,paging)
+            let paging_cpu = cpu.cpu
+            cpu.cpu = fixture(paging_cpu.mode)
+            cpu.cpu.paging = paging_cpu.paging
+            cpu.cpu.rip = paging_cpu.rip
+            let code: [u8;4] = [0x0f,0x38,0xcb,3]
+            test.expect_ok(ram.copy(code[0..<4],at: paged.code_physical))
+            let tail = paged.data_linear+paged.page_bytes-16
+            cpu.cpu.gpr[3] = tail+8
+            test.expect_ok(ram.write(paged.data_physical+paged.page_bytes-16,8,input_low))
+            test.expect_ok(ram.write(paged.data_physical+paged.page_bytes-8,8,input_high))
+            var jit = test.expect_ok(x86_jit.create(x86.interpreter(),fallback: .error))
+            jit.machine.cpu = cpu.cpu
+            for stage in 0..<2 {
+                let before = if native { jit.machine.cpu } else { cpu.cpu }
+                let event = if native { jit.run(&ram,budget: 1) } else { cpu.run(&ram,budget: 1) }
+                var stopped = if native { jit.machine.cpu } else { cpu.cpu }
+                assert(event.kind == .guest_trap && event.value == (if stage == 0 { 13 } else { 14 }))
+                assert(stopped.paging.cr2 == (if stage == 0 { before.paging.cr2 } else { tail+16 }))
+                state.same_state(stopped,before)
+                assert(stopped.retired == 0 && stopped.rip == paged.code_linear)
+                stopped.gpr[3] = if stage == 0 { tail+16 } else { tail }
+                if native { jit.machine.cpu = stopped } else { cpu.cpu = stopped }
+            }
+            var expected = if native { jit.machine.cpu } else { cpu.cpu }
+            expected.xmm[0] = sha.rounds(expected.xmm[0],x86.Xmm(low: input_low,high: input_high),expected.xmm[0].low)
+            assert((if native { jit.run(&ram,budget: 1) } else { cpu.run(&ram,budget: 1) }).kind == .timeslice)
+            state.same_state(if native { jit.machine.cpu } else { cpu.cpu },expected)
+            if native { assert(jit.statistics.fallback_instructions == 0) }
+        }
+    }
+}
+@test func sha256_round_cached_simd_availability_precedes_bad_addresses() {
+    var ram = state.ram()
+    let code: [u8;4] = [0x0f,0x38,0xcb,3]
+    test.expect_ok(ram.copy(code[0..<4],at: 0))
+    var cpu = x86.interpreter(mode: .protected32)
+    cpu.cpu = fixture(.protected32)
+    cpu.cpu.gpr[3] = data_address
+    var jit = test.expect_ok(x86_jit.create(consume cpu,fallback: .error))
+    assert(jit.run(&ram,budget: 1).kind == .timeslice)
+    for stage in 0..<3 {
+        jit.machine.cpu.rip = 0
+        jit.machine.cpu.gpr[3] = 0x5001 // Absent and unaligned, after #UD/#NM priority.
+        var controls = test.expect_some(jit.machine.cpu.controls)
+        controls.cr0 = x86.cr0_pe | x86.cr0_et | x86.cr0_ne | x86.cr0_ts
+        if stage == 0 { controls.cr0 |= x86.cr0_em }
+        controls.cr4 = if stage == 1 { 0 } else { x86.cr4_osfxsr }
+        jit.machine.cpu.controls = .some(controls)
+        let before = jit.machine.cpu
+        var canonical = x86.interpreter(mode: .protected32)
+        canonical.cpu = before
+        let event = jit.run(&ram,budget: 1)
+        let reference = canonical.run(&ram,budget: 1)
+        assert(event.kind == .guest_trap && reference.kind == .guest_trap)
+        assert(event.value == reference.value && event.value == (if stage < 2 { 6 } else { 7 }))
+        state.same_state(jit.machine.cpu,before)
+        state.same_state(canonical.cpu,before)
+        assert(jit.machine.cpu.retired == 1 && jit.machine.cpu.rip == 0)
+    }
+    assert(jit.statistics.fallback_instructions == 0)
+}
+@test func sha256_round_rip_relative_and_address_zero_are_valid() {
+    for zero in [false,true] {
+        var ram = state.ram()
+        let pc: u64 = 0x100
+        let address: u64 = if zero { 0 } else { data_address }
+        // SHA256RNDS2 XMM8,[RIP+disp32]; no mandatory 66 or trailing byte.
+        let code: [u8;9] = [0x44,0x0f,0x38,0xcb,5,0,0,0,0]
+        test.expect_ok(ram.copy(code[0..<9],at: pc))
+        test.expect_ok(ram.write(pc+5,4,address &- (pc+9)))
+        test.expect_ok(ram.write(address,8,input_low))
+        test.expect_ok(ram.write(address+8,8,input_high))
+        var cpu = x86.interpreter()
+        cpu.cpu = fixture(.long64)
+        cpu.cpu.rip = pc
+        var expected = cpu.cpu
+        expected.xmm[8] = sha.rounds(expected.xmm[8],x86.Xmm(low: input_low,high: input_high),expected.xmm[0].low)
+        var jit = test.expect_ok(x86_jit.create(x86.interpreter(),fallback: .error))
+        jit.machine.cpu = cpu.cpu
+        assert(cpu.run(&ram,budget: 1).kind == .timeslice && jit.run(&ram,budget: 1).kind == .timeslice)
+        state.same_state(cpu.cpu,expected)
+        state.same_state(jit.machine.cpu,expected)
+        assert(jit.machine.cpu.rip == pc+9 && jit.statistics.fallback_instructions == 0)
+    }
+}
+@test func dense_sha256_rounds_fit_ir_reservation_with_legacy_segment_guards() {
+    var ram = state.ram()
+    // SHA256RNDS2 XMM0,FS:[EBX+ECX*8+disp32].
+    let code: [u8;10] = [0x64,0x0f,0x38,0xcb,0x84,0xcb,0,0,0,0]
+    let count = 96
+    for index in 0..<count { test.expect_ok(ram.copy(code[0..<10],at: u64(index*10))) }
+    var cpu = x86.interpreter(mode: .protected32)
+    cpu.cpu = fixture(.protected32)
+    cpu.cpu.fs.base = 0x1000
+    cpu.cpu.gpr[3] = data_address-cpu.cpu.fs.base-8
+    cpu.cpu.gpr[1] = 1
+    test.expect_ok(ram.write(data_address,8,input_low))
+    test.expect_ok(ram.write(data_address+8,8,input_high))
+    var expected = cpu.cpu
+    for _index in 0..<count { expected.xmm[0] = sha.rounds(expected.xmm[0],x86.Xmm(low: input_low,high: input_high),expected.xmm[0].low) }
+    var jit = test.expect_ok(x86_jit.create(consume cpu,fallback: .error))
+    assert(jit.run(&ram,budget: count).kind == .timeslice)
+    state.same_state(jit.machine.cpu,expected)
+    assert(jit.machine.cpu.retired == u64(count) && jit.statistics.native_instructions == u64(count) && jit.statistics.compilations > 1)
+    assert(jit.statistics.memory_helpers == 0 && jit.statistics.predicate_helpers == 0 && jit.statistics.fallback_instructions == 0)
+}
+@test func completed_sha256_round_survives_later_fault_without_replay() {
+    for native in [false,true] {
+        var ram = paged.ram()
+        var cpu = paged.engine(&ram,.long64)
+        // SHA256RNDS2 XMM0,XMM1; MOVUPS [RBX],XMM0 over an absent tail.
+        let code: [u8;7] = [0x0f,0x38,0xcb,0xc1,0x0f,0x11,3]
+        test.expect_ok(ram.copy(code[0..<7],at: paged.code_physical))
+        cpu.cpu.xmm[0] = x86.Xmm(low: ~u64(0),high: ~u64(0))
+        cpu.cpu.xmm[1] = x86.Xmm(low: input_low,high: input_high)
+        cpu.cpu.gpr[3] = paged.data_linear+paged.page_bytes-8
+        let wanted = sha.rounds(cpu.cpu.xmm[0],cpu.cpu.xmm[1],cpu.cpu.xmm[0].low)
+        var jit = test.expect_ok(x86_jit.create(x86.interpreter(),fallback: .error))
+        jit.machine.cpu = cpu.cpu
+        let event = if native { jit.run(&ram,budget: 2) } else { cpu.run(&ram,budget: 2) }
+        var stopped = if native { jit.machine.cpu } else { cpu.cpu }
+        assert(event.kind == .guest_trap && event.value == 14 && stopped.retired == 1 && stopped.rip == paged.code_linear+4)
+        assert(stopped.xmm[0].low == wanted.low && stopped.xmm[0].high == wanted.high)
+        assert(test.expect_ok(ram.read(paged.data_physical+paged.page_bytes-8,8)) == 0)
+        stopped.xmm[1] = x86.Xmm() // A replay would change the committed round result.
+        stopped.gpr[3] -= 8
+        if native { jit.machine.cpu = stopped } else { cpu.cpu = stopped }
+        assert((if native { jit.run(&ram,budget: 1) } else { cpu.run(&ram,budget: 1) }).kind == .timeslice)
+        assert(test.expect_ok(ram.read(paged.data_physical+paged.page_bytes-16,8)) == wanted.low)
+        assert(test.expect_ok(ram.read(paged.data_physical+paged.page_bytes-8,8)) == wanted.high)
+        if native { assert(jit.statistics.fallback_instructions == 0) }
+    }
+}

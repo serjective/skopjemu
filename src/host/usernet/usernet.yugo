@@ -1,0 +1,241 @@
+import core
+import devices.network
+import services.network_control
+import nativeusernet
+import raw
+
+struct UserNet {
+    private let context: *mut Void
+    private let control: network_control.Channel
+    private let settings: network.UserSettings
+    private var configuration: network_control.Configuration
+    private var healthy: Bool = true
+    private var failure: StaticString = "user network host polling failed"
+    deinit {
+        unsafe { nativeusernet.sk_usernet_close(self.context) }
+        self.control.retire("network owner stopped")
+    }
+    func link_up() -> Bool { return self.healthy && self.configuration.link_enabled }
+    func failed() -> Optional<StaticString> {
+        if self.healthy { return .none }
+        return .some(self.failure)
+    }
+    // Recreate NAT and listeners from a saved configuration. Host TCP sockets
+    // and in-flight external packets cannot migrate; guests may reconnect or
+    // retransmit. The session compares the settings before RAM is restored
+    // (checkpoint_configuration); restored rules must still fit them.
+    mutating func restore(_ configuration: network_control.Configuration) -> Result<(), StaticString> {
+        network.validate_forwards(self.settings, configuration.forwards.span())?
+        self.configuration = configuration
+        switch self.restart() {
+        case .ok(_):
+            self.healthy = true
+            self.control.restore_configuration(self.configuration)
+            return .ok(())
+        case .err(let reason):
+            self.healthy = false
+            self.failure = reason
+            self.control.retire(reason)
+            return .err(reason)
+        }
+    }
+    mutating func reset() {
+        self.control.retire("network device reset cancelled the pending change")
+        // Close old connections/listeners first, then replay the committed
+        // configuration. A failed replay leaves no subset of listeners alive.
+        switch self.restart() {
+        case .ok(_):
+            self.healthy = true
+            self.failure = "user network host polling failed"
+            self.control.available()
+        case .err(let reason):
+            self.healthy = false
+            self.failure = reason
+            self.control.retire(reason)
+        }
+    }
+    mutating func restart() -> Result<(), StaticString> {
+        unsafe {
+            if nativeusernet.sk_usernet_reset(self.context) != 0 {
+                return .err("could not reset libslirp user networking")
+            }
+        }
+        return self.install_forwards()
+    }
+    mutating func install_forwards() -> Result<(), StaticString> {
+        for rule in self.configuration.forwards.span() {
+            let result = self.forward(rule)
+            if result != nativeusernet.SK_USERNET_FORWARD_OK {
+                unsafe { nativeusernet.sk_usernet_stop(self.context) }
+                return .err(forward_error(result))
+            }
+        }
+        return .ok(())
+    }
+    // Install one validated rule. Both addresses have the same family
+    // (network.validate_forward).
+    mutating func forward(_ rule: network.Forward) -> i32 {
+        let udp: i32 = if rule.transport == .udp { 1 } else { 0 }
+        switch rule.host_address {
+        case .v4(let host):
+            guard case .v4(let guest) = rule.guest_address else { return nativeusernet.SK_USERNET_FORWARD_FAILED }
+            unsafe {
+                return nativeusernet.sk_usernet_forward(self.context, udp, host.host_order, rule.host_port,
+                    guest.host_order, rule.guest_port)
+            }
+        case .v6(let host):
+            guard case .v6(let guest) = rule.guest_address else { return nativeusernet.SK_USERNET_FORWARD_FAILED }
+            var host_octets = host.octets
+            var guest_octets = guest.octets
+            unsafe {
+                return nativeusernet.sk_usernet_forward6(self.context, udp, raw.as_const(&host_octets[0]), rule.host_port,
+                    raw.as_const(&guest_octets[0]), rule.guest_port)
+            }
+        }
+    }
+    mutating func unforward(_ listener: network.Listener) -> i32 {
+        let udp: i32 = if listener.transport == .udp { 1 } else { 0 }
+        switch listener.address {
+        case .v4(let host):
+            unsafe { return nativeusernet.sk_usernet_unforward(self.context, udp, host.host_order, listener.port) }
+        case .v6(let host):
+            var host_octets = host.octets
+            unsafe { return nativeusernet.sk_usernet_unforward6(self.context, udp, raw.as_const(&host_octets[0]), listener.port) }
+        }
+    }
+    mutating func change(_ edit: network_control.Edit) -> Result<(), StaticString> {
+        var result: i32 = nativeusernet.SK_USERNET_FORWARD_OK
+        switch edit.change {
+        case .link(let enabled):
+            // A cable transition cannot release buffered pre-transition frames
+            // on reconnect. Keep listener/socket ownership independent of link.
+            if enabled != self.configuration.link_enabled {
+                unsafe { nativeusernet.sk_usernet_discard_receive(self.context) }
+            }
+        case .add(let rule): result = self.forward(rule)
+        case .remove(let listener): result = self.unforward(listener)
+        }
+        if result == nativeusernet.SK_USERNET_FORWARD_BROKEN {
+            self.healthy = false
+            self.failure = "user network context failed during a forwarding change"
+            return .err(self.failure)
+        }
+        if result != nativeusernet.SK_USERNET_FORWARD_OK {
+            if case .remove(_) = edit.change { return .err("could not remove network forwarding listener") }
+            return .err(forward_error(result))
+        }
+        // Publish configuration only after host success. A failed bind leaves
+        // existing rules and connections alive and cannot survive as a rule
+        // that is unexpectedly replayed on the next machine/device reset.
+        self.configuration = edit.configuration
+        return .ok(())
+    }
+    mutating func poll_controls() {
+        if !self.healthy { return }
+        if let edit = self.control.take() {
+            let result = self.change(edit)
+            self.control.complete(edit, result)
+            if !self.healthy {
+                self.control.retire(self.failure)
+            }
+        }
+    }
+    // Wait up to timeout_ms for a libslirp socket, a libslirp timer or one of
+    // `extra` (at most 8 descriptors), then service libslirp. Returns which
+    // extras are readable.
+    mutating func wait(_ extra: ReadSpan<i32>, timeout_ms: Int) -> u64 {
+        if !self.healthy || extra.count == 0 { return 0 }
+        var ready: UInt = 0
+        unsafe {
+            if nativeusernet.sk_usernet_wait(self.context, &extra[0], i32(extra.count), i32(timeout_ms), &ready) != 0 {
+                self.healthy = false
+                self.failure = "user network host polling failed"
+                self.control.retire(self.failure)
+                return 0
+            }
+            // A disconnected cable delivers nothing, including frames that
+            // libslirp produced while serving its sockets.
+            if !self.configuration.link_enabled { nativeusernet.sk_usernet_discard_receive(self.context) }
+        }
+        return u64(ready)
+    }
+    // One guest frame of 14..1514 bytes into libslirp, which copies it.
+    mutating func transmit(_ bytes: ReadSpan<u8>) {
+        if !self.healthy || !self.configuration.link_enabled { return } // Ethernet drop while the cable is disconnected
+        unsafe {
+            if nativeusernet.sk_usernet_send(self.context, &bytes[0], i32(bytes.count)) != 0 {
+                self.healthy = false
+                self.failure = "user network host transmit failed"
+                self.control.retire(self.failure)
+            }
+        }
+    }
+    mutating func receive(_ destination: WriteSpan<u8>) -> Int {
+        if !self.healthy || !self.configuration.link_enabled { return 0 }
+        var count: i32 = 0
+        unsafe { count = nativeusernet.sk_usernet_receive(self.context, &destination[0], i32(destination.count)) }
+        if count < 0 || Int(count) > network.frame_limit {
+            self.healthy = false
+            self.failure = "user network host receive failed"
+            self.control.retire(self.failure)
+            return 0
+        }
+        return Int(count)
+    }
+}
+func forward_error(_ result: i32) -> StaticString {
+    if result == nativeusernet.SK_USERNET_FORWARD_IN_USE { return "hostfwd listener address/port is already in use" }
+    if result == nativeusernet.SK_USERNET_FORWARD_UNAVAILABLE { return "hostfwd bind address is not available on this host" }
+    if result == nativeusernet.SK_USERNET_FORWARD_DENIED { return "hostfwd listener permission denied" }
+    return "could not create hostfwd listener"
+}
+// Hand the settings to the adapter before the first sk_usernet_reset creates
+// the libslirp context; each later reset reuses them.
+func configure(_ context: *mut Void, _ settings: borrowing network.UserSettings) -> Result<(), StaticString> {
+    let ipv4 = settings.ipv4
+    let failure: StaticString = "could not configure libslirp user networking"
+    unsafe {
+        if nativeusernet.sk_usernet_set_ipv4(context, ipv4.subnet.network.host_order, ipv4.subnet.mask(),
+            ipv4.host.host_order, ipv4.dhcp_start.host_order, ipv4.dns.host_order) != 0 { return .err(failure) }
+        if let ipv6 = settings.ipv6 {
+            var prefix = ipv6.prefix.octets
+            var host = ipv6.host.octets
+            var dns = ipv6.dns.octets
+            if nativeusernet.sk_usernet_set_ipv6(context, raw.as_const(&prefix[0]), network.ipv6_prefix_length,
+                raw.as_const(&host[0]), raw.as_const(&dns[0])) != 0 { return .err(failure) }
+        }
+        // Names are nonempty when present; an empty span has no first byte.
+        if settings.hostname.count() != 0 {
+            let name = settings.hostname.span()
+            if nativeusernet.sk_usernet_set_hostname(context, &name[0], i32(name.count)) != 0 { return .err(failure) }
+        }
+        if settings.domain.count() != 0 {
+            let name = settings.domain.span()
+            if nativeusernet.sk_usernet_set_domain(context, &name[0], i32(name.count)) != 0 { return .err(failure) }
+        }
+        for entry in settings.dns_search.span() {
+            let name = entry.span()
+            if nativeusernet.sk_usernet_add_dns_search(context, &name[0], i32(name.count)) != 0 { return .err(failure) }
+        }
+        if nativeusernet.sk_usernet_set_restricted(context, if settings.restricted { 1 } else { 0 }) != 0 { return .err(failure) }
+        if nativeusernet.sk_usernet_set_host_loopback(context, if settings.host_loopback { 1 } else { 0 }) != 0 { return .err(failure) }
+        if nativeusernet.sk_usernet_set_dhcp(context, if settings.dhcp { 1 } else { 0 }) != 0 { return .err(failure) }
+    }
+    return .ok(())
+}
+func open(_ settings: network.UserSettings, _ control: network_control.Channel) -> Result<UserNet, StaticString> {
+    // The session API also accepts typed settings and rules, bypassing CLI parsing.
+    network.validate_user_settings(settings)?
+    let configuration = control.status().configuration
+    network.validate_forwards(settings, configuration.forwards.span())?
+    unsafe {
+        let context = nativeusernet.sk_usernet_create(u32(network.mtu))
+        if context == nil { return .err("could not initialize libslirp user networking") }
+        // From here the owner's deinit closes the context on every failure.
+        var net = UserNet(context: context, control: control, settings: settings, configuration: configuration)
+        configure(context, settings)?
+        net.restart()?
+        control.available()
+        return .ok(consume net)
+    }
+}

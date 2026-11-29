@@ -1,0 +1,137 @@
+import core
+import cpu.x86
+import base.memory
+import base.execution
+import test
+
+const fixture_bytes: u64 = 16384 // Four guest pages, also one native 16-KiB page.
+func ram_fixture() -> memory.Ram {
+    let regions = [memory.Range(base: 0, bytes: fixture_bytes)]
+    return test.expect_ok(memory.allocate_ranges(regions[0..<1]))
+}
+@test func integer_loop_runs_in_both_modes_and_caches_unaligned_instructions() {
+    // MOV ECX,10; XOR EAX,EAX; ADD EAX,ECX; SUB ECX,1; JNZ -7; HLT.
+    let bytes: [u8; 15] = [0xb9, 10, 0, 0, 0, 0x31, 0xc0, 0x01, 0xc8, 0x83, 0xe9, 1, 0x75, 0xf9, 0xf4]
+    for mode in [x86.Mode.protected32, x86.Mode.long64] {
+        var ram = ram_fixture()
+        test.expect_ok(ram.copy(bytes[0..<15], at: 1))
+        var engine = x86.interpreter(entry: 1, mode: mode)
+        assert(engine.run(&ram, budget: 40).kind == .idle)
+        assert(engine.cpu.gpr[0] == 55 && engine.cpu.gpr[1] == 0)
+        assert(engine.cpu.retired == 33 && engine.counter() == 33 && engine.pc() == 16)
+        assert(engine.decode_hits == 27 && engine.decode_misses == 6)
+    }
+}
+@test func page_end_fetch_does_not_read_a_following_unbacked_byte() {
+    var ram = ram_fixture()
+    test.expect_ok(ram.write(fixture_bytes - 1, 1, 0xf4)) // HLT needs one byte.
+    var engine = x86.interpreter(entry: fixture_bytes - 1)
+    assert(engine.run(&ram, budget: 1).kind == .idle)
+    assert(engine.cpu.retired == 1)
+    test.expect_ok(ram.write(fixture_bytes - 1, 1, 0xb8)) // MOV EAX needs four more.
+    var truncated = x86.interpreter(entry: fixture_bytes - 1)
+    assert(truncated.run(&ram, budget: 1).kind == .fault)
+    assert(truncated.pc() == fixture_bytes - 1 && truncated.cpu.retired == 0)
+}
+@test func self_modification_and_replacement_ram_revoke_cached_decode() {
+    var ram = ram_fixture()
+    let bytes: [u8; 5] = [0xb8, 1, 0, 0, 0] // MOV EAX,1.
+    test.expect_ok(ram.copy(bytes[0..<5], at: 0))
+    var engine = x86.interpreter()
+    assert(engine.run(&ram, budget: 1).kind == .timeslice)
+    engine.cpu.rip = 0
+    test.expect_ok(ram.write(1, 1, 2))
+    assert(engine.run(&ram, budget: 1).kind == .timeslice && engine.cpu.gpr[0] == 2)
+    var other = ram_fixture()
+    test.expect_ok(other.copy(bytes[0..<5], at: 0))
+    engine.cpu.rip = 0
+    assert(engine.run(&other, budget: 1).kind == .timeslice && engine.cpu.gpr[0] == 1)
+    assert(engine.decode_misses == 3)
+}
+@test func faulting_rmw_and_push_preserve_flags_registers_and_memory() {
+    var ram = ram_fixture()
+    // ADD qword [RAX],1 crossing the end of RAM; PUSH RBX onto an absent stack.
+    let rmw: [u8; 4] = [0x48, 0x83, 0x00, 1]
+    test.expect_ok(ram.copy(rmw[0..<4], at: 0))
+    test.expect_ok(ram.write(fixture_bytes - 4, 4, 0x12345678))
+    var engine = x86.interpreter()
+    engine.cpu.gpr[0] = fixture_bytes - 4
+    engine.cpu.flags.set(0x803) // OF, CF and mandatory bit 1.
+    assert(engine.run(&ram, budget: 1).kind == .fault)
+    assert(engine.pc() == 0 && engine.cpu.retired == 0 && engine.cpu.flags.read() == 0x803)
+    assert(test.expect_ok(ram.read(fixture_bytes - 4, 4)) == 0x12345678)
+    test.expect_ok(ram.write(0, 1, 0x53)) // PUSH RBX.
+    engine.cpu.gpr[4] = fixture_bytes + 8
+    assert(engine.run(&ram, budget: 1).kind == .fault)
+    assert(engine.cpu.gpr[4] == fixture_bytes + 8 && engine.pc() == 0 && engine.cpu.retired == 0)
+    engine.cpu.gpr[4] = 4 // An eight-byte push would cross the top of SS's range.
+    let stack_fault = engine.run(&ram, budget: 1)
+    assert(stack_fault.kind == .guest_trap && stack_fault.value == 12)
+    assert(engine.cpu.gpr[4] == 4 && engine.pc() == 0 && engine.cpu.retired == 0)
+}
+@test func call_return_and_pop_stack_pointer_commit_in_architectural_order() {
+    var ram = ram_fixture()
+    // CALL +1; HLT; MOV EAX,42; RET.
+    let bytes: [u8; 12] = [0xe8, 1, 0, 0, 0, 0xf4, 0xb8, 42, 0, 0, 0, 0xc3]
+    test.expect_ok(ram.copy(bytes[0..<12], at: 0))
+    var engine = x86.interpreter()
+    engine.cpu.gpr[4] = 0x2000
+    assert(engine.run(&ram, budget: 8).kind == .idle)
+    assert(engine.cpu.gpr[0] == 42 && engine.cpu.gpr[4] == 0x2000 && engine.cpu.retired == 4)
+    test.expect_ok(ram.write(0, 1, 0x5c)) // POP RSP overrides the increment.
+    test.expect_ok(ram.write(0x2000, 8, 0x3000))
+    engine.cpu.rip = 0
+    engine.cpu.halted = false
+    assert(engine.run(&ram, budget: 1).kind == .timeslice)
+    assert(engine.cpu.gpr[4] == 0x3000)
+}
+@test func port_io_completion_is_consumed_once_and_does_not_charge_twice() {
+    var ram = ram_fixture()
+    let bytes: [u8; 2] = [0xec, 0xef] // IN AL,DX; OUT DX,EAX.
+    test.expect_ok(ram.copy(bytes[0..<2], at: 0))
+    var engine = x86.interpreter()
+    engine.cpu.gpr[0] = 0x123400
+    engine.cpu.gpr[2] = 0x3f8
+    let first = engine.run(&ram, budget: 100)
+    assert(first.kind == .port_read && first.address == 0x3f8 && first.width == 1)
+    assert(engine.pc() == 0 && engine.cpu.retired == 0 && engine.counter() == 1)
+    assert(test.expect_some(first.instruction_bytes).count == 1)
+    assert(engine.run(&ram, budget: 1).kind == .fault)
+    test.expect_ok(engine.complete(0x41))
+    assert(engine.cpu.gpr[0] == 0x123441 && engine.pc() == 1 && engine.counter() == 1)
+    test.expect_err(engine.complete(0x42))
+    let second = engine.run(&ram, budget: 100)
+    assert(second.kind == .port_write && second.value == 0x123441 && second.width == 4)
+    test.expect_ok(engine.complete(0))
+    assert(engine.cpu.retired == 2 && engine.counter() == 2 && engine.pc() == 2)
+}
+@test func pause_close_and_guest_traps_have_distinct_outcomes() {
+    var ram = ram_fixture()
+    let bytes: [u8; 3] = [0xcc, 0x0f, 0x0b] // INT3 trap followed by UD2 fault.
+    test.expect_ok(ram.copy(bytes[0..<3], at: 0))
+    var engine = x86.interpreter()
+    test.expect_ok(engine.pause(true))
+    assert(engine.run(&ram, budget: 2).kind == .timeslice && engine.counter() == 0)
+    test.expect_ok(engine.pause(false))
+    let trap = engine.run(&ram, budget: 2)
+    assert(trap.kind == .guest_trap && trap.value == 3 && engine.pc() == 1 && engine.cpu.retired == 1)
+    let fault = engine.run(&ram, budget: 2)
+    assert(fault.kind == .guest_trap && fault.value == 6 && engine.pc() == 1 && engine.cpu.retired == 1)
+    test.expect_ok(engine.close())
+    assert(engine.run(&ram, budget: 1).kind == .fault)
+}
+@test func invalid_encodings_and_instruction_length_are_guest_faults() {
+    var ram = ram_fixture()
+    // LOCK ADD EAX,ECX is #UD; fifteen prefix bytes require a sixteenth byte
+    // and fault with #GP(0), before attempting another physical fetch.
+    let invalid: [u8; 3] = [0xf0, 0x01, 0xc8]
+    test.expect_ok(ram.copy(invalid[0..<3], at: 0))
+    var engine = x86.interpreter()
+    let ud = engine.run(&ram, budget: 1)
+    assert(ud.kind == .guest_trap && ud.value == 6 && engine.cpu.retired == 0)
+    let prefixes: [u8; 15] = [0x66; 15]
+    test.expect_ok(ram.copy(prefixes[0..<15], at: fixture_bytes - 15))
+    engine.cpu.rip = fixture_bytes - 15
+    let gp = engine.run(&ram, budget: 1)
+    assert(gp.kind == .guest_trap && gp.value == 13 && gp.argument2 == 0 && engine.cpu.retired == 0)
+}

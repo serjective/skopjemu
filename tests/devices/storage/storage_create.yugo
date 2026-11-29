@@ -1,0 +1,245 @@
+import core
+import system
+import test
+import devices.storage
+import disk_fault_file
+import memory_file
+import sync
+
+const mebibyte: u64 = 1024 * 1024
+
+func spec(_ index: Int) -> storage.CreateSpec {
+    switch index {
+    case 0: return .raw(.off)
+    case 1: return .raw(.full)
+    case 2: return .qcow2(storage.QcowCreateOptions())
+    case 3: return .qcow2(storage.QcowCreateOptions(compat: .v0_10, cluster_bytes: 512, preallocation: .metadata))
+    case 4: return .qcow2(storage.QcowCreateOptions(cluster_bytes: 4096, preallocation: .full, compression: .zstd, lazy_refcounts: true))
+    case 5: return .qcow2(storage.QcowCreateOptions(cluster_bytes: 2 * 1024 * 1024))
+    case 6: return .vhdx(storage.VhdxCreateOptions())
+    case 7: return .vhdx(storage.VhdxCreateOptions(fixed: true, block_bytes: mebibyte, zero_blocks: false))
+    default: return .vhdx(storage.VhdxCreateOptions(block_bytes: mebibyte, zero_blocks: false))
+    }
+}
+const spec_count: Int = 9
+const capacity: u64 = 3 * mebibyte + 512 // a partial final cluster/block
+
+// Streams three runs through a builder: a whole-unit run, a run that
+// crosses unit boundaries, and a final partial run, leaving gaps between.
+const stored_runs: [(u64, u64, u8); 3] = [(0, 65536, 0x11), (mebibyte + 1000, 70000, 0x22), (capacity - 3072, 3072, 0x33)]
+func build(_ file: inout system.File, _ spec: borrowing storage.CreateSpec) -> Result<(), StaticString> {
+    var builder = storage.image_builder(spec, virtual_bytes: capacity)?
+    for index in 0..<3 {
+        let (offset, count, value) = stored_runs[index]
+        let data = core.buffer_repeating<u8>(value, count: Int(count))
+        builder.pointee.store(&file, data.span(), guest_offset: offset)?
+    }
+    return builder.pointee.finish(&file)
+}
+func expected_byte(_ offset: u64) -> u8 {
+    for index in 0..<3 {
+        let (start, count, value) = stored_runs[index]
+        if offset >= start && offset < start + count { return value }
+    }
+    return 0
+}
+
+@test func builders_store_data_that_the_runtime_reads_back() {
+    for index in 0..<spec_count {
+        let bytes = memory_file.contents()
+        var file = memory_file.file(bytes)
+        test.expect_ok(build(&file, spec(index)))
+        let opened = test.expect_ok(storage.decode_image(memory_file.file(bytes)))
+        let storage.OpenedImage(image: image, capacity: found, format: _format, geometry: _geometry, data_write_guid: _guid) = consume opened
+        assert(u64(found) == capacity)
+        var owner = consume image
+        // Sample every 4 KiB plus the bytes on each run's edges.
+        var sector = core.buffer_repeating<u8>(0xa5, count: 1)
+        var probes = core.buffer<u64>(capacity: 2048)
+        var offset: u64 = 0
+        while offset < capacity {
+            probes.append(offset)
+            offset += 4096
+        }
+        for run in 0..<3 {
+            let (start, count, _value) = stored_runs[run]
+            for edge in [start, start + count - 1] {
+                probes.append(edge)
+                if edge > 0 { probes.append(edge - 1) }
+                if edge + 1 < capacity { probes.append(edge + 1) }
+            }
+        }
+        for probe in probes.span() {
+            assert(test.expect_ok(owner.pointee.read_at(sector.mutable_span(), offset: Int(probe))) == 1)
+            assert(sector[0] == expected_byte(probe))
+        }
+    }
+}
+
+// Without preallocation a QCOW2 builder maps only the clusters that
+// received data, in guest order and adjacent on the host.
+@test func qcow2_builder_maps_only_stored_clusters() {
+    let bytes = memory_file.contents()
+    var file = memory_file.file(bytes)
+    test.expect_ok(build(&file, .qcow2(storage.QcowCreateOptions())))
+    var opened = test.expect_ok(storage.decode_image(memory_file.file(bytes)))
+    let cluster: u64 = 65536
+    let first = test.expect_ok(opened.image.pointee.block_status(0, capacity))
+    assert(first.bytes == cluster && first.data)
+    let gap = test.expect_ok(opened.image.pointee.block_status(cluster, capacity - cluster))
+    assert(gap.bytes == mebibyte - cluster && !gap.present)
+    // The second run touches guest clusters 16 and 17, stored contiguously.
+    let second = test.expect_ok(opened.image.pointee.block_status(mebibyte, capacity - mebibyte))
+    assert(second.bytes == 2 * cluster && second.data && second.host_offset == .some((first.host_offset ?? 0) + cluster))
+}
+
+// The runtime decoder must accept the result and read the whole capacity as
+// zeros, including the bytes at both ends.
+func assert_reopens(_ bytes: sync.Shared<Mutex<core.Buffer<u8>>>) {
+    let opened = test.expect_ok(storage.decode_image(memory_file.file(bytes)))
+    let storage.OpenedImage(image: image, capacity: found, format: _format, geometry: _geometry, data_write_guid: _guid) = consume opened
+    assert(u64(found) == capacity)
+    var owner = consume image
+    var sector = core.buffer_repeating<u8>(0xa5, count: 512)
+    for offset in [0, Int(capacity) - 512] {
+        assert(test.expect_ok(owner.pointee.read_at(sector.mutable_span(), offset: offset)) == 512)
+        for byte in sector.span() { assert(byte == 0) }
+    }
+}
+
+@test func created_images_reopen_in_the_runtime_decoder() {
+    for index in 0..<spec_count {
+        let bytes = memory_file.contents()
+        var file = memory_file.file(bytes)
+        test.expect_ok(storage.create_image(&file, spec(index), virtual_bytes: capacity))
+        assert_reopens(bytes)
+    }
+}
+
+// Interrupted and short positional transfers are retried to completion.
+@test func creation_retries_interrupted_and_short_transfers() {
+    for index in 0..<spec_count {
+        let bytes = memory_file.contents()
+        let state = sync.shared(core.mutex(disk_fault_file.State(fail_at: 0, short_io: true)))
+        var file = disk_fault_file.wrap(memory_file.file(bytes), state)
+        test.expect_ok(storage.create_image(&file, spec(index), virtual_bytes: capacity))
+        assert_reopens(bytes)
+    }
+}
+
+func fault_triggered(_ state: borrowing sync.Shared<Mutex<disk_fault_file.State>>) -> Bool {
+    let locked = core.lock_mutex(state.pointee)
+    return locked.pointee.failed
+}
+// Failing each write, resize and sync in turn (the first failing write is
+// torn) must always be reported. Success is never claimed after a failure.
+@test func every_failed_mutation_is_reported() {
+    for index in 0..<spec_count {
+        var fail_at = 1
+        while true {
+            let state = sync.shared(core.mutex(disk_fault_file.State(fail_at: fail_at, short_io: false)))
+            var file = disk_fault_file.wrap(memory_file.file(memory_file.contents()), state)
+            let result = build(&file, spec(index)) // data writes are mutation boundaries too
+            let failed = fault_triggered(state)
+            if !failed {
+                test.expect_ok(result) // every mutation succeeded: the sweep is complete
+                break
+            }
+            test.expect_err(result)
+            fail_at += 1
+        }
+        assert(fail_at > 1)
+    }
+}
+
+@test func creation_rejects_images_the_runtime_cannot_open() {
+    let rejected: [storage.CreateSpec; 4] = [
+        .qcow2(storage.QcowCreateOptions(cluster_bytes: 3000)),
+        .qcow2(storage.QcowCreateOptions(compat: .v0_10, compression: .zstd)),
+        .vhdx(storage.VhdxCreateOptions(log_bytes: 32 * mebibyte)),
+        .vhdx(storage.VhdxCreateOptions(block_bytes: 512 * mebibyte)),
+    ]
+    for index in 0..<4 {
+        var file = memory_file.file(memory_file.contents())
+        test.expect_err(storage.create_image(&file, rejected[index], virtual_bytes: capacity))
+    }
+    for size in [u64(0), 1000] {
+        var file = memory_file.file(memory_file.contents())
+        test.expect_err(storage.create_image(&file, .raw(.off), virtual_bytes: size))
+    }
+    // 1 TiB with 512-byte clusters needs a 256 MiB L1 table, above the
+    // runtime's 8 MiB bound.
+    var large = memory_file.file(memory_file.contents())
+    test.expect_err(storage.create_image(&large, .qcow2(storage.QcowCreateOptions(cluster_bytes: 512)),
+        virtual_bytes: 1024 * 1024 * mebibyte))
+}
+
+// Expected sizes were recorded from an independent measure command using the same inputs.
+@test func measurements_match_qemu() {
+    let default_qcow2 = storage.CreateSpec.qcow2(storage.QcowCreateOptions())
+    let gibibyte: u64 = 1024 * mebibyte
+    let one = test.expect_ok(storage.measure_new_image(default_qcow2, virtual_bytes: gibibyte))
+    assert(one.required_bytes == 393216 && one.fully_allocated_bytes == 1074135040)
+    let small = test.expect_ok(storage.measure_new_image(default_qcow2, virtual_bytes: 1000))
+    assert(small.required_bytes == 327680 && small.fully_allocated_bytes == 393216)
+    let empty = test.expect_ok(storage.measure_new_image(default_qcow2, virtual_bytes: 0))
+    assert(empty.required_bytes == 196608 && empty.fully_allocated_bytes == 196608)
+    let clusters_4k = storage.CreateSpec.qcow2(storage.QcowCreateOptions(cluster_bytes: 4096))
+    let four = test.expect_ok(storage.measure_new_image(clusters_4k, virtual_bytes: gibibyte))
+    assert(four.required_bytes == 2637824 && four.fully_allocated_bytes == 1076379648)
+    let full = storage.CreateSpec.qcow2(storage.QcowCreateOptions(preallocation: .full))
+    let preallocated = test.expect_ok(storage.measure_new_image(full, virtual_bytes: gibibyte))
+    assert(preallocated.required_bytes == 1074135040 && preallocated.fully_allocated_bytes == 1074135040)
+    let raw = test.expect_ok(storage.measure_new_image(.raw(.off), virtual_bytes: 1000))
+    assert(raw.required_bytes == 1024 && raw.fully_allocated_bytes == 1024)
+    test.expect_err(storage.measure_new_image(.vhdx(storage.VhdxCreateOptions()), virtual_bytes: gibibyte))
+}
+
+struct CompressedCount: storage.CheckReporter {
+    var findings: Int = 0
+    mutating func finding(_ finding: storage.CheckFinding) { self.findings += 1 }
+}
+// convert -c's builder: compressible clusters are packed byte by byte and
+// shared host clusters count each compressed cluster they hold; a cluster
+// that does not shrink is stored as is; the last, partial cluster is
+// zero-padded before compression. The runtime decompresses all of it.
+@test func compressed_builders_pack_clusters_that_check_and_read_back() {
+    let cluster: u64 = 65536
+    let size = 4 * cluster + 1536 // a partial final cluster
+    for compression in [storage.CompressionType.zlib, .zstd] {
+        let bytes = memory_file.contents()
+        var file = memory_file.file(bytes)
+        let options = storage.QcowCreateOptions(compression: compression)
+        var builder = test.expect_ok(storage.compressed_image_builder(options, virtual_bytes: size))
+        var expected = core.buffer_repeating<u8>(0, count: Int(size))
+        // Clusters 0 and 1 compress well; cluster 2 is incompressible
+        // (a byte sequence from a linear congruential generator).
+        for index in 0..<Int(2 * cluster) { expected[index] = u8(truncating: index / 1000) }
+        var state: u64 = 12345
+        for index in Int(2 * cluster)..<Int(3 * cluster) {
+            state = state &* 6364136223846793005 &+ 1442695040888963407 // Knuth's MMIX constants
+            expected[index] = u8(truncating: state >> 56)
+        }
+        for index in Int(4 * cluster)..<Int(size) { expected[index] = 0x7e }
+        let view = expected.span()
+        test.expect_ok(builder.pointee.store(&file, view[0..<Int(3 * cluster)], guest_offset: 0))
+        test.expect_ok(builder.pointee.store(&file, view[Int(4 * cluster)..<Int(size)], guest_offset: 4 * cluster))
+        test.expect_ok(builder.pointee.finish(&file))
+        var checked = memory_file.file(bytes)
+        var reporter = CompressedCount()
+        switch test.expect_ok(storage.check_image(&checked, format: .auto, &reporter)) {
+        case .completed(let summary):
+            assert(summary.corruptions == 0 && summary.leaks == 0 && reporter.findings == 0)
+            assert(summary.compressed_clusters == 3 && summary.allocated_clusters == 4)
+        case .unsupported_format: test.fail("not a QCOW2 image")
+        }
+        var opened = test.expect_ok(storage.decode_image(memory_file.file(bytes)))
+        var read = core.buffer_repeating<u8>(0xff, count: Int(size))
+        var done = 0
+        while done < Int(size) {
+            let window = read.mutable_span()
+            done += test.expect_ok(opened.image.pointee.read_at(inout window[done..<Int(size)], offset: done))
+        }
+        for index in 0..<Int(size) { assert(read[index] == expected[index]) }
+    }
+}

@@ -1,0 +1,524 @@
+import core
+import frontend.display
+import machines.pc.session as pc_session
+import machines.pc
+import machines.pc.machine as pc_machine
+import pc_boot_fixture as fixture
+import devices.ide_media
+import devices.isa
+import base.lifecycle
+import base.wake_signal
+import frontend.input
+import devices.network
+import sync
+import system
+import test
+import cpu.x86
+import machines.pc.rtc as pc_rtc
+
+func now() -> Int { unsafe { return sync.monotonic_nanoseconds() } }
+func wait(_ session: borrowing pc_session.Session, state: pc_session.State, after_epoch: u64 = 0) -> pc_session.Snapshot {
+    let deadline = now() + 5000000000 // Five-second host test bound; no guest timing assumption.
+    while now() < deadline {
+        let snapshot = session.snapshot()
+        if snapshot.state == state && snapshot.epoch > after_epoch { return snapshot }
+        assert(snapshot.state != .failed)
+        unsafe { let _ = system.os_clock().sleep(seconds: 0, nanoseconds: 1000000) }
+    }
+    assert(false)
+    return session.snapshot()
+}
+func bios_images(_ code: ReadSpan<u8>, vga_bios: Optional<sync.Array<u8>> = .none) -> pc_machine.Images {
+    var bytes = core.buffer_repeating<u8>(0, count: 65536) // 64-KiB ROM at F0000h/FFFF0000h.
+    let reset: [u8; 5] = [0xea, 0, 0, 0, 0xf0] // JMP FAR F000:0, at architectural reset offset FFF0h.
+    for index in 0..<5 { bytes[0xfff0 + index] = reset[index] }
+    for index in 0..<code.count { bytes[index] = code[index] }
+    let empty = sync.freeze(core.buffer<u8>(capacity: 0))
+    return pc_machine.Images(kernel: empty, initrd: empty, command: empty,
+        bios: .some(sync.freeze(consume bytes)), vga_bios: vga_bios)
+}
+func bios_out_word(_ code: inout core.Buffer<u8>, port: u16, value: u16) {
+    // Real-address MOV DX,imm16; MOV AX,imm16; OUT DX,AX.
+    for byte in [u8(0xba), u8(truncating: port), u8(port >> 8),
+                 u8(0xb8), u8(truncating: value), u8(value >> 8), u8(0xef)] { code.append(byte) }
+}
+@test func fixed_cmos_calendar_restarts_after_guest_writes_and_worker_reset_in_both_engines() {
+    var code = core.buffer<u8>(capacity: 128)
+    // CLI; SET freezes the BCD/24-hour calendar before a coherent snapshot.
+    for byte in [u8(0xfa), 0xb0, 0x0b, 0xe6, 0x70, 0xb0, 0x82, 0xe6, 0x71, 0xba, 2, 4] { code.append(byte) }
+    for register in [u8(0x32), 9, 8, 7, 4, 2, 0] {
+        // MOV AL,index; OUT 70h,AL; IN AL,71h; OUT DX,AL (firmware debugcon).
+        for byte in [u8(0xb0), register, 0xe6, 0x70, 0xe4, 0x71, 0xee] { code.append(byte) }
+    }
+    // Change and read back the staged year; reset must discard this guest write.
+    for byte in [u8(0xb0), 9, 0xe6, 0x70, 0xb0, 0x99, 0xe6, 0x71, 0xe4, 0x71, 0xee, 0xf4] { code.append(byte) }
+    let images = bios_images(code.span())
+    const snapshot_bytes: Int = 8 // Seven calendar fields followed by the dirty year readback.
+    let expected: [u8; snapshot_bytes] = [0x20, 0, 2, 0x29, 0x12, 0x34, 0x56, 0x99]
+    let source = test.expect_ok(pc_rtc.parse(core.string_bytes("2000-02-29T12:34:56")))
+    for native in [false, true] {
+        let media = ide_media.media(primary_master: ide_media.absent(), primary_slave: ide_media.absent(),
+            secondary_master: ide_media.absent(), secondary_slave: ide_media.absent())
+        var session = test.expect_ok(pc_session.start(images,
+            options: pc_machine.Options(ram_mib: 16, engine: if native { .jit } else { .interp },
+                clock: .deterministic), media: consume media, paused: true, rtc_source: source))
+        var epoch: u64 = 0
+        for iteration in 0..<2 {
+            epoch = wait(session, state: .paused, after_epoch: epoch).epoch
+            session.pause(false)
+            var received = core.buffer<u8>(capacity: snapshot_bytes)
+            let deadline = now() + 5000000000 // Five-second host scheduling bound.
+            while received.count() < snapshot_bytes && now() < deadline {
+                assert(session.snapshot().state != .failed)
+                for byte in session.firmware_output().span() { received.append(byte) }
+                unsafe { let _ = system.os_clock().sleep(seconds: 0, nanoseconds: 1000000) }
+            }
+            assert(core.bytes_equal(received.span(), expected[0..<snapshot_bytes]))
+            assert(session.output().count() == 0)
+            if iteration == 0 {
+                session.pause(true)
+                let _ = wait(session, state: .paused)
+                session.reset()
+            }
+        }
+        session.stop()
+        assert(session.snapshot().finished && session.snapshot().state == .stopped)
+    }
+}
+func wait_frame(_ session: borrowing pc_session.Session) -> display.Update {
+    let deadline = now() + 5000000000 // Host scheduling bound, independent of guest raster time.
+    while now() < deadline {
+        assert(session.snapshot().state != .failed)
+        let update = session.display_output()
+        if let _ = update.surface { return update }
+        unsafe { let _ = system.os_clock().sleep(seconds: 0, nanoseconds: 1000000) }
+    }
+    assert(false)
+    return session.display_output()
+}
+@test func pc_display_survives_stop_and_reset_discards_the_retired_selection() {
+    var code = core.buffer<u8>(capacity: 80)
+    code.append(0xfa) // CLI: wait for host control after publishing a tiny VBE mode.
+    let values: [u16; 4] = [8, 1, 32, 0x81] // XRES, YRES, BPP, ENABLED|LFB_ENABLED.
+    for index in 0..<4 {
+        bios_out_word(&code, port: 0x1ce, value: u16(index + 1))
+        bios_out_word(&code, port: 0x1cf, value: values[index])
+    }
+    // MOV DX,3C0h; MOV AL,20h; OUT DX,AL: attribute PAS enables scanout.
+    for byte in [u8(0xba), 0xc0, 3, 0xb0, 0x20, 0xee, 0xf4] { code.append(byte) }
+    let media = ide_media.media(primary_master: ide_media.absent(), primary_slave: ide_media.absent(),
+        secondary_master: ide_media.absent(), secondary_slave: ide_media.absent())
+    var session = test.expect_ok(pc_session.start(bios_images(code.span()),
+        options: pc_machine.Options(ram_mib: 16), media: consume media))
+    let first = wait_frame(session)
+    let first_surface = test.expect_some(first.surface)
+    session.pause(true)
+    let paused = wait(session, state: .paused)
+    session.reset()
+    let _ = wait(session, state: .paused, after_epoch: paused.epoch)
+    test.expect_none(session.display_output().surface)
+    // The caller's old immutable tiles remain valid across destruction of RAM.
+    assert(test.expect_some(display.capture(first)).width == 8)
+    session.pause(false)
+    let second = wait_frame(session)
+    assert(test.expect_some(second.surface).identity != first_surface.identity)
+    session.stop()
+    assert(session.snapshot().finished && session.snapshot().state == .stopped)
+    let retained = session.display_output()
+    assert(test.expect_some(retained.surface).identity == test.expect_some(second.surface).identity)
+    let frame = test.expect_some(display.capture(retained))
+    assert(frame.width == 8 && frame.height == 1)
+}
+@test func bios_reset_retains_the_image_and_restarts_from_the_architectural_vector() {
+    // Select the VGA file, skip its three-byte header, and output its entry
+    // byte through debugcon. Repeating after reset checks retained ROM ownership.
+    // MOV DX,510h; MOV AX,20h; OUT DX,AX; INC DX; four IN AL,DX;
+    // MOV DX,402h; OUT DX,AL; CLI; HLT.
+    let code: [u8; 18] = [0xba, 0x10, 5, 0xb8, 0x20, 0, 0xef, 0x42,
+        0xec, 0xec, 0xec, 0xec, 0xba, 2, 4, 0xee, 0xfa, 0xf4]
+    var vga_bios = core.buffer_repeating<u8>(0, count: 512)
+    vga_bios[0] = 0x55
+    vga_bios[1] = 0xaa
+    vga_bios[2] = 1
+    vga_bios[3] = b'R' // Fixture payload, never executed as an option ROM.
+    vga_bios[511] = u8(0) &- b'R' // Header sums to zero modulo256.
+    let media = ide_media.media(primary_master: ide_media.absent(), primary_slave: ide_media.absent(),
+        secondary_master: ide_media.absent(), secondary_slave: ide_media.absent())
+    var session = test.expect_ok(pc_session.start(bios_images(code[0..<18], vga_bios: .some(sync.freeze(consume vga_bios))), options: pc_machine.Options(ram_mib: 16),
+        media: consume media, paused: true))
+    var epoch: u64 = 0
+    for _ in 0..<2 {
+        let paused = wait(session, state: .paused, after_epoch: epoch)
+        epoch = paused.epoch
+        assert(paused.pc == 0xfff0 && paused.instructions == 0)
+        session.pause(false)
+        let deadline = now() + 5000000000 // Bound worker scheduling without fixing guest timing.
+        var received = false
+        while now() < deadline {
+            let bytes = session.firmware_output()
+            assert(session.output().count() == 0 && session.snapshot().state != .failed)
+            if bytes.count() != 0 {
+                assert(bytes.count() == 1 && bytes[0] == b'R')
+                received = true
+                break
+            }
+            unsafe { let _ = system.os_clock().sleep(seconds: 0, nanoseconds: 1000000) }
+        }
+        assert(received)
+        session.pause(true)
+        let _ = wait(session, state: .paused)
+        session.reset()
+    }
+    session.stop()
+    assert(session.snapshot().finished && session.snapshot().state == .stopped)
+}
+@test func a_full_firmware_diagnostic_mailbox_keeps_stop_bounded() {
+    // MOV DX,402h; MOV AL,'B'; OUT DX,AL; JMP back to OUT, forever.
+    let code: [u8; 8] = [0xba, 2, 4, 0xb0, b'B', 0xee, 0xeb, 0xfd]
+    let media = ide_media.media(primary_master: ide_media.absent(), primary_slave: ide_media.absent(),
+        secondary_master: ide_media.absent(), secondary_slave: ide_media.absent())
+    var session = test.expect_ok(pc_session.start(bios_images(code[0..<8]), options: pc_machine.Options(ram_mib: 16,
+        clock: .deterministic), media: consume media))
+    // RESET jump + two MOVs, then one OUT per mailbox byte, one JMP between
+    // outputs, and one pending byte retained by the epoch when the queue fills.
+    let full_work = u64(2 * pc_session.maximum_input_bytes + 4)
+    let deadline = now() + 5000000000
+    while now() < deadline && session.snapshot().instructions < full_work {
+        assert(session.snapshot().state != .failed)
+        unsafe { let _ = system.os_clock().sleep(seconds: 0, nanoseconds: 1000000) }
+    }
+    assert(session.snapshot().instructions == full_work)
+    session.stop() // Must wake the backpressured worker without draining first.
+    assert(session.snapshot().finished && session.snapshot().state == .stopped)
+    assert(session.output().count() == 0)
+    let bytes = session.firmware_output()
+    assert(bytes.count() == pc_session.maximum_input_bytes)
+    for byte in bytes.span() { assert(byte == b'B') }
+}
+@test func failed_pc_worker_retains_named_cpu_evidence_before_retirement() {
+    // OUT DX,AX to byte-only debugcon402h fails at offset6 without completing
+    // the instruction. The reset far jump establishes CS=F000h, baseF0000h.
+    let code: [u8; 7] = [0xba, 2, 4, 0xb8, 0, 0, 0xef]
+    let media = ide_media.media(primary_master: ide_media.absent(), primary_slave: ide_media.absent(),
+        secondary_master: ide_media.absent(), secondary_slave: ide_media.absent())
+    var session = test.expect_ok(pc_session.start(bios_images(code[0..<7]),
+        options: pc_machine.Options(ram_mib: 16), media: consume media))
+    let failed = wait(session, state: .failed)
+    assert(failed.pc == 6 && failed.message == "firmware debugcon requires byte I/O")
+    session.stop()
+    let values = session.failure_diagnostics()
+    var found_cs = false
+    var found_base = false
+    var found_ip = false
+    for value in values.span() {
+        if value.section != "x86" { continue }
+        if value.name == "cs" {
+            assert(value.value == 0xf000)
+            found_cs = true
+        }
+        if value.name == "cs_base" {
+            assert(value.value == 0xf0000)
+            found_base = true
+        }
+        if value.name == "rip" {
+            assert(value.value == 6)
+            found_ip = true
+        }
+    }
+    assert(found_cs && found_base && found_ip)
+}
+@test func pc_worker_pause_input_reset_and_stop_barriers() {
+    let kernel = fixture.image() // CLI;HLT stays idle, not successful process termination.
+    let images = pc_machine.Images(kernel: sync.freeze(consume kernel),
+        initrd: sync.freeze(core.buffer<u8>(capacity: 0)), command: sync.freeze(core.buffer<u8>(capacity: 0)))
+    let media = ide_media.media(primary_master: ide_media.absent(), primary_slave: ide_media.absent(),
+        secondary_master: ide_media.empty_optical(), secondary_slave: ide_media.absent())
+    var session = test.expect_ok(pc_session.start(images, options: pc_machine.Options(ram_mib: 16, clock: .deterministic),
+        media: consume media, paused: true))
+    let initial = wait(session, state: .paused)
+    assert(initial.instructions == 0)
+    let input: [u8; 2] = [1, b'x'] // Pipe bytes are data; terminal escape interpretation lives outside the worker.
+    assert(!session.submit(input[0..<2], generation: initial.generation))
+    assert(session.input_event(.key(.a, true), generation: initial.input_generation) == .inactive)
+    session.pause(false)
+    let running = wait(session, state: .running)
+    assert(session.input_event(.key(.a, true), generation: running.input_generation) == .accepted)
+    session.pause(true)
+    let paused = wait(session, state: .paused)
+    assert(paused.generation != running.generation)
+    assert(paused.input_generation != running.input_generation)
+    assert(session.input_event(.key(.a, false), generation: running.input_generation) == .inactive)
+    session.reset()
+    let reset = wait(session, state: .paused, after_epoch: initial.epoch)
+    assert(reset.instructions == 0 && reset.nanoseconds == 0)
+    assert(!session.submit(input[0..<2], generation: running.generation))
+    session.stop()
+    let stopped = session.snapshot()
+    assert(stopped.finished && stopped.state == .stopped)
+}
+
+struct NetworkLife { var created: Int = 0; var destroyed: Int = 0; var fail: Bool = false }
+struct NetworkBackend: network.Backend {
+    let life: sync.Shared<Mutex<NetworkLife>>
+    deinit { core.lock_mutex(self.life.pointee).pointee.destroyed += 1 }
+    func link_up() -> Bool { return true }
+    mutating func reset() {}
+    mutating func poll() -> Result<(), StaticString> { return .ok(()) }
+    mutating func receive() -> Result<Optional<core.Array<u8>>, StaticString> { return .ok(.none) }
+    mutating func transmit(_ frame: core.Array<u8>) -> Result<(), StaticString> { return .ok(()) }
+}
+struct NetworkFactory: network.Factory {
+    let life: sync.Shared<Mutex<NetworkLife>>
+    func create() -> Result<Unique<any network.Backend>, StaticString> {
+        let state = core.lock_mutex(self.life.pointee)
+        assert(state.pointee.created == state.pointee.destroyed) // Old sockets must close before replacement.
+        if state.pointee.fail { return .err("injected network creation failure") }
+        state.pointee.created += 1
+        return .ok(Unique<any network.Backend>(core.unique(NetworkBackend(life: self.life))))
+    }
+}
+@test func pc_network_owners_are_recreated_after_retirement_and_failures_stop_the_worker() {
+    for fail in [false, true] {
+        let life = sync.shared(core.mutex(NetworkLife(fail: fail)))
+        let images = pc_machine.Images(kernel: sync.freeze(fixture.image()),
+            initrd: sync.freeze(core.buffer<u8>(capacity: 0)), command: sync.freeze(core.buffer<u8>(capacity: 0)))
+        let media = ide_media.media(primary_master: ide_media.absent(), primary_slave: ide_media.absent(),
+            secondary_master: ide_media.absent(), secondary_slave: ide_media.absent())
+        var session = test.expect_ok(pc_session.start(images, options: pc_machine.Options(ram_mib: 16),
+            media: consume media, paused: true,
+            network: .some(Unique<any network.Factory>(core.unique(NetworkFactory(life: life))))))
+        if fail {
+            let failed = wait(session, state: .failed)
+            assert(failed.finished && failed.message == "injected network creation failure")
+        } else {
+            let first = wait(session, state: .paused)
+            session.reset()
+            let _ = wait(session, state: .paused, after_epoch: first.epoch)
+            assert(core.lock_mutex(life.pointee).pointee.created == 2)
+            assert(core.lock_mutex(life.pointee).pointee.destroyed == 1)
+        }
+        session.stop()
+        let state = core.lock_mutex(life.pointee)
+        assert(state.pointee.created == state.pointee.destroyed)
+    }
+}
+
+struct IsaLife {
+    var created: Int = 0
+    var destroyed: Int = 0
+    var retired: Int = 0
+    var accesses: Int = 0
+    var paused: Bool = false
+    var fail: Bool = false
+}
+struct IsaCard: isa.Device {
+    let life: sync.Shared<Mutex<IsaLife>>
+    var values: [u64; 2] = [0; 2]
+    var retirement_polls: Int = 0
+    deinit { core.lock_mutex(self.life.pointee).pointee.destroyed += 1 }
+    func regions() -> core.Array<isa.Region> {
+        var result = core.buffer<isa.Region>(capacity: 2)
+        result.append(isa.Region(space: .io, base: 0x220, bytes: 2, width: .word))
+        result.append(isa.Region(space: .memory, base: 0xd0000, bytes: 2, width: .word))
+        return core.freeze(consume result)
+    }
+    mutating func access(_ region: Int, offset: u64, width: Int, write: Bool, value: u64) -> Result<u64, StaticString> {
+        assert(offset == 0 && width == 2)
+        let life = core.lock_mutex(self.life.pointee)
+        assert(!life.pointee.paused)
+        life.pointee.accesses += 1
+        if write { self.values[region] = value }
+        return .ok(self.values[region])
+    }
+    mutating func reset() { self.values = [0; 2] }
+    mutating func pause(_ paused: Bool) { core.lock_mutex(self.life.pointee).pointee.paused = paused }
+    mutating func begin_retirement() { core.lock_mutex(self.life.pointee).pointee.retired += 1 }
+    mutating func poll_retirement() -> Result<lifecycle.Retirement, StaticString> {
+        self.retirement_polls += 1
+        return .ok(if self.retirement_polls < 2 { .pending } else { .retired })
+    }
+}
+struct IsaFactory: isa.Factory {
+    let life: sync.Shared<Mutex<IsaLife>>
+    func begin_generation() -> Result<(), StaticString> {
+        let life = core.lock_mutex(self.life.pointee)
+        assert(life.pointee.created == life.pointee.destroyed && life.pointee.created == life.pointee.retired)
+        if life.pointee.fail { return .err("injected ISA creation failure") }
+        life.pointee.created += 1
+        return .ok(())
+    }
+    func create(wakeup: wake_signal.Signal) -> Result<isa.Bus, StaticString> {
+        self.begin_generation()?
+        var bus = isa.bus()
+        bus.attach(isa.endpoint(Unique<any isa.Device>(core.unique(IsaCard(life: self.life))))?)?
+        return .ok(consume bus)
+    }
+}
+@test func isa_cpu_io_memory_and_reset_retirement_work_with_interpreter_and_jit() {
+    // CLI; MOV DX,220h; MOV AX,1234h; OUT DX,AX; IN AX,DX;
+    // MOV DX,402h; OUT DX,AL; MOV AX,D000h; MOV DS,AX;
+    // MOV word [0],5678h; MOV AX,[0]; OUT DX,AL; HLT.
+    // Independent instructions exercise the normalized CPU I/O and MMIO exits.
+    let code: [u8; 31] = [0xfa, 0xba, 0x20, 2, 0xb8, 0x34, 0x12, 0xef, 0xed,
+        0xba, 2, 4, 0xee, 0xb8, 0, 0xd0, 0x8e, 0xd8,
+        0xc7, 6, 0, 0, 0x78, 0x56, 0xa1, 0, 0, 0xee, 0xf4, 0xeb, 0xfd]
+    for native in [false, true] {
+        let life = sync.shared(core.mutex(IsaLife()))
+        let media = ide_media.media(primary_master: ide_media.absent(), primary_slave: ide_media.absent(),
+            secondary_master: ide_media.absent(), secondary_slave: ide_media.absent())
+        var session = test.expect_ok(pc_session.start(bios_images(code[0..<31]),
+            options: pc_machine.Options(ram_mib: 16, engine: if native { .jit } else { .interp }),
+            media: consume media, paused: true,
+            isa_factory: .some(Unique<any isa.Factory>(core.unique(IsaFactory(life: life))))))
+        var epoch: u64 = 0
+        for generation in 0..<2 {
+            let paused = wait(session, state: .paused, after_epoch: epoch)
+            epoch = paused.epoch
+            assert(core.lock_mutex(life.pointee).pointee.created == generation + 1)
+            assert(core.lock_mutex(life.pointee).pointee.paused)
+            session.pause(false)
+            let deadline = now() + 5000000000 // Bounded worker scheduling, not guest timing.
+            var received = 0
+            while now() < deadline && received < 2 {
+                assert(session.snapshot().state != .failed)
+                let output = session.firmware_output()
+                for byte in output.span() {
+                    assert(byte == (if received == 0 { u8(0x34) } else { 0x78 }))
+                    received += 1
+                }
+                unsafe { let _ = system.os_clock().sleep(seconds: 0, nanoseconds: 1000000) }
+            }
+            assert(received == 2)
+            session.pause(true)
+            let _ = wait(session, state: .paused)
+            assert(core.lock_mutex(life.pointee).pointee.accesses == (generation + 1) * 4)
+            if generation == 0 { session.reset() }
+        }
+        session.stop()
+        let observed = core.lock_mutex(life.pointee)
+        assert(observed.pointee.created == 2 && observed.pointee.destroyed == 2 && observed.pointee.retired == 2)
+    }
+}
+@test func isa_factory_failure_is_reported_by_worker() {
+    let code: [u8; 2] = [0xfa, 0xf4] // CLI; HLT, never reached on creation failure.
+    let life = sync.shared(core.mutex(IsaLife(fail: true)))
+    let media = ide_media.media(primary_master: ide_media.absent(), primary_slave: ide_media.absent(),
+        secondary_master: ide_media.absent(), secondary_slave: ide_media.absent())
+    var session = test.expect_ok(pc_session.start(bios_images(code[0..<2]),
+        options: pc_machine.Options(ram_mib: 16), media: consume media,
+        isa_factory: .some(Unique<any isa.Factory>(core.unique(IsaFactory(life: life))))))
+    let failure = wait(session, state: .failed)
+    assert(failure.finished && failure.message == "injected ISA creation failure")
+    session.stop()
+}
+
+@test func host_reset_keeps_the_cpu_profile_for_each_execution_backend() {
+    // CPUID.80000001:EDX.LM becomes ASCII '0'/'1' on diagnostic port402h.
+    // CLI; MOV EAX,80000001h; CPUID; SHR EDX,29; AND DL,1; ADD DL,'0';
+    // MOV AL,DL; MOV DX,402h; OUT DX,AL; HLT. Prefix66 selects dword ops.
+    let code: [u8;26] = [0xfa,0x66,0xb8,1,0,0,0x80,0x0f,0xa2,0x66,0xc1,0xea,29,
+        0x80,0xe2,1,0x80,0xc2,b'0',0x88,0xd0,0xba,2,4,0xee,0xf4]
+    for profile in [x86.Profile.x86,.x64] {
+        for native in [false,true] {
+            let media = ide_media.media(primary_master: ide_media.absent(),primary_slave: ide_media.absent(),
+                secondary_master: ide_media.absent(),secondary_slave: ide_media.absent())
+            var session = test.expect_ok(pc_session.start(bios_images(code[0..<26]),
+                options: pc_machine.Options(profile: profile,ram_mib: 16,engine: if native { .jit } else { .interp }),
+                media: consume media,paused: true))
+            var epoch: u64 = 0
+            for iteration in 0..<2 {
+                let paused = wait(session,state: .paused,after_epoch: epoch)
+                epoch = paused.epoch
+                assert(paused.pc == 0xfff0 && paused.instructions == 0)
+                session.pause(false)
+                let deadline = now()+5000000000 // Five seconds for host worker scheduling.
+                var received = false
+                while now() < deadline {
+                    let bytes = session.firmware_output()
+                    assert(session.snapshot().state != .failed)
+                    if bytes.count() != 0 {
+                        assert(bytes.count() == 1 && bytes[0] == (if profile == .x64 { b'1' } else { b'0' }))
+                        received = true
+                        break
+                    }
+                    unsafe { let _ = system.os_clock().sleep(seconds: 0,nanoseconds: 1000000) }
+                }
+                assert(received && session.output().count() == 0)
+                if iteration == 0 {
+                    session.pause(true)
+                    let _ = wait(session,state: .paused)
+                    session.reset()
+                }
+            }
+            session.stop()
+            assert(session.snapshot().finished && session.snapshot().state == .stopped)
+        }
+    }
+}
+
+@test func boot_preference_survives_worker_reset_in_both_backends() {
+    // CLI; MOV AL,3Dh; OUT 70h,AL; IN AL,71h; MOV DX,402h; OUT DX,AL; HLT.
+    // Report the firmware CMOS byte through the diagnostic mailbox.
+    let code: [u8;12] = [0xfa,0xb0,0x3d,0xe6,0x70,0xe4,0x71,0xba,2,4,0xee,0xf4]
+    for device in [pc.BootDevice.disk,.cdrom] {
+        for native in [false,true] {
+            let media = ide_media.media(primary_master: ide_media.absent(),primary_slave: ide_media.absent(),
+                secondary_master: ide_media.empty_optical(),secondary_slave: ide_media.absent())
+            var session = test.expect_ok(pc_session.start(bios_images(code[0..<12]),
+                options: pc_machine.Options(boot_device: device,ram_mib: 16,engine: if native { .jit } else { .interp }),
+                media: consume media,paused: true))
+            var epoch: u64 = 0
+            for iteration in 0..<2 {
+                let paused = wait(session,state: .paused,after_epoch: epoch)
+                epoch = paused.epoch
+                session.pause(false)
+                let deadline = now()+5000000000 // Five-second worker scheduling bound.
+                var received = false
+                while now() < deadline {
+                    let bytes = session.firmware_output()
+                    assert(session.snapshot().state != .failed)
+                    if bytes.count() != 0 {
+                        assert(bytes.count() == 1 && bytes[0] == (if device == .cdrom { u8(0x23) } else { 2 }))
+                        received = true
+                        break
+                    }
+                    unsafe { let _ = system.os_clock().sleep(seconds: 0,nanoseconds: 1000000) }
+                }
+                assert(received && session.output().count() == 0)
+                if iteration == 0 {
+                    session.pause(true)
+                    let _ = wait(session,state: .paused)
+                    session.reset()
+                }
+            }
+            session.stop()
+            assert(session.snapshot().finished && session.snapshot().state == .stopped)
+        }
+    }
+}
+
+@test func serial_agent_configuration_survives_host_reset_without_inventing_a_connection() {
+    let halt: [u8; 2] = [0xfa, 0xf4] // CLI; HLT, no guest serial driver.
+    for profile in [x86.Profile.x86, x86.Profile.x64] {
+        let media = ide_media.media(primary_master: ide_media.absent(), primary_slave: ide_media.absent(),
+            secondary_master: ide_media.absent(), secondary_slave: ide_media.absent())
+        var session = test.expect_ok(pc_session.start(bios_images(halt[0..<2]),
+            options: pc_machine.Options(profile: profile, ram_mib: 16), media: consume media, agent: true, clipboard: true))
+        let first = wait(session, state: .running)
+        assert(session.guest_status().enabled && !session.guest_status().connected)
+        assert(session.clipboard_status().enabled && !session.clipboard_status().ready)
+        assert(!session.clipboard_copy())
+        assert(!session.guest_request(.ping) && !session.guest_request(.shutdown))
+        assert(!session.guest_transfer_cancel())
+        session.pause(true)
+        let _ = wait(session, state: .paused)
+        assert(!session.guest_request(.info))
+        session.reset()
+        let _ = wait(session, state: .paused, after_epoch: first.epoch)
+        assert(session.guest_status().enabled && !session.guest_status().ready)
+        assert(session.clipboard_status().enabled && !session.clipboard_status().connected)
+        session.stop()
+        assert(session.snapshot().finished && !session.guest_status().connected)
+        assert(!session.guest_request(.reboot))
+    }
+}

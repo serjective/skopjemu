@@ -1,0 +1,877 @@
+// Fetch only the next required byte; looking past an instruction can raise a spurious fault.
+struct Decoder {
+    var position: Int = 0
+    var mode: Mode
+    var default32: Bool // Cached CS.D, independent of CR0.PE and instruction prefixes.
+    var operand_width: Int
+    var address_width: Int
+    var rex: u8 = 0
+    var had_rex: Bool = false // VEX rejects even a REX canceled by a later legacy prefix.
+    var segment: Segment = .ordinary
+    var operand_override: Bool = false
+    var address_override: Bool = false
+    var instruction: Instruction = Instruction()
+    mutating func byte(_ bytes: ReadSpan<u8>) -> Result<u8, DecodeError> {
+        if self.position == maximum_instruction_bytes { return .err(.too_long) }
+        if self.position >= bytes.count { return .err(.need_byte) }
+        let value = bytes[self.position]
+        self.instruction.bytes[self.position] = value
+        self.position += 1
+        return .ok(value)
+    }
+    mutating func immediate(_ bytes: ReadSpan<u8>, width: Int, signed: Bool = false) -> Result<u64, DecodeError> {
+        var value: u64 = 0
+        for index in 0..<width { value |= u64(self.byte(bytes)?) << u64(index * 8) }
+        return .ok(if signed { sign_extend(value, width: width) } else { value })
+    }
+    mutating func prefix(_ byte: u8) -> Bool {
+        // REX must immediately precede the opcode (or its escape). A legacy
+        // prefix after REX cancels that REX; another REX replaces it.
+        if self.mode == .long64 && byte >= 0x40 && byte <= 0x4f {
+            self.rex = byte
+            self.had_rex = true
+            return true
+        }
+        switch byte {
+        case 0x66: self.operand_override = true
+        case 0x67: self.address_override = true
+        case 0x64: self.segment = .fs
+        case 0x65: self.segment = .gs
+        case 0x2e: self.segment = if self.mode == .long64 { .ordinary } else { .cs }
+        case 0x26: self.segment = if self.mode == .long64 { .ordinary } else { .es }
+        case 0x36: self.segment = if self.mode == .long64 { .ordinary } else { .ss }
+        case 0x3e: self.segment = if self.mode == .long64 { .ordinary } else { .ds }
+        case 0xf0: self.instruction.lock = true
+        case 0xf2, 0xf3: self.instruction.repeat = byte
+        default: return false
+        }
+        self.rex = 0
+        return true
+    }
+    mutating func widths() {
+        if self.operand_override { self.operand_width = if self.default32 { 2 } else { 4 } }
+        if self.address_override { self.address_width = if self.mode == .long64 || !self.default32 { 4 } else { 2 } }
+        if self.rex & 8 != 0 { self.operand_width = 8 } // REX.W overrides 66.
+    }
+    func reg(_ encoding: Int, width: Int) -> Operand {
+        return register_operand(encoding, width: width, rex: self.rex != 0)
+    }
+    mutating func memory16(_ bytes: ReadSpan<u8>, mod: u8, rm: u8) -> Result<Address, DecodeError> {
+        // ModR/M 16-bit addressing table: BX+SI, BX+DI, BP+SI, BP+DI,
+        // SI, DI, BP (or disp16 with mod=00), BX. No SIB exists here.
+        let bases: [Int; 8] = [3, 3, 5, 5, 6, 7, 5, 3]
+        let indices: [Int; 8] = [6, 7, 6, 7, -1, -1, -1, -1]
+        var address = Address(base: bases[Int(rm)], index: indices[Int(rm)], width: 2, segment: self.segment, legacy_segments: true)
+        if mod == 0 && rm == 6 {
+            address.base = -1
+            address.displacement = self.immediate(bytes, width: 2)?
+        } else if mod != 0 {
+            address.displacement = self.immediate(bytes, width: if mod == 1 { 1 } else { 2 }, signed: true)?
+        }
+        return .ok(address)
+    }
+    mutating func rm_operand(_ bytes: ReadSpan<u8>, modrm: u8, width: Int) -> Result<Operand, DecodeError> {
+        let mod = modrm >> 6
+        let rm = modrm & 7
+        let base_extension = if self.rex & 1 != 0 { 8 } else { 0 }
+        if mod == 3 { return .ok(self.reg(Int(rm) + base_extension, width: width)) }
+        if self.address_width == 2 {
+            return .ok(Operand(kind: .memory, width: width, address: self.memory16(bytes, mod: mod, rm: rm)?))
+        }
+        var address = Address(base: Int(rm) + base_extension, width: self.address_width, segment: self.segment,
+                              legacy_segments: self.mode != .long64)
+        var displacement32 = false
+        if rm == 4 { // SIB follows the ModR/M byte, before any displacement.
+            let sib = self.byte(bytes)?
+            let index = Int((sib >> 3) & 7) + (if self.rex & 2 != 0 { 8 } else { 0 })
+            address.scale = u64(sib >> 6)
+            address.index = if index == stack_pointer { -1 } else { index }
+            address.base = Int(sib & 7) + base_extension
+            if mod == 0 && sib & 7 == 5 {
+                address.base = -1
+                displacement32 = true
+            }
+        } else if mod == 0 && rm == 5 {
+            address.base = -1
+            // In 64-bit mode, 67 selects EIP-relative addressing with 32-bit
+            // wrapping; it does not turn this encoding into absolute disp32.
+            address.rip_relative = self.mode == .long64
+            displacement32 = true
+        }
+        if mod == 1 { address.displacement = self.immediate(bytes, width: 1, signed: true)? }
+        else if mod == 2 || displacement32 { address.displacement = self.immediate(bytes, width: 4, signed: true)? }
+        return .ok(Operand(kind: .memory, width: width, address: address))
+    }
+    mutating func pair(_ bytes: ReadSpan<u8>, width: Int, reverse: Bool = false) -> Result<(), DecodeError> {
+        let modrm = self.byte(bytes)?
+        let register = Int((modrm >> 3) & 7) + (if self.rex & 4 != 0 { 8 } else { 0 })
+        let rm = self.rm_operand(bytes, modrm: modrm, width: width)?
+        let reg = self.reg(register, width: width)
+        self.instruction.destination = if reverse { reg } else { rm }
+        self.instruction.source = if reverse { rm } else { reg }
+        return .ok(())
+    }
+    mutating func far_pointer(_ bytes: ReadSpan<u8>, modrm: u8, segment: Segment) -> Result<(), DecodeError> {
+        if modrm >> 6 == 3 { return .err(.invalid) }
+        self.instruction.operation = .load_far_pointer
+        self.instruction.segment_register = segment
+        let destination = Int((modrm >> 3) & 7) + (if self.rex & 4 != 0 { 8 } else { 0 })
+        self.instruction.destination = self.reg(destination,width: self.operand_width)
+        // Execution checks the combined extent, as for indirect far JMP.
+        self.instruction.source = self.rm_operand(bytes,modrm: modrm,width: self.operand_width)?
+        return .ok(())
+    }
+    mutating func extending_move(_ bytes: ReadSpan<u8>, source_width: Int, signed: Bool) -> Result<(), DecodeError> {
+        let modrm = self.byte(bytes)?
+        let register = Int((modrm >> 3) & 7) + (if self.rex & 4 != 0 { 8 } else { 0 })
+        self.instruction.operation = if signed { .move_sign_extend } else { .move_zero_extend }
+        self.instruction.destination = self.reg(register, width: self.operand_width)
+        self.instruction.source = self.rm_operand(bytes, modrm: modrm, width: source_width)?
+        return .ok(())
+    }
+    mutating func relative(_ bytes: ReadSpan<u8>, operation: Operation, width: Int) -> Result<(), DecodeError> {
+        self.instruction.operation = operation
+        let target_width = if width == 1 { if self.mode == .long64 { 8 } else { if self.default32 { 4 } else { 2 } } } else { self.operand_width }
+        self.instruction.source = immediate_operand(self.immediate(bytes, width: width, signed: true)?, width: target_width)
+        return .ok(())
+    }
+    func stack_width() -> Int {
+        // Default-64 stack operations still honor a final REX.W over 66.
+        // Intel XED DF64 (datafiles/xed-eOSZ.txt) uses the resolved operand
+        // size; a legacy prefix after REX has already canceled that REX.
+        return if self.mode == .long64 { if self.operand_width == 2 { 2 } else { 8 } } else { self.operand_width }
+    }
+    mutating func segment_stack(_ segment: Segment, operation: Operation) -> Result<(), DecodeError> {
+        assert(operation == .push_segment || operation == .pop_segment)
+        if self.mode == .long64 && segment != .fs && segment != .gs { return .err(.invalid) }
+        if self.instruction.repeat != 0 { return .err(.unsupported) }
+        self.instruction.operation = operation
+        self.instruction.segment_register = segment
+        // The implicit operand records slot width; no immediate bytes follow.
+        self.instruction.source = immediate_operand(0,width: self.stack_width())
+        return .ok(())
+    }
+    func near_width() -> Int {
+        // In 64-bit mode, 66 cannot narrow near CALL/JMP/RET, unlike PUSH/POP.
+        return if self.mode == .long64 { 8 } else { self.operand_width }
+    }
+}
+func arithmetic_operation(_ selector: u8) -> Operation {
+    switch selector {
+    case 0: return .add
+    case 1: return .bit_or
+    case 2: return .adc
+    case 3: return .sbb
+    case 4: return .bit_and
+    case 5: return .subtract
+    case 6: return .bit_xor
+    default: return .compare
+    }
+}
+func decode_arithmetic(_ decoder: inout Decoder, _ bytes: ReadSpan<u8>, opcode: u8) -> Result<(), DecodeError> {
+    decoder.instruction.operation = arithmetic_operation(opcode >> 3)
+    let form = opcode & 7
+    let width = if form & 1 == 0 { 1 } else { decoder.operand_width }
+    if form <= 3 { return decoder.pair(bytes, width: width, reverse: form & 2 != 0) }
+    decoder.instruction.destination = decoder.reg(0, width: width)
+    let immediate = decoder.immediate(bytes, width: if width == 8 { 4 } else { width }, signed: width == 8)?
+    decoder.instruction.source = immediate_operand(immediate, width: width)
+    return .ok(())
+}
+func decode_moffs(_ decoder: inout Decoder, _ bytes: ReadSpan<u8>, opcode: u8) -> Result<(), DecodeError> {
+    let width = if opcode & 1 == 0 { 1 } else { decoder.operand_width }
+    let offset = decoder.immediate(bytes, width: decoder.address_width)?
+    let segment: Segment = if decoder.segment == .ordinary { .ds } else { decoder.segment }
+    let memory_operand = Operand(kind: .memory, width: width,
+        address: Address(displacement: offset, width: decoder.address_width, segment: segment,
+                         legacy_segments: decoder.mode != .long64))
+    let accumulator_operand = decoder.reg(accumulator, width: width)
+    decoder.instruction.operation = .move
+    let loading = opcode & 2 == 0
+    decoder.instruction.destination = if loading { accumulator_operand } else { memory_operand }
+    decoder.instruction.source = if loading { memory_operand } else { accumulator_operand }
+    return .ok(())
+}
+func decode_string(_ decoder: inout Decoder, opcode: u8) -> Result<(), DecodeError> {
+    let comparing = opcode == 0xa6 || opcode == 0xa7
+    let scanning = opcode == 0xae || opcode == 0xaf
+    let moving = opcode == 0xa4 || opcode == 0xa5
+    // F2 MOVS/STOS/LODS are count-only REP aliases used by DOS and Windows 3.1.
+    let width = if opcode & 1 == 0 { 1 } else { decoder.operand_width }
+    let loading = opcode == 0xac || opcode == 0xad
+    decoder.instruction.operation = if moving { .move_string } else { if loading { .load_string } else { .store_string } }
+    decoder.instruction.destination = Operand(kind: .memory, width: width,
+        address: Address(base: destination_index, width: decoder.address_width, segment: .es,
+                         legacy_segments: decoder.mode != .long64))
+    if loading { decoder.instruction.destination = decoder.reg(accumulator, width: width) }
+    if comparing { decoder.instruction.operation = .compare_string }
+    if scanning { decoder.instruction.operation = .scan_string }
+    if moving || loading || comparing {
+        let segment: Segment = if decoder.segment == .ordinary { .ds } else { decoder.segment }
+        decoder.instruction.source = Operand(kind: .memory, width: width,
+            address: Address(base: source_index, width: decoder.address_width, segment: segment,
+                             legacy_segments: decoder.mode != .long64))
+    } else { decoder.instruction.source = decoder.reg(accumulator, width: width) }
+    decoder.instruction.second_source = decoder.reg(count_register, width: decoder.address_width)
+    return .ok(())
+}
+func decode_group(_ decoder: inout Decoder, _ bytes: ReadSpan<u8>, opcode: u8) -> Result<(), DecodeError> {
+    let modrm = decoder.byte(bytes)?
+    let group = (modrm >> 3) & 7
+    let width = if opcode == 0x80 || opcode == 0xc6 || opcode == 0xfe || opcode == 0xf6 { 1 } else { decoder.operand_width }
+    if opcode == 0xff && (group == 3 || group == 5) {
+        if modrm >> 6 == 3 { return .err(.invalid) } // Far CALL/JMP require a selector:offset in memory.
+        if group == 3 && decoder.instruction.repeat != 0 { return .err(.unsupported) }
+        decoder.instruction.operation = if group == 3 { .far_call } else { .far_jump }
+        decoder.instruction.source = decoder.rm_operand(bytes, modrm: modrm, width: decoder.operand_width)?
+        return .ok(())
+    }
+    if opcode == 0xff && (group == 2 || group == 4 || group == 6) {
+        decoder.instruction.operation = if group == 2 { .call } else { if group == 4 { .jump } else { .push } }
+        let transfer_width = if group == 6 { decoder.stack_width() } else { decoder.near_width() }
+        decoder.instruction.source = decoder.rm_operand(bytes, modrm: modrm, width: transfer_width)?
+        return .ok(())
+    }
+    decoder.instruction.destination = decoder.rm_operand(bytes, modrm: modrm, width: width)?
+    if opcode == 0xfe || opcode == 0xff {
+        if group > 1 { return .err(.unsupported) }
+        decoder.instruction.operation = if group == 0 { .increment } else { .decrement }
+        return .ok(())
+    }
+    if opcode == 0xf6 || opcode == 0xf7 {
+        if group == 6 || group == 7 {
+            decoder.instruction.operation = if group == 6 { .divide_unsigned } else { .divide_signed }
+            decoder.instruction.source = decoder.instruction.destination
+            decoder.instruction.destination = decoder.reg(accumulator, width: width)
+            return .ok(())
+        }
+        if group == 4 || group == 5 {
+            decoder.instruction.operation = if group == 4 { .multiply_unsigned } else { .multiply_signed }
+            decoder.instruction.second_source = decoder.instruction.destination
+            decoder.instruction.source = decoder.reg(accumulator, width: width)
+            decoder.instruction.destination = decoder.instruction.source
+            return .ok(())
+        }
+        if group == 2 || group == 3 {
+            decoder.instruction.operation = if group == 2 { .complement } else { .negate }
+            return .ok(())
+        }
+        if group != 0 { return .err(.unsupported) }
+        decoder.instruction.operation = .test
+    } else if opcode == 0xc6 || opcode == 0xc7 {
+        if modrm == 0xf8 { return .err(.unsupported) }
+        if group != 0 { return .err(.invalid) }
+        decoder.instruction.operation = .move
+    } else { decoder.instruction.operation = arithmetic_operation(group) }
+    let immediate_width = if opcode == 0x83 { 1 } else { if width == 8 { 4 } else { width } }
+    let immediate = decoder.immediate(bytes, width: immediate_width, signed: opcode == 0x83 || width == 8)?
+    decoder.instruction.source = immediate_operand(immediate, width: width)
+    return .ok(())
+}
+// Split this family out to stay within the compiler's per-function borrow-analysis budget.
+func decode_debug_transfer(_ decoder: inout Decoder, _ bytes: ReadSpan<u8>, opcode: u8) -> Result<(), DecodeError> {
+    let modrm = decoder.byte(bytes)?
+    // MOV DR ignores ModR/M.mod, 66 and REX.W: no memory operand,
+    // SIB or displacement is fetched. REX.B extends the GPR only.
+    if decoder.rex & 4 != 0 { return .err(.invalid) }
+    if decoder.instruction.repeat != 0 { return .err(.unsupported) }
+    decoder.instruction.debug_register = (modrm>>3)&7
+    decoder.instruction.operation = if opcode == 0x21 { .debug_read } else { .debug_write }
+    let register = Int(modrm & 7)+(if decoder.rex & 1 != 0 { 8 } else { 0 })
+    let operand = decoder.reg(register,width: if decoder.mode == .long64 { 8 } else { 4 })
+    if opcode == 0x21 { decoder.instruction.destination = operand }
+    else { decoder.instruction.source = operand }
+    return .ok(())
+}
+func decode_opcode(_ decoder: inout Decoder, _ bytes: ReadSpan<u8>, opcode: u8) -> Result<(), DecodeError> {
+    // Keep I/O cases outside this switch to stay within the borrow-analysis relation-facts budget.
+    if scalar_port_opcode(opcode) { return decode_scalar_port(&decoder,bytes,opcode: opcode) }
+    if opcode < 0x40 && opcode & 7 <= 5 { return decode_arithmetic(&decoder, bytes, opcode: opcode) }
+    if opcode >= 0x40 && opcode <= 0x4f {
+        decoder.instruction.operation = if opcode & 8 == 0 { .increment } else { .decrement }
+        decoder.instruction.destination = decoder.reg(Int(opcode & 7), width: decoder.operand_width)
+        return .ok(())
+    }
+    if opcode >= 0xb0 && opcode <= 0xbf {
+        let width = if opcode < 0xb8 { 1 } else { decoder.operand_width }
+        decoder.instruction.operation = .move
+        decoder.instruction.destination = decoder.reg(Int(opcode & 7) + (if decoder.rex & 1 != 0 { 8 } else { 0 }), width: width)
+        decoder.instruction.source = immediate_operand(decoder.immediate(bytes, width: width)?, width: width)
+        return .ok(())
+    }
+    if opcode >= 0x50 && opcode <= 0x5f {
+        let register = decoder.reg(Int(opcode & 7) + (if decoder.rex & 1 != 0 { 8 } else { 0 }), width: decoder.stack_width())
+        decoder.instruction.operation = if opcode < 0x58 { .push } else { .pop }
+        if opcode < 0x58 { decoder.instruction.source = register } else { decoder.instruction.destination = register }
+        return .ok(())
+    }
+    if opcode >= 0x70 && opcode <= 0x7f {
+        decoder.instruction.condition = opcode & 15
+        return decoder.relative(bytes, operation: .branch, width: 1)
+    }
+    switch opcode {
+    case 0x60, 0x61:
+        if decoder.mode == .long64 { return .err(.invalid) }
+        if decoder.instruction.repeat != 0 { return .err(.unsupported) }
+        decoder.instruction.operation = if opcode == 0x60 { .push_all } else { .pop_all }
+        decoder.instruction.destination = decoder.reg(stack_pointer,width: decoder.operand_width)
+    case 0x62:
+        // CS64 or ModR/M.mod=11 selects EVEX, an unsupported family rather than invalid BOUND.
+        if decoder.mode == .long64 { return .err(.unsupported) }
+        let modrm = decoder.byte(bytes)?
+        if modrm >> 6 == 3 { return .err(.unsupported) }
+        if decoder.instruction.repeat != 0 { return .err(.unsupported) }
+        decoder.instruction.operation = .check_bounds
+        decoder.instruction.destination = decoder.reg(Int((modrm >> 3) & 7),width: decoder.operand_width)
+        decoder.instruction.source = decoder.rm_operand(bytes,modrm: modrm,width: 2*decoder.operand_width)?
+    case 0x27, 0x2f, 0x37, 0x3f:
+        if decoder.mode == .long64 { return .err(.invalid) }
+        if decoder.instruction.repeat != 0 { return .err(.unsupported) }
+        switch opcode {
+        case 0x27: decoder.instruction.operation = .adjust_decimal_add
+        case 0x2f: decoder.instruction.operation = .adjust_decimal_subtract
+        case 0x37: decoder.instruction.operation = .adjust_ascii_add
+        default: decoder.instruction.operation = .adjust_ascii_subtract
+        }
+        let unpacked = unpacked_decimal_adjust_operation(decoder.instruction.operation)
+        decoder.instruction.destination = decoder.reg(accumulator,width: if unpacked { 2 } else { 1 })
+    case 0x06: return decoder.segment_stack(.es,operation: .push_segment)
+    case 0x0e: return decoder.segment_stack(.cs,operation: .push_segment)
+    case 0x16: return decoder.segment_stack(.ss,operation: .push_segment)
+    case 0x1e: return decoder.segment_stack(.ds,operation: .push_segment)
+    case 0x07: return decoder.segment_stack(.es,operation: .pop_segment)
+    case 0x17: return decoder.segment_stack(.ss,operation: .pop_segment)
+    case 0x1f: return decoder.segment_stack(.ds,operation: .pop_segment)
+    case 0x9b:
+        decoder.instruction.x87_encoding = true
+        if decoder.instruction.repeat != 0 { return .err(.unsupported) }
+        decoder.instruction.operation = .wait_fpu
+    case 0xd8, 0xd9, 0xda, 0xdb, 0xdc, 0xdd, 0xde, 0xdf: return decode_fpu(&decoder, bytes, opcode: opcode)
+    case 0x98:
+        // CBW/CWDE/CDQE: the operand attribute selects the destination;
+        // its low half is the implicit source. REX.R/B do not select registers.
+        decoder.instruction.operation = .move_sign_extend
+        decoder.instruction.destination = decoder.reg(accumulator, width: decoder.operand_width)
+        decoder.instruction.source = decoder.reg(accumulator, width: decoder.operand_width / 2)
+    case 0x99:
+        // CWD/CDQ/CQO writes only the high register of the dividend pair.
+        decoder.instruction.operation = .sign_fill
+        decoder.instruction.destination = decoder.reg(data_register, width: decoder.operand_width)
+        decoder.instruction.source = decoder.reg(accumulator, width: decoder.operand_width)
+    case 0x6c, 0x6d, 0x6e, 0x6f: return decode_port_string(&decoder,opcode: opcode)
+    case 0x69, 0x6b:
+        decoder.instruction.operation = .multiply_truncated
+        decoder.pair(bytes, width: decoder.operand_width, reverse: true)?
+        // IMUL imm8 and the qword form's imm32 sign-extend to operand width.
+        let immediate_width = if opcode == 0x6b { 1 } else { if decoder.operand_width == 8 { 4 } else { decoder.operand_width } }
+        let factor = decoder.immediate(bytes, width: immediate_width, signed: true)?
+        decoder.instruction.second_source = immediate_operand(factor, width: decoder.operand_width)
+    case 0x63:
+        if decoder.mode == .long64 {
+            return decoder.extending_move(bytes, source_width: if decoder.operand_width == 2 { 2 } else { 4 }, signed: true)
+        }
+        if decoder.mode == .real16 { return .err(.invalid) }
+        if decoder.instruction.repeat != 0 { return .err(.unsupported) }
+        decoder.instruction.operation = .adjust_rpl
+        return decoder.pair(bytes,width: 2)
+    case 0xc0, 0xc1, 0xd0, 0xd1, 0xd2, 0xd3:
+        let modrm = decoder.byte(bytes)?
+        let group = (modrm >> 3) & 7
+        switch group {
+        case 0: decoder.instruction.operation = .rotate_left
+        case 1: decoder.instruction.operation = .rotate_right
+        case 2: decoder.instruction.operation = .rotate_carry_left
+        case 3: decoder.instruction.operation = .rotate_carry_right
+        case 4: decoder.instruction.operation = .shift_left
+        case 5: decoder.instruction.operation = .shift_right
+        case 7: decoder.instruction.operation = .shift_signed
+        default: return .err(.unsupported)
+        }
+        let width = if opcode & 1 == 0 { 1 } else { decoder.operand_width }
+        decoder.instruction.destination = decoder.rm_operand(bytes, modrm: modrm, width: width)?
+        if opcode == 0xc0 || opcode == 0xc1 {
+            decoder.instruction.source = immediate_operand(decoder.immediate(bytes, width: 1)?, width: 1)
+        } else if opcode == 0xd0 || opcode == 0xd1 {
+            decoder.instruction.source = immediate_operand(1, width: 1)
+        } else { decoder.instruction.source = decoder.reg(count_register, width: 1) }
+    case 0x80, 0x81, 0x83, 0xc6, 0xc7, 0xf6, 0xf7, 0xfe, 0xff:
+        return decode_group(&decoder, bytes, opcode: opcode)
+    case 0x88, 0x89, 0x8a, 0x8b:
+        decoder.instruction.operation = .move
+        return decoder.pair(bytes, width: if opcode & 1 == 0 { 1 } else { decoder.operand_width }, reverse: opcode & 2 != 0)
+    case 0x8f:
+        let modrm = decoder.byte(bytes)?
+        // POP /0 uses default-64 stack operands. REX.R does not extend an
+        // opcode selector. Other selectors can overlap AMD XOP prefixes;
+        // keep those explicitly unsupported instead of inventing #UD.
+        if (modrm >> 3) & 7 != 0 { return .err(.unsupported) }
+        decoder.instruction.operation = .pop
+        decoder.instruction.destination = decoder.rm_operand(bytes, modrm: modrm, width: decoder.stack_width())?
+    case 0x8c, 0x8e:
+        let modrm = decoder.byte(bytes)?
+        let selector = (modrm >> 3) & 7
+        if selector > 5 || (opcode == 0x8e && selector == 1) { return .err(.invalid) } // No MOV to CS; slots 6/7 are reserved.
+        // REX.R cannot extend the six segment-register selectors; REX.B still extends the GPR.
+        let segments = [Segment.es, .cs, .ss, .ds, .fs, .gs]
+        decoder.instruction.segment_register = segments[Int(selector)]
+        decoder.instruction.operation = if opcode == 0x8c { .segment_read } else { .segment_write }
+        // Selector memory accesses are words, including REX.W. Register stores
+        // zero-extend according to operand size. The system oracle places a
+        // REX.W source at the last two bytes of a mapped page to check this.
+        let width = if opcode == 0x8c && modrm >> 6 == 3 { decoder.operand_width } else { 2 }
+        let operand = decoder.rm_operand(bytes, modrm: modrm, width: width)?
+        if opcode == 0x8c { decoder.instruction.destination = operand }
+        else { decoder.instruction.source = operand }
+    case 0x84, 0x85, 0x86, 0x87:
+        decoder.instruction.operation = if opcode & 2 == 0 { .test } else { .exchange }
+        return decoder.pair(bytes, width: if opcode & 1 == 0 { 1 } else { decoder.operand_width })
+    case 0xa8, 0xa9:
+        let width = if opcode == 0xa8 { 1 } else { decoder.operand_width }
+        let immediate_width = if width == 8 { 4 } else { width }
+        decoder.instruction.operation = .test
+        decoder.instruction.destination = decoder.reg(accumulator, width: width)
+        decoder.instruction.source = immediate_operand(
+            decoder.immediate(bytes, width: immediate_width, signed: width == 8)?, width: width)
+    case 0x8d:
+        decoder.instruction.operation = .lea
+        decoder.pair(bytes, width: decoder.operand_width, reverse: true)?
+        if decoder.instruction.source.kind != .memory { return .err(.invalid) }
+    case 0x90:
+        // The accumulator-self encoding is architectural NOP, not a dword
+        // register write. F3 selects PAUSE, whose spin-wait hint needs no extra
+        // architectural state in this exclusive single-vCPU runner.
+        if decoder.rex & 1 != 0 {
+            decoder.instruction.operation = .exchange
+            decoder.instruction.destination = decoder.reg(0, width: decoder.operand_width)
+            decoder.instruction.source = decoder.reg(8, width: decoder.operand_width)
+        }
+    case 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97:
+        if decoder.instruction.repeat != 0 { return .err(.unsupported) }
+        let register = Int(opcode & 7) + (if decoder.rex & 1 != 0 { 8 } else { 0 })
+        decoder.instruction.operation = .exchange
+        decoder.instruction.destination = decoder.reg(accumulator,width: decoder.operand_width)
+        decoder.instruction.source = decoder.reg(register,width: decoder.operand_width)
+    case 0x68, 0x6a:
+        decoder.instruction.operation = .push
+        let width = decoder.stack_width()
+        let immediate_width = if opcode == 0x6a { 1 } else { if width == 8 { 4 } else { width } }
+        decoder.instruction.source = immediate_operand(decoder.immediate(bytes, width: immediate_width, signed: true)?, width: width)
+    case 0xe0, 0xe1, 0xe2, 0xe3:
+        switch opcode {
+        case 0xe0: decoder.instruction.operation = .loop_not_equal
+        case 0xe1: decoder.instruction.operation = .loop_equal
+        case 0xe2: decoder.instruction.operation = .loop_count
+        default: decoder.instruction.operation = .branch_count_zero
+        }
+        decoder.instruction.destination = decoder.reg(count_register, width: decoder.address_width)
+        let target_width = if decoder.mode == .long64 { 8 } else { decoder.operand_width }
+        let displacement = decoder.immediate(bytes, width: 1, signed: true)?
+        decoder.instruction.source = immediate_operand(displacement, width: target_width)
+    case 0xe8, 0xe9, 0xeb:
+        let width = if opcode == 0xeb { 1 } else { if decoder.mode == .long64 { 4 } else { decoder.operand_width } }
+        return decoder.relative(bytes, operation: if opcode == 0xe8 { .call } else { .jump }, width: width)
+    case 0xea, 0x9a:
+        if decoder.mode == .long64 { return .err(.invalid) } // Immediate far CALL/JMP exist only outside CS64.
+        if opcode == 0x9a && decoder.instruction.repeat != 0 { return .err(.unsupported) }
+        decoder.instruction.operation = if opcode == 0x9a { .far_call } else { .far_jump }
+        decoder.instruction.source = immediate_operand(decoder.immediate(bytes, width: decoder.operand_width)?, width: decoder.operand_width)
+        decoder.instruction.far_selector = u16(decoder.immediate(bytes, width: 2)?)
+    case 0xcb, 0xca:
+        // RETF defaults to dword slots even in CS64. Only REX.W selects
+        // qwords; 66 selects words. SS.B/mode independently selects SP width.
+        if decoder.instruction.repeat != 0 { return .err(.unsupported) }
+        decoder.instruction.operation = .far_return
+        decoder.instruction.source = immediate_operand(if opcode == 0xca { decoder.immediate(bytes,width: 2)? } else { 0 },
+                                                       width: decoder.operand_width)
+    case 0xc3, 0xc2:
+        decoder.instruction.operation = .ret
+        decoder.instruction.source = immediate_operand(if opcode == 0xc2 { decoder.immediate(bytes, width: 2)? } else { 0 }, width: decoder.near_width())
+    case 0xc8:
+        // ENTER iw,ib: allocation is an unsigned byte count; the nesting
+        // immediate wraps modulo 32. Neither 67 nor segment overrides alter
+        // its implicit SS stack. Keep data width independent of SS.B.
+        if decoder.instruction.repeat != 0 { return .err(.unsupported) }
+        decoder.instruction.operation = .enter_frame
+        decoder.instruction.destination = decoder.reg(frame_pointer,width: decoder.stack_width())
+        decoder.instruction.source = immediate_operand(decoder.immediate(bytes,width: 2)?,width: 2)
+        decoder.instruction.second_source = immediate_operand(decoder.immediate(bytes,width: 1)? & 31,width: 1)
+    case 0xc9:
+        decoder.instruction.operation = .leave_frame
+        decoder.instruction.destination = decoder.reg(frame_pointer, width: decoder.stack_width())
+    case 0x9c:
+        decoder.instruction.operation = .push_flags
+        decoder.instruction.source = immediate_operand(0, width: decoder.stack_width())
+    case 0x9d:
+        // POPF shares PUSHF's data width, independently of stack address size.
+        // Long mode encodes word/qword, never dword; final REX.W overrides 66.
+        decoder.instruction.operation = .pop_flags
+        decoder.instruction.source = immediate_operand(0, width: decoder.stack_width())
+    case 0xc4: return decode_vex_gpr(&decoder, bytes)
+    case 0xc5:
+        let next = decoder.byte(bytes)?
+        // C5 starts VEX in 64-bit mode or with ModR/M.mod=11; do not misdecode it as LDS.
+        if decoder.mode == .long64 || next & 0xc0 == 0xc0 {
+            if decoder.mode == .real16 || decoder.had_rex || decoder.operand_override ||
+               decoder.instruction.repeat != 0 || decoder.instruction.lock { return .err(.invalid) }
+            return .err(.unsupported)
+        }
+        return decoder.far_pointer(bytes,modrm: next,segment: .ds)
+    case 0xcc: decoder.instruction.operation = .breakpoint
+    case 0xce:
+        if decoder.mode == .long64 { return .err(.invalid) }
+        if decoder.instruction.repeat != 0 { return .err(.unsupported) }
+        decoder.instruction.operation = .interrupt_overflow
+    case 0xcd: // INT imm8 selects an IDT vector independently of operand size.
+        decoder.instruction.operation = .software_interrupt
+        decoder.instruction.source = immediate_operand(u64(decoder.byte(bytes)?), width: 1)
+    case 0xcf:
+        decoder.instruction.operation = .interrupt_return
+        // IRETQ requires REX.W; unlike near RET it does not default to 64 bits.
+        decoder.instruction.source = immediate_operand(0, width: decoder.operand_width)
+    case 0xa0, 0xa1, 0xa2, 0xa3: return decode_moffs(&decoder, bytes, opcode: opcode)
+    case 0xd4, 0xd5:
+        // A zero radix faults for AAM but is valid for AAD.
+        if decoder.mode == .long64 { return .err(.invalid) }
+        if decoder.instruction.repeat != 0 { return .err(.unsupported) }
+        decoder.instruction.operation = if opcode == 0xd4 { .adjust_after_multiply } else { .adjust_before_divide }
+        decoder.instruction.destination = decoder.reg(accumulator,width: 2)
+        decoder.instruction.source = immediate_operand(u64(decoder.byte(bytes)?),width: 1)
+    case 0xd7:
+        // XLAT always uses unsigned AL and DS:[BX/EBX/RBX], independently
+        // of operand-size and REX extension bits. Address size still applies.
+        decoder.instruction.operation = .table_lookup
+        decoder.instruction.destination = decoder.reg(accumulator, width: 1)
+        let segment: Segment = if decoder.segment == .ordinary { .ds } else { decoder.segment }
+        decoder.instruction.source = Operand(kind: .memory, width: 1,
+            address: Address(base: base_register, width: decoder.address_width, segment: segment,
+                             legacy_segments: decoder.mode != .long64))
+    case 0xa4, 0xa5, 0xa6, 0xa7, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf: return decode_string(&decoder, opcode: opcode)
+    case 0x9e, 0x9f:
+        // SAHF/LAHF always use implicit AH, even with a REX prefix. REX's
+        // high-byte exclusion applies to encoded register operands, not AH here.
+        decoder.instruction.operation = if opcode == 0x9e { .store_status_byte } else { .load_status_byte }
+    case 0xf5, 0xf8, 0xf9:
+        decoder.instruction.operation = if opcode == 0xf5 { .complement_carry } else { if opcode == 0xf8 { .clear_carry } else { .set_carry } }
+    case 0xfa, 0xfb:
+        // CLI/STI have no operand: segment, size and REX prefixes are ignored.
+        // Virtual interrupt extensions remain an execution-profile boundary.
+        if decoder.instruction.repeat != 0 { return .err(.unsupported) }
+        decoder.instruction.operation = if opcode == 0xfa { .clear_interrupt } else { .set_interrupt }
+    case 0xfc, 0xfd:
+        decoder.instruction.operation = .direction // CLD/STD affect only RFLAGS.DF.
+        decoder.instruction.source = immediate_operand(if opcode == 0xfd { direction_flag } else { 0 }, width: 8)
+    case 0xd6:
+        if decoder.mode != .long64 { return .err(.unsupported) }
+        decoder.instruction.operation = .invalid
+    case 0xf4: decoder.instruction.operation = .halt
+    case 0x0f:
+        let second = decoder.byte(bytes)?
+        if second == 0x0b { decoder.instruction.operation = .invalid }
+        else if second == 0xb9 || second == 0xff {
+            // UD0/UD1 fetch the complete /r encoding without reading the nominal operand.
+            // This profile does not use the shorter UD0 decoding allowed on some CPUs.
+            decoder.instruction.operation = .invalid
+            decoder.pair(bytes,width: 4,reverse: true)?
+        }
+        else if second == 0xa0 || second == 0xa8 {
+            return decoder.segment_stack(if second == 0xa0 { .fs } else { .gs },operation: .push_segment)
+        }
+        else if second == 0xa1 || second == 0xa9 {
+            return decoder.segment_stack(if second == 0xa1 { .fs } else { .gs },operation: .pop_segment)
+        }
+        else if second == 0xa2 {
+            decoder.instruction.operation = .identify_cpu
+        }
+        else if second == 0x05 { decoder.instruction.operation = .system_call } // SYSCALL, no operands.
+        else if second == 0x34 { decoder.instruction.operation = .fast_system_call } // SYSENTER ignores operand size.
+        else if second == 0x35 {
+            decoder.instruction.operation = .fast_system_return
+            // SYSEXIT ignores 66; only an effective REX.W selects a 64-bit return.
+            decoder.instruction.source = immediate_operand(0, width: if decoder.rex & 8 != 0 { 8 } else { 4 })
+        }
+        else if second == 0x07 {
+            decoder.instruction.operation = .system_return
+            // SYSRET has only 32/64-bit forms; REX.W selects 64-bit return.
+            decoder.instruction.source = immediate_operand(0, width: if decoder.rex & 8 != 0 { 8 } else { 4 })
+        }
+        else if second == 0xaf {
+            decoder.instruction.operation = .multiply_truncated
+            decoder.pair(bytes, width: decoder.operand_width, reverse: true)?
+            decoder.instruction.second_source = decoder.instruction.source
+            decoder.instruction.source = decoder.instruction.destination
+        }
+        else if second == 0xae { return decode_group_0fae(&decoder, bytes) }
+        else if second == 0x18 || second == 0x0d { return decode_prefetch(&decoder, bytes, write: second == 0x0d) }
+        else if second == 0x1c { return decode_cache_demote(&decoder,bytes) }
+        else if second == 0x1e {
+            let ending = decoder.byte(bytes)?
+            // Both ENDBR widths are NOPs while CET is disabled; this profile cannot enable CET.
+            if decoder.instruction.repeat != 0xf3 || (ending != 0xfa && ending != 0xfb) {
+                return .err(.unsupported) // Other 0F 1E encodings are outside this exact marker subset.
+            }
+            decoder.instruction.operation = .nop
+        }
+        else if second == 0xc3 { return decode_non_temporal_integer(&decoder, bytes) }
+        else if second == 0xf7 { return decode_masked_store(&decoder,bytes) }
+        else if second == 0x2b || second == 0xe7 {
+            if second == 0x2b && decoder.instruction.repeat != 0 {
+                return decode_non_temporal_scalar(&decoder,bytes)
+            }
+            // MOVNTPS/PD use NP/66 2B; E7 selects MMX MOVNTQ with NP,
+            // and XMM MOVNTDQ with 66. MMX retains its own state rules.
+            if decoder.instruction.repeat != 0 { return .err(.unsupported) }
+            if second == 0xe7 && !decoder.operand_override { return decode_non_temporal_mmx(&decoder,bytes) }
+            return decode_non_temporal_vector(&decoder, bytes, load: false)
+        }
+        else if second == 0x78 || second == 0x79 { return decode_vector_field(&decoder,bytes,opcode: second) }
+        else if second == 0x38 { return decode_map_0f38(&decoder, bytes) }
+        else if second == 0x3a { return decode_map_0f3a(&decoder, bytes) }
+        else if second == 0x2e || second == 0x2f { return decode_float_compare(&decoder, bytes, opcode: second) }
+        else if second == 0xc2 { return decode_float_mask(&decoder, bytes) }
+        else if second == 0x5d || second == 0x5f { return decode_float_extremum(&decoder, bytes, opcode: second) }
+        else if second == 0x52 || second == 0x53 { return decode_float_estimate(&decoder, bytes, opcode: second) }
+        else if second == 0x51 || second == 0x58 || second == 0x59 || second == 0x5c || second == 0x5e {
+            return decode_float_arithmetic(&decoder, bytes, opcode: second)
+        }
+        else if second == 0x7c || second == 0x7d || second == 0xd0 { return decode_float_horizontal(&decoder, bytes, opcode: second) }
+        else if second == 0x2c || second == 0x2d { return decode_float_integer(&decoder, bytes, opcode: second) }
+        else if second == 0x5b { return decode_packed_integer_single(&decoder, bytes) }
+        else if second == 0xe6 { return decode_packed_integer_double(&decoder, bytes) }
+        else if second == 0x5a { return decode_float_precision(&decoder, bytes) }
+        else if second == 0x2a { return decode_integer_float(&decoder, bytes) }
+        else if second == 0xb0 || second == 0xb1 || second == 0xc0 || second == 0xc1 {
+            decoder.instruction.operation = if second < 0xc0 { .compare_exchange } else { .exchange_add }
+            return decoder.pair(bytes, width: if second & 1 == 0 { 1 } else { decoder.operand_width })
+        }
+        else if second == 0x12 || second == 0x13 || second == 0x16 || second == 0x17 { return decode_vector_part(&decoder, bytes, opcode: second) }
+        else if second == 0xf0 { return decode_unaligned_integer_load(&decoder, bytes) }
+        else if second == 0xc4 || second == 0xc5 { return decode_vector_word(&decoder, bytes, opcode: second) }
+        else if second == 0xc7 {
+            // REX.R does not extend /1; 66 is ignored and only REX.W selects m128.
+            let modrm = decoder.byte(bytes)?
+            if (modrm >> 3) & 7 == 7 && decoder.instruction.repeat == 0xf3 {
+                // RDPID ignores CS.D, 66 and REX.W for result width; REX.B alone extends the destination.
+                if modrm >> 6 != 3 { return .err(.invalid) }
+                let width = if decoder.mode == .long64 { 8 } else { 4 }
+                decoder.instruction.operation = .read_processor_id
+                decoder.instruction.destination = decoder.rm_operand(bytes,modrm: modrm,width: width)?
+                return .ok(())
+            }
+            if (modrm >> 3) & 7 != 1 { return .err(.unsupported) }
+            if modrm >> 6 == 3 { return .err(.invalid) }
+            let width = if decoder.rex & 8 != 0 { 16 } else { 8 }
+            decoder.instruction.operation = .compare_exchange_pair
+            decoder.instruction.destination = decoder.rm_operand(bytes, modrm: modrm, width: width)?
+            decoder.instruction.memory_alignment = if width == 16 { 16 } else { 1 }
+        }
+        else if !decoder.operand_override && decoder.instruction.repeat == 0 && mmx_opcode(second) {
+            return decode_mmx(&decoder,bytes,opcode: second)
+        }
+        else if vector_shift_opcode(second) { return decode_vector_shift(&decoder, bytes, opcode: second) }
+        else if vector_unpack_opcode(second) { return decode_vector_unpack(&decoder, bytes, opcode: second) }
+        else if packed_integer_opcode(second) { return decode_packed_integer(&decoder, bytes, opcode: second) }
+        else if second == 0x70 || second == 0xc6 { return decode_vector_shuffle(&decoder, bytes, opcode: second) }
+        else if second == 0x50 || second == 0xd7 { return decode_vector_mask(&decoder, bytes, opcode: second) }
+        else if scalar_vector_opcode(second, repeat: decoder.instruction.repeat) { return decode_scalar_vector(&decoder, bytes, opcode: second) }
+        else if vector_opcode(second) { return decode_vector(&decoder, bytes, opcode: second) }
+        else if second == 0xa4 || second == 0xa5 || second == 0xac || second == 0xad {
+            // SHLD/SHRD: ModRM.reg supplies incoming bits, ModRM.r/m is
+            // the destination, and opcode bit 0 selects CL instead of imm8.
+            decoder.instruction.operation = if second & 8 == 0 { .double_shift_left } else { .double_shift_right }
+            decoder.pair(bytes, width: decoder.operand_width)?
+            decoder.instruction.second_source = if second & 1 != 0 { decoder.reg(1, width: 1) }
+                else { immediate_operand(u64(decoder.byte(bytes)?), width: 1) }
+        }
+        else if second == 0xa3 || second == 0xab || second == 0xb3 || second == 0xbb {
+            let operations = [Operation.bit_test, .bit_set, .bit_reset, .bit_complement]
+            decoder.instruction.operation = operations[Int((second >> 3) & 3)]
+            return decoder.pair(bytes, width: decoder.operand_width)
+        }
+        else if second == 0xba {
+            let modrm = decoder.byte(bytes)?
+            let group = Int((modrm >> 3) & 7)
+            if group < 4 { return .err(.invalid) } // /0../3 are reserved, not bit tests.
+            let operations = [Operation.bit_test, .bit_set, .bit_reset, .bit_complement]
+            decoder.instruction.operation = operations[group - 4]
+            decoder.instruction.destination = decoder.rm_operand(bytes, modrm: modrm, width: decoder.operand_width)?
+            decoder.instruction.source = immediate_operand(u64(decoder.byte(bytes)?), width: 1)
+        }
+        else if second == 0xb8 {
+            // POPCNT requires F3. The development subset enables this
+            // instruction explicitly; a CPUID feature profile is still absent.
+            if decoder.instruction.repeat != 0xf3 { return .err(.unsupported) }
+            decoder.instruction.operation = .count_population
+            return decoder.pair(bytes, width: decoder.operand_width, reverse: true)
+        }
+        else if second == 0xbc || second == 0xbd {
+            // F3 selects the enabled TZCNT/LZCNT forms in this subset, with
+            // defined zero-input results and CF/ZF distinct from BSF/BSR.
+            if decoder.instruction.repeat == 0xf3 {
+                decoder.instruction.operation = if second == 0xbc { .count_trailing } else { .count_leading }
+            } else { decoder.instruction.operation = if second == 0xbc { .scan_forward } else { .scan_reverse } }
+            return decoder.pair(bytes, width: decoder.operand_width, reverse: true)
+        }
+        else if second >= 0xc8 && second <= 0xcf {
+            // The undefined 16-bit BSWAP form is unsupported; REX.W still overrides 66.
+            if decoder.operand_width == 2 { return .err(.unsupported) }
+            let register = Int(second & 7) + (if decoder.rex & 1 != 0 { 8 } else { 0 })
+            decoder.instruction.operation = .byte_swap
+            decoder.instruction.destination = decoder.reg(register, width: decoder.operand_width)
+            decoder.instruction.source = decoder.instruction.destination
+        }
+        else if second == 0xb2 || second == 0xb4 || second == 0xb5 {
+            let modrm = decoder.byte(bytes)?
+            let segment: Segment = if second == 0xb2 { .ss } else { if second == 0xb4 { .fs } else { .gs } }
+            return decoder.far_pointer(bytes,modrm: modrm,segment: segment)
+        }
+        else if second == 0xb6 || second == 0xb7 || second == 0xbe || second == 0xbf {
+            let source_width = if second & 1 == 0 { 1 } else { 2 }
+            // The unspecified word-to-word B7/BF forms are unsupported, not architectural #UD.
+            if source_width == 2 && decoder.operand_width == 2 { return .err(.unsupported) }
+            return decoder.extending_move(bytes, source_width: source_width, signed: second & 8 != 0)
+        } else if second >= 0x40 && second <= 0x4f {
+            decoder.instruction.operation = .move_condition
+            decoder.instruction.condition = second & 15
+            return decoder.pair(bytes, width: decoder.operand_width, reverse: true)
+        } else if second >= 0x90 && second <= 0x9f {
+            decoder.instruction.operation = .set_condition
+            decoder.instruction.condition = second & 15
+            // SETcc ignores ModR/M.reg and operand-size prefixes; the destination is always one byte.
+            let modrm = decoder.byte(bytes)?
+            decoder.instruction.destination = decoder.rm_operand(bytes, modrm: modrm, width: 1)?
+        }
+        else if second == 0x02 || second == 0x03 {
+            // LAR/LSL read exactly a selector word from r/m, independently
+            // of the destination's 16/32/64-bit operand-size attribute.
+            if decoder.mode == .real16 { return .err(.invalid) }
+            if decoder.instruction.repeat != 0 { return .err(.unsupported) }
+            let modrm = decoder.byte(bytes)?
+            let destination = Int((modrm>>3)&7) + (if decoder.rex & 4 != 0 { 8 } else { 0 })
+            decoder.instruction.operation = if second == 0x02 { .load_access_rights } else { .load_segment_limit }
+            decoder.instruction.destination = decoder.reg(destination,width: decoder.operand_width)
+            decoder.instruction.source = decoder.rm_operand(bytes,modrm: modrm,width: 2)?
+        }
+        else if second == 0x21 || second == 0x23 {
+            return decode_debug_transfer(&decoder,bytes,opcode: second)
+        }
+        else if second == 0x20 || second == 0x22 {
+            let modrm = decoder.byte(bytes)?
+            // MOV CR ignores ModR/M.mod; never consume a SIB or displacement.
+            let selector = ((modrm >> 3) & 7) + (if decoder.rex & 4 != 0 { u8(8) } else { 0 })
+            if selector != 0 && selector != 2 && selector != 3 && selector != 4 && selector != 8 { return .err(.invalid) }
+            decoder.instruction.control_register = selector
+            decoder.instruction.operation = if second == 0x20 { .control_read } else { .control_write }
+            let register = Int(modrm & 7) + (if decoder.rex & 1 != 0 { 8 } else { 0 })
+            let operand = decoder.reg(register, width: if decoder.mode == .long64 { 8 } else { 4 })
+            if second == 0x20 { decoder.instruction.destination = operand }
+            else { decoder.instruction.source = operand }
+        } else if second == 0x08 || second == 0x09 {
+            // Global cache operations have no operands. F3 0F 09 is the
+            // distinct WBNOINVD operation, not a repeated WBINVD or alias.
+            if second == 0x09 && decoder.instruction.repeat == 0xf3 {
+                decoder.instruction.operation = .writeback_cache
+            } else {
+                if decoder.instruction.repeat != 0 { return .err(.unsupported) }
+                decoder.instruction.operation = if second == 0x08 { .invalidate_cache } else { .writeback_invalidate_cache }
+            }
+        } else if second == 0x30 { decoder.instruction.operation = .msr_write }
+        else if second == 0x31 { return decode_timestamp(&decoder,auxiliary: false) }
+        else if second == 0x32 { decoder.instruction.operation = .msr_read }
+        else if second == 0x06 { decoder.instruction.operation = .clear_task_switched }
+        else if second == 0x00 {
+            let modrm = decoder.byte(bytes)?
+            let group = (modrm >> 3) & 7 // Group 6 /0..5: SLDT, STR, LLDT, LTR, VERR, VERW; REX.R is ignored.
+            if group > 5 { return .err(.unsupported) }
+            switch group {
+            case 0: decoder.instruction.operation = .store_ldt
+            case 1: decoder.instruction.operation = .store_task
+            case 2: decoder.instruction.operation = .load_ldt
+            case 3: decoder.instruction.operation = .load_task
+            case 4: decoder.instruction.operation = .verify_read
+            default: decoder.instruction.operation = .verify_write
+            }
+            // Loads and queries always read a word. Stores to memory also use a word;
+            // register stores use the operand-size attribute and zero extension.
+            let storing = group < 2
+            let width = if storing && modrm >> 6 == 3 { decoder.operand_width } else { 2 }
+            let operand = decoder.rm_operand(bytes, modrm: modrm, width: width)?
+            if storing { decoder.instruction.destination = operand }
+            else { decoder.instruction.source = operand }
+        }
+        else if second == 0x01 {
+            let modrm = decoder.byte(bytes)?
+            if modrm == 0xf9 { return decode_timestamp(&decoder,auxiliary: true) }
+            if modrm == 0xd0 || modrm == 0xd1 { return decode_extended_control(&decoder,writing: modrm == 0xd1) }
+            if modrm == 0xe8 {
+                if decoder.operand_override || decoder.instruction.repeat != 0 { return .err(.invalid) }
+                decoder.instruction.operation = .serialize
+                return .ok(())
+            }
+            if modrm == 0xf8 { // Fixed 0F 01 F8 encoding: SWAPGS, not a memory Group 7 operand.
+                decoder.instruction.operation = .swap_gs
+                return .ok(())
+            }
+            let group = (modrm >> 3) & 7
+            if group == 4 {
+                // SMSW memory operands always store CR0[15:0], regardless of operand size.
+                decoder.instruction.operation = .store_machine_status
+                decoder.instruction.destination = decoder.rm_operand(bytes, modrm: modrm,
+                    width: if modrm >> 6 == 3 { decoder.operand_width } else { 2 })?
+            } else if group == 6 {
+                // LMSW always reads a word. Neither 66 nor REX.W changes
+                // its extent, and REX.R does not extend Group 7's /6 selector.
+                decoder.instruction.operation = .load_machine_status
+                decoder.instruction.source = decoder.rm_operand(bytes, modrm: modrm, width: 2)?
+            } else if modrm >> 6 == 3 {
+                return .err(.unsupported) // Other register forms encode separate system instructions.
+            } else if group == 0 || group == 1 {
+                decoder.instruction.operation = if group == 0 { .store_gdt } else { .store_idt }
+                // SGDT/SIDT store the full 32-bit base outside 64-bit code,
+                // even with 66. Long mode always stores all ten bytes.
+                decoder.instruction.destination = decoder.rm_operand(bytes, modrm: modrm,
+                    width: if decoder.mode == .long64 { 10 } else { 6 })?
+            } else if group == 7 {
+                decoder.instruction.operation = .invalidate_page
+                decoder.instruction.source = decoder.rm_operand(bytes, modrm: modrm, width: 1)?
+            } else if group == 2 || group == 3 {
+                decoder.instruction.operation = if group == 2 { .load_gdt } else { .load_idt }
+                // Width describes the base field; a 16-bit operand truncates
+                // that field to 24 bits after reading the six-byte descriptor.
+                decoder.instruction.source = decoder.rm_operand(bytes, modrm: modrm,
+                    width: if decoder.mode == .long64 { 8 } else { decoder.operand_width })?
+            } else { return .err(.unsupported) }
+        }
+        else if second >= 0x80 && second <= 0x8f {
+            decoder.instruction.condition = second & 15
+            return decoder.relative(bytes, operation: .branch, width: if decoder.mode == .long64 { 4 } else { decoder.operand_width })
+        } else if second == 0x1f {
+            let modrm = decoder.byte(bytes)?
+            if (modrm >> 3) & 7 != 0 { return .err(.invalid) }
+            let _ = decoder.rm_operand(bytes, modrm: modrm, width: decoder.operand_width)?
+        } else { return .err(.unsupported) }
+    default: return .err(.unsupported)
+    }
+    return .ok(())
+}
+public func decode(_ bytes: ReadSpan<u8>, mode: Mode = .long64, default32: Optional<Bool> = .none) -> Result<Instruction, DecodeError> {
+    // Standalone decode keeps the historical mode defaults. CPU fetch supplies
+    // CS.D explicitly: setting/clearing PE does not reload the hidden CS cache.
+    let wide = if mode == .long64 { true } else { if let selected = default32 { selected } else { mode != .real16 } }
+    var decoder = Decoder(mode: mode, default32: wide, operand_width: if wide { 4 } else { 2 },
+                          address_width: if mode == .long64 { 8 } else { if wide { 4 } else { 2 } })
+    var opcode = decoder.byte(bytes)?
+    while decoder.prefix(opcode) { opcode = decoder.byte(bytes)? }
+    decoder.widths()
+    decode_opcode(&decoder, bytes, opcode: opcode)?
+    let operation = decoder.instruction.operation
+    if decoder.instruction.lock {
+        let allowed = operation == .add || operation == .adc || operation == .subtract || operation == .sbb ||
+                      operation == .bit_and || operation == .bit_or || operation == .bit_xor || operation == .exchange ||
+                      operation == .increment || operation == .decrement || operation == .negate || operation == .complement ||
+                      operation == .bit_set || operation == .bit_reset || operation == .bit_complement ||
+                      exchange_arithmetic(operation) || operation == .compare_exchange_pair
+        if !allowed || decoder.instruction.destination.kind != .memory { return .err(.invalid) }
+    }
+    decoder.instruction.length = decoder.position
+    return .ok(decoder.instruction)
+}

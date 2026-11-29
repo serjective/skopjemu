@@ -1,0 +1,442 @@
+import core
+import frontend.display
+import devices.edid
+import base.memory
+import base.lifecycle
+import sync
+
+// Resource limits are local policy, not wire bitfields. At most 64 MiB of
+// private 2D images plus bounded scanout/cursor snapshots; guest backing stays
+// in RAM and is copied only by TRANSFER_TO_HOST_2D.
+const resource_limit: Int = 64
+const resource_budget: Int = 64 * 1024 * 1024
+const cursor_dimension: Int = 64
+// Body sizes exclude the common 24-byte virtio_gpu_ctrl_hdr.
+const create_bytes: Int = 16 // resource_id, format, width, height: four u32s
+const resource_bytes: Int = 8 // resource_id:u32 and padding:u32
+const rectangle_command_bytes: Int = 24 // rectangle:16 plus two command-specific u32s
+const transfer_bytes: Int = 32 // rectangle:16, source offset:u64, resource/padding:8
+const cursor_bytes: Int = 32 // scanout/x/y/padding:16, resource/hotspot/padding:16
+const backing_header_bytes: Int = 8 // resource_id and entry count before scatter list
+struct Rectangle {
+    var x: Int = 0
+    var y: Int = 0
+    var width: Int = 0
+    var height: Int = 0
+    func inside(_ width: Int, _ height: Int) -> Bool {
+        return self.width > 0 && self.height > 0 && self.x <= width && self.y <= height &&
+            self.width <= width - self.x && self.height <= height - self.y
+    }
+    func intersects(_ other: Rectangle) -> Bool {
+        return self.x < other.x + other.width && other.x < self.x + self.width &&
+            self.y < other.y + other.height && other.y < self.y + self.height
+    }
+}
+func rectangle(_ bytes: ReadSpan<u8>) -> Rectangle {
+    return Rectangle(x: Int(read_word(bytes, 0)), y: Int(read_word(bytes, 4)),
+        width: Int(read_word(bytes, 8)), height: Int(read_word(bytes, 12)))
+}
+struct Backing { let physical: u64; let length: u64 }
+struct Resource {
+    var id: u32
+    let format: u32
+    let width: Int
+    let height: Int
+    var pixels: core.Buffer<u8>
+    var backing: core.Buffer<Backing>
+    var backing_bytes: u64 = 0
+    // Compare against the last PUBLISHED tile, never another resource region.
+    // Only the flushed intersection is eligible: neighboring transferred bytes
+    // must stay hidden even when they differ inside the same tile allocation.
+    func matches_published(_ tile: Rectangle, _ damage: Rectangle, _ published: ReadSpan<u8>) -> Bool {
+        let left = core.max(tile.x, damage.x)
+        let right = core.min(tile.x + tile.width, damage.x + damage.width)
+        let top = core.max(tile.y, damage.y)
+        let bottom = core.min(tile.y + tile.height, damage.y + damage.height)
+        let row_bytes = (right - left) * display.bytes_per_pixel
+        let source = self.pixels.span()
+        for y in top..<bottom {
+            let source_offset = (y * self.width + left) * display.bytes_per_pixel
+            let published_offset = ((y - tile.y) * tile.width + left - tile.x) * display.bytes_per_pixel
+            if !matches_bgra(source[source_offset..<source_offset + row_bytes],
+                published[published_offset..<published_offset + row_bytes], self.format) { return false }
+        }
+        return true
+    }
+    // Append scatter backing to private staging, including entries splitting a
+    // pixel or row. Every entry was range-checked at attach; RAM is epoch-stable.
+    // An error may leave a staging prefix, which the caller discards. Resource
+    // pixels remain untouched until every requested row has been staged.
+    func append_backing(_ ram: borrowing any memory.Dma, _ offset: u64, _ count: Int,
+                        _ destination: inout core.Buffer<u8>) -> Result<(), StaticString> {
+        var skip = offset
+        var done = 0
+        for entry in self.backing.span() {
+            if done == count { break }
+            if skip >= entry.length { skip -= entry.length; continue }
+            let remaining = u64(count - done)
+            let chunk_bytes = Int(if entry.length - skip < remaining { entry.length - skip } else { remaining })
+            ram.append_bytes(entry.physical + skip, count: chunk_bytes, to: &destination)?
+            done += chunk_bytes
+            skip = 0
+        }
+        if done != count { return .err("GPU backing range incomplete") }
+        return .ok(())
+    }
+}
+public struct Software: Renderer {
+    public mutating func poll_retirement() -> Result<lifecycle.Retirement, StaticString> { return .ok(.retired) }
+    public mutating func submit(_ id: SubmissionId, _ command: borrowing Command, _ ram: inout any memory.Dma) -> Result<Submission, StaticString> {
+        // This CPU renderer completes synchronously and retains no host work.
+        guard let result = self.process(id.queue, command, &ram)? else { return .err("software GPU unexpectedly pending") }
+        return .ok(.complete(result))
+    }
+    public mutating func poll(_ id: SubmissionId) -> Result<Completion, StaticString> { return .err("software GPU has no pending submission") }
+    public mutating func finish(_ id: SubmissionId, _ ram: inout any memory.Dma) -> Result<Reply, StaticString> { return .err("software GPU has no pending readback") }
+    private var traffic: Statistics = Statistics()
+    private var profiling: Bool = false
+    public mutating func profile(_ enabled: Bool) { self.profiling = enabled }
+    public func statistics() -> Statistics { return self.traffic }
+    private let output: display.Port
+    private var preferred: display.Size
+    private var resources: core.Buffer<Resource>
+    private var allocated: Int = 0
+    private var scanout_resource: u32 = 0
+    private var scanout: Rectangle = Rectangle()
+    private var surface: Optional<display.Surface> // last flushed base image, without cursor
+    // Published to the display port at every cursor move, so the image is a
+    // thread-safe array the frontend shares rather than copies.
+    private var cursor: sync.Array<u8>
+    private var cursor_identity: u64 = 0
+    private var cursor_x: Int = 0
+    private var cursor_y: Int = 0
+    private var hot_x: Int = 0
+    private var hot_y: Int = 0
+    public func features() -> u64 { return feature_edid } // no VIRGL, UUID, blobs or contexts
+    public func capsets() -> u32 { return 0 }
+    public mutating func poll_display() -> Bool {
+        let requested = self.output.preferred_size()
+        if requested == self.preferred { return false }
+        self.preferred = requested
+        return true
+    }
+    public mutating func reset() {
+        // Reset guest resources, not the host monitor. Consume any size requested
+        // during pause/reset so a new driver sees current information immediately.
+        self.preferred = self.output.preferred_size()
+        self.resources.clear()
+        self.allocated = 0
+        self.scanout_resource = 0
+        self.scanout = Rectangle()
+        self.surface = .none
+        self.cursor = sync.freeze(core.buffer<u8>(capacity: 0))
+        self.output.clear()
+    }
+    public mutating func stop_queue(_ queue: Int) {
+        // This renderer finishes synchronously, with no retained command/RAM
+        // borrow. Queue stop does not destroy already-created resources.
+    }
+    func find(_ id: u32) -> Optional<Int> {
+        if id == 0 { return .none }
+        for i in 0..<self.resources.count() { if self.resources[i].id == id { return .some(i) } }
+        return .none
+    }
+    public mutating func process(_ queue: Int, _ command: borrowing Command, _ ram: inout any memory.Dma) -> Result<Optional<Reply>, StaticString> {
+        if command.context != 0 { return .ok(.some(reply(.invalid_context))) }
+        if (command.flags & ~flag_fence) != 0 || command.ring != 0 { return .ok(.some(reply(.invalid_parameter))) }
+        if queue == 1 { return .ok(.some(reply(self.cursor_command(command)))) }
+        if queue != 0 { return .err("invalid renderer queue") }
+        if command.kind == get_display_info {
+            if command.body.count() != 0 { return .ok(.some(reply(.invalid_parameter))) }
+            var modes = core.buffer_repeating<u8>(0, count: display_info_bytes)
+            // First of sixteen fixed records: x/y=0, preferred extent, enabled=1.
+            write_word(modes.mutable_span(), 8, u64(self.preferred.width))
+            write_word(modes.mutable_span(), 12, u64(self.preferred.height))
+            write_word(modes.mutable_span(), 16, 1)
+            return .ok(.some(Reply(status: .display_info, body: core.freeze(consume modes))))
+        }
+        if command.kind == get_edid { return .ok(.some(self.edid_reply(command))) }
+        return .ok(.some(reply(self.control(command, ram)?)))
+    }
+    func edid_reply(_ command: borrowing Command) -> Reply {
+        if (command.negotiated & feature_edid) == 0 { return reply(.unspecified) }
+        if command.body.count() != 8 { return reply(.invalid_parameter) }
+        if read_word(command.body.span(), 0) != 0 { return reply(.invalid_scanout) }
+        let blob = edid.monitor(self.preferred)
+        var response = core.buffer_repeating<u8>(0, count: edid_response_bytes)
+        write_word(response.mutable_span(), 0, u64(blob.count()))
+        for i in 0..<blob.count() { response[8 + i] = blob[i] }
+        return Reply(status: .edid, body: core.freeze(consume response))
+    }
+    mutating func control(_ command: borrowing Command, _ ram: borrowing any memory.Dma) -> Result<Status, StaticString> {
+        let bytes = command.body.span()
+        switch command.kind {
+        case create_2d: return .ok(self.create(bytes))
+        case unref, detach_backing:
+            if bytes.count != resource_bytes { return .ok(.invalid_parameter) }
+            guard let index = self.find(u32(read_word(bytes, 0))) else { return .ok(.invalid_resource) }
+            if command.kind == detach_backing {
+                self.resources[index].backing.clear()
+                self.resources[index].backing_bytes = 0
+            } else {
+                if self.scanout_resource == self.resources[index].id {
+                    self.scanout_resource = 0
+                    self.surface = .none
+                    self.output.clear()
+                }
+                self.allocated -= self.resources[index].pixels.count()
+                self.resources[index].id = 0
+                self.resources[index].pixels.clear()
+                self.resources[index].pixels = core.buffer<u8>(capacity: 0)
+                self.resources[index].backing = core.buffer<Backing>(capacity: 0)
+                self.resources[index].backing_bytes = 0
+            }
+            return .ok(.ok)
+        case attach_backing: return .ok(self.attach(bytes, ram))
+        case set_scanout: return .ok(self.select_scanout(bytes))
+        case transfer_2d: return self.transfer(bytes, ram)
+        case flush:
+            if bytes.count != rectangle_command_bytes { return .ok(.invalid_parameter) }
+            let id = u32(read_word(bytes, 16))
+            guard let index = self.find(id) else { return .ok(.invalid_resource) }
+            let rect = rectangle(bytes)
+            if !rect.inside(self.resources[index].width, self.resources[index].height) { return .ok(.invalid_parameter) }
+            if id == self.scanout_resource && rect.intersects(self.scanout) { self.refresh_surface(rect) }
+            return .ok(.ok)
+        default: return .ok(.unspecified) // unadvertised 3D/optional commands are never successful no-ops
+        }
+    }
+    mutating func create(_ bytes: ReadSpan<u8>) -> Status {
+        if bytes.count != create_bytes { return .invalid_parameter }
+        let id = u32(read_word(bytes, 0))
+        let format = u32(read_word(bytes, 4))
+        let width = Int(read_word(bytes, 8))
+        let height = Int(read_word(bytes, 12))
+        if id == 0 { return .invalid_resource }
+        if let _ = self.find(id) { return .invalid_resource }
+        if !supported_format(format) || width == 0 || height == 0 ||
+            width > display.maximum_dimension || height > display.maximum_dimension { return .invalid_parameter }
+        let count = width * height * display.bytes_per_pixel // bounded above before multiplying
+        if count > resource_budget - self.allocated { return .out_of_memory }
+        var slot = self.resources.count()
+        for i in 0..<self.resources.count() { if self.resources[i].id == 0 { slot = i; break } }
+        if slot == resource_limit { return .out_of_memory }
+        let resource = Resource(id: id, format: format, width: width, height: height,
+            pixels: core.buffer_repeating<u8>(0, count: count), backing: core.buffer<Backing>(capacity: 0))
+        if slot == self.resources.count() { self.resources.append(consume resource) }
+        else { self.resources[slot] = consume resource }
+        self.allocated += count
+        return .ok
+    }
+    mutating func attach(_ bytes: ReadSpan<u8>, _ ram: borrowing any memory.Dma) -> Status {
+        if bytes.count < backing_header_bytes { return .invalid_parameter }
+        guard let index = self.find(u32(read_word(bytes, 0))) else { return .invalid_resource }
+        let count = Int(read_word(bytes, 4))
+        if count == 0 || count > backing_entry_limit || bytes.count != resource_bytes + count * backing_entry_bytes { return .invalid_parameter }
+        if self.resources[index].backing.count() != 0 { return .invalid_parameter }
+        var backing = core.buffer<Backing>(capacity: count)
+        var total: u64 = 0
+        for i in 0..<count {
+            let offset = backing_header_bytes + i * backing_entry_bytes
+            let physical = read_word(bytes, offset, 8)
+            let length = read_word(bytes, offset + 8)
+            if length == 0 || !ram.contains(physical, length) { return .invalid_parameter }
+            // Backing may include harmless page padding, but cannot be used to
+            // bypass the resource memory budget through enormous scatter lists.
+            if length > u64(resource_budget) - total { return .invalid_parameter }
+            total += length
+            backing.append(Backing(physical: physical, length: length))
+        }
+        // Commit only after the entire scatter list is valid. Short backing is
+        // legal; each transfer checks the actual byte range it needs separately.
+        self.resources[index].backing = consume backing
+        self.resources[index].backing_bytes = total
+        return .ok
+    }
+    mutating func select_scanout(_ bytes: ReadSpan<u8>) -> Status {
+        if bytes.count != rectangle_command_bytes { return .invalid_parameter }
+        if read_word(bytes, 16) != 0 { return .invalid_scanout }
+        let id = u32(read_word(bytes, 20))
+        if id == 0 {
+            self.scanout_resource = 0
+            self.surface = .none
+            self.output.clear()
+            return .ok
+        }
+        guard let index = self.find(id) else { return .invalid_resource }
+        let rect = rectangle(bytes)
+        if !rect.inside(self.resources[index].width, self.resources[index].height) { return .invalid_parameter }
+        self.scanout_resource = id
+        self.scanout = rect
+        self.refresh_surface(rect, replacing: true)
+        self.publish_cursor()
+        return .ok
+    }
+    mutating func transfer(_ bytes: ReadSpan<u8>, _ ram: borrowing any memory.Dma) -> Result<Status, StaticString> {
+        if bytes.count != transfer_bytes { return .ok(.invalid_parameter) }
+        guard let index = self.find(u32(read_word(bytes, 24))) else { return .ok(.invalid_resource) }
+        let rect = rectangle(bytes)
+        let width = self.resources[index].width
+        if !rect.inside(width, self.resources[index].height) { return .ok(.invalid_parameter) }
+        let source_offset = read_word(bytes, 16, 8)
+        let row_bytes = rect.width * display.bytes_per_pixel
+        let stride = width * display.bytes_per_pixel
+        let extent = u64((rect.height - 1) * stride + row_bytes)
+        let backing_bytes = self.resources[index].backing_bytes
+        if source_offset > backing_bytes || extent > backing_bytes - source_offset { return .ok(.invalid_parameter) }
+        // Stage the whole rectangle before changing the resource: failed DMA
+        // cannot leave a partial image. Offset addresses the first SOURCE byte;
+        // x/y address the destination. Subsequent rows use the resource stride.
+        let prepare_start = profile_now(self.profiling)
+        var staged = core.buffer<u8>(capacity: row_bytes * rect.height)
+        self.traffic.staging_prepare_ns &+= profile_since(self.profiling, prepare_start)
+        let read_start = profile_now(self.profiling)
+        for row in 0..<rect.height {
+            self.resources[index].append_backing(ram, source_offset + u64(row * stride), row_bytes, &staged)?
+        }
+        assert(staged.count() == row_bytes * rect.height)
+        self.traffic.backing_read_ns &+= profile_since(self.profiling, read_start)
+        let write_start = profile_now(self.profiling)
+        for row in 0..<rect.height {
+            let destination = (rect.y + row) * stride + rect.x * display.bytes_per_pixel
+            let source = staged.span()
+            let target = self.resources[index].pixels.mutable_span()
+            display.copy_pixels(source[row * row_bytes..<(row + 1) * row_bytes],
+                inout target[destination..<destination + row_bytes])
+        }
+        self.traffic.resource_write_ns &+= profile_since(self.profiling, write_start)
+        if self.profiling { self.traffic.profiled_transfers &+= 1 }
+        return .ok(.ok) // resource updates become visible only on FLUSH/SET_SCANOUT
+    }
+    mutating func cursor_command(_ command: borrowing Command) -> Status {
+        if command.kind != update_cursor && command.kind != move_cursor { return .unspecified }
+        let bytes = command.body.span()
+        if bytes.count != cursor_bytes { return .invalid_parameter }
+        if read_word(bytes, 0) != 0 { return .invalid_scanout }
+        if command.kind == update_cursor {
+            let id = u32(read_word(bytes, 16))
+            let hot_x = Int(read_word(bytes, 20))
+            let hot_y = Int(read_word(bytes, 24))
+            if hot_x >= cursor_dimension || hot_y >= cursor_dimension { return .invalid_parameter }
+            var pixels = core.buffer<u8>(capacity: 0)
+            if id != 0 {
+                guard let index = self.find(id) else { return .invalid_resource }
+                if self.resources[index].width != cursor_dimension || self.resources[index].height != cursor_dimension { return .invalid_parameter }
+                pixels = core.buffer_repeating<u8>(0, count: cursor_dimension * cursor_dimension * display.bytes_per_pixel)
+                // Linux allocates BGRX even for ARGB cursors. Preserve byte 3 as alpha
+                // or the unused cursor area becomes an opaque black box.
+                bgra(self.resources[index].pixels.span(), pixels.mutable_span(), self.resources[index].format)
+                self.traffic.cursor_bytes &+= u64(pixels.count())
+            }
+            self.cursor = sync.freeze(consume pixels)
+            self.cursor_identity = self.output.new_identity()
+            self.hot_x = hot_x
+            self.hot_y = hot_y
+        }
+        self.cursor_x = Int(read_word(bytes, 4))
+        self.cursor_y = Int(read_word(bytes, 8))
+        self.publish_cursor()
+        return .ok
+    }
+    func publish_cursor() {
+        if self.cursor.count() == 0 { self.output.publish_cursor(.none); return }
+        let image = display.Frame(width: cursor_dimension, height: cursor_dimension, pixels: self.cursor)
+        self.output.publish_cursor(.some(display.Cursor(identity: self.cursor_identity,
+            image: image, x: self.cursor_x - self.hot_x, y: self.cursor_y - self.hot_y)))
+    }
+    mutating func refresh_surface(_ damage: Rectangle, replacing: Bool = false) {
+        guard let resource_index = self.find(self.scanout_resource) else { return }
+        let columns = (self.scanout.width + display.tile_edge - 1) / display.tile_edge
+        let rows = (self.scanout.height + display.tile_edge - 1) / display.tile_edge
+        let previous = self.surface
+        var identity: u64 = 0
+        var revision: u64 = 1
+        if !replacing, let old = previous {
+            identity = old.identity
+            revision = old.revision &+ 1
+        } else { identity = self.output.new_identity() }
+        var tiles = core.buffer<display.Tile>(capacity: columns * rows)
+        // Used only by formats requiring channel conversion, at most one tile
+        // row (128 pixels). Never retain scratch or guest bytes in a snapshot.
+        var conversion_row = core.buffer<u8>(capacity: 0)
+        var changed = replacing
+        for tile_index in 0..<columns * rows {
+            let local_x = tile_index % columns * display.tile_edge
+            let local_y = tile_index / columns * display.tile_edge
+            let tile = Rectangle(x: self.scanout.x + local_x, y: self.scanout.y + local_y,
+                width: core.min(display.tile_edge, self.scanout.width - local_x),
+                height: core.min(display.tile_edge, self.scanout.height - local_y))
+            if !replacing, let old = previous {
+                if !tile.intersects(damage) ||
+                    self.resources[resource_index].matches_published(tile, damage, old.tiles[tile_index].pixels.span()) {
+                    tiles.append(old.tiles[tile_index])
+                    continue
+                }
+            }
+            changed = true
+            // Preserve pixels outside FLUSH even when an earlier TRANSFER has
+            // changed the resource there. A partially dirty tile starts from its
+            // last published bytes; it must not reveal neighboring transfers.
+            let prepare_start = profile_now(self.profiling)
+            let tile_bytes = tile.width * tile.height * display.bytes_per_pixel
+            var pixels = core.buffer<u8>(capacity: tile_bytes)
+            let left = core.max(tile.x, damage.x)
+            let top = core.max(tile.y, damage.y)
+            let right = core.min(tile.x + tile.width, damage.x + damage.width)
+            let bottom = core.min(tile.y + tile.height, damage.y + damage.height)
+            let covers_tile = left == tile.x && top == tile.y &&
+                right == tile.x + tile.width && bottom == tile.y + tile.height
+            if !replacing && !covers_tile {
+                if let old = previous {
+                    // The append both initializes and copies the old published
+                    // pixels; do not prefill a tile we will entirely overwrite.
+                    assert(core.try_append_bytes(&pixels, old.tiles[tile_index].pixels.span()))
+                    self.traffic.scanout_bytes &+= u64(pixels.count())
+                }
+            }
+            self.traffic.tile_prepare_ns &+= profile_since(self.profiling, prepare_start)
+            let write_start = profile_now(self.profiling)
+            let row_bytes = (right - left) * display.bytes_per_pixel
+            for y in top..<bottom {
+                let source_offset = (y * self.resources[resource_index].width + left) * display.bytes_per_pixel
+                let source = self.resources[resource_index].pixels.span()
+                let source_row = source[source_offset..<source_offset + row_bytes]
+                let format = self.resources[resource_index].format
+                if covers_tile {
+                    append_bgra_row(source_row, &pixels, format, &conversion_row)
+                } else {
+                    let target_offset = ((y - tile.y) * tile.width + left - tile.x) * display.bytes_per_pixel
+                    let target = pixels.mutable_span()
+                    bgra(source_row, inout target[target_offset..<target_offset + row_bytes], format)
+                }
+            }
+            assert(pixels.count() == tile_bytes) // only fully initialized tiles may be published
+            self.traffic.tile_write_ns &+= profile_since(self.profiling, write_start)
+            if self.profiling { self.traffic.profiled_tiles &+= 1 }
+            let written_bytes = u64(row_bytes * (bottom - top))
+            self.traffic.scanout_bytes &+= written_bytes
+            let format = self.resources[resource_index].format
+            if covers_tile && format != format_bgra && format != format_bgrx {
+                // Conversion writes scratch, then append copies it into the
+                // tile. Account for both writes, even though scratch is reused.
+                self.traffic.scanout_bytes &+= written_bytes
+            }
+            tiles.append(display.Tile(revision: revision, pixels: sync.freeze(consume pixels)))
+        }
+        // FLUSH still completes normally (including any fence). Display mailbox
+        // revisions describe new pixels, not guest command completion. Avoid
+        // waking/uploading the frontend when all flushed pixels already match.
+        if !changed { return }
+        let surface = display.Surface(identity: identity, revision: revision, width: self.scanout.width,
+            height: self.scanout.height, tiles: sync.freeze(consume tiles))
+        self.surface = .some(surface)
+        // The complete immutable state is published atomically after every tile
+        // has been prepared. Consumers may skip arbitrary intermediate updates.
+        self.output.publish_surface(surface)
+    }
+
+}
+public func software(_ output: display.Port) -> Software {
+    return Software(output: output, preferred: output.preferred_size(), resources: core.buffer<Resource>(capacity: resource_limit),
+        surface: .none, cursor: sync.freeze(core.buffer<u8>(capacity: 0)))
+}

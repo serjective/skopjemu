@@ -1,0 +1,296 @@
+import core
+import base.checkpoint
+import host.digest as host_digest
+import base.memory
+import sync
+
+public const fw_signature: u16 = 0x00
+public const fw_features: u16 = 0x01
+public const fw_ram_size: u16 = 0x03
+public const fw_cpu_count: u16 = 0x05
+public const fw_kernel_size: u16 = 0x08
+public const fw_initrd_size: u16 = 0x0b
+public const fw_kernel_data: u16 = 0x11
+public const fw_initrd_data: u16 = 0x12
+public const fw_command_size: u16 = 0x14
+public const fw_command_data: u16 = 0x15
+public const fw_directory: u16 = 0x19
+const first_file: u16 = 0x20 // named selectors start after the legacy fixed keys
+const dma_error: u32 = 1 << 0
+const dma_read: u32 = 1 << 1
+const dma_skip: u32 = 1 << 2
+const dma_select: u32 = 1 << 3
+const dma_write: u32 = 1 << 4 // DMA-only writes; independent of selector bit14
+const end_cursor: u64 = u64(1) << 32 // directory item lengths are 32-bit
+const dma_header_bytes: u64 = 16 // BE control:u32, length:u32, guest address:u64
+const dma_chunk_bytes: u64 = 64 * 1024 // maximum read work per device poll
+struct DmaRead: checkpoint.Record {
+    let descriptor: u64
+    let destination: u64
+    let length: u64
+    let source_offset: u64
+    let source: sync.Array<u8>
+    var done: u64 = 0
+}
+// Writable file consumers validate a complete proposed image before committing
+// device state. The transport owns stream offsets, RAM bounds and byte storage;
+// consumers never receive a borrowed guest-memory view that can escape a poll.
+public protocol WritableFile {
+    mutating func checkpoint(_ archive: inout checkpoint.Archive, _ bytes: ReadSpan<u8>, _ ram: borrowing any memory.Dma) -> Result<(), StaticString> {
+        return .err("writable firmware file does not support persistent checkpoints")
+    }
+
+    mutating func apply(_ bytes: ReadSpan<u8>, _ ram: borrowing any memory.Dma) -> Result<(), StaticString>
+    mutating func reset()
+    mutating func poll(_ ram: borrowing any memory.Dma, microseconds: u64) -> Result<(), StaticString> { return .ok(()) }
+}
+// Item bytes are thread-safe arrays: boot images (kernel, initrd, option ROMs)
+// are shared with the thread that launched the machine, and a new machine
+// epoch publishes them again without copying.
+struct Item {
+    let selector: u16
+    var bytes: sync.Array<u8>
+    var writer: Optional<Unique<any WritableFile>>
+}
+public struct FwCfg {
+    public mutating func checkpoint(_ archive: inout checkpoint.Archive, _ ram: borrowing any memory.Dma) -> Result<(), StaticString> {
+        archive.expect(self.items.count())?
+        for index in 0..<self.items.count() {
+            archive.expect(self.items[index].selector)?
+            archive.expect(self.items[index].bytes.count())?
+            var bytes = self.items[index].bytes
+            if let writer = inout self.items[index].writer {
+                archive.tag("writable")?
+                archive.field(&bytes)?
+                writer.pointee.pointee.checkpoint(&archive, bytes.span(), ram)?
+            } else {
+                archive.tag("immutable")?
+                archive.expect(host_digest.sha256(bytes.span())?)?
+            }
+            self.items[index].bytes = bytes
+        }
+        archive.field(&self.selected)?
+        archive.field(&self.cursor)?
+        archive.field(&self.dma_high)?
+        archive.field(&self.pending_read)?
+        if self.cursor > end_cursor { return .err("invalid saved firmware stream cursor") }
+        if let read = self.pending_read {
+            if read.done > read.length || read.length > end_cursor || read.source_offset > end_cursor ||
+                !ram.contains(read.descriptor, dma_header_bytes) || !ram.contains(read.destination, read.length) {
+                return .err("invalid saved firmware DMA")
+            }
+        }
+        return .ok(())
+    }
+    private var items: core.Buffer<Item>
+    private var directory: core.Buffer<u8>
+    private var files: u16 = 0
+    private var selected: u16 = 0
+    private var cursor: u64 = 0
+    private var dma_high: u64 = 0
+    private var pending_read: Optional<DmaRead> = .none
+    public mutating func reset() {
+        self.selected = 0
+        self.cursor = 0
+        self.dma_high = 0
+        self.pending_read = .none // reset cancels unpublished DMA completion
+        for index in 0..<self.items.count() {
+            if let writer = inout self.items[index].writer {
+                writer.pointee.pointee.reset()
+                self.items[index].bytes = sync.freeze(core.buffer_repeating<u8>(0, count: self.items[index].bytes.count()))
+            }
+        }
+    }
+    public mutating func poll(_ ram: inout any memory.Dma, microseconds: u64) -> Result<(), StaticString> {
+        self.advance_dma(&ram)?
+        for index in 0..<self.items.count() {
+            if let writer = inout self.items[index].writer { writer.pointee.pointee.poll(ram, microseconds: microseconds)? }
+        }
+        return .ok(())
+    }
+    public mutating func add(_ selector: u16, _ bytes: sync.Array<u8>) {
+        self.items.append(Item(selector: selector, bytes: bytes, writer: .none))
+    }
+    public mutating func add_number(_ selector: u16, _ value: u64, _ width: Int) {
+        var bytes = core.buffer<u8>(capacity: width)
+        little(&bytes, value, width)
+        self.add(selector, sync.freeze(consume bytes))
+    }
+    public mutating func add_file(_ name: StaticString, _ bytes: sync.Array<u8>) {
+        let selector = self.file_entry(name, count: bytes.count())
+        self.add(selector, bytes)
+    }
+    public mutating func add_writable(_ name: StaticString, count: Int, _ writer: Unique<any WritableFile>) {
+        let selector = self.file_entry(name, count: count)
+        let bytes = sync.freeze(core.buffer_repeating<u8>(0, count: count))
+        self.items.append(Item(selector: selector, bytes: bytes, writer: .some(consume writer)))
+    }
+    mutating func file_entry(_ name: StaticString, count: Int) -> u16 {
+        assert(count >= 0 && u64(count) < end_cursor)
+        assert(core.string_bytes(name).count < 56 && self.files < 0x3fe0) // selector bit 14 is the write-channel bit
+        let selector = first_file + self.files
+        self.files += 1
+        big(&self.directory, u64(count), 4)
+        big(&self.directory, u64(selector), 2)
+        big(&self.directory, 0, 2) // reserved
+        fixed_text(&self.directory, name, 56) // fw_cfg file name, including NUL
+        return selector
+    }
+    public mutating func finish() {
+        var directory = core.buffer<u8>(capacity: 4 + self.directory.count())
+        big(&directory, u64(self.files), 4)
+        for byte in self.directory.span() { directory.append(byte) }
+        self.add(fw_directory, sync.freeze(consume directory))
+    }
+    public mutating func select(_ selector: u16) { self.selected = selector; self.cursor = 0 }
+    mutating func advance(_ count: u64) {
+        self.cursor = if count >= end_cursor - self.cursor { end_cursor } else { self.cursor + count }
+    }
+    public mutating func read(_ width: Int) -> u64 {
+        assert(width == 1 || width == 2 || width == 4 || width == 8)
+        var value: u64 = 0
+        for item in borrow self.items {
+            if item.pointee.selector != self.selected { continue }
+            for i in 0..<width {
+                let offset = self.cursor + u64(i)
+                if offset < u64(item.pointee.bytes.count()) { value |= u64(item.pointee.bytes[Int(offset)]) << u64(i * 8) }
+            }
+            break
+        }
+        // A capped cursor preserves the ABI's zero-after-end behavior without
+        // letting repeated hostile port reads wrap back into the item.
+        self.advance(u64(width))
+        return value
+    }
+    mutating func dma(_ descriptor: u64, _ ram: inout any memory.Dma) -> Result<(), StaticString> {
+        if let _ = self.pending_read { return .err("fw_cfg DMA already active") }
+        // The completion control word must support a naturally aligned atomic
+        // store. Capture all other descriptor fields before any side effect.
+        if descriptor % 4 != 0 || !ram.contains(descriptor, dma_header_bytes) { return .err("fw_cfg DMA descriptor outside aligned RAM") }
+        let captured = ram.snapshot(descriptor, count: Int(dma_header_bytes))?
+        let control = u32(reverse_bytes(captured.read(0, 4)?, 4))
+        let length = reverse_bytes(captured.read(4, 4)?, 4)
+        let destination = reverse_bytes(captured.read(8, 8)?, 8)
+        let flags = control & 0xffff
+        let known = dma_read | dma_skip | dma_select | dma_write
+        if flags & ~known != 0 {
+            ram.store_release(descriptor, width: .word, value: reverse_bytes(u64(dma_error), 4))?
+            return .ok(())
+        }
+        // The fw_cfg DMA control word gives READ precedence over WRITE, then SKIP.
+        // Validate the entire payload before changing the stream or file.
+        if flags & (dma_read | dma_write) != 0 && length != 0 && !ram.contains(destination, length) {
+            ram.store_release(descriptor, width: .word, value: reverse_bytes(u64(dma_error), 4))?
+            return .ok(())
+        }
+        // A payload must not overwrite its own completion flag before the last
+        // chunk. Reject descriptor/payload aliases before changing file state.
+        if flags & (dma_read | dma_write) != 0 && length != 0 {
+            let overlaps = if destination <= descriptor { descriptor - destination < length }
+                else { destination - descriptor < dma_header_bytes }
+            if overlaps {
+                ram.store_release(descriptor, width: .word, value: reverse_bytes(u64(dma_error), 4))?
+                return .ok(())
+            }
+        }
+        if flags & dma_select != 0 { self.select(u16(control >> 16)) }
+        if flags & dma_read != 0 && length != 0 {
+            // Retain the chosen item and stream position. Subsequent polls do
+            // not reread the descriptor or follow a newly selected file.
+            var source = sync.freeze(core.buffer<u8>(capacity: 0))
+            for item in borrow self.items {
+                if item.pointee.selector != self.selected { continue }
+                source = item.pointee.bytes
+                break
+            }
+            self.pending_read = .some(DmaRead(descriptor: descriptor, destination: destination,
+                length: length, source_offset: self.cursor, source: source))
+            self.advance(length)
+            return self.advance_dma(&ram)
+        }
+        if flags & dma_read == 0 && flags & dma_write != 0 {
+            switch self.write_file(destination, length, ram) {
+            case .err(_):
+                ram.store_release(descriptor, width: .word, value: reverse_bytes(u64(dma_error), 4))?
+                return .ok(())
+            case .ok(_): {}
+            }
+        }
+        if flags & (dma_read | dma_write | dma_skip) != 0 { self.advance(length) }
+        ram.store_release(descriptor, width: .word, value: 0)? // completion after payload publication
+        return .ok(())
+    }
+    mutating func advance_dma(_ ram: inout any memory.Dma) -> Result<(), StaticString> {
+        guard let request = self.pending_read else { return .ok(()) }
+        var next = request
+        let remaining = next.length - next.done
+        let count = if remaining < dma_chunk_bytes { remaining } else { dma_chunk_bytes }
+        let destination = next.destination + next.done
+        let offset = next.source_offset + next.done
+        // The whole DMA extent was checked before acceptance. Still use checked
+        // bounded operations, including zero-fill beyond a file's end.
+        ram.clear(destination, count: count)?
+        if offset < u64(next.source.count()) {
+            let available = u64(next.source.count()) - offset
+            let amount = if available < count { available } else { count }
+            let bytes = next.source.span()
+            ram.copy(bytes[Int(offset)..<Int(offset + amount)], at: destination)?
+        }
+        next.done += count
+        if next.done == next.length {
+            ram.store_release(next.descriptor, width: .word, value: 0)?
+            self.pending_read = .none
+        } else { self.pending_read = .some(next) }
+        return .ok(())
+    }
+    mutating func write_file(_ source: u64, _ length: u64, _ ram: borrowing any memory.Dma) -> Result<(), StaticString> {
+        for index in 0..<self.items.count() {
+            if self.items[index].selector != self.selected { continue }
+            let current = self.items[index].bytes
+            let size = u64(current.count())
+            if self.cursor > size || length > size - self.cursor { return .err("fw_cfg write exceeds file") }
+            if length > u64(memory.concurrent_copy_limit_bytes) { return .err("fw_cfg writable file exceeds DMA copy budget") }
+            guard let writer = inout self.items[index].writer else { return .err("fw_cfg file is read-only") }
+            if length == 0 { return .ok(()) }
+            var proposed = core.buffer<u8>(capacity: current.count())
+            for byte in current.span() { proposed.append(byte) }
+            let destination = proposed.mutable_span()
+            ram.read_into(source, inout destination[Int(self.cursor)..<Int(self.cursor + length)])?
+            writer.pointee.pointee.apply(proposed.span(), ram)?
+            self.items[index].bytes = sync.freeze(consume proposed)
+            return .ok(())
+        }
+        return .err("fw_cfg write selects an absent file")
+    }
+    public mutating func access(_ offset: u64, _ width: Int, _ write: Bool, _ value: u64, _ ram: inout any memory.Dma) -> Result<u64, StaticString> {
+        if width != 1 && width != 2 && width != 4 && width != 8 { return .err("invalid fw_cfg access width") }
+        if offset == 0 && (width == 1 || width == 2 || width == 4 || width == 8) {
+            // The PIO path only reads. Writable files use DMA,
+            // independently of the legacy selector write-channel bit.
+            return .ok(if write { 0 } else { self.read(width) })
+        }
+        if offset == 8 && width == 2 && write { self.select(u16(reverse_bytes(value, 2))); return .ok(0) }
+        if !write && offset >= 16 && offset <= 24 - u64(width) && offset % u64(width) == 0 {
+            let signature: u64 = 0x47464320554d4551 // Fixed eight-byte fw_cfg DMA signature in memory byte order.
+            let shifted = signature >> ((offset - 16) * 8)
+            let width_mask: u64 = if width == 8 { 0xffffffffffffffff } else { (u64(1) << u64(width * 8)) - 1 }
+            return .ok(shifted & width_mask)
+        }
+        if write && offset == 16 && width == 4 { self.dma_high = reverse_bytes(value, 4) << 32; return .ok(0) }
+        if write && ((offset == 16 && width == 8) || (offset == 20 && width == 4)) {
+            let address = if width == 8 { reverse_bytes(value, 8) } else { self.dma_high | reverse_bytes(value, 4) }
+            self.dma_high = 0
+            self.dma(address, &ram)?
+            return .ok(0)
+        }
+        return .err("unsupported fw_cfg MMIO access")
+    }
+}
+public func fw_cfg(dma: Bool = true) -> FwCfg {
+    var result = FwCfg(items: core.buffer<Item>(capacity: 20), directory: core.buffer<u8>(capacity: 512))
+    result.add_number(fw_signature, 0x554d4551, 4) // Fixed four-byte fw_cfg signature in little-endian order.
+    // fw_cfg ID bit0 is the traditional stream interface; bit1 advertises DMA.
+    // A board with only selector/data ports must not advertise a DMA register.
+    result.add_number(fw_features, if dma { 3 } else { 1 }, 4)
+    return consume result
+}

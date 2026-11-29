@@ -1,0 +1,125 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import base.memory
+import base.execution
+import x86_exception_fixture as fixture
+import x86_task_fixture as task
+import test
+
+func machine(_ ram: inout memory.Ram, mode: x86.Mode) -> x86.Interpreter {
+    var result = x86.interpreter(exceptions: .deliver)
+    result.cpu = task.user(&ram, mode: mode)
+    return consume result
+}
+func compare(_ actual: borrowing x86.Interpreter, _ expected: borrowing x86.Interpreter) {
+    for index in 0..<16 { assert(actual.cpu.gpr[index] == expected.cpu.gpr[index]) }
+    assert(actual.cpu.rip == expected.cpu.rip && actual.cpu.flags.read() == expected.cpu.flags.read())
+    assert(actual.cpu.retired == expected.cpu.retired && actual.counter() == expected.counter())
+    assert(actual.cpu.cs.selector == expected.cpu.cs.selector && actual.cpu.ss.selector == expected.cpu.ss.selector)
+    assert(actual.cpu.privilege == expected.cpu.privilege && actual.cpu.ds.selector == expected.cpu.ds.selector)
+    assert(actual.cpu.paging.cr2 == expected.cpu.paging.cr2 && actual.exception_entries == expected.exception_entries)
+}
+func install(_ cpu: inout x86.Cpu, _ ram: inout memory.Ram) {
+    // ADD EAX,1; UD2; ADD EAX,2; JMP self. The handler advances the saved
+    // fault PC, then returns to the user stack without a general fallback.
+    let bytes = [u8(0x83), 0xc0, 1, 0x0f, 0x0b, 0x83, 0xc0, 2, 0xeb, 0xfe]
+    let short = [u8(0x83), 0x04, 0x24, 2, 0xcf] // ADD dword [ESP],2; IRETD.
+    let long = [u8(0x48), 0x83, 0x04, 0x24, 2, 0x48, 0xcf] // Same qword operation; IRETQ.
+    test.expect_ok(ram.copy(bytes[0..<10], at: fixture.entry))
+    if cpu.mode == .long64 { test.expect_ok(ram.copy(long[0..<7], at: fixture.handler)) }
+    else { test.expect_ok(ram.copy(short[0..<5], at: fixture.handler)) }
+    fixture.gate(&ram, mode: cpu.mode, vector: 6)
+    fixture.enable_paging(&cpu, &ram)
+    // All kernel metadata, handler text and the destination kernel stack are
+    // supervisor-only. User code/data/stack retain U/S=1.
+    for page in [fixture.gdt, fixture.idt, task.tss, fixture.handler, task.kernel_stack - fixture.page_bytes] {
+        fixture.page(&ram, mode: cpu.mode, linear: page, flags: 3)
+    }
+}
+@test func strict_jit_privilege_roundtrip_matches_interpreter_at_every_budget_boundary() {
+    for mode in [x86.Mode.protected32, .long64] {
+        for budget in 0..<18 {
+            var reference_ram = fixture.ram()
+            var native_ram = fixture.ram()
+            var reference = machine(&reference_ram, mode: mode)
+            var native = machine(&native_ram, mode: mode)
+            install(&reference.cpu, &reference_ram)
+            install(&native.cpu, &native_ram)
+            var jit = test.expect_ok(x86_jit.create(consume native, fallback: .error))
+            assert(reference.run(&reference_ram, budget: budget).kind == .timeslice)
+            assert(jit.run(&native_ram, budget: budget).kind == .timeslice)
+            compare(jit.machine, reference)
+            assert(jit.statistics.fallback_instructions == 0 && jit.machine.counter() == u64(budget))
+            if budget >= 5 {
+                assert(jit.machine.cpu.privilege == 3 && jit.machine.cpu.gpr[4] == task.user_stack && jit.machine.cpu.gpr[0] == 3)
+                assert(jit.statistics.resume_helpers == 1 && jit.machine.exception_entries == 1)
+                // The first user instruction consumes RF canonically. The
+                // following native entry must refresh CPL before using RAM.
+                if budget >= 6 { assert(jit.statistics.context_changes == 2) }
+            }
+        }
+    }
+}
+@test func cached_supervisor_ram_cannot_be_reused_by_user_after_iret() {
+    // Kernel prewarms the same code and data windows later used at CPL3.
+    // Kernel and user CS descriptors cover the same flat code address; only
+    // the data page is supervisor-only, so the second load must #PF(U=1).
+    for mode in [x86.Mode.protected32, .long64] {
+        var ram = fixture.ram()
+        var native = machine(&ram, mode: mode)
+        native.exception_policy = .exit
+        native.cpu.privilege = 0
+        native.cpu.cs.selector = 8
+        native.cpu.cs.privilege = 0
+        native.cpu.ss.selector = 16
+        native.cpu.ss.privilege = 0
+        fixture.enable_paging(&native.cpu, &ram)
+        fixture.page(&ram, mode: mode, linear: task.tss, flags: 3)
+        native.cpu.gpr[6] = task.tss
+        test.expect_ok(ram.write(task.tss, 4, 73))
+        let code = [u8(0x8b), 0x06, 0xeb, 0xfe] // MOV EAX,[E/RSI]; JMP self.
+        test.expect_ok(ram.copy(code[0..<4], at: fixture.entry))
+        var jit = test.expect_ok(x86_jit.create(consume native, fallback: .error))
+        assert(jit.run(&ram, budget: 1).kind == .timeslice && jit.machine.cpu.gpr[0] == 73)
+        task.user_return_frame(&jit.machine.cpu, &ram)
+        // Return occurs through the normal backend helper, rather than a test
+        // mutating CPL directly. The old native load window is still retained.
+        let return_bytes: [u8; 2] = if mode == .long64 { [0x48, 0xcf] } else { [0xcf, 0x90] }
+        test.expect_ok(ram.copy(return_bytes[0..<2], at: fixture.handler))
+        jit.machine.cpu.rip = fixture.handler
+        assert(jit.run(&ram, budget: 1).kind == .timeslice && jit.machine.cpu.privilege == 3)
+        jit.machine.cpu.gpr[0] = 91
+        let event = jit.run(&ram, budget: 1)
+        assert(event.kind == .guest_trap && event.value == 14 && event.argument2 == 5)
+        assert(jit.machine.cpu.gpr[0] == 91 && jit.machine.cpu.rip == fixture.entry && jit.machine.cpu.paging.cr2 == task.tss)
+        assert(jit.statistics.fallback_instructions == 0)
+    }
+}
+@test func double_fault_ist_recovers_from_unusable_privilege_stack_in_both_engines() {
+    for native in [false, true] {
+        var ram = fixture.ram()
+        var cpu = machine(&ram, mode: .long64)
+        let bad_pointer: u64 = 0x0000800000000000
+        task.kernel_stack_pointer(&ram, mode: .long64, pointer: bad_pointer)
+        test.expect_ok(ram.write(task.tss + 36, 8, task.alternate_stack)) // IST1.
+        fixture.gate(&ram, mode: .long64, vector: 6)
+        fixture.gate(&ram, mode: .long64, vector: 12)
+        fixture.gate(&ram, mode: .long64, vector: 8, ist: 1)
+        let ud2 = [u8(0x0f), 0x0b]
+        test.expect_ok(ram.copy(ud2[0..<2], at: fixture.entry))
+        let retired = cpu.cpu.retired
+        if native {
+            var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+            assert(jit.run(&ram, budget: 1).kind == .timeslice)
+            assert(jit.machine.cpu.privilege == 0 && jit.machine.cpu.rip == fixture.handler && !jit.machine.cpu.shutdown)
+            assert(jit.machine.cpu.gpr[4] == task.alternate_stack - 48 && jit.machine.cpu.retired == retired)
+            assert(jit.machine.counter() == 1 && jit.machine.exception_entries == 1)
+        } else {
+            assert(cpu.run(&ram, budget: 1).kind == .timeslice)
+            assert(cpu.cpu.privilege == 0 && cpu.cpu.rip == fixture.handler && !cpu.cpu.shutdown)
+            assert(cpu.cpu.gpr[4] == task.alternate_stack - 48 && cpu.cpu.retired == retired)
+            assert(cpu.counter() == 1 && cpu.exception_entries == 1)
+        }
+        assert(test.expect_ok(ram.read(task.alternate_stack - 48, 8)) == 0) // #DF error code.
+    }
+}

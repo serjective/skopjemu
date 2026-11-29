@@ -1,0 +1,203 @@
+import core
+import system
+
+// A 4 KiB bitmap metadata sector owns 32,768 bits, each describing a 512-byte
+// guest sector: 16 MiB of guest space. Limit a write fragment to that coverage.
+const vhdx_bitmap_page_coverage: u64 = u64(vhdx_sector) * 8 * vhdx_logical_sector
+// Clearing stale bits for a newly allocated maximum-size (256 MiB) payload
+// needs sixteen bitmap pages plus one BAT page. A new bitmap needs at most
+// three pages (bitmap, payload BAT, bitmap BAT). All fit one descriptor sector.
+const vhdx_max_update_sectors: Int = 17
+struct VhdxSectorUpdate {
+    let offset: u64
+    let bytes: core.Array<u8>
+}
+func vhdx_add_update(_ updates: inout core.Buffer<VhdxSectorUpdate>, _ offset: u64,
+                     _ bytes: core.Buffer<u8>) -> Result<(), system.Error> {
+    if updates.count() >= vhdx_max_update_sectors { return .err(image_error(.resource_exhausted)) }
+    guard case .ok(_) = updates.try_append(VhdxSectorUpdate(offset: offset, bytes: core.freeze(consume bytes))) else {
+        return .err(image_error(.allocation))
+    }
+    return .ok(())
+}
+func vhdx_commit_sector(_ file: inout system.File, _ header: inout VhdxHeader,
+                       _ bytes: core.Buffer<u8>, _ offset: u64, _ file_bytes: u64) -> Result<u64, system.Error> {
+    var updates = core.buffer<VhdxSectorUpdate>(capacity: 1)
+    vhdx_add_update(&updates, offset, consume bytes)?
+    return vhdx_commit_sectors(&file, &header, updates.span(), file_bytes)
+}
+// A payload and its bitmap pointer can share a BAT sector. Merge their edits
+// into a single logged image, rather than logging two conflicting old copies.
+func vhdx_update_bat(_ file: inout system.File, _ updates: inout core.Buffer<VhdxSectorUpdate>,
+                    _ bat_offset: u64, _ slot: Int, _ entry: u64) -> Result<(), system.Error> {
+    let sector_offset = bat_offset + u64(slot / vhdx_sector * vhdx_sector)
+    for index in 0..<updates.count() {
+        if updates[index].offset == sector_offset {
+            var bytes = image_buffer(vhdx_sector)?
+            let previous = updates[index].bytes.span()
+            for byte in 0..<vhdx_sector { bytes[byte] = previous[byte] }
+            image_put_le(&bytes, slot % vhdx_sector, 8, entry)
+            updates[index] = VhdxSectorUpdate(offset: sector_offset, bytes: core.freeze(consume bytes))
+            return .ok(())
+        }
+    }
+    var bytes = image_read(&file, sector_offset, vhdx_sector)?
+    image_put_le(&bytes, slot % vhdx_sector, 8, entry)
+    return vhdx_add_update(&updates, sector_offset, consume bytes)
+}
+
+func vhdx_materialize_block(_ image: inout VhdxImage, _ source: ReadSpan<u8>,
+                            _ offset: u64, _ old: u64) -> Result<(), system.Error> {
+    let within = offset % image.block_bytes
+    let guest_start = offset - within
+    let payload = image.append_extent(image.block_bytes)?
+    var scratch = image_buffer(image_scratch_bytes)?
+    var done: u64 = 0
+    while done < image.block_bytes {
+        let count = Int(core.min(image.block_bytes - done, u64(image_scratch_bytes)))
+        for index in 0..<count { scratch[index] = 0 }
+        let guest_offset = guest_start + done
+        if guest_offset < image.capacity {
+            let visible = Int(core.min(u64(count), image.capacity - guest_offset))
+            let destination = scratch.mutable_span()
+            image.read_block(old, inout destination[0..<visible], guest_offset)?
+        }
+        let bytes = scratch.span()
+        image_write(&image.file, bytes[0..<count], payload + done)?
+        done += u64(count)
+    }
+    image_write(&image.file, source, payload + within)?
+    image_sync(image.file)?
+    var updates = core.buffer<VhdxSectorUpdate>(capacity: 1)
+    let slot = image.slot(offset / image.block_bytes)
+    vhdx_update_bat(&image.file, &updates, image.bat_offset, slot, payload | vhdx_present)?
+    image.file_bytes = vhdx_commit_sectors(&image.file, &image.header, updates.span(), image.file_bytes)?
+    image_put_le(&image.bat, slot, 8, payload | vhdx_present)
+    return .ok(())
+}
+
+// The public Image interface permits byte writes. A newly owned bitmap bit
+// exposes a complete logical sector, so preserve inherited edge bytes before
+// publishing it. Aligned requests need no parent reads or scratch copy.
+func vhdx_write_sector_payload(_ image: inout VhdxImage, _ source: ReadSpan<u8>, _ offset: u64,
+                                   _ old: u64, _ payload: u64) -> Result<(), system.Error> {
+    let leading = Int(offset % vhdx_logical_sector)
+    let sector_bytes = Int(vhdx_logical_sector)
+    if leading == 0 && source.count % sector_bytes == 0 {
+        return image_write(&image.file, source, payload + offset % image.block_bytes)
+    }
+    let guest_start = offset - u64(leading)
+    let bytes = (leading + source.count + sector_bytes - 1) / sector_bytes * sector_bytes
+    var scratch = image_buffer(bytes)?
+    if leading != 0 {
+        let destination = scratch.mutable_span()
+        image.read_block(old, inout destination[0..<sector_bytes], guest_start)?
+    }
+    if (leading + source.count) % sector_bytes != 0 && (leading == 0 || bytes > sector_bytes) {
+        let destination = scratch.mutable_span()
+        image.read_block(old, inout destination[bytes - sector_bytes..<bytes], guest_start + u64(bytes - sector_bytes))?
+    }
+    for index in 0..<source.count { scratch[leading + index] = source[index] }
+    return image_write(&image.file, scratch.span(), payload + guest_start % image.block_bytes)
+}
+// Build complete 4 KiB metadata images without changing the live cache.
+// Absent payloads may have stale bitmap bits from an earlier allocation;
+// clear their entire bit range before making the new payload partial.
+func vhdx_bitmap_updates(_ image: inout VhdxImage, _ updates: inout core.Buffer<VhdxSectorUpdate>, _ bitmap: u64,
+                             _ offset: u64, _ count: Int, _ clear_block: Bool) -> Result<(), system.Error> {
+    let chunk_bytes = image.block_bytes * image.chunk_ratio
+    let first_bit = offset % chunk_bytes / vhdx_logical_sector
+    let end_bit = (offset % chunk_bytes + u64(count) + vhdx_logical_sector - 1) / vhdx_logical_sector
+    let block_start = (offset % chunk_bytes / image.block_bytes) * (image.block_bytes / vhdx_logical_sector / 8)
+    let block_end = block_start + image.block_bytes / vhdx_logical_sector / 8
+    let first_byte = if clear_block { block_start } else { first_bit / 8 }
+    let end_byte = if clear_block { block_end } else { (end_bit + 7) / 8 }
+    let first_page = first_byte / u64(vhdx_sector)
+    let last_page = (end_byte - 1) / u64(vhdx_sector)
+    for page in first_page..<last_page + 1 {
+        let start = page * u64(vhdx_sector)
+        var bytes = image_buffer(vhdx_sector)?
+        let cached = image.bitmap_cache.span()
+        for index in 0..<vhdx_sector {
+            let position = start + u64(index)
+            bytes[index] = if clear_block && position >= block_start && position < block_end { u8(0) }
+                else { cached[Int(position)] }
+        }
+        let page_first_bit = core.max(first_bit, start * 8)
+        let page_end_bit = core.min(end_bit, (start + u64(vhdx_sector)) * 8)
+        if page_first_bit < page_end_bit {
+            for bit in page_first_bit..<page_end_bit {
+                let byte = Int(bit / 8 - start)
+                bytes[byte] |= u8(1) << u8(bit % 8)
+            }
+        }
+        vhdx_add_update(&updates, bitmap + start, consume bytes)?
+    }
+    return .ok(())
+}
+func vhdx_write_inherited(_ image: inout VhdxImage, _ source: ReadSpan<u8>, _ offset: u64, _ old: u64) -> Result<Int, system.Error> {
+    // The caller already limits the request to this payload block. Bound
+    // edge-sector scratch and keep new bitmap bits within one bitmap page.
+    let page_remaining = vhdx_bitmap_page_coverage - offset % vhdx_bitmap_page_coverage
+    let scratch_remaining = image_scratch_bytes - Int(offset % vhdx_logical_sector)
+    let count = core.min(source.count, core.min(Int(page_remaining), scratch_remaining))
+    let block = offset / image.block_bytes
+    let bitmap_slot = image.bitmap_slot(block)
+    let old_bitmap = image_le(image.bat.span(), bitmap_slot, 8) & vhdx_file_offset
+    let already_partial = old & 7 == vhdx_partial
+    if already_partial {
+        image.load_bitmap(old_bitmap)?
+        var present = true
+        let first = offset / vhdx_logical_sector
+        let end = (offset + u64(count) + vhdx_logical_sector - 1) / vhdx_logical_sector
+        for sector in first..<end {
+            if !image.sector_present(sector * vhdx_logical_sector) { present = false }
+        }
+        if present {
+            image_write(&image.file, source[0..<count], (old & vhdx_file_offset) + offset % image.block_bytes)?
+            return .ok(count)
+        }
+    }
+    // Retain full-block COW for a complete 64 KiB worker transfer: a sequential
+    // fill then pays for one mapping commit instead of one per fragment. Small
+    // writes use sector allocation at every block size. Already-owned sectors
+    // were checked first and require no mapping change at any write size.
+    if count >= image_scratch_bytes {
+        vhdx_materialize_block(&image, source[0..<count], offset, old)?
+        return .ok(count)
+    }
+    let payload = if already_partial { old & vhdx_file_offset } else { image.append_extent(image.block_bytes)? }
+    let bitmap: u64
+    if old_bitmap == 0 {
+        bitmap = image.append_extent(vhdx_alignment)?
+        // Unpublished fresh sparse extent; its unwritten pages read zero.
+        image.bitmap_cache = image_buffer(Int(vhdx_alignment))?
+        image.bitmap_cache_offset = bitmap
+    } else {
+        bitmap = old_bitmap
+        image.load_bitmap(bitmap)?
+    }
+    var updates = core.buffer<VhdxSectorUpdate>(capacity: vhdx_max_update_sectors)
+    vhdx_bitmap_updates(&image, &updates, bitmap, offset, count, !already_partial && old_bitmap != 0)?
+    if old_bitmap == 0 {
+        vhdx_update_bat(&image.file, &updates, image.bat_offset, bitmap_slot, bitmap | vhdx_present)?
+    }
+    if !already_partial {
+        vhdx_update_bat(&image.file, &updates, image.bat_offset, image.slot(block), payload | vhdx_partial)?
+    }
+    vhdx_write_sector_payload(&image, source[0..<count], offset, old, payload)?
+    // Flush payload before bitmap bits expose it. Journal BAT and bitmap changes
+    // together so replay restores every sector before opening the image.
+    image_sync(image.file)?
+    image.file_bytes = vhdx_commit_sectors(&image.file, &image.header, updates.span(), image.file_bytes)?
+    image_put_le(&image.bat, bitmap_slot, 8, bitmap | vhdx_present)
+    image_put_le(&image.bat, image.slot(block), 8, payload | vhdx_partial)
+    for update in updates.span() {
+        if update.offset >= bitmap && image_range(update.offset - bitmap, u64(vhdx_sector), vhdx_alignment) {
+            let start = Int(update.offset - bitmap)
+            let bytes = update.bytes.span()
+            for byte in 0..<vhdx_sector { image.bitmap_cache[start + byte] = bytes[byte] }
+        }
+    }
+    return .ok(count)
+}

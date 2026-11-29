@@ -1,0 +1,162 @@
+import core
+import raw
+import nativefilelock
+import services.shared_fs
+
+func handle_operation(_ owner: inout Export, _ request: shared_fs.Request) -> Result<shared_fs.Reply, shared_fs.Error> {
+    let index = handle_index(owner, request.handle, request.node)?
+    guard let handle = borrow owner.handles[index] else { return .err(.bad_handle) }
+    let entry = borrow handle.pointee.pointee
+    let is_directory = if let _ = borrow entry.pointee.directory { true } else { false }
+    if request.operation == .readdir {
+        guard let stream = borrow entry.pointee.directory else { return .err(.not_directory) }
+        return directory_read(stream.pointee, request)
+    }
+    if request.operation == .fsyncdir && !is_directory { return .err(.not_directory) }
+    if request.operation == .read || request.operation == .write {
+        if is_directory { return .err(.is_directory) }
+        if request.count > u32(shared_fs.data_limit) || request.offset > shared_fs.maximum_file_offset - u64(request.count) { return .err(.too_large) }
+        if request.operation == .read {
+            if !entry.pointee.flags.read { return .err(.bad_handle) }
+            return read_file(entry.pointee.file.value, request)
+        }
+        if !entry.pointee.flags.write { return .err(.bad_handle) }
+        return write_file(entry.pointee, request)
+    }
+    unsafe { if nativefilelock.fsync(entry.pointee.file.value) != 0 { return .err(last_error()) } }
+    return .ok(shared_fs.reply())
+}
+func read_file(_ fd: i32, _ request: shared_fs.Request) -> Result<shared_fs.Reply, shared_fs.Error> {
+    var result = shared_fs.reply()
+    if request.count == 0 { return .ok(result) }
+    var bytes = core.buffer_repeating<u8>(0, count: Int(request.count))
+    var count: Int = 0
+    unsafe {
+        let output = bytes.mutable_span()
+        while true {
+            count = nativefilelock.pread(fd, raw.erase(&output[0]), UInt(request.count), Int(request.offset))
+            if count >= 0 { break }
+            let error = last_error()
+            if error != .interrupted { return .err(error) }
+        }
+    }
+    if count > Int(request.count) { return .err(.io) }
+    let data = bytes.span()
+    result.data = shared_fs.bytes(data[0..<count])
+    return .ok(result)
+}
+func write_file(_ handle: borrowing Handle, _ request: shared_fs.Request) -> Result<shared_fs.Reply, shared_fs.Error> {
+    if request.data.count() != Int(request.count) { return .err(.invalid) }
+    var result = shared_fs.reply()
+    if request.count == 0 { return .ok(result) }
+    var count: Int = 0
+    unsafe {
+        let input = request.data.span()
+        while true {
+            if handle.flags.append {
+                count = nativefilelock.write(handle.file.value, raw.cast_const<u8, Void>(&input[0]), UInt(input.count))
+            } else {
+                count = nativefilelock.pwrite(handle.file.value, raw.cast_const<u8, Void>(&input[0]), UInt(input.count), Int(request.offset))
+            }
+            if count >= 0 { break }
+            let error = last_error()
+            if error != .interrupted { return .err(error) }
+        }
+        if handle.flags.sync && nativefilelock.fsync(handle.file.value) != 0 { return .err(last_error()) }
+    }
+    if count > Int(request.count) || count == 0 { return .err(.io) }
+    // Report the actual prefix, rather than claiming a short host write was
+    // complete. Direct-I/O FUSE clients can retry the remainder themselves.
+    result.count = u32(count)
+    return .ok(result)
+}
+func directory_read(_ stream: borrowing DirectoryStream, _ request: shared_fs.Request) -> Result<shared_fs.Reply, shared_fs.Error> {
+    if request.offset > shared_fs.maximum_file_offset || request.count > u32(shared_fs.data_limit) { return .err(.invalid) }
+    var output = core.buffer<u8>(capacity: Int(request.count))
+    unsafe {
+        // Cookies originate from this DIR stream. Check that the host actually
+        // accepted a seek; an unknown cookie must not silently mean EOF.
+        nativefilelock.seekdir(stream.pointer, Int(request.offset))
+        if nativefilelock.telldir(stream.pointer) != Int(request.offset) { return .err(.invalid) }
+        // Host directory reads are bounded even if every entry is unsupported.
+        // Continue across skipped entries here: an empty reply means EOF to FUSE.
+        var scanned = 0
+        const scan_limit: Int = 65536 // Includes filtered special files; bounds one host-worker operation.
+        while output.count() < Int(request.count) {
+            if scanned == scan_limit { return .err(.too_large) }
+            scanned += 1
+            let before = nativefilelock.telldir(stream.pointer)
+            if before < 0 { return .err(last_error()) }
+            nativefilelock.__error().pointee = 0
+            let entry = nativefilelock.readdir(stream.pointer)
+            if entry == nil {
+                if nativefilelock.__error().pointee != 0 { return .err(last_error()) }
+                break
+            }
+            let count = Int(entry.pointee.d_namlen)
+            if count <= 0 || count > shared_fs.name_limit { return .err(.name_too_long) }
+            var name = core.buffer<u8>(capacity: count)
+            for index in 0..<count { name.append(u8(truncating: entry.pointee.d_name[index])) }
+            let bytes = name.span()
+            let dot = count == 1 && bytes[0] == b'.'
+            let parent = count == 2 && bytes[0] == b'.' && bytes[1] == b'.'
+            var file_type: u32 = 4 // DT_DIR for the two synthetic directory entries.
+            // Plain READDIR takes no lookup references. Only '.' and the
+            // root's '..' have a guaranteed FUSE ID here; zero means unknown.
+            // Never misidentify a nested directory's parent as the export root.
+            var inode: u64 = if dot { request.node }
+                else if parent && request.node == shared_fs.root_node { shared_fs.root_node } else { 0 }
+            if !dot && !parent {
+                let info: nativefilelock.stat
+                switch child_info(nativefilelock.dirfd(stream.pointer), bytes) {
+                case .err(.absent): continue // Host removal during enumeration is ordinary.
+                case .err(let error): return .err(error)
+                case .ok(let value): info = value
+                }
+                if !supported_kind(info) { continue }
+                file_type = kind(info) >> 12 // POSIX type bits to Linux DT_* enumeration.
+                inode = 0 // No lookup reference is acquired by plain READDIR.
+            }
+            const dirent_header_bytes: Int = 24 // ino:u64, off:u64, namelen:u32, type:u32.
+            const dirent_alignment: Int = 8 // FUSE_DIRENT_ALIGN in the UAPI.
+            let size = (dirent_header_bytes + count + dirent_alignment - 1) & ~(dirent_alignment - 1)
+            if size > Int(request.count) - output.count() {
+                nativefilelock.seekdir(stream.pointer, before)
+                if output.count() == 0 { return .err(.invalid) }
+                break
+            }
+            let after = nativefilelock.telldir(stream.pointer)
+            if after < 0 { return .err(last_error()) }
+            shared_fs.append_little(&output, inode, 8)
+            shared_fs.append_little(&output, u64(after), 8)
+            shared_fs.append_little(&output, u64(count), 4)
+            shared_fs.append_little(&output, u64(file_type), 4)
+            for byte in bytes { output.append(byte) }
+            for _ in dirent_header_bytes + count..<size { output.append(0) }
+        }
+    }
+    var result = shared_fs.reply()
+    result.data = core.freeze(consume output)
+    return .ok(result)
+}
+func filesystem_info(_ owner: borrowing Export, _ id: u64) -> Result<shared_fs.Reply, shared_fs.Error> {
+    let index = node_index(owner, id)?
+    guard let node = borrow owner.nodes[index] else { return .err(.stale) }
+    var output = core.buffer<u8>(capacity: 80)
+    unsafe {
+        var info = raw.assume_init<nativefilelock.statvfs>(raw.zeroed<nativefilelock.statvfs>())
+        if nativefilelock.fstatvfs(node.pointee.pointee.pin.value, &info) != 0 { return .err(last_error()) }
+        shared_fs.append_little(&output, u64(info.f_blocks), 8)
+        shared_fs.append_little(&output, u64(info.f_bfree), 8)
+        shared_fs.append_little(&output, u64(info.f_bavail), 8)
+        shared_fs.append_little(&output, u64(info.f_files), 8)
+        shared_fs.append_little(&output, u64(info.f_ffree), 8)
+        shared_fs.append_little(&output, core.min(u64(info.f_bsize), u64(0xffffffff)), 4)
+        shared_fs.append_little(&output, u64(shared_fs.name_limit), 4)
+        shared_fs.append_little(&output, core.min(u64(info.f_frsize), u64(0xffffffff)), 4)
+        for _ in 0..<28 { output.append(0) } // padding and six reserved words.
+    }
+    var result = shared_fs.reply()
+    result.data = core.freeze(consume output)
+    return .ok(result)
+}

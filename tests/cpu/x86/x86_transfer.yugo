@@ -1,0 +1,374 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import base.memory
+import test
+
+const ram_bytes: u64 = 16384 // One macOS host allocation page, four guest pages.
+const data_page: u64 = 0x3000 // Last backed guest page, separate from code and tables.
+func fixture() -> memory.Ram {
+    let ranges = [memory.Range(base: 0, bytes: ram_bytes)]
+    return test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+}
+func condition_expected(_ selector: Int, flags: u64) -> Bool {
+    let carry = flags & 1 != 0
+    let parity = flags & 4 != 0
+    let zero = flags & 64 != 0
+    let sign = flags & 128 != 0
+    let overflow = flags & 2048 != 0
+    let results = [overflow, !overflow, carry, !carry, zero, !zero,
+        carry || zero, !carry && !zero, sign, !sign, parity, !parity,
+        sign != overflow, sign == overflow, zero || sign != overflow, !zero && sign == overflow]
+    return results[selector]
+}
+func condition_flags(_ combination: Int) -> u64 {
+    let positions = [0, 2, 6, 7, 11] // CF,PF,ZF,SF,OF; AF/IF also test preservation.
+    var flags: u64 = 0x212 // Reserved bit 1, AF and IF.
+    for index in 0..<5 {
+        if combination & (1 << index) != 0 { flags |= u64(1) << u64(positions[index]) }
+    }
+    return flags
+}
+@test func transfer_decode_has_distinct_source_widths_aliases_and_ignored_setcc_fields() {
+    let high: [u8; 3] = [0x0f, 0xbe, 0xc4] // MOVSX EAX,AH.
+    let extended: [u8; 4] = [0x4c, 0x0f, 0xbe, 0xc4] // MOVSX R8,SPL; REX removes high-byte aliases.
+    let set: [u8; 5] = [0x66, 0x4c, 0x0f, 0x95, 0xfc] // SETNE SPL; 66/W/R and ModR/M.reg ignored.
+    let a = test.expect_ok(x86.decode(high[0..<3]))
+    assert(a.operation == .move_sign_extend && a.source.high && a.source.width == 1 && a.destination.width == 4)
+    let b = test.expect_ok(x86.decode(extended[0..<4]))
+    assert(b.destination.register == 8 && b.destination.width == 8 && b.source.register == 4 && !b.source.high)
+    let c = test.expect_ok(x86.decode(set[0..<5]))
+    assert(c.operation == .set_condition && c.condition == 5 && c.destination.register == 4 && c.destination.width == 1)
+    for count in 0..<5 { assert(test.expect_err(x86.decode(set[0..<count])) == .need_byte) }
+    let arpl: [u8; 2] = [0x63, 0xc1] // Outside CS64, the same opcode adjusts CX from AX's RPL.
+    let adjusted = test.expect_ok(x86.decode(arpl[0..<2], mode: .protected32))
+    assert(adjusted.operation == .adjust_rpl && adjusted.destination.width == 2 && adjusted.source.width == 2)
+    for opcode in [u8(0xb7), 0xbf] {
+        let equal_width: [u8; 4] = [0x66, 0x0f, opcode, 0xc1] // Undocumented word-to-word MOVZX/MOVSX.
+        assert(test.expect_err(x86.decode(equal_width[0..<4])) == .unsupported)
+    }
+    for opcode in [u8(0xb6), 0xb7, 0xbe, 0xbf, 0x44, 0x94] {
+        let locked: [u8; 4] = [0xf0, 0x0f, opcode, 0x03] // LOCK invalid even with memory.
+        assert(test.expect_err(x86.decode(locked[0..<4])) == .invalid)
+    }
+    let locked_sxd: [u8; 3] = [0xf0, 0x63, 0x03]
+    assert(test.expect_err(x86.decode(locked_sxd[0..<3])) == .invalid)
+}
+@test func extending_transfers_match_independent_edge_values_in_both_engines() {
+    var ram = fixture()
+    var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+    let initial: u64 = 0x12345678abcd5678
+    for destination_width in [2, 4, 8] {
+        for source_width in [1, 2, 4] {
+            if source_width > destination_width || source_width == 2 && destination_width == 2 { continue }
+            for signed in [false, true] {
+                if source_width == 4 && !signed { continue } // MOVSXD only.
+                // B6/B7 zero-extend, BE/BF sign-extend, 63 MOVSXD.
+                // Register source CL/CX/ECX, destination AX/EAX/RAX.
+                var bytes: [u8; 4] = [0; 4]
+                var length = 0
+                if destination_width != 4 {
+                    bytes[length] = if destination_width == 2 { 0x66 } else { 0x48 }
+                    length += 1
+                }
+                var opcode: u8 = if source_width == 1 { 0xb6 } else { 0xb7 }
+                if signed { opcode |= 8 }
+                if source_width == 4 { opcode = 0x63 }
+                else {
+                    bytes[length] = 0x0f
+                    length += 1
+                }
+                bytes[length] = opcode
+                length += 1
+                bytes[length] = 0xc1
+                length += 1
+                test.expect_ok(ram.copy(bytes[0..<length], at: 0))
+                let source_modulus = u64(1) << u64(source_width * 8)
+                let destination_mask = if destination_width == 8 { ~u64(0) } else { (u64(1) << u64(destination_width * 8)) - 1 }
+                for raw in [u64(0), 1, source_modulus / 2 - 1, source_modulus / 2, source_modulus - 1] {
+                    let extended = if signed && raw >= source_modulus / 2 { raw | ~(source_modulus - 1) } else { raw }
+                    let preserved = if destination_width == 2 { initial & ~destination_mask } else { 0 }
+                    let expected = preserved | (extended & destination_mask)
+                    var reference = x86.interpreter()
+                    reference.cpu.gpr[0] = initial
+                    reference.cpu.gpr[1] = raw | 0x1122334400000000
+                    reference.cpu.flags.set(0xad7) // All arithmetic flags plus IF/reserved bit 1.
+                    jit.machine.cpu = reference.cpu
+                    assert(reference.run(&ram, budget: 1).kind == .timeslice)
+                    assert(jit.run(&ram, budget: 1).kind == .timeslice)
+                    assert(reference.cpu.gpr[0] == expected && jit.machine.cpu.gpr[0] == expected)
+                    assert(reference.cpu.flags.read() == 0xad7 && jit.machine.cpu.flags.read() == 0xad7)
+                }
+            }
+        }
+    }
+    assert(jit.statistics.fallback_instructions == 0)
+}
+@test func same_register_high_byte_rex_and_word_movsxd_preserve_required_bits() {
+    // MOVSX EAX,AH; MOVSX R8,SPL; SETE AH; 66 MOVSXD CX,AX.
+    let bytes: [u8; 13] = [0x0f, 0xbe, 0xc4, 0x4c, 0x0f, 0xbe, 0xc4, 0x0f, 0x94, 0xc4, 0x66, 0x63, 0xc8]
+    var ram = fixture()
+    test.expect_ok(ram.copy(bytes[0..<13], at: 0))
+    var reference = x86.interpreter()
+    reference.cpu.gpr[0] = 0x1122334480ff
+    reference.cpu.gpr[1] = 0x1122334455667788
+    reference.cpu.gpr[4] = 0x80
+    reference.cpu.flags.set(0x42) // ZF, so SETE writes one into AH.
+    var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+    jit.machine.cpu = reference.cpu
+    assert(reference.run(&ram, budget: 4).kind == .timeslice)
+    assert(jit.run(&ram, budget: 4).kind == .timeslice)
+    for cpu in [reference.cpu, jit.machine.cpu] {
+        assert(cpu.gpr[0] == 0xffff0180 && cpu.gpr[8] == 0xffffffffffffff80)
+        assert(cpu.gpr[1] == 0x1122334455660180 && cpu.flags.read() == 0x42 && cpu.retired == 4)
+    }
+    assert(jit.statistics.native_instructions == 4 && jit.statistics.fallback_instructions == 0)
+}
+@test func all_cmov_and_set_conditions_preserve_flags_and_apply_destination_width() {
+    var ram = fixture()
+    var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+    let initial: u64 = 0x1122334455667788
+    let source: u64 = 0x8877665544332211
+    for width in [2, 4, 8] {
+        let mask = if width == 8 { ~u64(0) } else { (u64(1) << u64(width * 8)) - 1 }
+        for selector in 0..<16 {
+            // CMOVcc AX/EAX/RAX,CX/ECX/RCX; SETcc DL. Both use the
+            // same flags, and neither may replace the flag tuple.
+            let bytes: [u8; 7] = [if width == 2 { 0x66 } else { 0x48 }, 0x0f, 0x40 | u8(selector), 0xc1,
+                                 0x0f, 0x90 | u8(selector), 0xc2]
+            let start = if width == 4 { 1 } else { 0 }
+            test.expect_ok(ram.copy(bytes[start..<7], at: 0))
+            for combination in 0..<32 {
+                let flags = condition_flags(combination)
+                let predicate = condition_expected(selector, flags: flags)
+                let value = (if predicate { source } else { initial }) & mask
+                let expected = value | (if width == 2 { initial & ~mask } else { 0 })
+                var reference = x86.interpreter()
+                reference.cpu.gpr[0] = initial
+                reference.cpu.gpr[1] = source
+                reference.cpu.gpr[2] = initial
+                reference.cpu.flags.set(flags)
+                jit.machine.cpu = reference.cpu
+                assert(reference.run(&ram, budget: 2).kind == .timeslice)
+                assert(jit.run(&ram, budget: 2).kind == .timeslice)
+                for cpu in [reference.cpu, jit.machine.cpu] {
+                    assert(cpu.gpr[0] == expected && cpu.gpr[1] == source)
+                    assert(cpu.gpr[2] == (initial & ~u64(255)) | (if predicate { u64(1) } else { 0 }))
+                    assert(cpu.flags.read() == flags && cpu.retired == 2)
+                }
+            }
+        }
+    }
+    assert(jit.statistics.fallback_instructions == 0)
+}
+@test func false_cmov_keeps_unconditional_load_and_recovers_constant_flags_before_fault() {
+    // MOV ECX,0; XOR ECX,ECX makes CMOVNE constant false after optimization. Its source
+    // load must still fault before clearing RAX[63:32]. Noncanonical => #GP;
+    // a RAM hole is a host error, never an invented guest page fault.
+    let bytes: [u8; 10] = [0xb9, 0, 0, 0, 0, 0x31, 0xc9, 0x0f, 0x45, 0x03]
+    for address in [ram_bytes - 2, u64(0x0000800000000000)] {
+        var ram = fixture()
+        test.expect_ok(ram.copy(bytes[0..<10], at: 0))
+        var reference = x86.interpreter()
+        reference.cpu.gpr[0] = 0x12345678abcd5678
+        reference.cpu.gpr[3] = address
+        var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+        jit.machine.cpu = reference.cpu
+        let actual = jit.run(&ram, budget: 3)
+        let expected = reference.run(&ram, budget: 3)
+        assert(actual.kind == expected.kind && actual.value == expected.value)
+        assert(actual.kind == (if address == ram_bytes - 2 { .fault } else { .guest_trap }))
+        for cpu in [reference.cpu, jit.machine.cpu] {
+            assert(cpu.gpr[0] == 0x12345678abcd5678 && cpu.gpr[1] == 0)
+            assert(cpu.rip == 7 && cpu.retired == 2 && cpu.flags.read() == 0x46) // ZF/PF/reserved bit 1.
+        }
+        assert(jit.statistics.native_instructions == 2)
+        test.expect_ok(ram.write(data_page, 4, 73))
+        jit.machine.cpu.gpr[3] = data_page
+        assert(jit.run(&ram, budget: 1).kind == .timeslice)
+        assert(jit.machine.cpu.gpr[0] == 0xabcd5678 && jit.machine.cpu.flags.read() == 0x46)
+    }
+}
+@test func extending_memory_reads_use_source_width_at_backing_end() {
+    // MOVSX RAX,byte [RBX]; MOVSX RAX,word [RBX]; MOVSXD RAX,dword [RBX].
+    let opcodes = [u8(0xbe), 0xbf, 0x63]
+    for index in 0..<3 {
+        let width = 1 << index
+        let bytes: [u8; 4] = [0x48, 0x0f, opcodes[index], 0x03]
+        var ram = fixture()
+        if index == 2 {
+            let sxd: [u8; 3] = [0x48, 0x63, 0x03]
+            test.expect_ok(ram.copy(sxd[0..<3], at: 0))
+        } else { test.expect_ok(ram.copy(bytes[0..<4], at: 0)) }
+        test.expect_ok(ram.write(ram_bytes - u64(width), width, ~u64(0)))
+        var reference = x86.interpreter()
+        reference.cpu.gpr[3] = ram_bytes - u64(width)
+        var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+        jit.machine.cpu = reference.cpu
+        assert(reference.run(&ram, budget: 1).kind == .timeslice)
+        assert(jit.run(&ram, budget: 1).kind == .timeslice)
+        assert(reference.cpu.gpr[0] == ~u64(0) && jit.machine.cpu.gpr[0] == ~u64(0))
+        assert(jit.statistics.native_memory == 1 && jit.statistics.memory_helpers == 0)
+    }
+}
+@test func condition_transfers_respect_segment_read_and_write_permissions() {
+    let cmov: [u8; 3] = [0x0f, 0x44, 0x03] // CMOVE EAX,[EBX], false with ZF clear.
+    let set: [u8; 3] = [0x0f, 0x94, 0x03] // SETE byte [EBX] writes even when false.
+    var ram = fixture()
+    var cpu = x86.Cpu(mode: .protected32)
+    cpu.gpr[3] = data_page
+    cpu.ds.writable = false
+    test.expect_ok(ram.write(data_page, 4, 73))
+    test.expect_ok(x86.execute(&cpu, &ram, test.expect_ok(x86.decode(cmov[0..<3], mode: .protected32))))
+    assert(cpu.gpr[0] == 0 && cpu.retired == 1)
+    switch test.expect_err(x86.execute(&cpu, &ram, test.expect_ok(x86.decode(set[0..<3], mode: .protected32)))) {
+    case .guest(let fault): assert(fault.vector == 13)
+    default: assert(false)
+    }
+    cpu.ds.usable = false
+    switch test.expect_err(x86.execute(&cpu, &ram, test.expect_ok(x86.decode(cmov[0..<3], mode: .protected32)))) {
+    case .guest(let fault): assert(fault.vector == 13)
+    default: assert(false)
+    }
+    assert(cpu.rip == 3 && cpu.retired == 1 && test.expect_ok(ram.read(data_page, 4)) == 73)
+}
+@test func setcc_to_code_retires_before_redecoding_the_following_instruction() {
+    // SETNE byte [RBX]; MOV EAX,0. The store changes the immediate to one.
+    let bytes: [u8; 8] = [0x0f, 0x95, 0x03, 0xb8, 0, 0, 0, 0]
+    var ram = fixture()
+    test.expect_ok(ram.copy(bytes[0..<8], at: 0))
+    var engine = x86.interpreter()
+    engine.cpu.gpr[3] = 4
+    var jit = test.expect_ok(x86_jit.create(consume engine, fallback: .error))
+    assert(jit.run(&ram, budget: 2).kind == .timeslice)
+    assert(jit.machine.cpu.gpr[0] == 1 && jit.pc() == 8 && jit.machine.cpu.retired == 2)
+    assert(test.expect_ok(ram.read(4, 1)) == 1 && jit.statistics.memory_helpers == 1)
+}
+
+// The two LA48 canonical halves border the hole where sign extension fails.
+const low_canonical_end: u64 = 0x0000800000000000 // Exclusive upper bound.
+const high_canonical_start: u64 = 0xffff800000000000
+func boundary_fixture(_ high: Bool) -> memory.Ram {
+    let base = if high { high_canonical_start } else { low_canonical_end - ram_bytes }
+    let ranges = [memory.Range(base: base,bytes: ram_bytes)]
+    return test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+}
+@test func jcc_checks_noncanonical_targets_only_when_taken_with_all_conditions_and_flags() {
+    for high in [false,true] {
+        for near in [false,true] {
+            for overridden in [false,true] {
+                var ram = boundary_fixture(high)
+                let pc = if high { high_canonical_start+16 } else { low_canonical_end-32 }
+                var jit = test.expect_ok(x86_jit.create(x86.interpreter(),fallback: .error))
+                for condition in 0..<16 {
+                    // Jcc rel8/rel32, displacement +/-64. Both encodings aim
+                    // into the noncanonical hole. 66/67 do not narrow CS64 RIP.
+                    var bytes: [u8;8] = [0;8]
+                    var length = 0
+                    if overridden {
+                        bytes[0] = 0x66
+                        bytes[1] = 0x67
+                        length = 2
+                    }
+                    if near {
+                        bytes[length] = 0x0f
+                        bytes[length+1] = 0x80 | u8(condition)
+                        bytes[length+2] = if high { 0xc0 } else { 0x40 }
+                        for index in 3..<6 { bytes[length+index] = if high { 0xff } else { 0 } }
+                        length += 6
+                    } else {
+                        bytes[length] = 0x70 | u8(condition)
+                        bytes[length+1] = if high { 0xc0 } else { 0x40 }
+                        length += 2
+                    }
+                    test.expect_ok(ram.copy(bytes[0..<length],at: pc))
+                    for combination in 0..<32 {
+                        let flags = condition_flags(combination)
+                        let taken = condition_expected(condition,flags: flags)
+                        var reference = x86.interpreter(entry: pc)
+                        reference.cpu.flags.set(flags)
+                        reference.cpu.gpr[0] = 0x123456789abcdef0
+                        jit.machine.cpu = reference.cpu
+                        let before = jit.statistics
+                        let attempts = jit.counter()
+                        assert(jit.run(&ram,budget: 0).kind == .timeslice && jit.counter() == attempts)
+                        let actual = jit.run(&ram,budget: 1)
+                        let expected = reference.run(&ram,budget: 1)
+                        assert(actual.kind == expected.kind && actual.kind == (if taken { .guest_trap } else { .timeslice }))
+                        if taken { assert(actual.value == 13 && actual.argument2 == 0) }
+                        for cpu in [reference.cpu,jit.machine.cpu] {
+                            assert(cpu.rip == (if taken { pc } else { pc+u64(length) }))
+                            assert(cpu.retired == (if taken { 0 } else { 1 }) && cpu.timestamp == 1)
+                            assert(cpu.flags.read() == flags && cpu.gpr[0] == 0x123456789abcdef0)
+                        }
+                        assert(jit.counter() == attempts+1 && jit.statistics.fallback_instructions == 0)
+                        assert(jit.statistics.predicate_helpers == before.predicate_helpers+(if taken { 1 } else { 0 }))
+                        assert(jit.statistics.native_instructions == before.native_instructions+(if taken { 0 } else { 1 }))
+                    }
+                }
+                assert(jit.statistics.fetch_hits > 0)
+            }
+        }
+    }
+}
+@test func jcc_noncanonical_guard_preserves_native_prefix_and_lazy_flags_on_repair() {
+    let pc = low_canonical_end-32
+    for condition in 0..<16 {
+        var ram = boundary_fixture(false)
+        // ADD AL,1; Jcc +64. The ADD creates deferred OF/SF/AF and clears CF/ZF/PF.
+        let bytes: [u8;4] = [0x04,1,0x70 | u8(condition),0x40]
+        test.expect_ok(ram.copy(bytes[0..<4],at: pc))
+        var reference = x86.interpreter(entry: pc)
+        reference.cpu.gpr[0] = 127
+        reference.cpu.flags.set(0x202) // IF and required bit 1.
+        var jit = test.expect_ok(x86_jit.create(x86.interpreter(),fallback: .error))
+        jit.machine.cpu = reference.cpu
+        let taken = condition_expected(condition,flags: 0xa92)
+        let actual = jit.run(&ram,budget: 2)
+        let expected = reference.run(&ram,budget: 2)
+        assert(actual.kind == expected.kind && actual.kind == (if taken { .guest_trap } else { .timeslice }))
+        for cpu in [reference.cpu,jit.machine.cpu] {
+            assert(cpu.gpr[0] == 128 && cpu.flags.read() == 0xa92 && cpu.flags.operation == x86.flags_add)
+            assert(cpu.rip == pc+(if taken { 2 } else { 4 }) && cpu.retired == (if taken { 1 } else { 2 }))
+            assert(cpu.timestamp == 2)
+        }
+        assert(jit.statistics.native_instructions == (if taken { 1 } else { 2 }))
+        assert(jit.statistics.predicate_helpers == (if taken { 1 } else { 0 }))
+        assert(jit.statistics.fallback_instructions == 0 && jit.counter() == 2)
+        if taken {
+            // Repair only the live condition. Reuse the cached Jcc and commit
+            // no second ADD; a previous taken result must not be retained.
+            for combination in 0..<32 {
+                let flags = condition_flags(combination)
+                if !condition_expected(condition,flags: flags) {
+                    jit.machine.cpu.flags.set(flags)
+                    break
+                }
+            }
+            assert(jit.run(&ram,budget: 1).kind == .timeslice)
+            assert(jit.machine.cpu.gpr[0] == 128 && jit.machine.cpu.rip == pc+4)
+            assert(jit.machine.cpu.retired == 2 && jit.counter() == 3)
+            assert(jit.statistics.predicate_helpers == 1 && jit.statistics.native_instructions == 2)
+        }
+    }
+}
+@test func untaken_jcc_retires_before_noncanonical_fallthrough_fetch_fault() {
+    let pc = low_canonical_end-2
+    var ram = boundary_fixture(false)
+    let bytes: [u8;2] = [0x75,0x40] // JNE +64; ZF=1 makes it untaken.
+    test.expect_ok(ram.copy(bytes[0..<2],at: pc))
+    for native in [false,true] {
+        var reference = x86.interpreter(entry: pc)
+        reference.cpu.flags.set(0x242) // ZF, IF and required bit 1.
+        var jit = test.expect_ok(x86_jit.create(x86.interpreter(),fallback: .error))
+        jit.machine.cpu = reference.cpu
+        let event = if native { jit.run(&ram,budget: 2) } else { reference.run(&ram,budget: 2) }
+        let cpu = if native { jit.machine.cpu } else { reference.cpu }
+        assert(event.kind == .guest_trap && event.value == 13 && event.argument2 == 0)
+        assert(cpu.rip == low_canonical_end && cpu.retired == 1 && cpu.timestamp == 2)
+        assert(cpu.flags.read() == 0x242)
+        if native {
+            assert(jit.statistics.native_instructions == 1 && jit.statistics.predicate_helpers == 0)
+            assert(jit.statistics.fallback_instructions == 0 && jit.counter() == 2)
+        }
+    }
+}

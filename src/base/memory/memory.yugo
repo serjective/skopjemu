@@ -1,0 +1,1151 @@
+import core
+import raw
+import host.ram as host_ram
+import system
+import host.guest_memory as host_guest_memory
+import host.bytes as host_bytes
+import sync
+
+// Optional virtual-access policy for the freestanding process environment.
+// Physical RAM/DMA remains unrestricted; only CPU virtual accesses consult it.
+// Permissions use ELF PF_X/PF_W/PF_R bit positions, without architecture state.
+public struct Protection {
+    public let range: Range
+    public let permissions: u64
+}
+public enum Access: core.Equatable { case execute; case read; case write }
+public enum Denial: core.Equatable { case unmapped; case permission }
+func permission_flag(_ access: Access) -> u64 {
+    // ELF p_flags: PF_X is bit 0, PF_W bit 1, and PF_R bit 2.
+    return if access == .execute { 1 } else { if access == .write { 2 } else { 4 } }
+}
+
+// Compatibility factory for the Arm virt board. The storage implementation
+// below accepts explicit ranges, including GPA zero and holes for other boards.
+public const ram_base: u64 = 0x40000000
+// Guest-neutral dependency tracking uses 4-KiB physical pages, independently
+// of the host mapping granule. Backings not composed of them keep byte checks.
+public const tracking_page_bytes: u64 = 4096
+// A bounded board ROM map; this is a resource limit, not an ISA restriction.
+const maximum_readonly_regions: Int = 16
+public struct GuestAddress { public let value: u64 }
+public struct Range {
+    public let base: u64
+    public let bytes: u64
+    public func contains(_ address: u64, _ count: u64) -> Bool {
+        return address >= self.base && count <= self.bytes && address - self.base <= self.bytes - count
+    }
+}
+struct Backing {
+    var mapping: system.Mapping
+    let range: Range
+    // Allocated when execution dependencies are registered in this backing.
+    // Bit 0 means watched; even generations are dirty/unwatched. The first write
+    // retires a watch, and rewatching advances again, preventing ABA while
+    // allowing repurposed dependency pages to become ordinary native data pages.
+    // A page walk's Accessed/Dirty update advances by two instead: the page
+    // stays watched and byte stamps are revoked (Ram.wrote).
+    var page_generations: core.Buffer<u64>
+}
+// A ROM image is a thread-safe array: the launching thread keeps the firmware
+// it loaded, and each machine epoch maps the same bytes without copying them.
+struct ReadOnlyRegion {
+    let range: Range
+    let bytes: sync.Array<u8>
+    let executable: Bool
+}
+struct ShadowRegion {
+    var external_bus: Bool = false // External data routing is resolved by the board owner.
+    let range: Range
+    var bytes: core.Buffer<u8>
+    // Odd generations mark issued code witnesses; a write revokes them once.
+    // Track each page separately so PAM data writes do not invalidate unrelated code.
+    // The final even generation is permanently unwatched.
+    var page_generations: core.Buffer<u64>
+    var read_from_ram: Bool = false
+    var write_to_ram: Bool = false
+}
+// Device-facing physical memory. This interface has no mapping pointers or
+// guest borrows. Ram implements it only at a stopped-CPU checkpoint; a copied
+// ConcurrentRam port implements it while native CPUs may be running. Device
+// ownership is still exclusive even when backing bytes are externally mutable.
+// Keep individual payload operations within concurrent_copy_limit_bytes; large
+// requests must advance in bounded chunks in the device's own state machine.
+public protocol Dma {
+    func contains(_ address: u64, _ count: u64) -> Bool
+    func read(_ address: u64, _ width: Int) -> Result<u64, StaticString>
+    mutating func write(_ address: u64, _ width: Int, _ value: u64) -> Result<(), StaticString>
+    func read_into(_ address: u64, _ destination: WriteSpan<u8>) -> Result<(), StaticString>
+    func append_bytes(_ address: u64, count: Int, to destination: inout core.Buffer<u8>) -> Result<(), StaticString>
+    mutating func copy(_ source: ReadSpan<u8>, at address: u64) -> Result<(), StaticString>
+    mutating func clear(_ address: u64, count: u64) -> Result<(), StaticString>
+    func load_acquire(_ address: u64, width: PublicationWidth) -> Result<u64, StaticString>
+    mutating func store_release(_ address: u64, width: PublicationWidth, value: u64) -> Result<(), StaticString>
+    func publication_barrier() { unsafe { host_guest_memory.publication_barrier() } }
+    // True when the guest bytes at address currently equal expected. The
+    // sample is not atomic; callers use it only to skip copying bytes that a
+    // later sample rechecks. Range failures match append_bytes. This default
+    // copies through owned scratch; Ram and ConcurrentRam compare in place.
+    func equal_bytes(_ address: u64, _ expected: ReadSpan<u8>) -> Result<Bool, StaticString> {
+        var sampled = core.buffer<u8>(capacity: 0)
+        self.append_bytes(address, count: expected.count, to: &sampled)?
+        return .ok(host_bytes.equal(sampled.span(), expected))
+    }
+    func snapshot(_ address: u64, count: Int) -> Result<Snapshot, StaticString> {
+        if count < 0 || count > concurrent_copy_limit_bytes { return .err("guest snapshot exceeds per-operation limit") }
+        if !self.contains(address, u64(count)) { return .err("snapshot outside RAM") }
+        var bytes = core.buffer_repeating<u8>(0, count: count)
+        self.read_into(address, bytes.mutable_span())?
+        return .ok(Snapshot(storage: core.freeze(consume bytes)))
+    }
+}
+// Explicit dynamic borrows allocate nothing and cannot outlive the concrete
+// owner. Keep this erasure at session/test boundaries, outside device internals.
+public func dma<T: Dma>(_ ram: borrowing T) -> Ref<any Dma> from ram {
+    return Ref<any Dma>(borrow ram)
+}
+public func dma_mut<T: Dma>(_ ram: inout T) -> MutRef<any Dma> from ram {
+    return MutRef<any Dma>(inout ram)
+}
+// A witness keeps the owner's identity alive, not its RAM. This prevents an
+// allocator reusing an address from making replacement backing look unchanged.
+public struct MutationWitness {
+    private let owner: sync.Shared<sync.Atomic<Bool>>
+    private let revision: u64
+    private let registrations: u64
+    public func unchanged(_ ram: borrowing Ram) -> Bool {
+        if self.revision != ram.write_revision || self.revision == ~u64(0) { return false }
+        if self.registrations != ram.watch_revision || self.registrations == ~u64(0) { return false }
+        unsafe {
+            if raw.address(&self.owner.pointee) != raw.address(&ram.raw_exported.pointee) { return false }
+        }
+        return !self.owner.pointee.load(ordering: .relaxed)
+    }
+}
+// Identity alone survives ordinary writes and tracking changes. Keeping this
+// small owner token alive prevents ABA when old RAM is replaced, without
+// retaining its mapping or exporting a host pointer. Deferred CPU input uses
+// it to reject completion against another machine's RAM before any write.
+public struct RamIdentity {
+    private let owner: sync.Shared<sync.Atomic<Bool>>
+    public func matches(_ ram: borrowing Ram) -> Bool {
+        unsafe { return raw.address(&self.owner.pointee) == raw.address(&ram.raw_exported.pointee) }
+    }
+}
+// Why a DependencyWitness no longer certifies its observation. Diagnostic and
+// policy callers distinguish new watch registrations, which change no watched
+// bytes, from everything else that must revoke retained native execution.
+public enum DependencyChange: core.Equatable {
+    case unchanged
+    case registration // Only new watches were registered since observation.
+    case dependency // Watched write, protection/mapping change, raw export, saturation or other RAM.
+}
+// Registrations alter no bytes: dependency_pages excludes them and
+// registered_pages reports only them.
+public enum DependencyDelta: core.Equatable {
+    case unchanged
+    // Only watched pages were written; dependency_pages() listed them
+    // (duplicates possible).
+    case pages
+    // A protection, mapping, shadow, identity or raw-export change, or a gap
+    // the log no longer covers: every dependent consumer must revalidate.
+    case global
+}
+// One write to a watched page, from the dependency change log.
+public struct WatchedWrite {
+    public let page: u64 // Page-aligned physical address.
+    // Written only by cpu_write_translation_flags: a page walk set Accessed or
+    // Dirty flags in a paging-structure entry and changed no other bit. No
+    // translation's frame or permissions changed, but the page's bytes did, so
+    // a consumer that certified the bytes themselves (code) still depends on it.
+    // The page stays watched, so a translation kept across this write still
+    // sees the page's next write in the log.
+    public let translation_flags: Bool
+}
+// Revision r occupies slot r % dependency_log_slots. Readers older than the ring
+// must treat the change as global because their per-page history was overwritten.
+public const dependency_log_slots: Int = 256
+// All ones is never a page-aligned address with or without the flag marker.
+const global_dependency_change: u64 = ~u64(0)
+// Bit 0 of a logged page address (page offset bits are otherwise zero).
+const translation_flag_write: u64 = 1
+// A flag update advances a watched (odd) generation by two and keeps it
+// watched. Allow that only while a later ordinary write (+1) still reaches at
+// most ~0 - 1, the final even value that watch_page never rewatches; nearer
+// saturation the update retires the watch like any other write.
+const last_flag_write_generation: u64 = ~u64(0) - 4
+// Unlike MutationWitness, ordinary data writes preserve this witness. Native
+// execution may use it only after watching every code/translation dependency.
+// New registrations revoke foreign writers; protection changes revoke everyone.
+public struct DependencyWitness {
+    private let owner: sync.Shared<sync.Atomic<Bool>>
+    private let revision: u64
+    private let registrations: u64
+    public func unchanged(_ ram: borrowing Ram) -> Bool {
+        if self.revision == ~u64(0) || self.revision != ram.dependency_revision ||
+           self.registrations == ~u64(0) || self.registrations != ram.watch_revision { return false }
+        unsafe {
+            if raw.address(&self.owner.pointee) != raw.address(&ram.raw_exported.pointee) { return false }
+        }
+        return !self.owner.pointee.load(ordering: .relaxed)
+    }
+    // Same certification as unchanged(), with the reason it failed. Identity,
+    // export and dependency checks precede registrations: a registration-only
+    // answer guarantees no watched byte, protection or mapping changed.
+    public func change(_ ram: borrowing Ram) -> DependencyChange {
+        unsafe {
+            if raw.address(&self.owner.pointee) != raw.address(&ram.raw_exported.pointee) { return .dependency }
+        }
+        if self.owner.pointee.load(ordering: .relaxed) { return .dependency }
+        if self.revision == ~u64(0) || self.revision != ram.dependency_revision { return .dependency }
+        if self.registrations == ~u64(0) { return .dependency }
+        if self.registrations != ram.watch_revision { return .registration }
+        return .unchanged
+    }
+}
+// This stamp certifies physical bytes only, never translation or permissions.
+// Keeping the identity alive prevents replacement RAM from matching an old
+// stamp, without extending the lifetime of the RAM mapping itself.
+public struct PageWitness {
+    private let owner: sync.Shared<sync.Atomic<Bool>>
+    private let region: Int
+    private let page: Int
+    private let address: u64
+    private let generation: u64
+    public func unchanged(_ ram: borrowing Ram, at address: u64) -> Bool {
+        if self.address != address || self.owner.pointee.load(ordering: .relaxed) { return false }
+        unsafe {
+            if raw.address(&self.owner.pointee) != raw.address(&ram.raw_exported.pointee) { return false }
+        }
+        return self.generation == ram.regions[self.region].page_generations[self.page]
+    }
+}
+struct ShadowCodePage {
+    let region: Int
+    let page: Int
+    let generation: u64
+}
+enum CpuCodeSource { case ram(PageWitness); case shadow(ShadowCodePage); case readonly }
+// Certifies CPU-bus instruction bytes within one tracking page. ROM and PAM
+// shadow storage never become DMA regions or native writable RAM windows.
+// Page-table and virtual execute permissions remain the CPU's responsibility.
+public struct CpuCodeWitness {
+    private let owner: sync.Shared<sync.Atomic<Bool>>
+    private let address: u64
+    private let mapping_revision: u64
+    private let source: CpuCodeSource
+    public func unchanged(_ ram: borrowing Ram, at address: u64) -> Bool {
+        if address != self.address || self.owner.pointee.load(ordering: .relaxed) { return false }
+        unsafe {
+            if raw.address(&self.owner.pointee) != raw.address(&ram.raw_exported.pointee) { return false }
+        }
+        if self.mapping_revision == ~u64(0) || self.mapping_revision != ram.cpu_mapping_revision { return false }
+        switch self.source {
+        case .ram(let page): return page.unchanged(ram, at: address)
+        case .shadow(let page):
+            return page.generation != ~u64(0) &&
+                page.generation == ram.shadows[page.region].page_generations[page.page]
+        case .readonly: return true // Immutable array, with unchanged bus routing.
+        }
+    }
+}
+// One owner for stable RAM backing. Aliases may only be used while this owner lives.
+public struct Ram: Dma {
+    private var regions: core.Buffer<Backing>
+    // CPU bus mappings stay separate from RAM/DMA and native RAM windows.
+    // No ROM byte can escape through a mutable host pointer or RAM-region API.
+    private var readonly: core.Buffer<ReadOnlyRegion>
+    // Board-controlled shadow storage cannot escape as a native RAM window:
+    // read and write recipients may differ at the same physical address.
+    private var shadows: core.Buffer<ShadowRegion>
+    private var shadow_bus: Bool = false
+    private var cpu_address_mask: u64 = ~u64(0)
+    private var cpu_mapping_revision: u64 = 1 // Routing changes, never ordinary shadow writes.
+    private var protections: core.Buffer<Protection>
+    private var write_revision: u64 = 1
+    private var dependency_revision: u64 = 1
+    private var dependency_log: core.Buffer<u64>
+    // translation_flag_write while cpu_write_translation_flags is writing,
+    // otherwise zero: the kind of watched write that wrote() logs.
+    private var watched_write_kind: u64 = 0
+    private var registration_log: core.Buffer<u64>
+    private var watch_revision: u64 = 1 // Revokes foreign native writers without pretending RAM bytes changed.
+    // An escaping raw writer cannot be observed by write/copy/clear. Once a
+    // pointer is exported, witnesses fail closed for this owner's lifetime.
+    private let raw_exported: sync.Shared<sync.Atomic<Bool>>
+    // Total installed bytes, not the highest GPA or a contiguous address extent.
+    public let size: u64
+    public func identity() -> RamIdentity { return RamIdentity(owner: self.raw_exported) }
+    public func cpu_address(_ physical: u64) -> u64 { return physical & self.cpu_address_mask }
+    public func cpu_addresses_unmasked() -> Bool { return self.cpu_address_mask == ~u64(0) }
+    public mutating func install_shadow(_ range: Range) -> Result<(), StaticString> {
+        // Bound each board allocation to 1 MiB and the map to the same sixteen
+        // slots as ROM. Shadow backing is zeroed, never prefilled from firmware.
+        let maximum_bytes: u64 = 1024 * 1024
+        if range.bytes == 0 || range.bytes > maximum_bytes || range.bytes > ~u64(0) - range.base ||
+           range.base % tracking_page_bytes != 0 || range.bytes % tracking_page_bytes != 0 {
+            return .err("invalid physical shadow range")
+        }
+        if self.shadows.count() >= maximum_readonly_regions { return .err("physical shadow mapping limit exceeded") }
+        for backing in borrow self.regions.span() {
+            let occupied = backing.pointee.range
+            if range.base < occupied.base + occupied.bytes && occupied.base < range.base + range.bytes {
+                return .err("shadow overlaps ordinary RAM")
+            }
+        }
+        for shadow in borrow self.shadows.span() {
+            let occupied = shadow.pointee.range
+            if range.base < occupied.base + occupied.bytes && occupied.base < range.base + range.bytes {
+                return .err("overlapping physical shadow ranges")
+            }
+        }
+        self.shadows.append(ShadowRegion(range: range, bytes: core.buffer_repeating<u8>(0, count: Int(range.bytes)),
+            page_generations: core.buffer_repeating<u64>(0, count: Int(range.bytes / tracking_page_bytes)))) // Unwatched.
+        self.cpu_mapping_changed()
+        return .ok(())
+    }
+    public mutating func configure_shadow(_ base: u64, read_from_ram: Bool, write_to_ram: Bool) -> Result<(), StaticString> {
+        for index in 0..<self.shadows.count() {
+            if self.shadows[index].range.base != base { continue }
+            if self.shadows[index].read_from_ram == read_from_ram && self.shadows[index].write_to_ram == write_to_ram {
+                return .ok(())
+            }
+            self.shadows[index].read_from_ram = read_from_ram
+            self.shadows[index].write_to_ram = write_to_ram
+            // Revoke decoded instructions and every retained translation/window
+            // before the next CPU entry can observe the new physical routing.
+            self.cpu_mapping_changed()
+            return .ok(())
+        }
+        return .err("physical shadow range is not installed")
+    }
+    // Some external shadow cycles terminate at a board device, rather than
+    // ROM or a pulled-up bus. The owner marks entire shadow regions before
+    // execution; card decode and holes remain the board's responsibility.
+    public mutating func route_shadow_to_bus(_ base: u64) -> Result<(), StaticString> {
+        for index in 0..<self.shadows.count() {
+            if self.shadows[index].range.base != base { continue }
+            if !self.shadows[index].external_bus {
+                self.shadows[index].external_bus = true
+                self.shadow_bus = true
+                self.cpu_mapping_changed()
+            }
+            return .ok(())
+        }
+        return .err("external bus shadow range is not installed")
+    }
+    public func has_external_shadow_bus() -> Bool { return self.shadow_bus }
+    func shadow_index(_ address: u64) -> Optional<Int> {
+        for index in 0..<self.shadows.count() {
+            if self.shadows[index].range.contains(address, 1) { return .some(index) }
+        }
+        return .none
+    }
+    public mutating func mask_cpu_addresses(_ mask: u64) {
+        // Address-line gates must preserve offsets within tracking pages.
+        // CPU translations split at these boundaries before issuing bus cycles.
+        assert(mask & (tracking_page_bytes - 1) == tracking_page_bytes - 1)
+        if self.cpu_address_mask == mask { return }
+        self.cpu_address_mask = mask
+        self.cpu_mapping_changed()
+    }
+    public mutating func install_readonly(_ base: u64, bytes: sync.Array<u8>, executable: Bool = true) -> Result<(), StaticString> {
+        let count = u64(bytes.count())
+        if count == 0 || count > ~u64(0) - base { return .err("invalid immutable physical range") }
+        if self.readonly.count() >= maximum_readonly_regions { return .err("immutable physical mapping limit exceeded") }
+        let range = Range(base: base, bytes: count)
+        for index in 0..<self.regions.count() {
+            let ram = self.regions[index].range
+            if base < ram.base + ram.bytes && ram.base < base + count { return .err("ROM overlaps RAM") }
+        }
+        for rom in self.readonly.span() {
+            if base < rom.range.base + rom.range.bytes && rom.range.base < base + count {
+                return .err("overlapping immutable physical mappings")
+            }
+        }
+        self.readonly.append(ReadOnlyRegion(range: range, bytes: bytes, executable: executable))
+        self.cpu_mapping_changed()
+        return .ok(())
+    }
+    func mapped_cpu_range(_ address: u64, count: u64, access: Access) -> Bool {
+        if self.contains(address, count) { return true }
+        if let index = self.shadow_index(address) {
+            if !self.shadows[index].range.contains(address, count) { return false }
+            if self.shadows[index].external_bus {
+                // PAM read and write enables are independent. Return false
+                // only for external data cycles, causing a normalized MMIO
+                // exit; executable fetch still requires shadow or ROM backing.
+                if access == .write { return self.shadows[index].write_to_ram }
+                if access == .read { return self.shadows[index].read_from_ram }
+            }
+            if self.shadows[index].read_from_ram || access != .execute { return true }
+            // External data cycles see the ROM or pulled-up bus below; fetch
+            // must still find executable backing instead of executing a hole.
+        }
+        for rom in self.readonly.span() {
+            // Writes are decoded ROM bus cycles, discarded by cpu_write.
+            if rom.range.contains(address, count) { return access != .execute || rom.executable }
+        }
+        return false
+    }
+    public func cpu_contains(_ physical: u64, _ count: u64, access: Access = .read) -> Bool {
+        if count == 0 { return true }
+        if count - 1 > ~u64(0) - physical { return false }
+        if self.cpu_addresses_unmasked() && self.mapped_cpu_range(physical, count: count, access: access) { return true }
+        // Scalar/state-image preflight is bounded by one architectural page.
+        // Per-byte decoding handles a disabled address line inside an access,
+        // and mixed RAM/ROM extents without pretending their hosts are adjacent.
+        if count > tracking_page_bytes { return false }
+        for offset in 0..<Int(count) {
+            if !self.mapped_cpu_range(self.cpu_address(physical + u64(offset)), count: 1, access: access) { return false }
+        }
+        return true
+    }
+    public func cpu_read(_ physical: u64, _ width: Int) -> Result<u64, StaticString> {
+        if width != 1 && width != 2 && width != 4 && width != 8 { return .err("invalid CPU physical access width") }
+        if self.cpu_addresses_unmasked() && self.contains(physical, u64(width)) { return self.read(physical, width) }
+        if !self.cpu_contains(physical, u64(width)) { return .err("CPU physical read reaches unbacked memory") }
+        var value: u64 = 0
+        for index in 0..<width {
+            let address = self.cpu_address(physical + u64(index))
+            var byte: u64 = 0
+            if self.contains(address, 1) { byte = self.read(address, 1)? }
+            else {
+                if let shadow = self.shadow_index(address) {
+                    if self.shadows[shadow].read_from_ram {
+                        byte = u64(self.shadows[shadow].bytes[Int(address - self.shadows[shadow].range.base)])
+                        value |= byte << u64(index * 8)
+                        continue
+                    }
+                    byte = 255 // External shadow-aperture bus with no ROM recipient.
+                }
+                for rom in self.readonly.span() {
+                    if rom.range.contains(address, 1) {
+                        byte = u64(rom.bytes[Int(address - rom.range.base)])
+                        break
+                    }
+                }
+            }
+            value |= byte << u64(index * 8)
+        }
+        return .ok(value)
+    }
+    // A page walk's Accessed/Dirty update to a paging-structure entry: exactly
+    // cpu_write, except that watched pages are logged as translation-flag
+    // writes (WatchedWrite.translation_flags). The caller guarantees `value`
+    // differs from the entry it read only in those flags.
+    public mutating func cpu_write_translation_flags(_ physical: u64, _ width: Int, _ value: u64) -> Result<(), StaticString> {
+        self.watched_write_kind = translation_flag_write
+        let result = self.cpu_write(physical, width, value)
+        self.watched_write_kind = 0
+        return result
+    }
+    public mutating func cpu_write(_ physical: u64, _ width: Int, _ value: u64) -> Result<(), StaticString> {
+        if width != 1 && width != 2 && width != 4 && width != 8 { return .err("invalid CPU physical access width") }
+        if self.cpu_addresses_unmasked() && self.contains(physical, u64(width)) { return self.write(physical, width, value) }
+        if !self.cpu_contains(physical, u64(width), access: .write) { return .err("CPU physical write reaches unbacked memory") }
+        var shadow_written = false
+        for index in 0..<width {
+            let address = self.cpu_address(physical + u64(index))
+            if self.contains(address, 1) { self.write(address, 1, (value >> u64(index * 8)) & 255)? }
+            else if let shadow = self.shadow_index(address) {
+                if self.shadows[shadow].write_to_ram {
+                    let offset = Int(address - self.shadows[shadow].range.base)
+                    self.shadows[shadow].bytes[offset] = u8(truncating: value >> u64(index * 8))
+                    let page = offset / Int(tracking_page_bytes)
+                    let generation = self.shadows[shadow].page_generations[page]
+                    if generation & 1 != 0 {
+                        // Certified code on this page: revoke its witnesses and
+                        // log the page. Like an unwatched RAM page after a
+                        // write, it stays unwatched until watch_cpu_code
+                        // certifies it again; a page walk's flag update is
+                        // logged as an ordinary write for the same reason.
+                        self.shadows[shadow].page_generations[page] = generation + 1
+                        self.log_dependency_change(self.shadows[shadow].range.base + u64(page) * tracking_page_bytes)
+                    }
+                    shadow_written = true
+                }
+            }
+            // Immutable ROM has no write recipient. Do not mutate bytes or
+            // invalidate physical code witnesses for an electrically ignored write.
+        }
+        // Mutation witnesses still see every shadow write; only watched pages
+        // reach the dependency log (above).
+        if shadow_written { self.changed() }
+        return .ok(())
+    }
+    public func mutation_revision() -> u64 { return self.write_revision }
+    public func observe_mutations() -> MutationWitness {
+        return MutationWitness(owner: self.raw_exported, revision: self.write_revision, registrations: self.watch_revision)
+    }
+    public func observe_dependencies() -> DependencyWitness {
+        return DependencyWitness(owner: self.raw_exported, revision: self.dependency_revision,
+            registrations: self.watch_revision)
+    }
+    // A change that the log cannot attribute to one page.
+    mutating func dependencies_changed() { self.log_dependency_change(global_dependency_change) }
+    // A watched page (its page-aligned physical address) was written.
+    mutating func dependency_page_written(_ page: u64) { self.log_dependency_change(page | self.watched_write_kind) }
+    mutating func log_dependency_change(_ change: u64) {
+        // Saturation disables retention permanently instead of allowing ABA.
+        if self.dependency_revision == ~u64(0) { return }
+        self.dependency_revision += 1
+        self.dependency_log[Int(self.dependency_revision % u64(dependency_log_slots))] = change
+    }
+    // Checks shared by both log readers. .global when the witness belongs to
+    // another RAM owner, a raw export has disabled witnesses, either revision
+    // has saturated, or the ring no longer holds every change since
+    // `observed`; .unchanged when nothing changed; otherwise .pages.
+    func log_gap(_ witness: borrowing DependencyWitness, observed: u64, current: u64) -> DependencyDelta {
+        unsafe {
+            if raw.address(&witness.owner.pointee) != raw.address(&self.raw_exported.pointee) { return .global }
+        }
+        if witness.owner.pointee.load(ordering: .relaxed) { return .global }
+        if observed == ~u64(0) || current == ~u64(0) || observed > current { return .global }
+        if observed == current { return .unchanged }
+        if current - observed > u64(dependency_log_slots) { return .global }
+        return .pages
+    }
+    // The watched pages written since `witness` was observed, appended to
+    // `writes`, when every change since then was such a write and the log
+    // still holds them all. New registrations are not reported.
+    public func dependency_pages(since witness: borrowing DependencyWitness, into writes: inout core.Buffer<WatchedWrite>) -> DependencyDelta {
+        let observed = witness.revision
+        let current = self.dependency_revision
+        let gap = self.log_gap(witness, observed: observed, current: current)
+        if gap != .pages { return gap }
+        var revision = observed + 1
+        while revision <= current {
+            let change = self.dependency_log[Int(revision % u64(dependency_log_slots))]
+            if change == global_dependency_change { return .global }
+            writes.append(WatchedWrite(page: change & ~translation_flag_write,
+                translation_flags: change & translation_flag_write != 0))
+            revision += 1
+        }
+        return .pages
+    }
+    // The pages that became watched since `witness` was observed, appended to
+    // `pages`, when the registration log still holds them all. A consumer
+    // that keeps native windows across registrations must guard these pages.
+    public func registered_pages(since witness: borrowing DependencyWitness, into pages: inout core.Buffer<u64>) -> DependencyDelta {
+        let observed = witness.registrations
+        let current = self.watch_revision
+        let gap = self.log_gap(witness, observed: observed, current: current)
+        if gap != .pages { return gap }
+        var revision = observed + 1
+        while revision <= current {
+            pages.append(self.registration_log[Int(revision % u64(dependency_log_slots))])
+            revision += 1
+        }
+        return .pages
+    }
+    mutating func cpu_mapping_changed() {
+        if self.cpu_mapping_revision != ~u64(0) { self.cpu_mapping_revision += 1 }
+        self.changed()
+        self.dependencies_changed()
+    }
+    mutating func changed() {
+        // Saturation disables retention permanently instead of allowing ABA on wrap.
+        if self.write_revision != ~u64(0) { self.write_revision += 1 }
+    }
+    // A successful canonical write retires every touched physical-page watch,
+    // except a page walk's Accessed/Dirty update (below). Unwatched native
+    // writes need no per-store generation update: no live source stamp can
+    // match those pages until watch_page registers them again.
+    mutating func wrote(_ region: Int, address: u64, count: u64) {
+        if count == 0 { return }
+        self.changed()
+        if self.regions[region].page_generations.count() == 0 { return }
+        let offset = address - self.regions[region].range.base
+        let first_page = Int(offset / tracking_page_bytes)
+        let last_page = Int((offset + count - 1) / tracking_page_bytes)
+        let region_base = self.regions[region].range.base
+        for page in first_page..<(last_page + 1) {
+            let generation = self.regions[region].page_generations[page]
+            if generation & 1 == 0 { continue }
+            let page_address = region_base + u64(page) * tracking_page_bytes
+            if self.watched_write_kind == translation_flag_write && generation <= last_flag_write_generation {
+                // An Accessed/Dirty update changes bytes but no translation.
+                // Consumers keep translations that walked this page across it
+                // (decoded fetches, RAM windows, bank links), so they still
+                // depend on its later writes: the page must stay watched.
+                // Advancing by two keeps bit 0 set while revoking every byte
+                // stamp, so code certified on the page is still rechecked.
+                self.regions[region].page_generations[page] = generation + 2
+                self.dependency_page_written(page_address)
+            } else {
+                self.regions[region].page_generations[page] = generation + 1
+                // Logged as an ordinary write even for a flag update: the
+                // page is now unwatched, so every dependent must be dropped.
+                self.log_dependency_change(page_address)
+            }
+        }
+    }
+    public func page_watched(_ address: u64) -> Bool {
+        guard case .ok(let index) = self.region_index(address, 1) else { return false }
+        if self.regions[index].page_generations.count() == 0 { return false }
+        let page = Int((address - self.regions[index].range.base) / tracking_page_bytes)
+        return self.regions[index].page_generations[page] & 1 != 0
+    }
+    public mutating func watch_cpu_code(_ address: u64, bytes: Int) -> Optional<CpuCodeWitness> {
+        // Native execution currently requires unmasked address lines. Decline
+        // rather than silently certify a different physical source under A20.
+        if bytes <= 0 || !self.cpu_addresses_unmasked() || self.raw_exported.pointee.load(ordering: .relaxed) { return .none }
+        if self.cpu_mapping_revision == ~u64(0) || address % tracking_page_bytes + u64(bytes) > tracking_page_bytes { return .none }
+        var source: CpuCodeSource
+        if self.contains(address, u64(bytes)) {
+            guard let page = self.watch_page(address, bytes: bytes) else { return .none }
+            source = .ram(page)
+        } else {
+            if !self.mapped_cpu_range(address, count: u64(bytes), access: .execute) { return .none }
+            source = .readonly
+            if let index = self.shadow_index(address) {
+                if self.shadows[index].read_from_ram {
+                    let page = Int((address - self.shadows[index].range.base) / tracking_page_bytes)
+                    guard let generation = self.watch_shadow_page(index, page: page) else { return .none }
+                    source = .shadow(ShadowCodePage(region: index, page: page, generation: generation))
+                }
+            }
+        }
+        return .some(CpuCodeWitness(owner: self.raw_exported, address: address,
+            mapping_revision: self.cpu_mapping_revision, source: source))
+    }
+    // Watch a shadow page for a code witness, as watch_page does for RAM: an
+    // even generation becomes odd and the page enters the registration log,
+    // so consumers know its later writes will be logged. Declines at the
+    // final even value, which no single write could revoke past.
+    mutating func watch_shadow_page(_ index: Int, page: Int) -> Optional<u64> {
+        var generation = self.shadows[index].page_generations[page]
+        if generation >= ~u64(0) - 1 { return .none }
+        if generation & 1 == 0 {
+            generation += 1
+            self.shadows[index].page_generations[page] = generation
+            if self.watch_revision != ~u64(0) {
+                self.watch_revision += 1
+                let watched_page = self.shadows[index].range.base + u64(page) * tracking_page_bytes
+                self.registration_log[Int(self.watch_revision % u64(dependency_log_slots))] = watched_page
+            }
+        }
+        return .some(generation)
+    }
+    // Register only a complete dependency range within one tracking page. A new
+    // watch changes the global mutation witness too: all software backends
+    // must revoke previously writable native mappings before using that watch.
+    public mutating func watch_page(_ address: u64, bytes: Int) -> Optional<PageWitness> {
+        if bytes <= 0 || self.raw_exported.pointee.load(ordering: .relaxed) { return .none }
+        if address % tracking_page_bytes + u64(bytes) > tracking_page_bytes { return .none }
+        guard case .ok(let index) = self.region_index(address, u64(bytes)) else { return .none }
+        let range = self.regions[index].range
+        if range.base % tracking_page_bytes != 0 || range.bytes % tracking_page_bytes != 0 { return .none }
+        if self.regions[index].page_generations.count() == 0 {
+            self.regions[index].page_generations = core.buffer_repeating<u64>(0, count: Int(range.bytes / tracking_page_bytes))
+        }
+        let page = Int((address - range.base) / tracking_page_bytes)
+        var generation = self.regions[index].page_generations[page]
+        // The final even value is permanently unwatched. Never wrap or issue
+        // a stamp that a later write cannot revoke by incrementing once.
+        if generation == ~u64(0) - 1 { return .none }
+        if generation & 1 == 0 {
+            generation += 1
+            self.regions[index].page_generations[page] = generation
+            if self.watch_revision != ~u64(0) {
+                self.watch_revision += 1
+                let watched_page = range.base + u64(page) * tracking_page_bytes
+                self.registration_log[Int(self.watch_revision % u64(dependency_log_slots))] = watched_page
+            }
+        }
+        return .some(PageWitness(owner: self.raw_exported, region: index, page: page,
+            address: address, generation: generation))
+    }
+    public mutating func protect(_ range: Range, permissions: u64) -> Result<(), StaticString> {
+        if range.bytes == 0 || !self.contains(range.base, range.bytes) || permissions & ~u64(7) != 0 {
+            return .err("invalid user address-space protection")
+        }
+        for previous in self.protections.span() {
+            if range.base < previous.range.base + previous.range.bytes && previous.range.base < range.base + range.bytes {
+                return .err("overlapping user address-space protections")
+            }
+        }
+        self.protections.append(Protection(range: range, permissions: permissions))
+        self.changed()
+        self.dependencies_changed()
+        return .ok(())
+    }
+    public func authorize(_ address: u64, count: u64, access: Access) -> Result<(), Denial> {
+        let required = permission_flag(access)
+        if count == 0 { return .ok(()) }
+        if count - 1 > 0xffffffffffffffff - address { return .err(.unmapped) }
+        var current = address
+        var remaining = count
+        // Exact ELF permission ranges can meet inside one host page or even
+        // one instruction. Check every covered range; backing-page merging
+        // must neither deny an allowed span nor grant access across a gap.
+        while remaining > 0 {
+            var covered: u64 = 0
+            for region in self.protections.span() {
+                if !region.range.contains(current, 1) { continue }
+                if region.permissions & required == 0 { return .err(.permission) }
+                let available = region.range.bytes - (current - region.range.base)
+                covered = if remaining < available { remaining } else { available }
+                break
+            }
+            if covered == 0 { return .err(.unmapped) }
+            remaining -= covered
+            if remaining == 0 { return .ok(()) }
+            current += covered
+        }
+        return .ok(())
+    }
+    // Largest contiguous range permitting this access, containing the entire
+    // nonempty request and bounded by `within`. Backing alone grants nothing.
+    // Callers retaining this result must keep the RAM/protection owner stable.
+    public func authorized_window(_ address: u64, count: u64, access: Access, within limit: Range) -> Result<Range, Denial> {
+        if count == 0 || !limit.contains(address, count) || limit.bytes > 0xffffffffffffffff - limit.base {
+            return .err(.unmapped)
+        }
+        self.authorize(address, count: count, access: access)?
+        let required = permission_flag(access)
+        let limit_end = limit.base + limit.bytes
+        var first = address
+        var end = address + count
+        var expanded = true
+        while expanded {
+            expanded = false
+            // Protections are disjoint but need not be inserted in address
+            // order. Repeat only when a range extends an endpoint, so adjacent
+            // permitted segments coalesce without walking individual bytes.
+            for region in self.protections.span() {
+                if region.permissions & required == 0 { continue }
+                let region_first = if region.range.base > limit.base { region.range.base } else { limit.base }
+                let region_end_address = region.range.base + region.range.bytes
+                let region_end = if region_end_address < limit_end { region_end_address } else { limit_end }
+                if region_first >= region_end || region_first > end || region_end < first { continue }
+                if region_first < first {
+                    first = region_first
+                    expanded = true
+                }
+                if region_end > end {
+                    end = region_end
+                    expanded = true
+                }
+            }
+        }
+        return .ok(Range(base: first, bytes: end - first))
+    }
+    public func region_count() -> Int { return self.regions.count() }
+    public func region_range(_ index: Int) -> Range { return self.regions[index].range }
+    func region_index(_ address: u64, _ count: u64) -> Result<Int, StaticString> {
+        for index in 0..<self.regions.count() {
+            if self.regions[index].range.contains(address, count) { return .ok(index) }
+        }
+        return .err("access outside RAM")
+    }
+    // A single access must be wholly backed by one region. Board layouts should
+    // coalesce adjacent RAM; holes and region boundaries never become host aliases.
+    public func contains(_ address: u64, _ count: u64) -> Bool {
+        switch self.region_index(address, count) {
+        case .ok(_): return true
+        case .err(_): return false
+        }
+    }
+    public unsafe func host_pointer(_ index: Int) -> *mut u8 {
+        self.raw_exported.pointee.store(true, ordering: .relaxed)
+        return self.regions[index].mapping.data()
+    }
+    // Only synchronous native CPU execution may dereference these addresses.
+    // Before dereferencing a retained address, revalidate owner identity and
+    // mutation witness. Stores must exclude all watched dependency pages as well as
+    // the executing backend's current code/translation dependencies, and
+    // call native_stores_completed before releasing the exclusive RAM borrow.
+    public unsafe func guarded_native_pointer(_ index: Int) -> *mut u8 {
+        return self.regions[index].mapping.data()
+    }
+    public mutating func native_stores_completed() { self.changed() }
+    // Only backend/session checkpoints may use this mapping operation. A DMA
+    // port intentionally cannot recover it. HVF must unmap before replacement.
+    public unsafe func discard_pointer(_ range: Range) -> Result<*mut u8, StaticString> {
+        let page = u64(system.page_size())
+        if range.base % page != 0 || range.bytes == 0 || range.bytes % page != 0 {
+            return .err("unaligned RAM discard")
+        }
+        let index = self.region_index(range.base, range.bytes)?
+        return .ok(raw.offset(self.host_pointer(index), by: Int(range.base - self.regions[index].range.base)))
+    }
+    public unsafe mutating func discard(_ range: Range) -> Result<(), StaticString> {
+        let page = u64(system.page_size())
+        if range.base % page != 0 || range.bytes == 0 || range.bytes % page != 0 {
+            return .err("unaligned RAM discard")
+        }
+        let index = self.region_index(range.base, range.bytes)?
+        let pointer = raw.offset(self.regions[index].mapping.data(), by: Int(range.base - self.regions[index].range.base))
+        host_ram.discard(pointer, bytes: range.bytes)?
+        // Replacing anonymous backing is a write to every byte in the range.
+        // Retire code/page-table witnesses without exporting a permanent raw
+        // pointer, which would disable guarded JIT retention for all RAM.
+        self.wrote(index, address: range.base, count: range.bytes)
+        return .ok(())
+    }
+
+    public func load_acquire(_ address: u64, width: PublicationWidth) -> Result<u64, StaticString> {
+        let count = width.bytes()
+        if address % u64(count) != 0 { return .err("unaligned guest publication word") }
+        let index = self.region_index(address, u64(count))?
+        unsafe {
+            let pointer = raw.offset(self.regions[index].mapping.data(), by: Int(address - self.regions[index].range.base))
+            return .ok(host_guest_memory.load_acquire(pointer, bytes: count))
+        }
+    }
+    public mutating func store_release(_ address: u64, width: PublicationWidth, value: u64) -> Result<(), StaticString> {
+        let count = width.bytes()
+        if address % u64(count) != 0 { return .err("unaligned guest publication word") }
+        let index = self.region_index(address, u64(count))?
+        self.wrote(index, address: address, count: u64(count))
+        unsafe {
+            let pointer = raw.offset(self.regions[index].mapping.data(), by: Int(address - self.regions[index].range.base))
+            host_guest_memory.store_release(pointer, bytes: count, value: value)
+        }
+        return .ok(())
+    }
+    public func read(_ address: u64, _ width: Int) -> Result<u64, StaticString> {
+        if width != 1 && width != 2 && width != 4 && width != 8 { return .err("invalid memory access width") }
+        let index = self.region_index(address, u64(width))?
+        unsafe {
+            let bytes = self.regions[index].mapping.data()
+            let offset = Int(address - self.regions[index].range.base)
+            return .ok(host_ram.read_little(raw.offset(bytes, by: offset), width: width))
+        }
+    }
+    public mutating func write(_ address: u64, _ width: Int, _ value: u64) -> Result<(), StaticString> {
+        if width != 1 && width != 2 && width != 4 && width != 8 { return .err("invalid memory access width") }
+        let index = self.region_index(address, u64(width))?
+        self.wrote(index, address: address, count: u64(width))
+        unsafe {
+            let bytes = self.regions[index].mapping.data()
+            let offset = Int(address - self.regions[index].range.base)
+            host_ram.write_little(raw.offset(bytes, by: offset), width: width, value: value)
+        }
+        return .ok(())
+    }
+    public mutating func copy(_ source: ReadSpan<u8>, at address: u64) -> Result<(), StaticString> {
+        let index = self.region_index(address, u64(source.count))?
+        self.wrote(index, address: address, count: u64(source.count))
+        if source.count == 0 { return .ok(()) }
+        // One bulk copy, as read_into and append_bytes: region_index has
+        // validated the whole destination range.
+        unsafe {
+            let offset = Int(address - self.regions[index].range.base)
+            raw.copy_bytes(raw.offset(self.regions[index].mapping.data(), by: offset), from: &source[0], count: source.count)
+        }
+        return .ok(())
+    }
+    // Device DMA reads into owned host scratch. Never return a borrowed view of
+    // guest RAM to a renderer/frontend; validate the whole range before copying.
+    public func read_into(_ address: u64, _ destination: WriteSpan<u8>) -> Result<(), StaticString> {
+        let index = self.region_index(address, u64(destination.count))?
+        if destination.count == 0 { return .ok(()) }
+        unsafe {
+            let source = self.regions[index].mapping.data()
+            let offset = Int(address - self.regions[index].range.base)
+            raw.copy_bytes(&destination[0], from: raw.as_const(raw.offset(source, by: offset)), count: destination.count)
+        }
+        return .ok(())
+    }
+    // Copy DMA bytes while extending an owned buffer's initialized range. Unlike
+    // read_into, this does not require zero-initializing storage before replacing
+    // it. Validate the whole range first; errors leave the destination unchanged.
+    // The temporary RAM view is anchored to this mapping owner and cannot escape
+    // the bulk append. No renderer or frontend receives a guest-memory borrow.
+    public func append_bytes(_ address: u64, count: Int, to destination: inout core.Buffer<u8>) -> Result<(), StaticString> {
+        if count < 0 { return .err("DMA read outside RAM") }
+        let index = self.region_index(address, u64(count))?
+        if count == 0 { return .ok(()) }
+        unsafe {
+            let offset = Int(address - self.regions[index].range.base)
+            let source = raw.as_const(raw.offset(self.regions[index].mapping.data(), by: offset))
+            let bytes = raw.anchored_read_span(source, anchor: self, count: count)
+            if !core.try_append_bytes(&destination, bytes) { return .err("DMA buffer allocation failed") }
+        }
+        return .ok(())
+    }
+    // In-place comparison avoids the copy append_bytes needs for scanout
+    // change detection. It uses the guest-memory primitive rather than a
+    // host-memory comparison, so the same code is valid for concurrent RAM.
+    public func equal_bytes(_ address: u64, _ expected: ReadSpan<u8>) -> Result<Bool, StaticString> {
+        let index = self.region_index(address, u64(expected.count))?
+        if expected.count == 0 { return .ok(true) }
+        unsafe {
+            let offset = Int(address - self.regions[index].range.base)
+            let source = raw.as_const(raw.offset(self.regions[index].mapping.data(), by: offset))
+            return .ok(host_guest_memory.equal_bytes(source, &expected[0], count: expected.count))
+        }
+    }
+    public mutating func clear(_ address: u64, count: u64) -> Result<(), StaticString> {
+        let index = self.region_index(address, count)?
+        self.wrote(index, address: address, count: count)
+        let offset = Int(address - self.regions[index].range.base)
+        unsafe { raw.fill_bytes(raw.offset(self.regions[index].mapping.data(), by: offset), with: 0, count: Int(count)) }
+        return .ok(())
+    }
+}
+public func allocate(_ size: Int) -> Result<Ram, StaticString> {
+    if size < 1024 * 1024 {
+        return .err("virt RAM must contain at least 1 MiB")
+    }
+    let ranges: [Range; 1] = [Range(base: ram_base, bytes: u64(size))]
+    return allocate_ranges(ranges[0..<1])
+}
+// Validate the complete board layout before reserving host address space.
+// Sorted nonoverlapping ranges keep lookup deterministic and allow future x64
+// layouts with a PCI hole. Anonymous mappings remain demand-zero, so a large
+// guest reserves address space without eagerly touching every host page.
+public func allocate_ranges(_ ranges: ReadSpan<Range>) -> Result<Ram, StaticString> {
+    if ranges.count == 0 { return .err("RAM layout is empty") }
+    let page_bytes = u64(system.page_size())
+    let host_size_limit: u64 = 0x7fffffffffffffff // largest positive 64-bit Int
+    var total: u64 = 0
+    var previous_end: u64 = 0
+    for range in ranges {
+        if range.bytes == 0 || range.base % page_bytes != 0 || range.bytes % page_bytes != 0 {
+            return .err("RAM ranges must be nonempty and host-page aligned")
+        }
+        if range.base &+ range.bytes < range.base || range.bytes > host_size_limit - total {
+            return .err("RAM layout size or physical range overflows")
+        }
+        if range.base < previous_end { return .err("RAM ranges overlap or are unsorted") }
+        previous_end = range.base + range.bytes
+        total += range.bytes
+    }
+    var regions = core.buffer<Backing>(capacity: ranges.count)
+    for range in ranges {
+        switch system.map_anonymous(size: Int(range.bytes), protection: .read_write) {
+        case .err(_): return .err("could not allocate guest RAM")
+        case .ok(let mapping): regions.append(Backing(mapping: consume mapping, range: range,
+            page_generations: core.buffer<u64>(capacity: 0)))
+        }
+    }
+    return .ok(Ram(regions: consume regions, readonly: core.buffer<ReadOnlyRegion>(capacity: 0),
+        shadows: core.buffer<ShadowRegion>(capacity: 0), protections: core.buffer<Protection>(capacity: 0),
+        dependency_log: core.buffer_repeating<u64>(global_dependency_change, count: dependency_log_slots),
+        registration_log: core.buffer_repeating<u64>(0, count: dependency_log_slots),
+        raw_exported: sync.shared(sync.atomic(false)), size: total))
+}
+
+// Consuming Ram removes its ordinary read/write/span-producing API. The private
+// owner is never exposed again. Metadata and mapping addresses stay immutable;
+// only host_guest_memory instructions access live bytes. The final shared owner
+// drops the mappings, possibly on a different thread from allocation.
+struct ConcurrentBacking { let ram: Ram }
+unsafe extension ConcurrentBacking: Send {}
+unsafe extension ConcurrentBacking: Sync {}
+
+// These are naturally aligned little-endian publication words, not arbitrary
+// instruction access widths. They cover virtqueue indices and NVMe/xHCI flags.
+public enum PublicationWidth {
+    case byte
+    case halfword
+    case word
+    case doubleword
+    public func bytes() -> Int {
+        switch self {
+        case .byte: return 1
+        case .halfword: return 2
+        case .word: return 4
+        case .doubleword: return 8
+        }
+    }
+}
+// A per-operation bound, not a guest physical-address limit. Large payloads must
+// be chunked by the device owner so cancellation can be checked between copies.
+public const concurrent_copy_limit_bytes: Int = 1024 * 1024
+// Host stack budget for initialized-prefix copies, unrelated to guest page size.
+const dma_append_scratch_bytes: Int = 4096
+
+// An owned copy is stable after capture, but not necessarily an atomic snapshot
+// of guest bytes: a hostile guest can mutate a descriptor while it is copied.
+// Decode and validate this copy once, then use those same values for host work.
+public struct Snapshot {
+    private let storage: core.Array<u8>
+    public func bytes() -> ReadSpan<u8> from self { return self.storage.span() }
+    public func read(_ offset: Int, _ width: Int) -> Result<u64, StaticString> {
+        switch width {
+        case 1: return self.read_le(offset, width: .byte)
+        case 2: return self.read_le(offset, width: .halfword)
+        case 4: return self.read_le(offset, width: .word)
+        case 8: return self.read_le(offset, width: .doubleword)
+        default: return .err("invalid snapshot field width")
+        }
+    }
+    public func read_le(_ offset: Int, width: PublicationWidth) -> Result<u64, StaticString> {
+        let count = width.bytes()
+        if offset < 0 || count > self.storage.count() || offset > self.storage.count() - count {
+            return .err("descriptor field outside snapshot")
+        }
+        var value: u64 = 0
+        for index in 0..<count { value |= u64(self.storage[offset + index]) << u64(index * 8) }
+        return .ok(value)
+    }
+}
+// Scatter/gather devices can freeze an assembled host byte array into the same
+// decoder used by contiguous snapshots. This never introduces a guest alias.
+public func captured_bytes(_ bytes: core.Array<u8>) -> Snapshot { return Snapshot(storage: bytes) }
+
+// A retained mapping lease is separate from a device's byte-access port. Native
+// backends must retain it until EVERY mapping/CPU that can access it is released.
+// Safe copies prolong allocation lifetime; they do not stop CPUs or snapshot RAM.
+public struct MappingLease {
+    private let backing: sync.Shared<ConcurrentBacking>
+    public func region_count() -> Int { return self.backing.pointee.ram.region_count() }
+    public func region_range(_ index: Int) -> Range { return self.backing.pointee.ram.region_range(index) }
+    // Only for a native accelerator mapping of coherent Normal RAM. No ordinary
+    // host dereferences/spans may be made from this pointer while it is live.
+    public unsafe func host_pointer(_ index: Int) -> *mut u8 {
+        return self.backing.pointee.ram.host_pointer(index)
+    }
+    public unsafe func discard_pointer(_ range: Range) -> Result<*mut u8, StaticString> {
+        return self.backing.pointee.ram.discard_pointer(range)
+    }
+
+}
+
+// All addresses below are guest physical addresses. Metadata/lifetime are shared
+// safely; hardware accesses, not a host mutex, mediate externally mutable bytes.
+public struct ConcurrentRam {
+    private let backing: sync.Shared<ConcurrentBacking>
+    public func mapping_lease() -> MappingLease { return MappingLease(backing: self.backing) }
+    public func device_port() -> DevicePort { return DevicePort(ram: self) }
+    // Payload scalars may be unaligned and may tear. Publication words use the
+    // explicit acquire/release methods; descriptor decoding uses owned snapshots.
+    public func read(_ address: u64, _ width: Int) -> Result<u64, StaticString> {
+        if width != 1 && width != 2 && width != 4 && width != 8 { return .err("invalid memory access width") }
+        var bytes: [u8; 8] = [0; 8]
+        let target = core.write_span(&bytes)
+        self.read_into(address, inout target[0..<width])?
+        var value: u64 = 0
+        for index in 0..<width { value |= u64(bytes[index]) << u64(index * 8) }
+        return .ok(value)
+    }
+    public func write(_ address: u64, _ width: Int, _ value: u64) -> Result<(), StaticString> {
+        if width != 1 && width != 2 && width != 4 && width != 8 { return .err("invalid memory access width") }
+        var bytes: [u8; 8] = [0; 8]
+        for index in 0..<width { bytes[index] = u8(truncating: value >> u64(index * 8)) }
+        return self.write_from(address, bytes[0..<width])
+    }
+    public func copy(_ source: ReadSpan<u8>, at address: u64) -> Result<(), StaticString> {
+        return self.write_from(address, source)
+    }
+    public func clear(_ address: u64, count: u64) -> Result<(), StaticString> {
+        if count > u64(concurrent_copy_limit_bytes) { return .err("guest clear exceeds per-operation limit") }
+        unsafe {
+            let destination = self.pointer(address, Int(count))?
+            for index in 0..<Int(count) { host_guest_memory.store_byte(raw.offset(destination, by: index), 0) }
+        }
+        return .ok(())
+    }
+    public func append_bytes(_ address: u64, count: Int, to destination: inout core.Buffer<u8>) -> Result<(), StaticString> {
+        if count < 0 || count > concurrent_copy_limit_bytes { return .err("guest copy exceeds per-operation limit") }
+        if !self.contains(address, u64(count)) { return .err("DMA read outside RAM") }
+        let maximum_host_bytes: Int = 0x7fffffffffffffff // largest host Int allocation extent
+        if count > maximum_host_bytes - destination.count() { return .err("DMA buffer size overflows") }
+        if !destination.try_reserve(capacity: destination.count() + count) { return .err("DMA buffer allocation failed") }
+        // Buffer has no uninitialized-tail view. Expose only the freshly copied host prefix;
+        // the untouched tail remains unreadable and no guest span escapes.
+        unsafe {
+            var scratch = raw.uninit<[u8; dma_append_scratch_bytes]>()
+            let output = raw.cast<[u8; dma_append_scratch_bytes], u8>(raw.uninit_pointer(&scratch))
+            let source = self.pointer(address, count)?
+            var offset = 0
+            while offset < count {
+                let amount = core.min(dma_append_scratch_bytes, count - offset)
+                host_guest_memory.copy_bytes(output, from: raw.as_const(raw.offset(source, by: offset)), count: amount)
+                let captured = raw.anchored_read_span(raw.as_const(output), anchor: scratch, count: amount)
+                // Full validation/reservation preceded the first append. The
+                // backing metadata is immutable; no more allocation is needed.
+                assert(core.try_append_bytes(&destination, captured))
+                offset += amount
+            }
+        }
+        return .ok(())
+    }
+    public func equal_bytes(_ address: u64, _ expected: ReadSpan<u8>) -> Result<Bool, StaticString> {
+        if expected.count > concurrent_copy_limit_bytes { return .err("guest comparison exceeds per-operation limit") }
+        unsafe {
+            let source = self.pointer(address, expected.count)?
+            if expected.count == 0 { return .ok(true) }
+            return .ok(host_guest_memory.equal_bytes(raw.as_const(source), &expected[0], count: expected.count))
+        }
+    }
+    public func contains(_ address: u64, _ count: u64) -> Bool {
+        return self.backing.pointee.ram.contains(address, count)
+    }
+    unsafe func pointer(_ address: u64, _ count: Int) -> Result<*mut u8, StaticString> {
+        let index = self.backing.pointee.ram.region_index(address, u64(count))?
+        let range = self.backing.pointee.ram.region_range(index)
+        return .ok(raw.offset(self.backing.pointee.ram.host_pointer(index), by: Int(address - range.base)))
+    }
+    public func load_acquire(_ address: u64, width: PublicationWidth) -> Result<u64, StaticString> {
+        let count = width.bytes()
+        if address % u64(count) != 0 { return .err("unaligned guest publication word") }
+        unsafe { return .ok(host_guest_memory.load_acquire(self.pointer(address, count)?, bytes: count)) }
+    }
+    public func store_release(_ address: u64, width: PublicationWidth, value: u64) -> Result<(), StaticString> {
+        let count = width.bytes()
+        if address % u64(count) != 0 { return .err("unaligned guest publication word") }
+        unsafe { host_guest_memory.store_release(self.pointer(address, count)?, bytes: count, value: value) }
+        return .ok(())
+    }
+    public func read_into(_ address: u64, _ destination: WriteSpan<u8>) -> Result<(), StaticString> {
+        if destination.count > concurrent_copy_limit_bytes { return .err("guest copy exceeds per-operation limit") }
+        // Complete validation precedes the first destination mutation. No RAM
+        // borrow is manufactured, even temporarily, during a concurrent copy.
+        unsafe {
+            let source = self.pointer(address, destination.count)?
+            if destination.count != 0 {
+                host_guest_memory.copy_bytes(&destination[0], from: raw.as_const(source), count: destination.count)
+            }
+        }
+        return .ok(())
+    }
+    public func write_from(_ address: u64, _ source: ReadSpan<u8>) -> Result<(), StaticString> {
+        if source.count > concurrent_copy_limit_bytes { return .err("guest copy exceeds per-operation limit") }
+        unsafe {
+            let destination = self.pointer(address, source.count)?
+            if source.count != 0 { host_guest_memory.copy_bytes(destination, from: &source[0], count: source.count) }
+        }
+        // This writes only payload bytes. The device must publish its completion
+        // word with store_release before signaling an interrupt to the guest.
+        return .ok(())
+    }
+    public func snapshot(_ address: u64, count: Int) -> Result<Snapshot, StaticString> {
+        if count < 0 || count > concurrent_copy_limit_bytes { return .err("guest snapshot exceeds per-operation limit") }
+        if !self.contains(address, u64(count)) { return .err("snapshot outside RAM") }
+        var bytes = core.buffer_repeating<u8>(0, count: count)
+        self.read_into(address, bytes.mutable_span())?
+        return .ok(Snapshot(storage: core.freeze(consume bytes)))
+    }
+}
+public func into_concurrent(_ ram: Ram) -> ConcurrentRam {
+    return ConcurrentRam(backing: sync.shared(ConcurrentBacking(ram: consume ram)))
+}
+
+// One handle per device owner. Dma's mutating requirements preserve exclusive
+// stopped-Ram access; this wrapper satisfies the same protocol without claiming
+// that its shared backing is exclusive. Copies retain independent handles.
+public struct DevicePort: Dma {
+    private let ram: ConcurrentRam
+    public func contains(_ address: u64, _ count: u64) -> Bool { return self.ram.contains(address, count) }
+    public func read(_ address: u64, _ width: Int) -> Result<u64, StaticString> { return self.ram.read(address, width) }
+    public mutating func write(_ address: u64, _ width: Int, _ value: u64) -> Result<(), StaticString> { return self.ram.write(address, width, value) }
+    public func read_into(_ address: u64, _ destination: WriteSpan<u8>) -> Result<(), StaticString> { return self.ram.read_into(address, consume destination) }
+    public func append_bytes(_ address: u64, count: Int, to destination: inout core.Buffer<u8>) -> Result<(), StaticString> {
+        return self.ram.append_bytes(address, count: count, to: &destination)
+    }
+    public func equal_bytes(_ address: u64, _ expected: ReadSpan<u8>) -> Result<Bool, StaticString> {
+        return self.ram.equal_bytes(address, expected)
+    }
+    public mutating func copy(_ source: ReadSpan<u8>, at address: u64) -> Result<(), StaticString> { return self.ram.write_from(address, source) }
+    public mutating func clear(_ address: u64, count: u64) -> Result<(), StaticString> { return self.ram.clear(address, count: count) }
+    public func load_acquire(_ address: u64, width: PublicationWidth) -> Result<u64, StaticString> { return self.ram.load_acquire(address, width: width) }
+    public mutating func store_release(_ address: u64, width: PublicationWidth, value: u64) -> Result<(), StaticString> {
+        return self.ram.store_release(address, width: width, value: value)
+    }
+}

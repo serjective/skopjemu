@@ -1,0 +1,439 @@
+import core
+import base.memory
+import base.execution
+
+public func canonical(_ address: u64) -> Bool {
+    // Initial long-mode profile: 48-bit linear addresses, no LA57.
+    let top = address >> 47
+    return top == 0 || top == 0x1ffff
+}
+public func encoded_exit(_ kind: execution.Kind, pc: u64, instruction: Instruction,
+                         detail: StaticString = "") -> execution.Exit {
+    var encoded = execution.InstructionBytes(count: instruction.length)
+    for index in 0..<instruction.length { encoded.bytes[index] = instruction.bytes[index] }
+    return execution.Exit(kind: kind, pc: pc, instruction_bytes: .some(encoded), detail: detail)
+}
+func operand_address(_ cpu: borrowing Cpu, _ operand: Operand, next: u64, access: Access = .read) -> Result<u64, CpuError> {
+    let offset = effective_address(cpu, operand.address, next_rip: next, segment: false)
+    return segment_linear(cpu, segment: selected_segment(operand.address), offset: offset, bytes: operand.width, access: access)
+}
+public func read_operand(_ cpu: inout Cpu, _ ram: inout memory.Ram, _ operand: Operand,
+                         next: u64, access: Access = .read) -> Result<u64, CpuError> {
+    switch operand.kind {
+    case .register: return .ok(cpu.read_register(operand.register, width: operand.width, high: operand.high))
+    case .vector_register, .mmx_register: return .err(.host("x86 vector/MMX operand used by scalar execution"))
+    case .immediate: return .ok(operand.immediate & width_mask(operand.width))
+    case .memory:
+        let linear = operand_address(cpu, operand, next: next, access: access)?
+        return read_data(&cpu, &ram, linear: linear, width: operand.width, access: access)
+    case .none: return .err(.unsupported("x86 missing instruction operand"))
+    }
+}
+func write_operand(_ cpu: inout Cpu, _ ram: inout memory.Ram, _ operand: Operand,
+                   next: u64, value: u64) -> Result<(), CpuError> {
+    if operand.kind == .register {
+        cpu.write_register(operand.register, width: operand.width, value: value, high: operand.high)
+        return .ok(())
+    }
+    if operand.kind != .memory { return .err(.unsupported("x86 operand is not writable")) }
+    let address = operand_address(cpu, operand, next: next, access: .write)?
+    // Linear access validates translation and both physical fragments before
+    // storing. The caller commits flags and next RIP only after this succeeds.
+    return write_data(&cpu, &ram, linear: address, width: operand.width, value: value & width_mask(operand.width))
+}
+public func arithmetic(_ operation: Operation) -> Bool {
+    return operation == .add || operation == .adc || operation == .subtract || operation == .sbb ||
+           operation == .bit_and || operation == .bit_or || operation == .bit_xor || operation == .compare ||
+           operation == .test || operation == .increment || operation == .decrement || operation == .negate || operation == .complement
+}
+func read_only_comparison(_ operation: Operation) -> Bool {
+    return operation == .compare || operation == .test
+}
+func bitwise_binary(_ operation: Operation) -> Bool {
+    return operation == .bit_and || operation == .bit_or || operation == .bit_xor
+}
+func bitwise_result(_ operation: Operation, left: u64, right: u64) -> u64 {
+    switch operation {
+    case .bit_and: return left & right
+    case .bit_or: return left | right
+    case .bit_xor: return left ^ right
+    default:
+        assert(false) // Callers admit only the three binary bitwise operations.
+        return 0
+    }
+}
+func commit_comparison_flags(_ cpu: inout Cpu, _ operation: Operation, width: Int, left: u64, right: u64) {
+    // CMP has SUB's flags without a store; TEST has AND's flags. The device
+    // completion path uses this same commit only after its read succeeds.
+    let subtract = operation == .compare
+    let result = if subtract { left &- right } else { left & right }
+    // TEST leaves AF undefined; retain the prior bit, as ordinary logic does.
+    let changed = if subtract { arithmetic_flags } else { arithmetic_flags & ~auxiliary_flag }
+    cpu.flags.defer_arithmetic(if subtract { flags_subtract } else { flags_logic },
+        width: width, left: left, right: right, result: result, carry: 0, changed: changed)
+}
+func execute_arithmetic(_ cpu: inout Cpu, _ ram: inout memory.Ram, _ instruction: Instruction, next: u64) -> Result<(), CpuError> {
+    let operation = instruction.operation
+    let width = instruction.destination.width
+    // RMW destinations request write translation before their data is read.
+    // This also exposes hardware A/D updates before an aliased PTE operand.
+    let destination_access: Access = if read_only_comparison(operation) { .read } else { .write }
+    var left = read_operand(&cpu, &ram, instruction.destination, next: next, access: destination_access)?
+    var right: u64 = 0
+    if instruction.source.kind != .none { right = read_operand(&cpu, &ram, instruction.source, next: next)? }
+    if read_only_comparison(operation) {
+        commit_comparison_flags(&cpu, operation, width: width, left: left, right: right)
+        return .ok(())
+    }
+    if operation == .increment || operation == .decrement { right = 1 }
+    if operation == .negate {
+        right = left
+        left = 0
+    }
+    let carry = if operation == .adc || operation == .sbb { cpu.flags.read() & carry_flag } else { 0 }
+    var result: u64 = 0
+    var flags_operation = flags_logic
+    switch operation {
+    case .add, .adc, .increment:
+        result = left &+ right &+ carry
+        flags_operation = flags_add
+    case .subtract, .sbb, .decrement, .negate:
+        result = left &- right &- carry
+        flags_operation = flags_subtract
+    case .bit_and, .bit_or, .bit_xor: result = bitwise_result(operation, left: left, right: right)
+    case .complement: result = ~left
+    default: return .err(.unsupported("x86 arithmetic operation is not implemented"))
+    }
+    write_operand(&cpu, &ram, instruction.destination, next: next, value: result)?
+    if operation != .complement {
+        var changed = arithmetic_flags
+        if operation == .increment || operation == .decrement { changed &= ~carry_flag }
+        if flags_operation == flags_logic { changed &= ~auxiliary_flag } // AF undefined: retain its prior value.
+        cpu.flags.defer_arithmetic(flags_operation, width: width, left: left, right: right,
+                                   result: result, carry: carry, changed: changed)
+    }
+    return .ok(())
+}
+func checked_target(_ cpu: borrowing Cpu, _ target: u64, width: Int) -> Result<u64, CpuError> {
+    let result = target & width_mask(if cpu.mode == .long64 { 8 } else { width })
+    if cpu.mode == .long64 && !canonical(result) {
+        return .err(.guest(GuestFault(vector: 13, error_code: .some(0))))
+    }
+    let _ = code_linear(cpu, offset: result, bytes: 1)?
+    return .ok(result)
+}
+func push(_ cpu: inout Cpu, _ ram: inout memory.Ram, value: u64, width: Int) -> Result<(), CpuError> {
+    let pointer_width = stack_width(cpu)
+    let offset = (cpu.gpr[stack_pointer] &- u64(width)) & width_mask(pointer_width)
+    let address = segment_linear(cpu, segment: .ss, offset: offset, bytes: width, access: .write)?
+    write_data(&cpu, &ram, linear: address, width: width, value: value & width_mask(width))?
+    cpu.write_register(stack_pointer, width: pointer_width, value: offset)
+    return .ok(())
+}
+public enum ExecutionFamily: u8, core.Equatable {
+    case cache_hint; case vector; case string; case table_lookup; case check_bounds;
+    case enter_frame; case all_register_stack; case leave_frame; case count_branch; case direction;
+    case interrupt_flag; case status; case bit_scan; case crc32; case carry_chain; case and_not;
+    case bmi1_bit; case bmi2_shift; case zero_high_bits; case multiply_no_flags; case parallel_bits;
+    case segment_base; case system_read; case fpu_control; case fpu_environment; case fpu_compare;
+    case fpu_arithmetic; case fpu_square_root; case fpu_logarithm; case fpu_exponential;
+    case fpu_trigonometry; case fpu_remainder; case fpu_round; case fpu_extract; case fpu_scale;
+    case fpu_bcd_load; case fpu_load; case fpu_integer_store; case fpu_bcd_store;
+    case fpu_real_store; case fpu_stack; case mmx; case fx_state; case extended_control;
+    case extended_state; case bit_count; case byte_adjust; case decimal_adjust; case bit_test;
+    case byte_swap; case divide; case multiply; case rotate; case double_shift; case shift;
+    case arithmetic; case exchange_arithmetic; case compare_exchange_pair; case general
+}
+public func execution_family(_ operation: Operation) -> ExecutionFamily {
+    if cache_hint_operation(operation) { return .cache_hint }
+    if vector_operation(operation) { return .vector }
+    if string_operation(operation) { return .string }
+    if operation == .table_lookup { return .table_lookup }
+    if operation == .check_bounds { return .check_bounds }
+    if operation == .enter_frame { return .enter_frame }
+    if operation == .push_all || operation == .pop_all { return .all_register_stack }
+    if operation == .leave_frame { return .leave_frame }
+    if count_branch_operation(operation) { return .count_branch }
+    if operation == .direction { return .direction }
+    if interrupt_flag_operation(operation) { return .interrupt_flag }
+    if status_operation(operation) { return .status }
+    if bit_scan_operation(operation) { return .bit_scan }
+    if operation == .crc32 { return .crc32 }
+    if carry_chain_operation(operation) { return .carry_chain }
+    if operation == .and_not { return .and_not }
+    if bmi1_bit_operation(operation) { return .bmi1_bit }
+    if bmi2_shift_operation(operation) { return .bmi2_shift }
+    if operation == .zero_high_bits { return .zero_high_bits }
+    if operation == .multiply_no_flags { return .multiply_no_flags }
+    if parallel_bits_operation(operation) { return .parallel_bits }
+    if segment_base_operation(operation) { return .segment_base }
+    if system_read_operation(operation) { return .system_read }
+    if fpu_control_operation(operation) { return .fpu_control }
+    if fpu_environment_operation(operation) { return .fpu_environment }
+    if fpu_compare_operation(operation) { return .fpu_compare }
+    if fpu_arithmetic_operation(operation) { return .fpu_arithmetic }
+    if operation == .square_root_fpu { return .fpu_square_root }
+    if operation == .logarithm_product_fpu || operation == .logarithm_one_plus_product_fpu { return .fpu_logarithm }
+    if operation == .exponential_minus_one_fpu { return .fpu_exponential }
+    if operation == .sine_fpu || operation == .cosine_fpu || operation == .sine_cosine_fpu || operation == .tangent_fpu || operation == .arctangent_fpu { return .fpu_trigonometry }
+    if operation == .remainder_fpu || operation == .remainder_nearest_fpu { return .fpu_remainder }
+    if operation == .round_fpu { return .fpu_round }
+    if operation == .extract_fpu { return .fpu_extract }
+    if operation == .scale_fpu { return .fpu_scale }
+    if operation == .load_bcd_fpu { return .fpu_bcd_load }
+    if operation == .load_integer_fpu || operation == .load_real_fpu { return .fpu_load }
+    if fpu_integer_store_operation(operation) { return .fpu_integer_store }
+    if operation == .pop_bcd_fpu { return .fpu_bcd_store }
+    if operation == .store_real_fpu || operation == .pop_real_fpu { return .fpu_real_store }
+    if fpu_stack_operation(operation) { return .fpu_stack }
+    if mmx_operation(operation) { return .mmx }
+    if fx_state_operation(operation) { return .fx_state }
+    if extended_control_operation(operation) { return .extended_control }
+    if extended_state_operation(operation) { return .extended_state }
+    if bit_count_operation(operation) { return .bit_count }
+    if byte_adjust_operation(operation) { return .byte_adjust }
+    if decimal_adjust_operation(operation) { return .decimal_adjust }
+    if bit_test_operation(operation) { return .bit_test }
+    if operation == .byte_swap { return .byte_swap }
+    if operation == .divide_unsigned || operation == .divide_signed { return .divide }
+    if multiply_operation(operation) { return .multiply }
+    if rotate_operation(operation) { return .rotate }
+    if double_shift_operation(operation) { return .double_shift }
+    if shift_operation(operation) { return .shift }
+    if arithmetic(operation) { return .arithmetic }
+    if exchange_arithmetic(operation) { return .exchange_arithmetic }
+    if operation == .compare_exchange_pair { return .compare_exchange_pair }
+    return .general // Dispatched by operation in execute_classified().
+}
+public func execute(_ cpu: inout Cpu, _ ram: inout memory.Ram, _ instruction: borrowing Instruction) -> Result<(), CpuError> {
+    return execute_classified(&cpu, &ram, instruction, family: execution_family(instruction.operation))
+}
+// `family` must be execution_family(instruction.operation).
+public func execute_classified(_ cpu: inout Cpu, _ ram: inout memory.Ram, _ instruction: borrowing Instruction,
+                               family: ExecutionFamily) -> Result<(), CpuError> {
+    prepare_string_comparison(&cpu, instruction)
+    let next = next_instruction_pointer(cpu, length: instruction.length)
+    let operation = instruction.operation
+    var following = next
+    var enabled_interrupts = false
+    switch family {
+    case .cache_hint:
+        // Ignored cache hints must not walk target pages or read the operand; no guest cache is modeled.
+        {}
+    case .vector: execute_vector(&cpu, &ram, instruction, next: next)?
+    case .string:
+        // One successful element consumes one work-budget unit. A suspended
+        // REP retains RIP/RF/SS shadow and does not retire the instruction.
+        switch execute_string_element(&cpu, &ram, instruction, next: next) {
+        case .err(let error):
+            if case .guest(_) = error { fault_string_comparison(&cpu) }
+            return .err(error)
+        case .ok(let complete): if !complete { return .ok(()) }
+        }
+    case .table_lookup: execute_table_lookup(&cpu, &ram, instruction, next: next)?
+    case .check_bounds: execute_check_bounds(&cpu, &ram, instruction, next: next)?
+    case .enter_frame: execute_enter_frame(&cpu, &ram, instruction)?
+    case .all_register_stack: execute_all_register_stack(&cpu, &ram, instruction)?
+    case .leave_frame: execute_leave_frame(&cpu, &ram, instruction.destination.width)?
+    case .count_branch: following = execute_count_branch(&cpu, instruction, next: next)?
+    case .direction:
+        cpu.flags.stored = (cpu.flags.stored & ~direction_flag) | instruction.source.immediate
+    case .interrupt_flag: enabled_interrupts = execute_interrupt_flag(&cpu, operation)?
+    case .status: execute_status(&cpu, operation)
+    case .bit_scan: execute_bit_scan(&cpu, &ram, instruction, next: next)?
+    case .crc32: execute_crc32(&cpu, &ram, instruction, next: next)?
+    case .carry_chain: execute_carry_chain(&cpu, &ram, instruction, next: next)?
+    case .and_not: execute_and_not(&cpu, &ram, instruction, next: next)?
+    case .bmi1_bit: execute_bmi1_bits(&cpu, &ram, instruction, next: next)?
+    case .bmi2_shift: execute_bmi2_shift(&cpu, &ram, instruction, next: next)?
+    case .zero_high_bits: execute_zero_high_bits(&cpu, &ram, instruction, next: next)?
+    case .multiply_no_flags: execute_multiply_no_flags(&cpu, &ram, instruction, next: next)?
+    case .parallel_bits: execute_parallel_bits(&cpu, &ram, instruction, next: next)?
+    case .segment_base: execute_segment_base(&cpu, instruction)?
+    case .system_read: execute_system_read(&cpu, &ram, instruction, next: next)?
+    case .fpu_control: execute_fpu_control(&cpu, &ram, instruction, next: next)?
+    case .fpu_environment: execute_fpu_environment(&cpu, &ram, instruction, next: next)?
+    case .fpu_compare: execute_fpu_comparison(&cpu,&ram,instruction,next: next)?
+    case .fpu_arithmetic: execute_fpu_arithmetic(&cpu,&ram,instruction,next: next)?
+    case .fpu_square_root: execute_fpu_square_root(&cpu,instruction)?
+    case .fpu_logarithm: execute_fpu_logarithm(&cpu,instruction)?
+    case .fpu_exponential: execute_fpu_exponential(&cpu,instruction)?
+    case .fpu_trigonometry:
+        execute_fpu_trigonometry(&cpu,instruction)?
+    case .fpu_remainder: execute_fpu_remainder(&cpu,instruction)?
+    case .fpu_round: execute_fpu_round(&cpu, instruction)?
+    case .fpu_extract: execute_fpu_extract(&cpu, instruction)?
+    case .fpu_scale: execute_fpu_scale(&cpu, instruction)?
+    case .fpu_bcd_load: execute_fpu_bcd_load(&cpu,&ram,instruction,next: next)?
+    case .fpu_load: execute_fpu_memory_load(&cpu,&ram,instruction,next: next)?
+    case .fpu_integer_store: execute_fpu_integer_store(&cpu,&ram,instruction,next: next)?
+    case .fpu_bcd_store: execute_fpu_bcd_store(&cpu,&ram,instruction,next: next)?
+    case .fpu_real_store: execute_fpu_real_store(&cpu,&ram,instruction,next: next)?
+    case .fpu_stack: execute_fpu_stack(&cpu, instruction)?
+    case .mmx: execute_mmx(&cpu,&ram,instruction,next: next)?
+    case .fx_state: execute_fx_state(&cpu, &ram, instruction, next: next)?
+    case .extended_control: execute_extended_control(&cpu,instruction)?
+    case .extended_state: execute_extended_state(&cpu,&ram,instruction,next: next)?
+    case .bit_count: execute_bit_count(&cpu, &ram, instruction, next: next)?
+    case .byte_adjust: execute_byte_adjust(&cpu, instruction)?
+    case .decimal_adjust: execute_decimal_adjust(&cpu, instruction)
+    case .bit_test: execute_bit_test(&cpu, &ram, instruction, next: next)?
+    case .byte_swap: execute_byte_swap(&cpu, &ram, instruction, next: next)?
+    case .divide: execute_divide(&cpu, &ram, instruction, next: next)?
+    case .multiply: execute_multiply(&cpu, &ram, instruction, next: next)?
+    case .rotate: execute_rotate(&cpu, &ram, instruction, next: next)?
+    case .double_shift: execute_double_shift(&cpu, &ram, instruction, next: next)?
+    case .shift: execute_shift(&cpu, &ram, instruction, next: next)?
+    case .arithmetic: execute_arithmetic(&cpu, &ram, instruction, next: next)?
+    case .exchange_arithmetic: execute_exchange_arithmetic(&cpu, &ram, instruction, next: next)?
+    case .compare_exchange_pair: execute_compare_exchange_pair(&cpu, &ram, instruction, next: next)?
+    case .general:
+        switch operation {
+        case .nop: {}
+        case .identify_cpu: execute_cpuid(&cpu)
+        case .serialize:
+            // Instructions and stores complete synchronously; there is no speculation or store buffer to drain.
+            {}
+        case .interrupt_overflow:
+            // Untaken INTO retires without materializing or changing flags.
+            // The interpreter adapter owns taken software events; a caller
+            // of execute() alone must not mistake that event for a CPU fault.
+            if cpu.flags.read() & overflow_flag != 0 {
+                return .err(.unsupported("taken INTO requires the software exception adapter"))
+            }
+        case .load_fence, .memory_fence, .store_fence:
+            // CPU and RAM have one owner; DMA runs only while stopped, so synchronous accesses already satisfy ordering.
+            {}
+        case .invalidate_cache, .writeback_invalidate_cache, .writeback_cache:
+            execute_cache_control(cpu)?
+        case .flush_cache_line, .flush_cache_line_optimized, .writeback_cache_line:
+            execute_cache_line(&cpu,&ram,instruction,next: next)?
+        case .control_read, .control_write, .msr_read, .msr_write, .clear_task_switched, .invalidate_page:
+            execute_system(&cpu, ram, instruction, next: next)?
+        case .debug_read:
+            let value = read_debug_register(&cpu,selector: instruction.debug_register)?
+            cpu.write_register(instruction.destination.register,width: instruction.destination.width,value: value)
+        case .debug_write:
+            let value = cpu.read_register(instruction.source.register,width: instruction.source.width)
+            write_debug_register(&cpu,selector: instruction.debug_register,value: value)?
+        case .read_processor_id:
+            // RDPID is unprivileged and nonserializing; it has no TSC, SIMD
+            // or memory dependency and leaves every flag unchanged.
+            cpu.write_register(instruction.destination.register,width: instruction.destination.width,value: u64(cpu.tsc_aux))
+        case .read_timestamp, .read_timestamp_aux:
+            execute_timestamp(&cpu,auxiliary: instruction.operation == .read_timestamp_aux)?
+        case .load_machine_status:
+            execute_load_machine_status(&cpu, &ram, instruction, next: next)?
+        case .load_gdt, .load_idt:
+            load_descriptor_table(&cpu, &ram, instruction, next: next)?
+        case .load_task:
+            execute_load_task(&cpu, &ram, instruction, next: next)?
+        case .load_ldt:
+            execute_load_ldt(&cpu, &ram, instruction, next: next)?
+        case .verify_read, .verify_write:
+            execute_verify_segment(&cpu, &ram, instruction, next: next)?
+        case .adjust_rpl:
+            execute_adjust_rpl(&cpu, &ram,instruction,next: next)?
+        case .load_access_rights, .load_segment_limit:
+            execute_descriptor_query(&cpu, &ram,instruction,next: next)?
+        case .far_jump:
+            following = execute_far_jump(&cpu, &ram, instruction, next: next)?
+        case .far_call:
+            following = execute_far_call(&cpu,&ram,instruction,next: next)?
+        case .far_return:
+            following = execute_far_return(&cpu, &ram, instruction)?
+        case .interrupt_return:
+            following = return_from_exception(&cpu, &ram, width: instruction.source.width)?
+        case .system_call:
+            following = enter_system_call(&cpu, next: next)?
+        case .system_return:
+            following = return_system_call(&cpu, width: instruction.source.width)?
+        case .fast_system_call:
+            following = enter_fast_system_call(&cpu)?
+        case .fast_system_return:
+            following = return_fast_system_call(&cpu, width: instruction.source.width)?
+        case .swap_gs:
+            swap_gs(&cpu)?
+        case .segment_read:
+            let selector = segment_cache(cpu, instruction.segment_register).selector
+            write_operand(&cpu, &ram, instruction.destination, next: next, value: u64(selector))?
+        case .push_segment:
+            let selector = segment_cache(cpu, instruction.segment_register).selector
+            // Choose the allowed zero-extended dword store rather than a partial word write in a dword slot.
+            push(&cpu, &ram, value: u64(selector), width: instruction.source.width)?
+        case .pop_segment:
+            execute_segment_pop(&cpu,&ram,instruction)?
+        case .segment_write:
+            let value = read_operand(&cpu, &ram, instruction.source, next: next)?
+            load_segment(&cpu, &ram, segment: instruction.segment_register, selector: u16(truncating: value))?
+        case .load_far_pointer:
+            execute_load_far_pointer(&cpu, &ram,instruction,next: next)?
+        case .move, .move_zero_extend, .move_sign_extend:
+            var value = read_operand(&cpu, &ram, instruction.source, next: next)?
+            if operation == .move_sign_extend { value = sign_extend(value, width: instruction.source.width) }
+            write_operand(&cpu, &ram, instruction.destination, next: next, value: value)?
+        case .sign_fill:
+            let source = read_operand(&cpu, &ram, instruction.source, next: next)?
+            let sign = source >> u64(instruction.source.width * 8 - 1)
+            write_operand(&cpu, &ram, instruction.destination, next: next, value: u64(0) &- sign)?
+        case .move_condition:
+            // A false CMOV still loads its source; faults precede destination upper-half clearing.
+            let source = read_operand(&cpu, &ram, instruction.source, next: next)?
+            let old = cpu.read_register(instruction.destination.register, width: instruction.destination.width)
+            let value = if condition(instruction.condition, flags: cpu.flags.read()) { source } else { old }
+            write_operand(&cpu, &ram, instruction.destination, next: next, value: value)?
+        case .set_condition:
+            let value: u64 = if condition(instruction.condition, flags: cpu.flags.read()) { 1 } else { 0 }
+            write_operand(&cpu, &ram, instruction.destination, next: next, value: value)?
+        case .lea:
+            let value = effective_address(cpu, instruction.source.address, next_rip: next, segment: false)
+            write_operand(&cpu, &ram, instruction.destination, next: next, value: value)?
+        case .exchange:
+            let left = read_operand(&cpu, &ram, instruction.destination, next: next, access: .write)?
+            let right = read_operand(&cpu, &ram, instruction.source, next: next)?
+            // The source of implemented XCHG forms is always a register. No
+            // fallible operation follows the memory write, even for aliases.
+            write_operand(&cpu, &ram, instruction.destination, next: next, value: right)?
+            cpu.write_register(instruction.source.register, width: instruction.source.width,
+                               value: left, high: instruction.source.high)
+        case .jump, .branch, .call:
+            if operation != .branch || condition(instruction.condition, flags: cpu.flags.read()) {
+                let source = read_operand(&cpu, &ram, instruction.source, next: next)?
+                let target = if instruction.source.kind == .immediate { next &+ instruction.source.immediate } else { source }
+                following = checked_target(cpu, target, width: instruction.source.width)?
+                if operation == .call {
+                    let return_width = if cpu.mode == .long64 { 8 } else { instruction.source.width }
+                    push(&cpu, &ram, value: next, width: return_width)?
+                }
+            }
+        case .push:
+            let value = read_operand(&cpu, &ram, instruction.source, next: next)?
+            push(&cpu, &ram, value: value, width: instruction.source.width)?
+        case .push_flags:
+            check_virtual_iopl(cpu)?
+            let flags = cpu.flags.read() & ~(resume_flag | virtual_mode_flag)
+            push(&cpu, &ram, value: flags, width: instruction.source.width)?
+        case .pop: execute_pop(&cpu, &ram, instruction.destination, next: next)?
+        case .pop_flags: execute_pop_flags(&cpu, &ram, bytes: instruction.source.width)?
+        case .ret:
+            let width = instruction.source.width
+            let pointer_width = stack_width(cpu)
+            let offset = cpu.gpr[stack_pointer] & width_mask(pointer_width)
+            let address = segment_linear(cpu, segment: .ss, offset: offset, bytes: width, access: .read)?
+            let value = read_data(&cpu, &ram, linear: address, width: width)?
+            following = checked_target(cpu, value, width: width)?
+            let cleanup = instruction.source.immediate
+            let new_stack = (offset &+ u64(width) &+ cleanup) & width_mask(pointer_width)
+            cpu.write_register(stack_pointer, width: pointer_width, value: new_stack)
+        case .halt:
+            if cpu.privilege != 0 { return .err(.guest(GuestFault(vector: 13, error_code: .some(0)))) }
+            cpu.halted = true
+        default: return .err(.unsupported("x86 instruction requires a system or exception adapter"))
+        }
+    }
+    cpu.rip = following
+    // LSS does not create the event inhibition required by MOV/POP SS.
+    cpu.retire_instruction(loaded_ss: (operation == .segment_write || operation == .pop_segment) && instruction.segment_register == .ss,
+        preserve_resume: operation == .interrupt_return, enabled_interrupts: enabled_interrupts)
+    return .ok(())
+}

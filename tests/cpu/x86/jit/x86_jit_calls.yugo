@@ -1,0 +1,276 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import x86_page_fixture as fixture
+import base.memory
+import test
+
+const stack_top: u64 = 0x12000
+// CALL outer; JMP start; outer: PUSH RBX; CALL inner; POP RBX; RET;
+// inner: ADD EAX,1; RET. One full iteration retires eight instructions.
+const nested: [u8; 19] = [0xe8, 2, 0, 0, 0, 0xeb, 0xf9, 0x53, 0xe8, 2, 0, 0, 0, 0x5b, 0xc3, 0x83, 0xc0, 1, 0xc3]
+
+@test func paged_recursion_crosses_stack_pages_and_unwinds_without_losing_registers() {
+    // CALL recursive; JMP self; recursive: ADD EAX,1; SUB ECX,1; JZ base;
+    // PUSH RBX; CALL recursive; POP RBX; RET; base: RET.
+    let bytes: [u8; 24] = [0xe8, 2, 0, 0, 0, 0xeb, 0xfe, 0x83, 0xc0, 1, 0x83, 0xe9, 1, 0x74, 8,
+        0x53, 0xe8, 0xf2, 0xff, 0xff, 0xff, 0x5b, 0xc3, 0xc3]
+    let depth: Int = 600 // Saved registers plus return addresses cross several 4-KiB pages.
+    let instructions = 7 * depth - 2 // Initial CALL, seven per recursive frame, four in the base frame.
+    let stack_physical: u64 = 0x10000
+    for mode in [x86.PagingMode.legacy32, .pae32, .long64] {
+        var ram = fixture.ram()
+        var cpu = fixture.engine(&ram, mode)
+        test.expect_ok(ram.copy(bytes[0..<24], at: fixture.code_physical))
+        for page in 0..<4 {
+            fixture.map(&ram, mode, linear: fixture.data_linear + u64(page) * fixture.page_bytes,
+                physical: stack_physical + u64(page) * fixture.page_bytes,
+                flags: fixture.user_rw | fixture.accessed | fixture.dirty)
+        }
+        let top = fixture.data_linear + 4 * fixture.page_bytes
+        cpu.cpu.gpr[4] = top
+        cpu.cpu.gpr[1] = u64(depth)
+        cpu.cpu.gpr[3] = 73
+        var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+        assert(jit.run(&ram, budget: instructions).kind == .timeslice)
+        assert(jit.machine.cpu.gpr[0] == u64(depth) && jit.machine.cpu.gpr[1] == 0)
+        assert(jit.machine.cpu.gpr[3] == 73 && jit.machine.cpu.gpr[4] == top && jit.pc() == fixture.code_linear + 5)
+        assert(jit.machine.cpu.retired == u64(instructions) && jit.machine.counter() == u64(instructions))
+        assert(jit.statistics.fallback_instructions == 0 && jit.statistics.native_instructions > u64(instructions - 8))
+        assert(jit.statistics.linked_blocks > u64(depth * 2) && jit.statistics.native_entries < 20)
+    }
+}
+
+@test func failed_call_checks_source_before_stack_and_never_commits_a_return_slot() {
+    for mode in [x86.PagingMode.legacy32, .pae32, .long64] {
+        var ram = fixture.ram()
+        var cpu = fixture.engine(&ram, mode)
+        let bytes: [u8; 3] = [0xff, 0x13, 0xc3] // CALL [RBX]; target: RET.
+        test.expect_ok(ram.copy(bytes[0..<3], at: fixture.code_physical))
+        let width = if mode == .long64 { 8 } else { 4 }
+        let source = fixture.data_linear + fixture.page_bytes // Nonpresent operand.
+        let stack = fixture.data_linear + 256
+        cpu.cpu.gpr[3] = source
+        cpu.cpu.gpr[4] = stack
+        cpu.cpu.flags.set(x86.carry_flag | x86.reserved_flag)
+        fixture.map(&ram, mode, linear: fixture.data_linear, physical: fixture.data_physical,
+            flags: fixture.present | fixture.user | fixture.accessed) // Read-only stack.
+        var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+        let source_fault = jit.run(&ram, budget: 1)
+        assert(source_fault.kind == .guest_trap && source_fault.value == 14 && source_fault.argument2 == 0)
+        assert(jit.machine.cpu.paging.cr2 == source && jit.machine.cpu.gpr[4] == stack && jit.machine.cpu.retired == 0)
+        fixture.map(&ram, mode, linear: source, physical: fixture.other_data,
+            flags: fixture.user_rw | fixture.accessed)
+        test.expect_ok(ram.write(fixture.other_data, width, fixture.code_linear + 2))
+        let stack_fault = jit.run(&ram, budget: 1)
+        assert(stack_fault.kind == .guest_trap && stack_fault.value == 14 && stack_fault.argument2 == 3)
+        assert(jit.machine.cpu.paging.cr2 == stack - u64(width) && jit.machine.cpu.gpr[4] == stack)
+        assert(jit.pc() == fixture.code_linear && jit.machine.cpu.retired == 0 && jit.machine.cpu.flags.read() == 3)
+        assert(test.expect_ok(ram.read(fixture.data_physical + 256 - u64(width), width)) == 0)
+        fixture.map(&ram, mode, linear: fixture.data_linear, physical: fixture.data_physical,
+            flags: fixture.user_rw | fixture.accessed | fixture.dirty)
+        assert(jit.run(&ram, budget: 2).kind == .timeslice && jit.machine.cpu.gpr[4] == stack)
+        assert(jit.pc() == fixture.code_linear + 2 && jit.machine.cpu.retired == 2 && jit.machine.counter() == 4)
+    }
+}
+
+@test func nested_calls_and_returns_match_at_every_native_budget_tail() {
+    let bytes = nested
+    for mode in [x86.Mode.protected32, .long64] {
+        for budget in 0..<25 {
+            var reference_ram = fixture.ram()
+            var native_ram = fixture.ram()
+            test.expect_ok(reference_ram.copy(bytes[0..<19], at: fixture.code_physical))
+            test.expect_ok(native_ram.copy(bytes[0..<19], at: fixture.code_physical))
+            var reference = x86.interpreter(entry: fixture.code_physical, mode: mode)
+            reference.cpu.gpr[4] = stack_top
+            reference.cpu.gpr[3] = 0x1122334455667788
+            var initial = x86.interpreter(entry: fixture.code_physical, mode: mode)
+            initial.cpu = reference.cpu
+            var jit = test.expect_ok(x86_jit.create(consume initial, fallback: .error))
+            assert(reference.run(&reference_ram, budget: budget).kind == .timeslice)
+            assert(jit.run(&native_ram, budget: budget).kind == .timeslice)
+            for index in 0..<16 { assert(jit.machine.cpu.gpr[index] == reference.cpu.gpr[index]) }
+            assert(jit.pc() == reference.pc() && jit.machine.cpu.flags.read() == reference.cpu.flags.read())
+            assert(jit.statistics.native_instructions == u64(budget) && jit.statistics.fallback_instructions == 0)
+            assert(jit.machine.cpu.retired == u64(budget) && jit.machine.counter() == u64(budget))
+        }
+    }
+}
+
+@test func near_operand_width_is_independent_of_push_width_and_ret_cleanup() {
+    // The Intel profile fixes near branches to 64 bits in long mode even with 66H.
+    let indirect: [u8; 3] = [0x66, 0xff, 0xd0] // CALL RAX/EAX(AX under 66H in protected mode).
+    let memory: [u8; 3] = [0x66, 0xff, 0x20] // JMP qword [RAX] in long mode.
+    let ret: [u8; 4] = [0x66, 0xc2, 4, 0] // Near RET with four-byte argument cleanup.
+    let push: [u8; 2] = [0x66, 0x50] // PUSH AX remains a word.
+    assert(test.expect_ok(x86.decode(indirect[0..<3])).source.width == 8)
+    assert(test.expect_ok(x86.decode(memory[0..<3])).source.width == 8)
+    assert(test.expect_ok(x86.decode(ret[0..<4])).source.width == 8)
+    assert(test.expect_ok(x86.decode(push[0..<2])).source.width == 2)
+    for mode in [x86.Mode.protected32, .long64] {
+        var ram = fixture.ram()
+        test.expect_ok(ram.copy(indirect[0..<3], at: fixture.code_physical))
+        test.expect_ok(ram.copy(ret[0..<4], at: fixture.other_code))
+        var cpu = x86.interpreter(entry: fixture.code_physical, mode: mode)
+        cpu.cpu.gpr[0] = fixture.other_code
+        cpu.cpu.gpr[4] = stack_top
+        var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+        assert(jit.run(&ram, budget: 2).kind == .timeslice && jit.pc() == fixture.code_physical + 3)
+        assert(jit.machine.cpu.gpr[4] == stack_top + 4 && jit.statistics.native_instructions == 2)
+        let width = if mode == .long64 { 8 } else { 2 }
+        assert(test.expect_ok(ram.read(stack_top - u64(width), width)) == fixture.code_physical + 3)
+    }
+}
+
+@test func indirect_calls_and_jumps_can_target_physical_address_zero() {
+    let caller: [u8; 6] = [0xff, 0xd3, 0xff, 0xe1, 0xeb, 0xfe] // CALL BX; JMP CX; JMP self (mode widths).
+    let callee: [u8; 4] = [0x83, 0xc0, 1, 0xc3] // ADD EAX,1; RET at address zero.
+    for mode in [x86.Mode.protected32, .long64] {
+        var ram = fixture.ram()
+        test.expect_ok(ram.copy(caller[0..<6], at: fixture.code_physical))
+        test.expect_ok(ram.copy(callee[0..<4], at: 0))
+        var cpu = x86.interpreter(entry: fixture.code_physical, mode: mode)
+        cpu.cpu.gpr[1] = fixture.code_physical + 4
+        cpu.cpu.gpr[4] = stack_top
+        var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+        assert(jit.run(&ram, budget: 5).kind == .timeslice && jit.machine.cpu.gpr[0] == 1)
+        assert(jit.pc() == fixture.code_physical + 4 && jit.machine.cpu.gpr[4] == stack_top)
+        assert(jit.statistics.native_instructions == 5 && jit.statistics.fallback_instructions == 0)
+    }
+}
+
+@test func indirect_call_reads_stack_based_operand_before_overwriting_its_slot() {
+    // CALL [RSP-8]/[ESP-4]. Source and return slot are the same physical bytes.
+    let callee: [u8; 1] = [0xc3]
+    for mode in [x86.Mode.protected32, .long64] {
+        var ram = fixture.ram()
+        let bytes: [u8; 4] = [0xff, 0x54, 0x24, if mode == .long64 { 0xf8 } else { 0xfc }]
+        let width = if mode == .long64 { 8 } else { 4 }
+        test.expect_ok(ram.copy(bytes[0..<4], at: fixture.code_physical))
+        test.expect_ok(ram.copy(callee[0..<1], at: fixture.other_code))
+        test.expect_ok(ram.write(stack_top - u64(width), width, fixture.other_code))
+        var cpu = x86.interpreter(entry: fixture.code_physical, mode: mode)
+        cpu.cpu.gpr[4] = stack_top
+        var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+        assert(jit.run(&ram, budget: 2).kind == .timeslice && jit.pc() == fixture.code_physical + 4)
+        assert(jit.machine.cpu.gpr[4] == stack_top && jit.statistics.native_instructions == 2)
+        assert(test.expect_ok(ram.read(stack_top - u64(width), width)) == fixture.code_physical + 4)
+    }
+}
+
+@test func noncanonical_call_target_faults_before_the_stack_access_and_preserves_prefix() {
+    let bytes: [u8; 5] = [0x83, 0xc1, 1, 0xff, 0xd0] // ADD ECX,1; CALL RAX.
+    var ram = fixture.ram()
+    var cpu = fixture.engine(&ram, .long64)
+    test.expect_ok(ram.copy(bytes[0..<5], at: fixture.code_physical))
+    cpu.cpu.gpr[0] = 0x0000800000000000
+    cpu.cpu.gpr[1] = 0x7fffffff
+    cpu.cpu.gpr[4] = fixture.data_linear + 2 * fixture.page_bytes // Absent stack mapping as well.
+    cpu.cpu.paging.cr2 = 73
+    var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+    let fault = jit.run(&ram, budget: 2)
+    assert(fault.kind == .guest_trap && fault.value == 13 && jit.machine.cpu.paging.cr2 == 73)
+    assert(jit.machine.cpu.gpr[4] == fixture.data_linear + 2 * fixture.page_bytes)
+    assert(jit.machine.cpu.gpr[1] == 0x80000000 && jit.machine.cpu.flags.read() & x86.overflow_flag != 0)
+    assert(jit.pc() == fixture.code_linear + 3 && jit.machine.cpu.retired == 1 && jit.machine.counter() == 2)
+    assert(jit.statistics.predicate_helpers == 1 && jit.statistics.memory_exits == 0)
+}
+
+@test func statically_invalid_direct_targets_keep_precise_recovery_before_stack_commit() {
+    let noncanonical: u64 = 1 << 47 // First address lacking bit 47's required sign extension.
+    let backing_bytes: u64 = 16384 // macOS arm64 RAM backing alignment.
+    let code = noncanonical - backing_bytes
+    let pointer: u64 = 4096 // A backed, writable return slot independent of the high code page.
+    let general_protection: u64 = 13 // Architectural #GP vector.
+    for calls in [false, true] {
+        let regions = [memory.Range(base: 0, bytes: backing_bytes), memory.Range(base: code, bytes: backing_bytes)]
+        var ram = test.expect_ok(memory.allocate_ranges(regions[0..<2]))
+        // ADD ECX,1; CALL/JMP rel32. Both deliberately target the first
+        // noncanonical byte, while the complete instruction stays canonical.
+        let bytes: [u8; 8] = [0x83, 0xc1, 1, if calls { 0xe8 } else { 0xe9 }, 0, 0, 0, 0]
+        test.expect_ok(ram.copy(bytes[0..<8], at: code))
+        test.expect_ok(ram.write(code + 4, 4, backing_bytes - 8))
+        test.expect_ok(ram.write(pointer - 8, 8, 99))
+        var cpu = x86.interpreter(entry: code)
+        cpu.cpu.gpr[1] = 0x7fffffff
+        cpu.cpu.gpr[4] = pointer
+        var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+        let fault = jit.run(&ram, budget: 2)
+        assert(fault.kind == .guest_trap && fault.value == general_protection)
+        assert(jit.pc() == code + 3 && jit.machine.cpu.retired == 1 && jit.machine.counter() == 2)
+        assert(jit.machine.cpu.gpr[1] == 0x80000000 && jit.machine.cpu.flags.read() & x86.overflow_flag != 0)
+        assert(jit.machine.cpu.gpr[4] == pointer && test.expect_ok(ram.read(pointer - 8, 8)) == 99)
+        assert(jit.statistics.predicate_helpers == 1 && jit.statistics.memory_exits == 0)
+    }
+}
+
+@test func ret_validates_target_before_pointer_increment_and_argument_cleanup() {
+    let bytes: [u8; 3] = [0xc2, 32, 0] // RET 32 with a noncanonical stack value.
+    var ram = fixture.ram()
+    test.expect_ok(ram.copy(bytes[0..<3], at: fixture.code_physical))
+    test.expect_ok(ram.write(stack_top, 8, 0x0000800000000000))
+    var cpu = x86.interpreter(entry: fixture.code_physical)
+    cpu.cpu.gpr[4] = stack_top
+    cpu.cpu.paging.cr2 = 73
+    var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+    let fault = jit.run(&ram, budget: 1)
+    assert(fault.kind == .guest_trap && fault.value == 13 && jit.machine.cpu.gpr[4] == stack_top)
+    assert(jit.machine.cpu.paging.cr2 == 73 && jit.machine.cpu.retired == 0 && jit.machine.counter() == 1)
+    assert(jit.statistics.predicate_helpers == 1 && jit.statistics.native_memory == 1)
+}
+
+@test func target_fetch_fault_occurs_after_call_or_ret_retires() {
+    for mode in [x86.PagingMode.legacy32, .pae32, .long64] {
+        for returns in [false, true] {
+            var ram = fixture.ram()
+            var cpu = fixture.engine(&ram, mode)
+            let bytes: [u8; 2] = if returns { [0xc3, 0x90] } else { [0xff, 0xd0] }
+            test.expect_ok(ram.copy(bytes[0..<2], at: fixture.code_physical))
+            let width = if mode == .long64 { 8 } else { 4 }
+            let target = fixture.code_linear + fixture.page_bytes // Nonpresent target page.
+            cpu.cpu.gpr[0] = target
+            cpu.cpu.gpr[4] = fixture.data_linear + 256
+            if returns { test.expect_ok(ram.write(fixture.data_physical + 256, width, target)) }
+            var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+            let fault = jit.run(&ram, budget: 2)
+            assert(fault.kind == .guest_trap && fault.value == 14 && jit.machine.cpu.paging.cr2 == target)
+            assert(jit.pc() == target && jit.machine.cpu.retired == 1 && jit.machine.counter() == 2)
+            let expected_stack = if returns { fixture.data_linear + 256 + u64(width) } else { fixture.data_linear + 256 - u64(width) }
+            assert(jit.machine.cpu.gpr[4] == expected_stack)
+            if !returns { assert(test.expect_ok(ram.read(fixture.data_physical + 256 - u64(width), width)) == fixture.code_linear + 2) }
+        }
+    }
+}
+
+@test func paged_nested_calls_keep_warm_stacks_and_linked_targets_native() {
+    let bytes = nested
+    for mode in [x86.PagingMode.legacy32, .pae32, .long64] {
+        var ram = fixture.ram()
+        var cpu = fixture.engine(&ram, mode)
+        test.expect_ok(ram.copy(bytes[0..<19], at: fixture.code_physical))
+        cpu.cpu.gpr[4] = fixture.data_linear + 256
+        var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+        assert(jit.run(&ram, budget: 240).kind == .timeslice && jit.machine.cpu.gpr[0] == 30)
+        assert(jit.machine.cpu.gpr[4] == fixture.data_linear + 256 && jit.pc() == fixture.code_linear)
+        assert(jit.statistics.memory_helpers == 1 && jit.statistics.native_memory == 179)
+        assert(jit.statistics.native_instructions == 239 && jit.statistics.fallback_instructions == 0)
+        assert(jit.statistics.linked_blocks > 100 && jit.statistics.native_entries < 12)
+    }
+}
+
+@test func return_address_store_aliasing_target_code_invalidates_advisory_decode() {
+    let bytes: [u8; 7] = [0xff, 0xd0, 0xb9, 11, 0, 0, 0] // CALL AX; target: MOV ECX,11 (mode widths).
+    for mode in [x86.PagingMode.legacy32, .pae32, .long64] {
+        var ram = fixture.ram()
+        var cpu = fixture.engine(&ram, mode)
+        let width: u64 = if mode == .long64 { 8 } else { 4 }
+        fixture.map(&ram, mode, linear: fixture.data_linear, physical: fixture.code_physical,
+            flags: fixture.user_rw | fixture.accessed | fixture.dirty)
+        cpu.cpu.gpr[4] = fixture.data_linear + 3 + width
+        cpu.cpu.gpr[0] = fixture.code_linear + 2
+        test.expect_ok(ram.copy(bytes[0..<7], at: fixture.code_physical))
+        var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+        assert(jit.run(&ram, budget: 2).kind == .timeslice && jit.machine.cpu.gpr[1] == fixture.code_linear + 2)
+        assert(jit.statistics.memory_helpers == 1 && jit.statistics.native_instructions == 1)
+    }
+}

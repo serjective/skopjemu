@@ -1,0 +1,206 @@
+import core
+import frontend.display
+import devices.edid
+import base.memory
+import devices.pci
+
+public const pci_register_bytes: u64 = 4096
+const pci_edid_bytes: u64 = 1024 // Base EDID followed by zero-filled unused extension space.
+const pci_vga_io_start: u64 = 0x400
+const pci_vga_io_bytes: u64 = 0x20 // Canonical selectors3c0..3df; mono3bX aliases are not wired here.
+const pci_vbe_start: u64 = 0x500
+const pci_vbe_bytes: u64 = 22 // Eleven DISPI registers, including read-only VRAM size.
+const pci_extension_start: u64 = 0x600
+const pci_extension_bytes: u64 = 8 // Size and framebuffer order, two little-endian dwords.
+const pci_order_offset: u64 = pci_extension_start + 4
+const framebuffer_little: u32 = 0x1e1e1e1e // Little-endian framebuffer selector, independent of register byte lanes.
+const framebuffer_big: u32 = 0xbebebebe
+const vendor_qemu_vga: u16 = 0x1234
+const device_qemu_vga: u16 = 0x1111
+const class_display_vga: u32 = 0x030000 // Primary VGA-compatible display class, with fixed legacy decoding.
+const class_display_other: u32 = 0x038000 // Base03/display, subclass80/other: no primary VGA legacy routing.
+const subsystem_qemu: u16 = 0x1af4
+const subsystem_legacy: u16 = 0x1100
+
+func within(_ offset: u64, _ width: Int, start: u64, bytes: u64) -> Bool {
+    return offset >= start && u64(width) <= bytes && offset - start <= bytes - u64(width)
+}
+func access_ones(_ width: Int) -> u64 {
+    return if width == 8 { 0xffffffffffffffff } else { (u64(1) << u64(width * 8)) - 1 }
+}
+
+public enum PciKind: core.Equatable { case secondary; case primary }
+const legacy_low_memory: u64 = 0xa0000 // PCI bus memory address; a board chooses whether that bus range is visible.
+const memory_region_index: Int = 6 // After the six disjoint port regions below.
+// Monochrome CRTC/status, common chip registers, color CRTC/status, then DISPI.
+const fixed_port_bases: [u16; 6] = [0x3b4, 0x3ba, 0x3c0, 0x3d4, 0x3da, 0x1ce]
+const fixed_port_lengths: [u64; 6] = [2, 1, 16, 2, 1, 4]
+
+public struct PciDisplay: pci.Device {
+    public var controller: Device // Sole owner; a board adapter may route other interfaces before moving into PCI.
+    private let kind: PciKind
+    private let ports: LegacyIo
+    private let monitor: core.Array<u8>
+    private var publisher: Optional<Scanout>
+    private var microseconds: u64 = 0
+    private var paused: Bool = false
+    public func identity() -> pci.Identity {
+        return pci.Identity(vendor: vendor_qemu_vga, device: device_qemu_vga,
+            class_code: if self.kind == .primary { class_display_vga } else { class_display_other }, revision: 2, // Revision 2 advertises the extended registers.
+            subsystem_vendor: subsystem_qemu, subsystem_device: subsystem_legacy)
+    }
+    public func bar(_ index: Int) -> pci.BarDefinition {
+        if index == 0 { return pci.BarDefinition(bytes: u64(self.controller.capacity_bytes()), prefetchable: true) }
+        return pci.BarDefinition(bytes: if index == 2 { pci_register_bytes } else { 0 })
+    }
+    public func command_bits() -> u16 {
+        return pci.command_memory | pci.command_master | pci.command_interrupt_disable |
+            (if self.kind == .primary { pci.command_io } else { 0 })
+    }
+    public func fixed_regions() -> core.Array<pci.FixedRegion> {
+        var regions = core.buffer<pci.FixedRegion>(capacity: 7)
+        if self.kind == .primary {
+            // Legacy VGA ports decode independently of PCI Command.I/O and MSE.
+            // Describe only actual ranges, so unrelated devices can own holes.
+            for index in 0..<6 {
+                regions.append(pci.FixedRegion(space: .io, base: u64(fixed_port_bases[index]), bytes: fixed_port_lengths[index], enable: .always))
+            }
+            regions.append(pci.FixedRegion(space: .memory, base: legacy_low_memory,
+                bytes: legacy_memory_bytes, enable: .always))
+        }
+        return core.freeze(consume regions)
+    }
+    public mutating func fixed_access(_ region: Int, _ offset: u64, _ width: Int, _ write: Bool,
+                                      _ value: u64, _ ram: borrowing any memory.Dma) -> Result<u64, StaticString> {
+        if self.kind != .primary { return .err("secondary VGA has no fixed legacy resources") }
+        if region == memory_region_index {
+            return self.controller.legacy(offset, width: width, write: write, value: value)
+        }
+        if region < 0 || region >= memory_region_index || offset > 65535 - u64(fixed_port_bases[region]) {
+            return .err("invalid VGA fixed-resource selector")
+        }
+        return self.ports.access(&self.controller, fixed_port_bases[region] + u16(offset), width: width, write: write, value: value)
+    }
+    public func capabilities() -> core.Array<u8> { return core.freeze(core.buffer<u8>(capacity: 0)) }
+    public func irq() -> Bool { return false } // Functional scanout has no IRQ-producing raster clock.
+    public mutating func poll(_ ram: inout any memory.Dma) {} // VRAM belongs to the device; no bus-master DMA.
+    public mutating func tick(_ microseconds: u64) { self.microseconds = microseconds }
+    public func next_tick_microseconds() -> Optional<u64> {
+        if self.paused { return .none }
+        if let publisher = borrow self.publisher { return publisher.pointee.next_poll_microseconds(self.controller) }
+        return .none
+    }
+    public mutating func poll_background() -> Result<(), StaticString> {
+        if self.paused { return .ok(()) }
+        if let publisher = inout self.publisher { return publisher.pointee.poll(self.controller, microseconds: self.microseconds) }
+        return .ok(())
+    }
+    public mutating func pause(_ paused: Bool) {
+        self.paused = paused
+        if paused {
+            if let publisher = inout self.publisher { publisher.pointee.pause() }
+        }
+    }
+    public mutating func begin_retirement() {
+        self.paused = true
+        if let publisher = inout self.publisher { publisher.pointee.reset() }
+    }
+    public mutating func reset() {
+        self.controller.reset()
+        if let publisher = inout self.publisher { publisher.pointee.reset() }
+        // EDID and host pause state are board/session configuration, not VGA registers.
+    }
+    public mutating func access(_ bar: Int, _ offset: u64, _ width: Int, _ write: Bool,
+                                 _ value: u64, _ ram: borrowing any memory.Dma) -> Result<u64, StaticString> {
+        if bar == 2 { return self.mmio(offset, width: width, write: write, value: value) }
+        if bar != 0 { return .err("unimplemented VGA PCI BAR") }
+        if width == 8 {
+            // BAR0 is RAM-like. Preflight both halves before committing either;
+            // the core's narrower legacy API remains unchanged.
+            if !within(offset, width, start: 0, bytes: u64(self.controller.capacity_bytes())) {
+                return .err("VGA framebuffer access crosses VRAM")
+            }
+            let low = self.controller.linear(offset, width: 4, write: write, value: value)?
+            let high = self.controller.linear(offset + 4, width: 4, write: write, value: value >> 32)?
+            return .ok(low | (high << 32))
+        }
+        return self.controller.linear(offset, width: width, write: write, value: value)
+    }
+    public mutating func mmio(_ offset: u64, width: Int, write: Bool, value: u64 = 0) -> Result<u64, StaticString> {
+        if (width != 1 && width != 2 && width != 4) || offset % u64(width) != 0 ||
+            !within(offset, width, start: 0, bytes: pci_register_bytes) {
+            return .err("VGA register BAR requires aligned byte, word or dword accesses")
+        }
+        if within(offset, width, start: 0, bytes: pci_edid_bytes) {
+            var result: u64 = 0
+            if !write {
+                for lane in 0..<width {
+                    let address = Int(offset) + lane
+                    if address < self.monitor.count() { result |= u64(self.monitor[address]) << u64(lane * 8) }
+                }
+            }
+            return .ok(result) // EDID is read-only, with zero-filled extension space.
+        }
+        if within(offset, width, start: pci_vga_io_start, bytes: pci_vga_io_bytes) {
+            var result: u64 = 0
+            for lane in 0..<width {
+                let selector = u16(0x3c0 + offset - pci_vga_io_start + u64(lane))
+                result |= self.controller.io(selector, width: 1, write: write,
+                    value: value >> u64(lane * 8))? << u64(lane * 8)
+            }
+            return .ok(result)
+        }
+        if width == 4 && offset >= pci_vbe_start && offset < pci_vbe_start + pci_vbe_bytes {
+            // A dword starting in the DISPI window dispatches two word callbacks.
+            // At its last word, the second callback selects unknown register 11
+            // (zero). A separate access beginning at offset 0x516 reads all ones
+            // from the unassigned BAR hole.
+            let index = u16((offset - pci_vbe_start) / 2)
+            let low = self.controller.vbe(index, write: write, value: u16(truncating: value))
+            let high = self.controller.vbe(index + 1, write: write, value: u16(truncating: value >> 16))
+            return .ok(u64(low) | (u64(high) << 16))
+        }
+        if within(offset, width, start: pci_vbe_start, bytes: pci_vbe_bytes) {
+            let index = u16((offset - pci_vbe_start) / 2)
+            let data = u16(truncating: value & access_ones(width))
+            let result = self.controller.vbe(index, write: write, value: data)
+            // Either byte address selects the same DISPI word at offset >> 1.
+            // Reads return its low byte. Writes replace the word with the
+            // zero-extended byte.
+            return .ok(u64(result) & access_ones(width))
+        }
+        if offset >= pci_extension_start && offset < pci_extension_start + pci_extension_bytes {
+            if width != 4 { return .err("VGA QEMU extension registers require dword accesses") }
+            if offset == pci_extension_start { return .ok(if write { 0 } else { pci_extension_bytes }) }
+            if write {
+                let order = u32(truncating: value)
+                if order == framebuffer_little { self.controller.set_framebuffer_byte_order(.little) }
+                else if order == framebuffer_big { self.controller.set_framebuffer_byte_order(.big) }
+                // Other magic values leave the current order unchanged.
+                return .ok(0)
+            }
+            assert(offset == pci_order_offset)
+            return .ok(u64(if self.controller.framebuffer_byte_order() == .little { framebuffer_little } else { framebuffer_big }))
+        }
+        // Unassigned parts of the decoded BAR return the bus's open value.
+        return .ok(if write { 0 } else { access_ones(width) })
+    }
+}
+
+public func pci_display(vram_bytes: Int = default_vram_bytes, framebuffer_order: ByteOrder = .little,
+                        preferred: display.Size = display.Size(width: display.preferred_width, height: display.preferred_height),
+                        output: Optional<display.Port> = .none, kind: PciKind = .secondary,
+                        unaligned_vbe_data: Bool = true) -> Result<PciDisplay, StaticString> {
+    if !display.valid_size(preferred) { return .err("VGA preferred monitor mode is outside display bounds") }
+    let publisher: Optional<Scanout> = if let port = output { .some(scanout(port)) } else { .none }
+    return .ok(PciDisplay(controller: device(vram_bytes: vram_bytes, framebuffer_order: framebuffer_order)?,
+        kind: kind, ports: legacy_io(unaligned_vbe_data: unaligned_vbe_data),
+        monitor: edid.monitor(preferred), publisher: consume publisher))
+}
+public func pci_endpoint(_ bdf: u16, framebuffer_order: ByteOrder = .little, output: Optional<display.Port> = .none,
+                         kind: PciKind = .secondary, unaligned_vbe_data: Bool = true,
+                         preferred: display.Size = display.Size(width: display.preferred_width, height: display.preferred_height)) -> Result<pci.Endpoint, StaticString> {
+    let transport = pci_display(framebuffer_order: framebuffer_order, preferred: preferred, output: output,
+        kind: kind, unaligned_vbe_data: unaligned_vbe_data)?
+    return .ok(pci.endpoint(bdf, pin: 0, Unique<any pci.Device>(core.unique(consume transport)), device_pin: .none))
+}

@@ -1,0 +1,341 @@
+import core
+import system
+
+// Checking accepts dirty, corrupt and leaky images to report their problems.
+// Findings are emitted in traversal order. Checking does not repair the image.
+
+public enum CheckFinding {
+    case reserved_l1(u64) // L1 entry with reserved bits set
+    case reserved_l2(u64) // L2 entry with reserved bits set
+    case misaligned_table(u64) // L2 table offset in an L1 entry
+    case misaligned_data(u64, Bool) // data cluster offset in an L2 entry; true if it holds data (not a zero cluster)
+    case reserved_refcount_entry(u64) // refcount table index
+    case misaligned_refcount_block(u64) // refcount table index
+    case refcount_block_outside(u64) // refcount table index
+    case refcount_block_shared(u64, u64) // refcount table index, references to its cluster
+    case refcount_overflow(u64) // host cluster offset referenced 65535+ times
+    case beyond_end(u64, u64) // offset and size of a reference one cluster or more past end of file
+    case compressed_copied(u64) // compressed cluster offset whose entry carries COPIED
+    case corrupt_refcount_block(u64, u64) // unaligned refcount block offset, refcount table index (reported once)
+    case refcount_unavailable(u64) // host cluster whose stored refcount cannot be read
+    case refcount_mismatch(u64, u64, u64) // host cluster, stored refcount, references (refcount < references)
+    case leaked_cluster(u64, u64, u64) // host cluster, stored refcount, references (refcount > references)
+    case copied_table(u64, u64, u64) // L1 index, L1 entry, refcount of its L2 table
+    case copied_data(u64, u64) // L2 entry, refcount of its data cluster
+    case vhdx_truncated(u64, u64, u64) // BAT entry index, last payload byte, image file size
+}
+public protocol CheckReporter {
+    mutating func finding(_ finding: CheckFinding)
+}
+public struct CheckSummary {
+    public var corruptions: u64 = 0
+    public var leaks: u64 = 0
+    public var check_errors: u64 = 0
+    public var total_clusters: u64 = 0 // guest clusters (QCOW2 only)
+    public var allocated_clusters: u64 = 0
+    public var fragmented_clusters: u64 = 0
+    public var compressed_clusters: u64 = 0
+    public var image_end_offset: u64 = 0 // end of the highest referenced host cluster
+}
+public enum CheckOutcome {
+    case completed(CheckSummary)
+    case unsupported_format // raw images have nothing to check
+}
+
+const check_refcount_maximum: u64 = 65535 // the largest 16-bit refcount
+const check_sector_bytes: u64 = 512 // compressed-cluster sizes are counted in sectors
+// Reserved-bit masks for standard L1 and L2 entries and refcount table
+// entries. The low nine bits of a refcount table entry are reserved.
+const l1_reserved_mask: u64 = 0x7f000000000001ff
+const l2_reserved_mask: u64 = 0x3f000000000001fe
+const refcount_table_reserved_mask: u64 = 0x1ff
+
+// Recomputed and stored reference counts, one 16-bit count per host cluster.
+struct QcowCheck {
+    let cluster: u64
+    let file_bytes: u64
+    var corruption_signalled: Bool = false // Report a corrupt refcount table once.
+    let cluster_bits: u64
+    let file_clusters: u64
+    var counts: core.Buffer<u8> // recomputed references; grows past end of file on demand
+    var refs: core.Buffer<u8> // the refcount table
+    var block: core.Buffer<u8> // the most recently read refcount block
+    var block_offset: u64 = 0 // its host offset; 0 means none is cached
+    var summary: CheckSummary
+
+    func counted_clusters() -> u64 { return u64(self.counts.count() / 2) }
+    func count_at(_ cluster: u64) -> u64 {
+        if cluster >= self.counted_clusters() { return 0 }
+        return image_be(self.counts.span(), Int(cluster) * 2, 2)
+    }
+    mutating func reference<R: CheckReporter>(_ offset: u64, _ bytes: u64, _ reporter: inout R) -> Result<(), StaticString> {
+        if bytes == 0 { return .ok(()) }
+        // The last mapped cluster may extend less than
+        // one cluster past end of file; anything further is not counted.
+        if offset > image_max_offset - bytes || offset + bytes >= self.file_bytes + self.cluster {
+            reporter.finding(.beyond_end(offset, bytes))
+            self.summary.corruptions += 1
+            return .ok(())
+        }
+        let first = offset / self.cluster
+        let last = (offset + bytes - 1) / self.cluster
+        for cluster in first..<last + 1 {
+            if cluster >= u64(image_metadata_budget / 2) { return .err("QCOW2 references exceed the 64 MiB check budget") }
+            while self.counted_clusters() <= cluster {
+                guard case .ok(_) = self.counts.try_append(0) else { return .err("QCOW2 check allocation failed") }
+            }
+            let count = self.count_at(cluster)
+            if count == check_refcount_maximum {
+                reporter.finding(.refcount_overflow(cluster * self.cluster))
+                self.summary.corruptions += 1
+                continue
+            }
+            image_put_be(&self.counts, Int(cluster) * 2, 2, count + 1)
+        }
+        return .ok(())
+    }
+    // The stored refcount of host cluster `cluster`: 0 where no refcount
+    // block covers it, .none where the covering table entry is unusable (an
+    // unaligned block, reported once as refcount table corruption).
+    mutating func stored<R: CheckReporter>(_ file: inout system.File, _ cluster: u64, _ reporter: inout R) -> Result<Optional<u64>, StaticString> {
+        let per_block = self.cluster / 2
+        let index = cluster / per_block
+        if index >= u64(self.refs.count() / 8) { return .ok(.some(0)) }
+        let offset = image_be(self.refs.span(), Int(index) * 8, 8) & ~refcount_table_reserved_mask
+        if offset == 0 || offset / self.cluster >= self.file_clusters { return .ok(.some(0)) }
+        if offset % self.cluster != 0 {
+            if !self.corruption_signalled {
+                reporter.finding(.corrupt_refcount_block(offset, index))
+                self.corruption_signalled = true
+            }
+            return .ok(.none)
+        }
+        if self.block_offset != offset {
+            guard case .ok(let block) = image_read(&file, offset, Int(self.cluster)) else { return .err("could not read a QCOW2 refcount block") }
+            self.block = consume block
+            self.block_offset = offset
+        }
+        return .ok(.some(image_be(self.block.span(), Int(cluster % per_block) * 2, 2)))
+    }
+}
+
+// Measure fragmentation separately within each L2 table. The expected
+// contiguous offset resets at the start of the table.
+func qcow_check_l2<R: CheckReporter>(_ check: inout QcowCheck, _ table: borrowing core.Buffer<u8>, _ reporter: inout R) -> Result<(), StaticString> {
+    let size_bits = check.cluster_bits - 8 // compressed descriptors: sector count width
+    var next_contiguous: u64 = 0
+    for slot in 0..<table.count() / 8 {
+        let entry = image_be(table.span(), slot * 8, 8)
+        if entry & qcow_compressed != 0 {
+            // Decode a compressed entry's byte offset and its encoded
+            // sector count less the offset's position in its first sector.
+            let size_shift = 62 - size_bits
+            let offset = entry & ((u64(1) << size_shift) - 1)
+            let sectors = ((entry >> size_shift) & ((u64(1) << size_bits) - 1)) + 1
+            if entry & qcow_copied != 0 {
+                reporter.finding(.compressed_copied(offset))
+                check.summary.corruptions += 1
+            }
+            check.reference(offset, sectors * check_sector_bytes - offset % check_sector_bytes, &reporter)?
+            check.summary.allocated_clusters += 1
+            check.summary.compressed_clusters += 1
+            check.summary.fragmented_clusters += 1 // compressed clusters are fragmented by nature
+            continue
+        }
+        if entry & l2_reserved_mask != 0 {
+            reporter.finding(.reserved_l2(entry))
+            check.summary.corruptions += 1
+        }
+        let offset = entry & qcow_offset_mask
+        if offset == 0 { continue } // unallocated, or a zero cluster without storage
+        if offset % check.cluster != 0 {
+            // Include this mapping in the recomputed refcounts.
+            reporter.finding(.misaligned_data(offset, entry & qcow_zero == 0))
+            check.summary.corruptions += 1
+        }
+        check.summary.allocated_clusters += 1
+        if next_contiguous != 0 && offset != next_contiguous { check.summary.fragmented_clusters += 1 }
+        next_contiguous = offset + check.cluster
+        check.reference(offset, check.cluster, &reporter)?
+    }
+    return .ok(())
+}
+
+// COPIED must be set exactly when the stored
+// refcount is one, for L2 tables and for data clusters.
+func qcow_check_copied<R: CheckReporter>(_ check: inout QcowCheck, _ file: inout system.File, _ l1: borrowing core.Buffer<u8>,
+                                         _ reporter: inout R) -> Result<(), StaticString> {
+    for index in 0..<l1.count() / 8 {
+        let l1_entry = image_be(l1.span(), index * 8, 8)
+        let table = l1_entry & qcow_offset_mask
+        if table == 0 || table / check.cluster >= check.file_clusters { continue }
+        // Skip the comparison if the stored refcount cannot be read.
+        guard let refcount = check.stored(&file, table / check.cluster, &reporter)? else { continue }
+        if (refcount == 1) != (l1_entry & qcow_copied != 0) {
+            reporter.finding(.copied_table(u64(index), l1_entry, refcount))
+            check.summary.corruptions += 1
+        }
+        guard case .ok(let entries) = image_read(&file, table, Int(check.cluster)) else { return .err("could not read a QCOW2 L2 table") }
+        for slot in 0..<entries.count() / 8 {
+            let entry = image_be(entries.span(), slot * 8, 8)
+            if entry & qcow_compressed != 0 { continue }
+            let offset = entry & qcow_offset_mask
+            if offset == 0 { continue }
+            guard let data_refcount = check.stored(&file, offset / check.cluster, &reporter)? else { continue }
+            if (data_refcount == 1) != (entry & qcow_copied != 0) {
+                reporter.finding(.copied_data(entry, data_refcount))
+                check.summary.corruptions += 1
+            }
+        }
+    }
+    return .ok(())
+}
+
+func check_qcow2<R: CheckReporter>(_ file: inout system.File, _ file_bytes: u64, _ reporter: inout R) -> Result<CheckSummary, StaticString> {
+    let header = qcow_read_header(&file)?
+    qcow_reject_unrepresented(header)?
+    let flags = header.incompatible_features()
+    if flags & qcow_external_data != 0 { return .err("QCOW2 external data files are not supported") }
+    if header.refcount_order() != qcow_refcount_order_16_bit { return .err("only 16-bit QCOW2 reference counts can be checked") }
+    qcow_extensions(&file, header.header_bytes, Int(header.cluster_bytes()))?
+    let cluster = header.cluster_bytes()
+    let l1_bytes = header.l1_entries() * 8
+    let refs_bytes = header.refcount_table_clusters() * cluster
+    if l1_bytes > u64(qcow_max_table_bytes) || refs_bytes > u64(qcow_max_table_bytes) { return .err("QCOW2 tables exceed the 8 MiB limit") }
+    if !image_range(header.l1_offset(), l1_bytes, file_bytes) || !image_range(header.refcount_table_offset(), refs_bytes, file_bytes) {
+        return .err("QCOW2 tables extend outside file")
+    }
+    guard case .ok(let l1) = image_read(&file, header.l1_offset(), Int(l1_bytes)) else { return .err("could not read QCOW2 L1 table") }
+    guard case .ok(let refs) = image_read(&file, header.refcount_table_offset(), Int(refs_bytes)) else { return .err("could not read QCOW2 reference table") }
+    let file_clusters = (file_bytes + cluster - 1) / cluster
+    if file_clusters > u64(image_metadata_budget / 2) { return .err("QCOW2 host-cluster count exceeds the 64 MiB check budget") }
+    guard case .ok(let counts) = image_buffer(Int(file_clusters) * 2) else { return .err("QCOW2 check allocation failed") }
+    var check = QcowCheck(cluster: cluster, file_bytes: file_bytes, cluster_bits: header.cluster_bits, file_clusters: file_clusters,
+        counts: consume counts, refs: consume refs, block: core.buffer<u8>(capacity: 0), summary: CheckSummary())
+    check.summary.total_clusters = (header.virtual_bytes() + cluster - 1) / cluster
+    // Reconstruct refcounts in traversal order: header, L1 table, L2 tables and the
+    // clusters they map, refcount table, refcount blocks.
+    check.reference(0, cluster, &reporter)?
+    check.reference(header.l1_offset(), l1_bytes, &reporter)?
+    for index in 0..<l1.count() / 8 {
+        let l1_entry = image_be(l1.span(), index * 8, 8)
+        if l1_entry == 0 { continue }
+        if l1_entry & l1_reserved_mask != 0 {
+            reporter.finding(.reserved_l1(l1_entry))
+            check.summary.corruptions += 1
+        }
+        let table = l1_entry & qcow_offset_mask
+        if table == 0 { continue }
+        check.reference(table, cluster, &reporter)?
+        if table % cluster != 0 {
+            reporter.finding(.misaligned_table(table))
+            check.summary.corruptions += 1
+        }
+        guard case .ok(let entries) = image_read(&file, table, Int(cluster)) else { return .err("could not read QCOW2 L2 table") }
+        qcow_check_l2(&check, entries, &reporter)?
+    }
+    check.reference(header.refcount_table_offset(), refs_bytes, &reporter)?
+    for index in 0..<check.refs.count() / 8 {
+        let raw_entry = image_be(check.refs.span(), index * 8, 8)
+        if raw_entry & refcount_table_reserved_mask != 0 {
+            reporter.finding(.reserved_refcount_entry(u64(index)))
+            check.summary.corruptions += 1
+            continue
+        }
+        let block = raw_entry
+        if block == 0 { continue }
+        if block % cluster != 0 {
+            reporter.finding(.misaligned_refcount_block(u64(index)))
+            check.summary.corruptions += 1
+            continue
+        }
+        if block / cluster >= file_clusters {
+            reporter.finding(.refcount_block_outside(u64(index)))
+            check.summary.corruptions += 1
+            continue
+        }
+        check.reference(block, cluster, &reporter)?
+        let references = check.count_at(block / cluster)
+        if references != 1 {
+            reporter.finding(.refcount_block_shared(u64(index), references))
+            check.summary.corruptions += 1
+        }
+    }
+    // Stored against recomputed counts, cluster by cluster.
+    let compared = core.max(file_clusters, check.counted_clusters())
+    // The image ends after the last cluster with a
+    // stored or recomputed reference whose refcount could be read.
+    var highest: u64 = 0
+    for host_cluster in 0..<compared {
+        let references = check.count_at(host_cluster)
+        guard let refcount = check.stored(&file, host_cluster, &reporter)? else {
+            reporter.finding(.refcount_unavailable(host_cluster))
+            check.summary.check_errors += 1
+            continue
+        }
+        if refcount > 0 || references > 0 { highest = host_cluster }
+        if refcount == references { continue }
+        if refcount < references {
+            reporter.finding(.refcount_mismatch(host_cluster, refcount, references))
+            check.summary.corruptions += 1
+        } else {
+            reporter.finding(.leaked_cluster(host_cluster, refcount, references))
+            check.summary.leaks += 1
+        }
+    }
+    qcow_check_copied(&check, &file, l1, &reporter)?
+    check.summary.image_end_offset = (highest + 1) * cluster
+    return .ok(check.summary)
+}
+
+func check_vhdx<R: CheckReporter>(_ file: inout system.File, _ file_bytes: u64, _ reporter: inout R) -> Result<CheckSummary, StaticString> {
+    let header = vhdx_open_header(&file, file_bytes)?
+    if vhdx_log_pending(header) { return .err(vhdx_replay_required) }
+    let regions = vhdx_regions(&file, header, file_bytes)?
+    let metadata = vhdx_metadata(&file, regions)?
+    let block = metadata.block
+    let blocks = (metadata.capacity - 1) / block + 1
+    let chunk_ratio = (u64(1) << 23) * 512 / block
+    let chunks = (blocks - 1) / chunk_ratio + 1
+    let entries = if metadata.has_parent { chunks * (chunk_ratio + 1) } else { blocks + (blocks - 1) / chunk_ratio }
+    if entries > regions.bat_bytes / 8 || entries > u64(image_metadata_budget / 8) { return .err("VHDX BAT is too short or exceeds 64 MiB") }
+    guard case .ok(let bat) = image_read(&file, regions.bat_offset, Int(entries * 8)) else { return .err("could not read VHDX allocation table") }
+    var summary = CheckSummary()
+    var payloads = core.buffer<ImageExtent>(capacity: 16)
+    for index in 0..<entries {
+        let entry = image_le(bat.span(), Int(index) * 8, 8)
+        if entry & 7 != vhdx_present { continue }
+        let offset = entry & vhdx_file_offset
+        // Include bitmap slots when using the BAT index to find the length of the
+        // final block, which may be partial.
+        let start = index * block
+        let length = if start < metadata.capacity { core.min(block, metadata.capacity - start) } else { block }
+        if offset + length > file_bytes {
+            reporter.finding(.vhdx_truncated(index, offset + length - 1, file_bytes))
+            summary.corruptions += 1
+            continue
+        }
+        payloads.append(ImageExtent(offset: offset, bytes: block))
+    }
+    image_sort_extents(&payloads)
+    for position in 0..<payloads.count() {
+        if image_hits_metadata(regions.extents.span(), payloads[position].offset, block) { return .err("VHDX payload overlaps metadata") }
+        if position > 0 && payloads[position - 1].offset + payloads[position - 1].bytes > payloads[position].offset {
+            return .err("VHDX payload blocks overlap")
+        }
+    }
+    return .ok(summary)
+}
+
+// Checks the image in `file`. Structural problems that prevent checking at
+// all (an unreadable header, unsupported features) are errors.
+public func check_image<R: CheckReporter>(_ file: inout system.File, format: Format, _ reporter: inout R) -> Result<CheckOutcome, StaticString> {
+    guard case .ok(let info) = file.info() else { return .err("could not stat disk image") }
+    if info.kind != .regular { return .err("disk image must be a regular file") }
+    let resolved = if info.size == 0 { format } else { image_resolve_format(&file, info.size, format)? }
+    switch resolved {
+    case .qcow2: return .ok(.completed(check_qcow2(&file, u64(info.size), &reporter)?))
+    case .vhdx: return .ok(.completed(check_vhdx(&file, u64(info.size), &reporter)?))
+    case .raw, .auto: return .ok(.unsupported_format)
+    }
+}

@@ -1,0 +1,155 @@
+import core
+import base.execution
+import devices.network
+import devices.pci
+import devices.storage
+import sync
+
+// Versioned board contracts, independent of the bare/Linux/UEFI boot protocol.
+// Additional architectures will provide their own wiring, not reuse Arm GPAs.
+public enum Kind: core.Equatable { case virt_aarch64_v1; case virt_aarch64_v2 }
+public func has_pci(_ kind: Kind) -> Bool { return kind == .virt_aarch64_v2 }
+// Resource limits are part of the versioned board contract, not restrictions
+// of the architecture-neutral physical RAM owner. Preserve v1's original cap.
+public const maximum_ram_mib: Int = 8192
+public const maximum_cpus: Int = 4
+public func validate_cpus(_ kind: Kind, _ count: Int, _ backend: execution.Engine) -> Result<(), StaticString> {
+    if count != 1 && count != 2 && count != 4 { return .err("CPU count must be 1, 2 or 4") }
+    if count > 1 && kind != .virt_aarch64_v2 { return .err("multiple CPUs require virt-aarch64-v2") }
+    if count > 1 && backend != .hvf { return .err("multiple CPUs currently require HVF") }
+    return .ok(())
+}
+public func validate_ram(_ kind: Kind, _ bytes: Int) -> Result<(), StaticString> {
+    let mib_bytes = 1024 * 1024
+    let limit_mib = if kind == .virt_aarch64_v2 { maximum_ram_mib } else { 1024 }
+    if bytes < mib_bytes || bytes > limit_mib * mib_bytes {
+        return .err(if kind == .virt_aarch64_v2 { "v2 RAM must be between 1 and 8192 MiB" } else { "v1 RAM must be between 1 and 1024 MiB" })
+    }
+    return .ok(())
+}
+
+// Slots 2..14 are reserved and slot 0 is the host bridge; extra disks start at 15.
+public const disk_slot: Int = 1
+public const first_extra_disk_slot: Int = 15
+public const last_disk_slot: Int = 31
+// Disk ids name a disk in monitor status. They are ASCII so that they need no
+// escaping in JSON or a future monitor command argument.
+public const maximum_disk_id_bytes: Int = 32
+
+// One block disk on the virt board: its image and controller, the slot that
+// carries it, and its id. Disks keep this order when attached.
+public struct DiskAttachment {
+    public let options: storage.Options
+    public let slot: Int
+    public let id: sync.Array<u8>
+}
+public func maximum_disks(_ kind: Kind) -> Int {
+    return if has_pci(kind) { 1 + last_disk_slot - first_extra_disk_slot + 1 } else { 1 }
+}
+public func disk_slot_available(_ kind: Kind, _ slot: Int) -> Bool {
+    if slot == disk_slot { return true }
+    return has_pci(kind) && slot >= first_extra_disk_slot && slot <= last_disk_slot
+}
+// Letters, digits, '-', '_' and '.', 1..32 bytes.
+public func valid_disk_id(_ id: ReadSpan<u8>) -> Bool {
+    if id.count == 0 || id.count > maximum_disk_id_bytes { return false }
+    for byte in id {
+        let letter = (byte >= b'a' && byte <= b'z') || (byte >= b'A' && byte <= b'Z')
+        let digit = byte >= b'0' && byte <= b'9'
+        if !letter && !digit && byte != b'-' && byte != b'_' && byte != b'.' { return false }
+    }
+    return true
+}
+// The session boundary repeats the command line's checks for other callers.
+public func validate_disks(_ kind: Kind, _ disks: ReadSpan<DiskAttachment>) -> Result<(), StaticString> {
+    if disks.count > maximum_disks(kind) {
+        return .err(if has_pci(kind) { "at most 18 disks are supported" } else { "virt-aarch64-v1 has one disk slot" })
+    }
+    for index in 0..<disks.count {
+        let disk = disks[index]
+        if !disk_slot_available(kind, disk.slot) { return .err("disk slot must be 1, or 15..31 on virt-aarch64-v2") }
+        if disk.options.interface == .nvme && !has_pci(kind) { return .err("NVMe requires the v2 PCI machine") }
+        if !valid_disk_id(disk.id.span()) { return .err("disk id must be 1..32 letters, digits, '-', '_' or '.'") }
+        for earlier in 0..<index {
+            if disks[earlier].slot == disk.slot { return .err("two disks cannot share a slot") }
+            if core.bytes_equal(disks[earlier].id.span(), disk.id.span()) { return .err("disk ids must be unique") }
+        }
+    }
+    return .ok(())
+}
+
+// Network adapters. On virt-aarch64-v2 every adapter is a function of one PCI
+// device at bus-0 slot 2, 00:02.0 to 00:02.7, so the fixed slot map and the
+// disk slots stay as they are. With more than one adapter the device sets the
+// Header Type multi-function bit (devices.pci), without which guests probe
+// function 0 only. The device-tree interrupt-map and ACPI _PRT ignore the
+// function number, so every function shares slot 2's INTA route; v2 guests
+// normally use MSI-X through the ITS, whose device ID is the full BDF. v1 has
+// one fixed virtio-mmio window for its adapter.
+public const network_slot: Int = 2
+public const usb_network_port: Int = 6 // xHCI root port after keyboard/pointer/DVD/audio/disk
+public const usb_network_id: StaticString = "usbnet0" // one fixed USB network attachment
+
+// Validate USB/virtio coexistence before opening any host sockets. Resolve
+// user-network default MACs here; datagram-derived addresses are checked again
+// by the session after host.network_select has resolved them.
+public func validate_usb_network(_ kind: Kind, _ adapters: ReadSpan<NetworkAttachment>, _ usb: Optional<network.Selection>) -> Result<(), StaticString> {
+    guard let selected = usb else { return .ok(()) }
+    if !has_pci(kind) { return .err("USB Ethernet requires virt-aarch64-v2") }
+    network.validate_selection(selected)?
+    var selections = core.buffer<network.Selection>(capacity: adapters.count + 1)
+    for adapter in adapters {
+        if core.bytes_equal(adapter.id.span(), core.string_bytes(usb_network_id)) {
+            return .err("usbnet0 is reserved for the USB Ethernet adapter")
+        }
+        var selection = adapter.selection
+        if core.is_none(selection.mac) {
+            if case .user(_) = selection.attachment {
+                selection = network.Selection(attachment: selection.attachment, mac: .some(network.default_user_mac_for(adapter.function)))
+            }
+        }
+        selections.append(selection)
+    }
+    selections.append(selected)
+    return network.validate_adapters(selections.span())
+}
+public func maximum_network_adapters(_ kind: Kind) -> Int {
+    return if has_pci(kind) { pci.functions_per_device } else { 1 }
+}
+// One adapter: its backend selection (Selection.mac already resolved by the
+// session, or .none before), its PCI function and its id. Adapters are kept in
+// function order, so the first one is function 0.
+public struct NetworkAttachment {
+    public let selection: network.Selection
+    public let function: Int
+    public let id: sync.Array<u8>
+}
+// The session boundary repeats the command line's checks for other callers.
+public func validate_networks(_ kind: Kind, _ adapters: ReadSpan<NetworkAttachment>) -> Result<(), StaticString> {
+    if adapters.count > maximum_network_adapters(kind) {
+        return .err(if has_pci(kind) { "at most 8 network adapters are supported" } else { "virt-aarch64-v1 supports only one network device" })
+    }
+    var selections = core.buffer<network.Selection>(capacity: adapters.count)
+    for index in 0..<adapters.count {
+        let adapter = adapters[index]
+        if adapter.function < 0 || adapter.function >= maximum_network_adapters(kind) {
+            return .err("network adapter function must be 0..7 on virt-aarch64-v2, and 0 on v1")
+        }
+        // Ascending functions keep attach, checkpoint and status order
+        // canonical. A PCI device is found through function 0.
+        if index == 0 && adapter.function != 0 { return .err("one network adapter must use function 0") }
+        if index > 0 && adapters[index - 1].function >= adapter.function {
+            return .err("network adapters must be in ascending, distinct function order")
+        }
+        if !network.valid_adapter_id(adapter.id.span()) {
+            return .err("network adapter id must be 1..32 letters, digits, '-', '_' or '.'")
+        }
+        for earlier in 0..<index {
+            if core.bytes_equal(adapters[earlier].id.span(), adapter.id.span()) { return .err("network adapter ids must be unique") }
+        }
+        network.validate_selection(adapter.selection)?
+        selections.append(adapter.selection)
+    }
+    network.validate_adapters(selections.span())?
+    return .ok(())
+}

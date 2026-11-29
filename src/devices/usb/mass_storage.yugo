@@ -1,0 +1,246 @@
+import core
+import devices.storage
+import devices.scsi
+import devices.optical_media
+
+const bulk_in: u8 = direction_in | 1
+const bulk_out: u8 = 2
+const bulk_packet_bytes: u16 = 512 // USB 2.0 high-speed bulk maximum packet
+const cbw_bytes: Int = 31
+const csw_bytes: Int = 13
+const cbw_signature: u64 = 0x43425355 // little-endian bytes "USBC"
+const csw_signature: u64 = 0x53425355 // little-endian bytes "USBS"
+const status_passed: u8 = 0
+const status_failed: u8 = 1
+const status_phase_error: u8 = 2 // requires class reset followed by clearing both pipes
+enum BulkPhase: core.Equatable {
+    case command
+    case input
+    case output
+    case stall_input
+    case stall_output
+    case status
+    case reset_required
+}
+public struct MassStorage: Device {
+    private var target: scsi.Target
+    private let serial: StaticString // stable virtual attachment identity, not a host serial
+    private var phase: BulkPhase = .command
+    private var tag: u32 = 0
+    private var residue: u32 = 0
+    private var remaining: u32 = 0
+    private var output_left: u32 = 0 // wire bytes, including any case11 excess discarded by BOT
+    private var status: u8 = status_passed
+    private var host_removing: Bool = false
+    private let optical: Optional<optical_media.Channel> = .none
+    public mutating func prepare_removal() -> Removal {
+        if self.target.prevents_removal() { return .prevented }
+        if self.phase != .command { return .busy }
+        switch self.target.flush_for_removal() {
+        case .waiting:
+            self.host_removing = true
+            return .pending
+        case .done:
+            self.host_removing = false
+            return .ready
+        case .failed:
+            self.host_removing = false
+            return .failed
+        }
+    }
+    public func speed() -> Speed { return .high }
+    public func descriptor(_ kind: u8, _ index: u8) -> Optional<core.Array<u8>> {
+        let other_speed: u8 = 7 // USB 2.0 OTHER_SPEED_CONFIGURATION
+        if (kind == descriptor_configuration || kind == other_speed) && index == 0 {
+            var bytes = core.buffer<u8>(capacity: 32) // configuration9 + interface9 + two endpoints7
+            configuration_header(&bytes, 32)
+            bytes[1] = kind
+            interface_descriptor(&bytes, endpoints: 2, class_code: 8, subclass: 6, protocol_code: 0x50) // SCSI transparent, BOT
+            let packet: u16 = if kind == other_speed { 64 } else { bulk_packet_bytes }
+            endpoint_descriptor(&bytes, address: bulk_in, attributes: 2, packet: packet, interval: 0)
+            endpoint_descriptor(&bytes, address: bulk_out, attributes: 2, packet: packet, interval: 0)
+            return .some(core.freeze(consume bytes))
+        }
+        return common_descriptor(kind, index, 4, "Skopjemu USB storage", high_speed: true, serial: self.serial)
+    }
+    public func endpoint(_ address: u8) -> Bool { return address == bulk_in || address == bulk_out }
+    public mutating func poll(_ milliseconds: u64) {
+        guard let channel = self.optical else { return }
+        // The guest retains its entire current BOT command, including CSW.
+        // No reset, endpoint toggle or USB disconnect accompanies a disc swap.
+        optical_media.service(channel, &self.target, idle: self.phase == .command)
+    }
+    public mutating func reset() {
+        self.host_removing = false
+        self.target.reset() // invalidates any previous asynchronous storage generation
+        self.phase = .command
+        self.tag = 0
+        self.residue = 0
+        self.remaining = 0
+        self.output_left = 0
+        self.status = status_passed
+    }
+    public mutating func control(_ setup: Setup, _ output: ReadSpan<u8>) -> Transfer {
+        if self.host_removing { return .nak }
+        if setup.value != 0 || setup.index != 0 { return .stall }
+        if setup.request_type == 0xa1 && setup.request == 0xfe && setup.length == 1 { // GET_MAX_LUN
+            let lun: [u8; 1] = [0] // one logical unit, numbered zero
+            return data_prefix(lun[0..<1], 1)
+        }
+        if setup.request_type == 0x21 && setup.request == 0xff && setup.length == 0 { // BULK_ONLY_RESET
+            // Endpoint halts survive reset and need separate CLEAR_FEATURE requests.
+            self.reset()
+            return .ack
+        }
+        return .stall
+    }
+    public mutating func transfer(_ address: u8, _ output: ReadSpan<u8>, maximum: Int) -> Transfer {
+        if self.host_removing { return .nak }
+        if !self.endpoint(address) || self.phase == .reset_required { return .stall }
+        if address == bulk_out {
+            if self.phase == .stall_output {
+                self.phase = .status
+                return .stall // cases9/10/13: reject data without changing storage
+            }
+            if self.phase == .output { return self.write(output) }
+            if self.phase != .command {
+                self.phase = .reset_required // no queued commands or unsolicited data
+                return .stall
+            }
+            return self.command(output)
+        }
+        if self.phase == .stall_input {
+            self.phase = .status
+            return .stall // short data ends with STALL, never with CSW bytes in the data phase
+        }
+        if self.phase == .input { return self.read(maximum) }
+        if self.phase == .status { return self.completion(maximum) }
+        return .nak // host has not submitted a command / completed its OUT phase
+    }
+    mutating func command(_ bytes: ReadSpan<u8>) -> Transfer {
+        // Reject the entire invalid wrapper before executing its CDB.
+        if bytes.count != cbw_bytes || number(bytes, 0, 4) != cbw_signature {
+            self.phase = .reset_required
+            return .stall
+        }
+        let command_bytes = Int(bytes[14])
+        if bytes[12] & 0x7f != 0 || bytes[13] != 0 || command_bytes < 1 || command_bytes > 16 {
+            self.phase = .reset_required
+            return .stall
+        }
+        self.tag = u32(number(bytes, 4, 4))
+        self.residue = u32(number(bytes, 8, 4))
+        self.remaining = 0
+        self.output_left = 0
+        let plan = self.target.command(bytes[15..<15 + command_bytes])
+        self.status = if self.target.command_failed() { status_failed } else { status_passed }
+        self.phase = .status
+        if self.residue == 0 {
+            if plan.bytes != 0 { self.status = status_phase_error } // cases2/3 Hn<Di/Do
+        } else if bytes[12] & direction_in == 0 {
+            self.phase = .stall_output
+            if plan.direction == .input || plan.bytes > u64(self.residue) {
+                self.status = status_phase_error // cases10/13: no partial write on an undersized CBW
+            } else if plan.direction == .output {
+                self.phase = .output // cases11/12: process Do, discard any excess Ho bytes
+                self.remaining = u32(plan.bytes)
+                self.output_left = self.residue
+            }
+        } else if plan.direction == .output {
+            self.phase = .stall_input
+            self.status = status_phase_error // case8 Hi<>Do
+        } else if plan.bytes == 0 {
+            self.phase = .stall_input // case4 Hi>Dn, including failed SCSI commands
+        } else {
+            self.phase = .input
+            self.remaining = if plan.bytes < u64(self.residue) { u32(plan.bytes) } else { self.residue }
+            if plan.bytes > u64(self.residue) { self.status = status_phase_error } // case7 Hi<Di
+        }
+        return .ack
+    }
+    mutating func write(_ bytes: ReadSpan<u8>) -> Transfer {
+        if bytes.count == 0 || u64(bytes.count) > u64(self.output_left) {
+            self.status = status_phase_error
+            self.phase = .status
+            return .stall
+        }
+        let relevant = if u64(bytes.count) < u64(self.remaining) { bytes.count } else { Int(self.remaining) }
+        if relevant != 0 {
+            switch self.target.write(bytes[0..<relevant]) {
+            case .waiting: return .nak
+            case .failed:
+                self.status = status_failed
+                self.phase = .status
+                return .stall
+            case .done: {}
+            }
+        }
+        self.remaining -= u32(relevant)
+        self.residue -= u32(relevant)
+        self.output_left -= u32(bytes.count)
+        if self.output_left == 0 { self.phase = .status }
+        return .ack
+    }
+    mutating func read(_ maximum: Int) -> Transfer {
+        if maximum == 0 { return .data(storage.empty_bytes()) }
+        let count = if u64(maximum) < u64(self.remaining) { maximum } else { Int(self.remaining) }
+        switch self.target.read(count) {
+        case .waiting: return .nak
+        case .failed:
+            if self.status != status_phase_error { self.status = status_failed }
+            self.phase = .status
+            return .stall
+        case .data(let bytes):
+            let actual = u32(bytes.count())
+            assert(actual <= self.remaining && actual <= self.residue)
+            self.remaining -= actual
+            self.residue -= actual
+            if self.remaining == 0 {
+                // Hi>Di requires STALL even after a short packet; the host clears IN before CSW.
+                self.phase = if self.residue != 0 { .stall_input } else { .status }
+            }
+            return .data(bytes)
+        }
+    }
+    mutating func completion(_ maximum: Int) -> Transfer {
+        if maximum < csw_bytes { return .stall } // never split/truncate a CSW
+        if self.status == status_passed {
+            switch self.target.finish() {
+            case .waiting: return .nak
+            case .failed: self.status = status_failed
+            case .done: {}
+            }
+        }
+        var bytes = core.buffer<u8>(capacity: csw_bytes)
+        little(&bytes, csw_signature, 4)
+        little(&bytes, u64(self.tag), 4)
+        little(&bytes, u64(self.residue), 4)
+        bytes.append(self.status)
+        self.phase = if self.status == status_phase_error { .reset_required } else { .command }
+        return .data(core.freeze(consume bytes))
+    }
+}
+func number(_ bytes: ReadSpan<u8>, _ offset: Int, _ width: Int) -> u64 {
+    var value: u64 = 0
+    for index in 0..<width { value |= u64(bytes[offset + index]) << u64(index * 8) }
+    return value
+}
+public func mass_storage(_ backend: Unique<any storage.Backend>, serial: StaticString, medium: scsi.Medium = .optical) -> MassStorage {
+    // BOT serials must be unique and contain at least 12 hexadecimal digits.
+    let text = core.string_bytes(serial)
+    assert(text.count >= 12 && text.count <= 126)
+    for digit in text { assert((digit >= b'0' && digit <= b'9') || (digit >= b'A' && digit <= b'F')) }
+    return MassStorage(target: scsi.target(consume backend, medium: medium), serial: serial)
+}
+
+public func optical_drive(_ channel: optical_media.Channel) -> MassStorage {
+    let snapshot = channel.snapshot()
+    var target = scsi.empty_optical_target()
+    if var image = snapshot.image {
+        image.reset()
+        target = scsi.target(Unique<any storage.Backend>(core.unique(image)))
+    }
+    target.restore_tray(snapshot.status.tray_open)
+    channel.observe(target.medium_present(), tray_open: target.tray_is_open(), locked: false)
+    return MassStorage(target: consume target, serial: "000000000001", optical: .some(channel))
+}

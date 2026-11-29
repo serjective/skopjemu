@@ -1,0 +1,493 @@
+import core
+import builtin
+import base.diagnostics
+import base.memory
+import cpu.powerpc
+import test
+
+const table_physical: u32 = 0x10000
+const data_physical: u32 = 0x20000
+const alternate_physical: u32 = 0x30000
+const effective: u32 = 0x20003044
+const vsid: u32 = 0x123
+const group: u32 = table_physical + ((vsid ^ 3) & 1023) * 64
+const tag: u32 = 0x80000000 | (vsid << 7)
+const referenced: u32 = 1 << 8 // PTE1[R].
+const changed: u32 = 1 << 7 // PTE1[C].
+const read_write: u32 = data_physical | 2
+
+func ram_fixture() -> memory.Ram {
+    let ranges: [memory.Range; 1] = [memory.Range(base: 0, bytes: 1024 * 1024)]
+    var ram = test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+    put(&ram, group, tag)
+    put(&ram, group + 4, read_write)
+    return consume ram
+}
+func paged_cpu() -> powerpc.Cpu {
+    var cpu = powerpc.Cpu(msr: powerpc.msr_ir | powerpc.msr_dr, sdr1: table_physical)
+    cpu.segment[2] = vsid
+    return cpu
+}
+func put(_ ram: inout memory.Ram, _ address: u32, _ word: u32) {
+    test.expect_ok(powerpc.write_big(&ram, physical: address, width: 4, value: u64(word)))
+}
+func get(_ ram: borrowing memory.Ram, _ address: u32) -> u32 {
+    return u32(test.expect_ok(powerpc.read_big(ram, physical: address, width: 4)))
+}
+func resolve(_ cache: inout powerpc.TranslationCache, _ cpu: borrowing powerpc.Cpu,
+             _ ram: borrowing memory.Ram, _ address: u32, _ access: powerpc.AccessKind) -> powerpc.Translation {
+    guard case .ok(let result) = cache.resolve(cpu, ram, effective: address, access: access) else {
+        builtin.trap("expected cached translation")
+    }
+    return result
+}
+func expect_fault(_ cache: inout powerpc.TranslationCache, _ cpu: borrowing powerpc.Cpu,
+                  _ ram: borrowing memory.Ram, _ address: u32, _ access: powerpc.AccessKind, _ status: u32) {
+    guard case .err(.guest(let fault)) = cache.resolve(cpu, ram, effective: address, access: access) else {
+        builtin.trap("expected cached translation fault")
+    }
+    assert(fault.status == status && fault.effective_address == address && fault.access == access)
+}
+
+@test func access_banks_hit_without_committing_history_and_reconstruct_offsets() {
+    var ram = ram_fixture()
+    let cpu = paged_cpu()
+    var cache = powerpc.translation_cache()
+    let accesses: [powerpc.AccessKind; 3] = [.fetch, .read, .write]
+    for access in accesses {
+        assert(resolve(&cache, cpu, ram, effective, access).physical_address == data_physical + 0x44)
+        assert(resolve(&cache, cpu, ram, effective + 4, access).physical_address == data_physical + 0x48)
+    }
+    assert(cache.hits() == 3 && cache.misses() == 3)
+    assert(get(ram, group + 4) == read_write)
+    let store = resolve(&cache, cpu, ram, effective, .write)
+    test.expect_ok(powerpc.commit_history(&ram, store))
+    assert(get(ram, group + 4) == read_write | referenced | changed)
+    // R/C is merged into the live PTE even on a hit; clearing history alone
+    // cannot cause a remembered descriptor to skip a required update.
+    put(&ram, group + 4, read_write)
+    // Resolve under a read borrow before taking RAM exclusively to commit R/C.
+    let writable = resolve(&cache, cpu, ram, effective, .write)
+    test.expect_ok(powerpc.commit_history(&ram, writable))
+    assert(get(ram, group + 4) == read_write | referenced | changed)
+}
+
+@test func rewatching_live_pte_bytes_does_not_certify_a_stale_cached_mapping() {
+    var ram = ram_fixture()
+    put(&ram, group + 4, read_write | referenced)
+    let cpu = paged_cpu()
+    var cache = powerpc.translation_cache()
+    let original = resolve(&cache, cpu, ram, effective, .read)
+    switch cache.protect_native(cpu, &ram, effective: effective, access: .read,
+        dependencies: powerpc.translation_dependencies(cpu, original, effective: effective)) {
+    case .current: {}
+    default: assert(false)
+    }
+    put(&ram, data_physical, 17) // An unrelated data write preserves the original certificate.
+    switch cache.protect_native(cpu, &ram, effective: effective, access: .read,
+        dependencies: powerpc.translation_dependencies(cpu, original, effective: effective)) {
+    case .current: {}
+    default: assert(false)
+    }
+    put(&ram, group + 4, alternate_physical | 2 | referenced)
+    for _ in 0..<2 {
+        let stale = resolve(&cache, cpu, ram, effective, .read)
+        assert(stale.physical_address == data_physical + 0x44)
+        switch cache.protect_native(cpu, &ram, effective: effective, access: .read,
+        dependencies: powerpc.translation_dependencies(cpu, stale, effective: effective)) {
+        case .stale: {} // Installing a new watch must not bless the old physical address.
+        default: assert(false)
+        }
+    }
+    put(&ram, group, 0) // Live walk now faults, while the current-run TLB remains valid.
+    let before_certification = ram.mutation_revision()
+    switch cache.protect_native(cpu, &ram, effective: effective, access: .read,
+        dependencies: powerpc.translation_dependencies(cpu, original, effective: effective)) {
+    case .stale: {}
+    default: assert(false)
+    }
+    assert(ram.mutation_revision() == before_certification) // No speculative R/C commit.
+    assert(resolve(&cache, cpu, ram, effective, .read).physical_address == data_physical + 0x44)
+    put(&ram, group, tag)
+    cache.clear() // Same canonical boundary rule as Interpreter.begin_run.
+    let replacement = resolve(&cache, cpu, ram, effective, .read)
+    assert(replacement.physical_address == alternate_physical + 0x44)
+    switch cache.protect_native(cpu, &ram, effective: effective, access: .read,
+        dependencies: powerpc.translation_dependencies(cpu, replacement, effective: effective)) {
+    case .current: {}
+    default: assert(false)
+    }
+}
+
+@test func cached_permissions_match_reference_for_all_keys_and_privileges() {
+    var ram = ram_fixture()
+    var cache = powerpc.translation_cache()
+    for user in 0..<2 {
+        for key in 0..<2 {
+            for protection in 0..<4 {
+                cache.clear() // Replacing a PTE requires invalidation.
+                var cpu = paged_cpu()
+                if user != 0 { cpu.msr |= powerpc.msr_pr }
+                if key != 0 { cpu.segment[2] |= if user != 0 { 0x20000000 } else { 0x40000000 } }
+                put(&ram, group + 4, data_physical | u32(protection))
+                for store in 0..<2 {
+                    let access: powerpc.AccessKind = if store == 0 { .read } else { .write }
+                    let allowed = if key == 0 { store == 0 || protection != 3 }
+                                  else { protection == 2 || (store == 0 && protection != 0) }
+                    for _ in 0..<2 {
+                        if allowed {
+                            let cached = resolve(&cache, cpu, ram, effective, access)
+                            guard case .ok(let reference) = powerpc.translate(cpu, ram, effective: effective, access: access) else {
+                                builtin.trap("reference permissions differ")
+                            }
+                            assert(cached.physical_address == reference.physical_address)
+                            assert(cached.physical_address == data_physical + 0x44)
+                        } else {
+                            expect_fault(&cache, cpu, ram, effective, access, if store == 0 { 0x08000000 } else { 0x0a000000 })
+                        }
+                    }
+                }
+                assert(get(ram, group + 4) == data_physical | u32(protection))
+            }
+        }
+    }
+}
+
+@test func context_keys_reject_privilege_segment_sdr1_and_endian_changes() {
+    var ram = ram_fixture()
+    var cpu = paged_cpu()
+    var cache = powerpc.translation_cache()
+    put(&ram, group + 4, data_physical) // PP=00 permits supervisor key=0 only.
+    cpu.segment[2] |= 0x20000000 // Kp=1; Ks remains zero.
+    assert(resolve(&cache, cpu, ram, effective, .read).physical_address == data_physical + 0x44)
+    cpu.msr |= powerpc.msr_pr
+    expect_fault(&cache, cpu, ram, effective, .read, 0x08000000)
+    cpu.msr &= ~powerpc.msr_pr
+    cpu.segment[2] |= 0x40000000 // Ks=1 now denies supervisor too.
+    expect_fault(&cache, cpu, ram, effective, .read, 0x08000000)
+    cpu.segment[2] = vsid
+    cpu.sdr1 = 0x40000 // Different, empty aligned table.
+    expect_fault(&cache, cpu, ram, effective, .read, 0x40000000)
+    cpu.sdr1 = table_physical
+    cpu.segment[2] = vsid + 1
+    expect_fault(&cache, cpu, ram, effective, .read, 0x40000000)
+    cpu.segment[2] = vsid
+    cpu.msr |= powerpc.msr_le
+    guard case .err(.unsupported(_)) = cache.resolve(cpu, ram, effective: effective, access: .read) else {
+        builtin.trap("LE must not hit a big-endian entry")
+    }
+    cpu.msr = 0
+    assert(resolve(&cache, cpu, ram, effective, .read).physical_address == effective)
+}
+
+@test func bat_changes_override_hash_and_keep_instruction_data_attributes_separate() {
+    let ram = ram_fixture()
+    var cpu = paged_cpu()
+    var cache = powerpc.translation_cache()
+    assert(resolve(&cache, cpu, ram, effective, .read).physical_address == data_physical + 0x44)
+    cpu.dbat[1] = powerpc.Bat(upper: 0x20000002, lower: 2) // 128 KiB -> PA zero, Vs, RW.
+    assert(resolve(&cache, cpu, ram, effective, .read).physical_address == 0x3044)
+    cpu.dbat[0] = powerpc.Bat(upper: 0x20000002, lower: 0x4006a) // Earlier BAT: W/I/G + RW.
+    let mapped = resolve(&cache, cpu, ram, effective, .read)
+    assert(mapped.physical_address == 0x43044 && mapped.guarded && mapped.cache_inhibited && mapped.write_through)
+    assert(resolve(&cache, cpu, ram, effective, .fetch).physical_address == data_physical + 0x44)
+    cpu.ibat[0] = powerpc.Bat(upper: 0x20000002, lower: 0x4000a) // Guarded instruction mapping.
+    expect_fault(&cache, cpu, ram, effective, .fetch, 0x10000000)
+    cpu.dbat[0].lower = 0x40001 // Read-only BAT.
+    expect_fault(&cache, cpu, ram, effective, .write, 0x0a000000)
+}
+
+@test func segment_noexecute_and_direct_store_cannot_reuse_hits() {
+    let ram = ram_fixture()
+    var cpu = paged_cpu()
+    var cache = powerpc.translation_cache()
+    _ = resolve(&cache, cpu, ram, effective, .fetch)
+    _ = resolve(&cache, cpu, ram, effective, .read)
+    cpu.segment[2] |= 0x10000000 // SR[N].
+    expect_fault(&cache, cpu, ram, effective, .fetch, 0x10000000)
+    cpu.segment[2] |= 0x80000000 // SR[T].
+    expect_fault(&cache, cpu, ram, effective, .read, 0x04000000)
+}
+
+@test func secondary_last_slot_and_direct_mapped_collisions_refill_correctly() {
+    var ram = ram_fixture()
+    let cpu = paged_cpu()
+    var cache = powerpc.translation_cache()
+    put(&ram, group, 0)
+    let secondary = table_physical + ((~(vsid ^ 3)) & 1023) * 64
+    put(&ram, secondary + 56, tag | 0x40) // H=1 in the last PTEG slot.
+    put(&ram, secondary + 60, read_write)
+    assert(resolve(&cache, cpu, ram, effective, .read).physical_address == data_physical + 0x44)
+    // Page 67 shares TLB set 3, but uses a different hash group.
+    let collision = effective + 64 * 4096
+    let collision_group = table_physical + ((vsid ^ 67) & 1023) * 64
+    put(&ram, collision_group, tag)
+    put(&ram, collision_group + 4, alternate_physical | 2)
+    assert(resolve(&cache, cpu, ram, collision, .read).physical_address == alternate_physical + 0x44)
+    assert(resolve(&cache, cpu, ram, effective, .read).physical_address == data_physical + 0x44)
+    assert(cache.misses() == 3 && cache.hits() == 0)
+}
+
+@test func tlbie_invalidates_index_in_every_bank_regardless_of_vsid_or_relocation() {
+    var ram = ram_fixture()
+    var cpu = paged_cpu()
+    var cache = powerpc.translation_cache()
+    let accesses: [powerpc.AccessKind; 3] = [.fetch, .read, .write]
+    for access in accesses { _ = resolve(&cache, cpu, ram, effective, access) }
+    // Invalidating another index must leave this set intact.
+    cache.invalidate(effective + 4096)
+    for access in accesses { _ = resolve(&cache, cpu, ram, effective, access) }
+    assert(cache.hits() == 3)
+    cpu.msr = 0
+    cache.invalidate(0x900430ff) // Same EA[14:19], different segment/page/offset.
+    put(&ram, group + 4, alternate_physical | 2)
+    cpu.msr = powerpc.msr_ir | powerpc.msr_dr
+    for access in accesses {
+        assert(resolve(&cache, cpu, ram, effective, access).physical_address == alternate_physical + 0x44)
+    }
+    assert(cache.invalidations() == 2 && cache.misses() == 6)
+}
+
+@test func faults_are_not_cached_and_keep_the_faulting_byte_address() {
+    var ram = ram_fixture()
+    let cpu = paged_cpu()
+    var cache = powerpc.translation_cache()
+    put(&ram, group, 0)
+    expect_fault(&cache, cpu, ram, effective, .read, 0x40000000)
+    expect_fault(&cache, cpu, ram, effective + 1, .read, 0x40000000)
+    put(&ram, group, tag)
+    assert(resolve(&cache, cpu, ram, effective, .read).physical_address == data_physical + 0x44)
+    assert(cache.hits() == 0 && cache.misses() == 3)
+}
+
+@test func backend_tlbie_makes_guest_pte_replacement_visible_before_next_load() {
+    var ram = ram_fixture()
+    var machine = powerpc.interpreter(entry: 0)
+    machine.cpu = paged_cpu()
+    machine.cpu.msr = powerpc.msr_dr // Instructions remain physical.
+    machine.cpu.dbat[0] = powerpc.Bat(upper: 2, lower: 2) // Low 128 KiB identity: code/table.
+    machine.cpu.gpr[3] = effective
+    machine.cpu.gpr[4] = group + 4
+    machine.cpu.gpr[5] = alternate_physical | 2
+    machine.cpu.gpr[6] = 0x90043000 // Different segment, same invalidate set.
+    put(&ram, data_physical + 0x44, 17)
+    put(&ram, alternate_physical + 0x44, 29)
+    put(&ram, 0, 0x80e30000) // lwz r7,0(r3), fill read TLB.
+    put(&ram, 4, 0x90a40000) // stw r5,0(r4), replace PTE1 through DBAT.
+    put(&ram, 8, 0x7c003264) // tlbie r6; XO=306.
+    put(&ram, 12, 0x81030000) // lwz r8,0(r3), must use replacement.
+    assert(machine.run(&ram, budget: 4).kind == .timeslice)
+    assert(machine.cpu.gpr[7] == 17 && machine.cpu.gpr[8] == 29)
+    assert(get(ram, group + 4) == alternate_physical | 2 | referenced)
+}
+
+@test func cached_cross_page_fault_keeps_data_register_and_history_uncommitted() {
+    var ram = ram_fixture()
+    var machine = powerpc.interpreter(entry: 0)
+    machine.cpu = paged_cpu()
+    machine.cpu.msr = powerpc.msr_dr
+    machine.cpu.gpr[3] = (effective & 0xfffff000) + 4094
+    machine.cpu.gpr[4] = effective
+    machine.cpu.gpr[8] = 0x12345678
+    put(&ram, 0, 0x80e40000) // lwz r7,0(r4), warm the first page.
+    put(&ram, 4, 0x81030000) // lwz r8,0(r3), last two bytes are unmapped.
+    assert(machine.run(&ram, budget: 2).kind == .progress)
+    assert(machine.cpu.pc == 0x300 && machine.cpu.srr0 == 4)
+    assert(machine.cpu.dar == 0x20004000 && machine.cpu.dsisr == 0x40000000)
+    assert(machine.cpu.gpr[8] == 0x12345678)
+    assert(get(ram, group + 4) == read_write | referenced)
+}
+
+@test func run_boundary_forgets_mappings_from_a_previous_ram_owner() {
+    var first = ram_fixture()
+    var second = ram_fixture()
+    var machine = powerpc.interpreter(entry: 0)
+    machine.cpu = paged_cpu()
+    machine.cpu.msr = powerpc.msr_dr
+    machine.cpu.gpr[3] = effective
+    put(&first, 0, 0x80e30000) // lwz r7,0(r3).
+    put(&first, data_physical + 0x44, 17)
+    assert(machine.run(&first, budget: 1).kind == .timeslice && machine.cpu.gpr[7] == 17)
+    put(&second, 4, 0x80e30000)
+    put(&second, group + 4, alternate_physical | 2)
+    put(&second, alternate_physical + 0x44, 29)
+    assert(machine.run(&second, budget: 1).kind == .timeslice && machine.cpu.gpr[7] == 29)
+}
+
+@test func page_zero_and_physical_zero_are_valid_cache_tags() {
+    var ram = ram_fixture()
+    var cpu = paged_cpu()
+    cpu.segment[0] = 0
+    // Page zero, VSID zero: primary group zero, tag V with all other bits clear.
+    put(&ram, table_physical, 0x80000000)
+    put(&ram, table_physical + 4, 2)
+    var cache = powerpc.translation_cache()
+    assert(resolve(&cache, cpu, ram, 0, .read).physical_address == 0)
+    assert(resolve(&cache, cpu, ram, 4, .read).physical_address == 4)
+    assert(cache.misses() == 1 && cache.hits() == 1)
+}
+
+@test func conditional_store_miss_does_not_commit_changed_history_on_a_warm_page() {
+    var ram = ram_fixture()
+    var machine = powerpc.interpreter(entry: 0)
+    machine.cpu = paged_cpu()
+    machine.cpu.msr = powerpc.msr_dr
+    machine.cpu.gpr[3] = effective
+    machine.cpu.gpr[8] = 29
+    put(&ram, data_physical + 0x44, 17)
+    put(&ram, 0, 0x80e30000) // lwz r7,0(r3), warm read bank and set R only.
+    put(&ram, 4, 0x7d00192d) // stwcx. r8,0,r3; no reservation, CR0.EQ=0.
+    assert(machine.run(&ram, budget: 2).kind == .timeslice)
+    assert(get(ram, data_physical + 0x44) == 17)
+    assert(get(ram, group + 4) == read_write | referenced)
+    assert(machine.cpu.cr >> 28 == 0 && machine.cpu.reservation == .none)
+}
+
+func invalidations(_ machine: inout powerpc.Interpreter) -> u64 {
+    var report = diagnostics.report()
+    test.expect_ok(machine.capture_state(&report))
+    for field in report.span() {
+        if field.section == "powerpc.tlb" && field.name == "invalidations" { return field.value }
+    }
+    builtin.trap("missing TLB diagnostics")
+}
+
+@test func tlbie_decode_and_privilege_faults_do_not_invalidate() {
+    var ram = ram_fixture()
+    for malformed in 0..<2 {
+        var machine = powerpc.interpreter(entry: 0)
+        machine.cpu.msr = powerpc.msr_pr
+        // Rc=1 is illegal; otherwise the valid tlbie faults on privilege.
+        put(&ram, 0, 0x7c003264 | u32(malformed))
+        assert(machine.run(&ram, budget: 1).kind == .progress)
+        assert(machine.cpu.pc == 0x700 && machine.cpu.srr0 == 0)
+        let syndrome: u32 = if malformed == 0 { 0x40000 } else { 0x80000 }
+        assert(machine.cpu.srr1 == syndrome | powerpc.msr_pr)
+        assert(invalidations(&machine) == 0)
+    }
+    var supervisor = powerpc.interpreter(entry: 0)
+    supervisor.cpu.msr = 0 // tlbie is independent of IR/DR.
+    put(&ram, 0, 0x7c003264)
+    assert(supervisor.run(&ram, budget: 1).kind == .timeslice)
+    assert(invalidations(&supervisor) == 1)
+}
+
+@test func mtmsr_privilege_transition_cannot_reuse_supervisor_permissions() {
+    var ram = ram_fixture()
+    var machine = powerpc.interpreter(entry: 0)
+    machine.cpu = paged_cpu()
+    machine.cpu.msr = powerpc.msr_dr
+    machine.cpu.segment[2] |= 0x20000000 // Kp=1, Ks=0.
+    machine.cpu.gpr[3] = effective
+    machine.cpu.gpr[9] = powerpc.msr_dr | powerpc.msr_pr
+    machine.cpu.gpr[8] = 29
+    put(&ram, group + 4, data_physical) // PP=00 permits only key zero.
+    put(&ram, 0, 0x80e30000) // lwz r7,0(r3), fill as supervisor.
+    put(&ram, 4, 0x7d200124) // mtmsr r9, switch to problem state.
+    put(&ram, 8, 0x81030000) // lwz r8,0(r3), must fault despite the warm page.
+    assert(machine.run(&ram, budget: 3).kind == .progress)
+    assert(machine.cpu.pc == 0x300 && machine.cpu.srr0 == 8)
+    assert(machine.cpu.dar == effective && machine.cpu.dsisr == 0x08000000)
+    assert(machine.cpu.gpr[8] == 29)
+}
+
+@test func clearing_a_window_rejects_all_banks_without_resetting_statistics() {
+    var ram = ram_fixture()
+    let cpu = paged_cpu()
+    var cache = powerpc.translation_cache()
+    let accesses: [powerpc.AccessKind; 3] = [.fetch, .read, .write]
+    for access in accesses { _ = resolve(&cache, cpu, ram, effective, access) }
+    cache.clear()
+    put(&ram, group + 4, alternate_physical | 2)
+    for access in accesses {
+        assert(resolve(&cache, cpu, ram, effective, access).physical_address == alternate_physical + 0x44)
+    }
+    assert(cache.misses() == 6 && cache.hits() == 0 && cache.invalidations() == 0)
+}
+
+@test func span_translation_matches_independent_byte_walks_across_distinct_pages() {
+    var ram = ram_fixture()
+    let cpu = paged_cpu()
+    let following_group = table_physical + ((vsid ^ 4) & 1023) * 64
+    put(&ram, following_group, tag)
+    put(&ram, following_group + 4, alternate_physical | 2)
+    let offsets: [u32; 5] = [0, 1, 4088, 4092, 4095] // Eight-byte aligned/unaligned and page-crossing spans.
+    let accesses: [powerpc.AccessKind; 3] = [.fetch, .read, .write]
+    for offset in offsets {
+        for access in accesses {
+            var cache = powerpc.translation_cache()
+            var bytes: [powerpc.Translation; 8] = [powerpc.Translation(physical_address: 0); 8]
+            let start = (effective & 0xfffff000) + offset
+            guard case .ok(_) = cache.resolve_span(cpu, ram, effective: start, access: access, into: inout bytes[0..<8]) else {
+                builtin.trap("expected successful page-span preflight")
+            }
+            for index in 0..<8 {
+                guard case .ok(let reference) = powerpc.translate(cpu, ram, effective: start + u32(index), access: access) else {
+                    builtin.trap("reference byte must translate")
+                }
+                assert(bytes[index].physical_address == reference.physical_address)
+                assert(bytes[index].guarded == reference.guarded && bytes[index].cache_inhibited == reference.cache_inhibited)
+                let history = test.expect_some(bytes[index].history)
+                let reference_history = test.expect_some(reference.history)
+                assert(history.descriptor_physical == reference_history.descriptor_physical && history.descriptor == reference_history.descriptor)
+            }
+            assert(cache.misses() == (if offset > 4088 { u64(2) } else { u64(1) }))
+            assert(cache.hits() == 0) // One resolve per page, not per byte.
+            assert(get(ram, group + 4) == read_write && get(ram, following_group + 4) == alternate_physical | 2)
+        }
+    }
+}
+
+@test func span_preserves_address_wrap_and_zero_length_no_access() {
+    let ram = ram_fixture()
+    var cpu = powerpc.Cpu(msr: 0)
+    var cache = powerpc.translation_cache()
+    var bytes: [powerpc.Translation; 8] = [powerpc.Translation(physical_address: 17); 8]
+    guard case .ok(_) = cache.resolve_span(cpu, ram, effective: 0xfffffffc, access: .read, into: inout bytes[0..<8]) else {
+        builtin.trap("real-mode wrap must translate")
+    }
+    for index in 0..<8 { assert(bytes[index].physical_address == u32(0xfffffffc) &+ u32(index)) }
+    cpu.msr = powerpc.msr_le // Even unsupported endian has no access for an empty string.
+    guard case .ok(_) = cache.resolve_span(cpu, ram, effective: 0, access: .write, into: inout bytes[0..<0]) else {
+        builtin.trap("empty preflight must not translate")
+    }
+    assert(cache.misses() == 0 && cache.hits() == 0)
+}
+
+@test func cross_page_store_denial_does_not_set_history_or_write_an_earlier_byte() {
+    var ram = ram_fixture()
+    let following_group = table_physical + ((vsid ^ 4) & 1023) * 64
+    put(&ram, following_group, tag)
+    put(&ram, following_group + 4, alternate_physical | 3) // PP=11: read-only for both keys.
+    put(&ram, data_physical + 4092, 0xffffffff)
+    put(&ram, alternate_physical, 0xffffffff)
+    var machine = powerpc.interpreter(entry: 0)
+    machine.cpu = paged_cpu()
+    machine.cpu.msr = powerpc.msr_dr
+    machine.cpu.gpr[3] = (effective & 0xfffff000) + 4094
+    machine.cpu.gpr[8] = 0x12345678
+    put(&ram, 0, 0x91030000) // stw r8,0(r3), two bytes on each page.
+    assert(machine.run(&ram, budget: 1).kind == .progress)
+    assert(machine.cpu.pc == 0x300 && machine.cpu.dar == 0x20004000 && machine.cpu.dsisr == 0x0a000000)
+    assert(get(ram, data_physical + 4092) == 0xffffffff && get(ram, alternate_physical) == 0xffffffff)
+    assert(get(ram, group + 4) == read_write && get(ram, following_group + 4) == alternate_physical | 3)
+}
+
+@test func reading_and_overwriting_own_pte_keeps_history_commit_order() {
+    var ram = ram_fixture()
+    // Map page 3 to the physical page containing its own PTE1. This makes
+    // history/data ordering observable rather than checking only final R/C.
+    let descriptor_page = group & 0xfffff000
+    put(&ram, group + 4, descriptor_page | 2)
+    var machine = powerpc.interpreter(entry: 0)
+    machine.cpu = paged_cpu()
+    machine.cpu.msr = powerpc.msr_dr
+    machine.cpu.gpr[3] = (effective & 0xfffff000) | ((group + 4) & 4095)
+    put(&ram, 0, 0x81030000) // lwz r8,0(r3), read before setting R.
+    assert(machine.run(&ram, budget: 1).kind == .timeslice)
+    assert(machine.cpu.gpr[8] == descriptor_page | 2)
+    assert(get(ram, group + 4) == descriptor_page | 2 | referenced)
+    put(&ram, 4, 0x90030000) // stw r0,0(r3), data zero replaces the R/C commit.
+    assert(machine.run(&ram, budget: 1).kind == .timeslice)
+    assert(get(ram, group + 4) == 0)
+}

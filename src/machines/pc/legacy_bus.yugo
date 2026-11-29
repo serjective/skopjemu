@@ -1,0 +1,283 @@
+import core
+import devices.i8254
+import devices.ns16550
+import devices.mc146818
+import base.lifecycle
+import devices.ioapic
+import devices.ps2
+import frontend.input
+
+const pit_frequency_hz: u64 = 1193182 // PC PIT oscillator, independent of CPU/TSC frequency.
+const nanoseconds_per_second: u64 = 1000000000
+const pit_transition_budget: Int = 32 // Bound catch-up work before servicing lifecycle commands.
+const reset_cpu: u8 = 1 << 2 // CF9.RCPU triggers a reset on a rising edge.
+const reset_system: u8 = 1 << 1 // CF9.SRST selects a whole-system reset with RCPU.
+const uart_interrupt_gate: u8 = 1 << 3 // PC COM1 routes MCR.OUT2 to its IRQ gate.
+const fast_a20: u8 = 1 << 1 // PIIX P92.FAST_A20; OR with the keyboard output.
+const fast_reset: u8 = 1 // P92 alternate reset, triggered on a rising edge.
+
+public func pit_ticks(_ nanoseconds: u64) -> u64 {
+    // Divide first: a long-running machine must not overflow ns * oscillator.
+    return (nanoseconds / nanoseconds_per_second) * pit_frequency_hz +
+        (nanoseconds % nanoseconds_per_second) * pit_frequency_hz / nanoseconds_per_second
+}
+public func pit_nanoseconds(_ ticks: u64) -> Optional<u64> {
+    let seconds = ticks / pit_frequency_hz
+    if seconds > ~u64(0) / nanoseconds_per_second { return .none }
+    let fraction = ((ticks % pit_frequency_hz) * nanoseconds_per_second + pit_frequency_hz - 1) / pit_frequency_hz
+    let whole = seconds * nanoseconds_per_second
+    if fraction > ~u64(0) - whole { return .none }
+    return .some(whole + fraction) // Round up: never service a timer before its input edge.
+}
+public struct LegacyBus {
+    private var pic: Pic
+    private var pit: i8254.Pit
+    private var uart: ns16550.Uart
+    private var rtc: mc146818.Rtc
+    private var keyboard: ps2.Controller
+    public var ioapic: ioapic.Controller
+    private var pit_now: u64 = 0
+    private var now: u64 = 0
+    private var system_control: u8 = 0
+    private var reset_control: u8 = 0
+    private var fast_control: u8 = 0
+    private var request: Optional<lifecycle.MachineRequest> = .none
+    private var wired_levels: u16 = 0
+    private var expansion_levels: u16 = 0
+    private var pci_levels: [u16; 4] = [0; 4]
+    private var sci_asserted: Bool = false
+    // The levels last driven into the PIC and into the IOAPIC's ISA inputs,
+    // one bit per ISA IRQ. Both controllers ignore a repeated level
+    // (i8259.Controller.line, ioapic.Controller.line), so refresh_line drives
+    // only inputs whose level changed. The board samples every source several
+    // times per CPU slice (Board.refresh_interrupts), and most samples change
+    // nothing; re-driving them all through the PIC cascade was the largest
+    // cost of servicing the board between slices.
+    private var pic_inputs: u16 = 0
+    private var ioapic_inputs: u16 = 0
+    private var coprocessor_error: Bool = false
+    private var coprocessor_ignore: Bool = false
+    public mutating func fpu_error(_ asserted: Bool) {
+        self.coprocessor_error = asserted
+        if !asserted { self.coprocessor_ignore = false }
+        self.line(coprocessor_irq,asserted && !self.coprocessor_ignore)
+    }
+    public func ignore_fpu_error() -> Bool { return self.coprocessor_ignore }
+    mutating func refresh_interrupts() {
+        self.line(pit_irq, self.pit.output(0))
+        let serial_asserted = self.uart.irq() && self.uart.modem_outputs() & uart_interrupt_gate != 0
+        self.line(com1_irq, serial_asserted)
+        self.line(rtc_irq, self.rtc.irq())
+        self.line(keyboard_irq, self.keyboard.keyboard_irq())
+        self.line(mouse_irq, self.keyboard.mouse_irq())
+    }
+    public func irq() -> Bool { return self.pic.irq() }
+    public func a20_enabled() -> Bool {
+        // Either source can enable A20; keyboard reset enables it while FAST_A20 is clear.
+        return self.keyboard.a20_enabled() || self.fast_control & fast_a20 != 0
+    }
+    public mutating func line(_ irq: Int, _ asserted: Bool) {
+        assert(irq >= 0 && irq < 16 && irq != cascade_irq)
+        let bit = u16(1) << u16(irq)
+        if (self.wired_levels & bit != 0) == asserted { return } // The controllers already hold it.
+        self.wired_levels ^= bit
+        self.refresh_line(irq)
+    }
+    mutating func refresh_line(_ irq: Int) {
+        let bit = u16(1) << u16(irq)
+        let wired = (self.wired_levels | self.expansion_levels) & bit != 0 || (irq == sci_irq && self.sci_asserted)
+        let pci = (self.pci_levels[0] | self.pci_levels[1] | self.pci_levels[2] | self.pci_levels[3]) & bit != 0
+        let pic_asserted = wired || pci
+        if (self.pic_inputs & bit != 0) != pic_asserted {
+            self.pic_inputs ^= bit
+            self.pic.line(irq, pic_asserted)
+        }
+        // PCI INTx reach the IOAPIC on their own inputs 16...19 (pci_line).
+        if (self.ioapic_inputs & bit != 0) != wired {
+            self.ioapic_inputs ^= bit
+            // Standard PC MADT override: ISA IRQ0 is connected to IOAPIC input2.
+            // ISA IRQ2 is the PIC cascade and has no independent board source.
+            self.ioapic.line(if irq == pit_irq { 2 } else { irq }, wired)
+        }
+    }
+    public mutating func expansion_lines(_ levels: u16) {
+        assert(levels & (u16(1) << u16(cascade_irq)) == 0)
+        let changed = self.expansion_levels ^ levels
+        if changed == 0 { return }
+        self.expansion_levels = levels
+        for irq in 0..<16 {
+            if changed & (u16(1) << u16(irq)) != 0 { self.refresh_line(irq) }
+        }
+    }
+    public mutating func pci_line(_ pin: Int, legacy_irq: Int, _ asserted: Bool) {
+        assert(pin >= 0 && pin < 4 && legacy_irq >= 0 && legacy_irq < 16 && legacy_irq != cascade_irq)
+        let previous = self.pci_levels[pin]
+        let level = if asserted { u16(1) << u16(legacy_irq) } else { 0 }
+        if level == previous { return } // Same route and level: the controllers already hold it.
+        self.pci_levels[pin] = level
+        // The board currently has fixed PIRQ routes. Also release any old
+        // route if a future bridge changes it while asserted.
+        if previous != 0 && previous != u16(1) << u16(legacy_irq) {
+            for irq in 0..<16 { if previous & (u16(1) << u16(irq)) != 0 { self.refresh_line(irq) } }
+        }
+        self.refresh_line(legacy_irq)
+        self.ioapic.line(16 + pin, asserted)
+    }
+    public mutating func sci_line(_ asserted: Bool) {
+        if self.sci_asserted == asserted { return }
+        self.sci_asserted = asserted
+        self.refresh_line(sci_irq)
+    }
+    public mutating func acknowledge() -> u8 { return self.pic.acknowledge() }
+    public func can_receive() -> Bool { return self.uart.can_receive() }
+    public mutating func receive(_ byte: u8) {
+        self.uart.receive(byte)
+        self.refresh_interrupts()
+    }
+    public mutating func take_output() -> Optional<u8> { return self.uart.take_output() }
+    public mutating func input_event(_ event: input.Event) -> Bool {
+        let accepted = self.keyboard.event(event)
+        self.refresh_interrupts()
+        return accepted
+    }
+    public mutating func take_machine_request() -> Optional<lifecycle.MachineRequest> {
+        if let request = self.keyboard.take_machine_request() { return .some(request) }
+        let result = self.request
+        self.request = .none
+        return result
+    }
+    public mutating func tick(_ nanoseconds: u64) -> Result<(), StaticString> {
+        if nanoseconds < self.now { return .err("PC clock moved backwards") }
+        self.now = nanoseconds
+        self.uart.tick(nanoseconds)?
+        self.rtc.tick(nanoseconds)?
+        self.keyboard.tick(nanoseconds)?
+        let target = pit_ticks(nanoseconds)
+        // Observe short PIT pulses even when both edges fall inside a slice.
+        // There is no guest acknowledgment during this service operation:
+        // after a bounded number of edges, further periodic edges coalesce in
+        // the PIC/IOAPIC pending latches. Finish at the actual counter phase
+        // instead of indefinitely withholding CPU progress during catch-up.
+        for _ in 0..<pit_transition_budget {
+            guard let next = self.pit.deadline(0) else { break }
+            if next > target { break }
+            self.pit.tick(next)?
+            self.pit_now = next
+            self.refresh_interrupts()
+        }
+        self.pit.tick(target)?
+        self.pit_now = target
+        self.refresh_interrupts()
+        return .ok(())
+    }
+    public func deadline() -> Optional<u64> {
+        var earliest = self.uart.deadline()
+        if let keyboard = self.keyboard.deadline() {
+            earliest = .some(if let previous = earliest { core.min(previous, keyboard) } else { keyboard })
+        }
+        if let rtc = self.rtc.deadline() {
+            if let previous = earliest { earliest = .some(core.min(previous, rtc)) }
+            else { earliest = .some(rtc) }
+        }
+        if let ticks = self.pit.deadline(0), let timer = pit_nanoseconds(ticks) {
+            if let serial = earliest { earliest = .some(core.min(serial, timer)) }
+            else { earliest = .some(timer) }
+        }
+        return earliest
+    }
+    public mutating func access(_ port: u16, width: Int, write: Bool, value: u64 = 0) -> Result<u64, StaticString> {
+        if width != 1 && width != 2 && width != 4 { return .err("invalid PC I/O cycle width") }
+        if u64(port) + u64(width) > 65536 { return .err("PC I/O cycle crosses port space") }
+        // These ISA devices have eight-bit data buses. Split wider cycles into
+        // ordered byte lanes; native IDE/VBE transports will claim their wider
+        // transactions before entering this adapter.
+        var result: u64 = 0
+        for lane in 0..<width {
+            let byte = self.byte_access(port + u16(lane), write: write, value: u8(truncating: value >> u64(lane * 8)))?
+            result |= u64(byte) << u64(lane * 8)
+        }
+        self.refresh_interrupts()
+        return .ok(result)
+    }
+    mutating func byte_access(_ port: u16, write: Bool, value: u8) -> Result<u8, StaticString> {
+        if port == coprocessor_error_port {
+            // Intel PIIX CERR: an active FERR# qualifies the acknowledgment.
+            // IGNNE# stays asserted until FERR# falls; the CPU owns ES/FCW.
+            if write && self.coprocessor_error {
+                self.coprocessor_ignore = true
+                self.line(coprocessor_irq,false)
+            }
+            return .ok(if write { 0 } else { 0xff }) // Write-only register, open-bus read.
+        }
+        if port == fast_system_control_port {
+            if write {
+                if value & fast_reset != 0 && self.fast_control & fast_reset == 0 {
+                    // As with the keyboard reset pin, the current board models
+                    // this as a complete machine reset, not an isolated INIT.
+                    self.request = .some(.reset)
+                }
+                self.fast_control = value & (fast_a20 | fast_reset)
+            }
+            return .ok(if write { 0 } else { self.fast_control })
+        }
+        if port == keyboard_command_port {
+            if write { self.keyboard.command(value)?; return .ok(0) }
+            return .ok(self.keyboard.status())
+        }
+        if port == keyboard_data_port {
+            if write { self.keyboard.write(value)?; return .ok(0) }
+            // Empty the output latch before promoting another byte. Each byte
+            // produces a fresh edge even when several scan bytes were queued.
+            self.line(keyboard_irq, false)
+            self.line(mouse_irq, false)
+            return .ok(self.keyboard.read())
+        }
+        if (port >= pic_master_port && port - pic_master_port < 2) ||
+           (port >= pic_slave_port && port - pic_slave_port < 2) ||
+           (port >= pic_elcr_port && port - pic_elcr_port < 2) {
+            return .ok(u8(self.pic.access(port, width: 1, write: write, value: u64(value))?))
+        }
+        if port >= pit_port && port - pit_port < 4 {
+            return self.pit.access(Int(port - pit_port), write: write, value: value)
+        }
+        if port >= com1_port && port - com1_port < 8 {
+            return self.uart.access(Int(port - com1_port), write: write, value: value)
+        }
+        if port >= rtc_port && port - rtc_port < 2 {
+            return self.rtc.access(port != rtc_port, write: write, value: value)
+        }
+        if port == system_control_port {
+            if write {
+                self.system_control = value & 3 // Bit0 gates PIT2; bit1 enables speaker data.
+                self.pit.gate(2, value & 1 != 0)
+                return .ok(0)
+            }
+            // Bit5 is PIT2 OUT. No parity/channel-check source is attached.
+            // Refresh indication toggles at the conventional ~15-us cadence.
+            let refresh: u8 = if (self.pit_now / 18) % 2 != 0 { 1 << 4 } else { 0 }
+            return .ok(self.system_control | refresh | (if self.pit.output(2) { u8(1 << 5) } else { 0 }))
+        }
+        if port == reset_control_port {
+            if write {
+                if value & reset_cpu != 0 && self.reset_control & reset_cpu == 0 {
+                    if value & reset_system == 0 { return .err("PC CPU-only reset is not implemented") }
+                    self.request = .some(.reset)
+                }
+                self.reset_control = value & 0x0e // RCPU, SRST and FULL_RST.
+            }
+            return .ok(if write { 0 } else { self.reset_control })
+        }
+        // Unclaimed ISA cycles have no side effect; reads see pulled-up data.
+        // This includes POST/delay port80. Implemented-device errors above
+        // propagate, so an unsupported operation never becomes open-bus success.
+        return .ok(if write { 0 } else { 0xff })
+    }
+}
+public func legacy_bus(rtc: Optional<mc146818.Rtc> = .none) -> LegacyBus {
+    var pit = i8254.pit()
+    pit.gate(0, true)
+    pit.gate(1, true)
+    let calendar = if let supplied = rtc { supplied } else { mc146818.reset_rtc() }
+    return LegacyBus(pic: pic(), pit: pit, uart: ns16550.uart(), rtc: calendar,
+        keyboard: ps2.controller(), ioapic: ioapic.controller())
+}

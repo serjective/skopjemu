@@ -1,0 +1,155 @@
+import core
+import frontend.display
+
+const crtc_start_high: Int = 0x0c
+const crtc_start_low: Int = 0x0d
+const graphics_clock_divide: u8 = 1 << 3 // SR1[3] doubles each output pixel in the 16-color shift modes.
+const graphics_double_scan: u8 = 1 << 7 // CR9[7] repeats every programmed character scanline count twice.
+const graphics_scan_count: u8 = 31 // CR9[4:0] stores scanlines per character minus one.
+const graphics_mode_enabled: u8 = 1 // GR6[0] chooses graphics rather than text addressing for scanout.
+
+public enum GraphicsLayout: core.Equatable {
+    case planar_four // Four one-bit planes form a 16-color index.
+    case paired_two // CGA-compatible shift mode with two packed two-bit plane pairs.
+    case indexed_double // Four eight-bit indices produce eight output pixels.
+}
+public struct GraphicsMode: core.Equatable {
+    public let width: Int
+    public let height: Int
+    public let layout: GraphicsLayout
+    public let horizontal_repeat: Int
+    public let vertical_repeat: Int
+    public let stride_bytes: Int
+    public let start_byte: u64
+    public let line_compare: Int
+    public let address_mode: u8 // CR17: counter substitutions in bits1:0 and address-bit selection in bit6.
+}
+
+func graphics_mode(_ device: borrowing Device) -> Result<Optional<GraphicsMode>, StaticString> {
+    if device.bochs.enabled() || device.registers.graphics[gr_memory_map] & graphics_mode_enabled == 0 { return .ok(.none) }
+    let registers = device.registers
+    let shift = (registers.graphics[gr_mode] >> 5) & 3
+    let layout: GraphicsLayout = if shift == 0 { .planar_four } else if shift == 1 { .paired_two } else { .indexed_double }
+    let horizontal_repeat = if shift < 2 && registers.sequencer[1] & graphics_clock_divide != 0 { 2 } else { 1 }
+    let width = (Int(registers.crtc[crtc_horizontal_display]) + 1) * 8 * horizontal_repeat
+    let overflow = registers.crtc[crtc_overflow]
+    let height = Int(registers.crtc[crtc_vertical_display]) | (Int(overflow & 2) << 7) | (Int(overflow & 64) << 3)
+    if width > display.maximum_dimension || height + 1 > display.maximum_dimension {
+        return .err("legacy VGA graphics dimensions exceed portable frame bounds")
+    }
+    let max_scan = registers.crtc[crtc_max_scan]
+    let double_scan = if max_scan & graphics_double_scan != 0 { 2 } else { 1 }
+    let address_mode = registers.crtc[crtc_address_mode]
+    let vertical_repeat = if address_mode & 1 != 0 { (Int(max_scan & graphics_scan_count) + 1) * double_scan } else { double_scan }
+    let start_word = (u64(registers.crtc[crtc_start_high]) << 8) | u64(registers.crtc[crtc_start_low])
+    let line_compare = Int(registers.crtc[crtc_line_compare]) | (Int(overflow & overflow_line_compare) << 4) |
+        (Int(max_scan & vbe_line_compare_overflow) << 3)
+    return .ok(.some(GraphicsMode(width: width, height: height + 1, layout: layout,
+        horizontal_repeat: horizontal_repeat, vertical_repeat: vertical_repeat,
+        stride_bytes: Int(registers.crtc[crtc_line_offset]) * 8, start_byte: start_word * 4,
+        line_compare: line_compare, address_mode: address_mode)))
+}
+
+func row_increments(_ counter: Int, _ address_mode: u8) -> Int {
+    // Advance the row address only after counters
+    // whose substituted low bits are all one: (counter & mask) == mask.
+    // Count those transitions before this row without replaying earlier rows.
+    switch address_mode & 3 {
+    case 3: return counter
+    case 2: return counter / 2
+    case 1: return (counter / 4) * 2 + core.max(0, counter % 4 - 2)
+    default: return counter / 4
+    }
+}
+func graphics_row(_ mode: GraphicsMode, _ y: Int) -> u64 {
+    let counter = y / mode.vertical_repeat
+    var increments = row_increments(counter, mode.address_mode)
+    var start = mode.start_byte
+    if y > mode.line_compare {
+        // Line compare resets the address after the displayed scanline, while
+        // the scan counter/repeat phase continues (including a mid-repeat split).
+        start = 0
+        increments -= row_increments((mode.line_compare + 1) / mode.vertical_repeat, mode.address_mode)
+    }
+    var address = start + u64(increments * mode.stride_bytes)
+    if mode.address_mode & 1 == 0 {
+        let bit = u64(14 + ((mode.address_mode >> 6) & 1))
+        address = (address & ~(u64(1) << bit)) | (u64(counter & 1) << bit)
+    }
+    if mode.address_mode & 2 == 0 {
+        address = (address & ~(u64(1) << 15)) | (u64(counter & 2) << 14)
+    }
+    return address
+}
+func scan_byte(_ device: borrowing Device, _ address: u64) -> u8 {
+    // Legacy CRTC addressing wraps inside the power-of-two VRAM allocation;
+    // it is not a bus access and never faults or reloads the CPU plane latches.
+    return device.vram[Int(address & u64(device.vram.count() - 1))]
+}
+func paired_color_index(_ device: borrowing Device, _ mode: GraphicsMode, _ row: u64, _ x: Int) -> u8 {
+    let source_x = x / mode.horizontal_repeat
+    let group = row + u64(source_x / 8 * plane_count)
+    let enabled = device.registers.attribute[attribute_planes] & 15
+    var index: u8 = 0
+    let pair = source_x % 8 / 4
+    let shift = u8(6 - (source_x % 4) * 2)
+    if enabled & (u8(1) << u8(pair)) != 0 { index = (scan_byte(device, group + u64(pair)) >> shift) & 3 }
+    if enabled & (u8(1) << u8(pair + 2)) != 0 { index |= ((scan_byte(device, group + u64(pair + 2)) >> shift) & 3) << 2 }
+    return index
+}
+func render_graphics_region(_ device: borrowing Device, _ mode: GraphicsMode, _ region: display.Region, _ pixels: inout core.Buffer<u8>) {
+    if device.registers.attribute_index & attribute_palette_enable == 0 {
+        render_blank_region(region, &pixels)
+        return
+    }
+    var batch = bgra_batch()
+    if mode.layout == .planar_four {
+        let colors = planar_palette(device.registers)
+        for y in region.y..<region.y + region.height {
+            render_planar_row(device, graphics_row(mode, y), region,
+                horizontal_repeat: mode.horizontal_repeat, colors, &batch, &pixels)
+        }
+        batch.flush(&pixels)
+        return
+    }
+    if mode.layout == .indexed_double {
+        let colors = indexed_palette(device)
+        for y in region.y..<region.y + region.height {
+            let row = graphics_row(mode, y)
+            for x in region.x..<region.x + region.width {
+                // The 256-color shifter repeats indices and ignores AR12.
+                batch.append(colors[Int(scan_byte(device, row + u64(x / 2)))], &pixels)
+            }
+        }
+        batch.flush(&pixels)
+        return
+    }
+    // PAS controls blanking in this scanout path. AR pixel panning and SR
+    // screen-off have no additional effect without physical raster timing.
+    let colors = planar_palette(device.registers)
+    for y in region.y..<region.y + region.height {
+        let row = graphics_row(mode, y)
+        for x in region.x..<region.x + region.width {
+            batch.append(colors[Int(paired_color_index(device, mode, row, x))], &pixels)
+        }
+    }
+    batch.flush(&pixels)
+}
+// What render_graphics_region reads from each source row (graphics_row) for
+// `region`'s columns; scan_byte wraps the result at the allocation.
+func graphics_row_span(_ mode: GraphicsMode, _ region: display.Region) -> RowSpan {
+    let first = region.x
+    let last = region.x + region.width - 1
+    switch mode.layout {
+    case .planar_four:
+        // render_planar_row: one four-byte plane group per eight source pixels.
+        let group_pixels = 8 * mode.horizontal_repeat
+        return plane_group_span(first / group_pixels, last / group_pixels)
+    case .paired_two:
+        // paired_color_index: source pixel x/repeat lies in plane group (x/repeat)/8.
+        return plane_group_span(first / mode.horizontal_repeat / 8, last / mode.horizontal_repeat / 8)
+    case .indexed_double:
+        // One index byte per two output pixels, ignoring the clock repeat.
+        return RowSpan(offset: u64(first / 2), bytes: u64(last / 2 - first / 2 + 1))
+    }
+}

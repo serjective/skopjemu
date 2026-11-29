@@ -1,0 +1,364 @@
+import core
+import base.base64
+import cpu.aarch64
+import base.diagnostics
+import machines.virt.session
+import services.monitor.wire as monitor_wire
+import services.monitor.reply as monitor_reply
+import sync
+
+const maximum_read_bytes: u64 = 32 * 1024 // base64 keeps the reply below the 128-KiB bound
+const maximum_write_bytes: Int = 16 * 1024 // base64 fits the 64-KiB request line
+const maximum_steps: u64 = 1000000
+// State replies above this ask the client to filter by section or CPU.
+const maximum_state_reply_bytes: Int = 112 * 1024
+public struct DebugOutgoing {
+    public let client: u64 // zero broadcasts to every connection
+    public let bytes: core.Array<u8>
+}
+enum InspectionKind: core.Equatable { case state; case read; case write; case translate }
+struct Inspection {
+    let client: u64
+    let id: u64
+    let generation: u64
+    let kind: InspectionKind
+    let address: u64
+    let length: u64
+    let space: session.DebugSpace
+    let cpu: Optional<u64>
+    let sections: Optional<core.Array<core.Array<u8>>>
+}
+struct Resume {
+    let client: u64
+    let id: u64
+    let baseline: u64 // stop generation before resuming
+    var ran: Bool = false // the worker has been observed running since resuming
+}
+public struct DebugLane {
+    var inspection: Optional<Inspection> = .none
+    var resume: Optional<Resume> = .none
+    var announced: u64 = 0 // last stop generation broadcast as an event
+    var outgoing: core.Buffer<DebugOutgoing>
+    mutating func send(_ client: u64, _ bytes: core.Array<u8>) {
+        if client != 0 { self.outgoing.append(DebugOutgoing(client: client, bytes: bytes)) }
+    }
+    // True while the shared session debug-request slot holds this lane's request.
+    public func inspecting() -> Bool {
+        if let _ = self.inspection { return true }
+        return false
+    }
+    public mutating func take_outgoing() -> core.Array<DebugOutgoing> {
+        let messages = core.replace(&self.outgoing, core.buffer<DebugOutgoing>(capacity: 2))
+        return core.freeze(consume messages)
+    }
+    public mutating func disconnected(_ client: u64) {
+        if let pending = self.inspection {
+            if pending.client == client { self.inspection = .none }
+        }
+        // A resumed VM keeps running; only the completion is dropped.
+        if let pending = self.resume {
+            if pending.client == client { self.resume = .none }
+        }
+    }
+    // `blocked` while the GDB lane's request occupies the session's one
+    // debug-request slot; a new inspection would supersede its unread result.
+    public mutating func dispatch(_ request: borrowing monitor_wire.Request, _ machine: borrowing session.Session,
+                                  client: u64, blocked: Bool = false) -> Optional<core.Array<u8>> {
+        let name = request.command.span()
+        if !starts_with(name, "cpu.") && !starts_with(name, "memory.") && !starts_with(name, "debug.") { return .none }
+        if monitor_wire.equal(name, "debug.status") { return .some(status_reply(request.id, machine)) }
+        if monitor_wire.equal(name, "debug.break.add") || monitor_wire.equal(name, "debug.break.remove") {
+            let address = request.unsigned(.address) ?? 0
+            let set = monitor_wire.equal(name, "debug.break.add")
+            if case .err(let reason) = machine.debug_breakpoint(address, set: set) {
+                return .some(monitor_reply.error(request.id, "unavailable", reason))
+            }
+            return .some(status_reply(request.id, machine))
+        }
+        if monitor_wire.equal(name, "debug.step") || monitor_wire.equal(name, "debug.continue") {
+            if let _ = self.resume { return .some(monitor_reply.error(request.id, "unavailable", "a step or continue is already pending")) }
+            var steps: u64 = 0
+            if monitor_wire.equal(name, "debug.step") {
+                steps = request.unsigned(.count) ?? 1
+                if steps == 0 || steps > maximum_steps { return .some(invalid(request.id, "count must be 1 through 1000000")) }
+            }
+            switch machine.debug_resume(steps: steps) {
+            case .err(let reason): return .some(monitor_reply.error(request.id, "unavailable", reason))
+            case .ok(let baseline): self.resume = .some(Resume(client: client, id: request.id, baseline: baseline))
+            }
+            return .some(monitor_reply.accepted(request.id))
+        }
+        return .some(self.inspect(request, machine, client: client, blocked: blocked))
+    }
+    mutating func inspect(_ request: borrowing monitor_wire.Request, _ machine: borrowing session.Session, client: u64, blocked: Bool) -> core.Array<u8> {
+        if let _ = self.inspection { return monitor_reply.error(request.id, "unavailable", "another inspection is still pending") }
+        if blocked { return monitor_reply.error(request.id, "unavailable", "the GDB connection's debug request is still being serviced") }
+        let name = request.command.span()
+        let cpu = request.unsigned(.cpu) ?? 0
+        let privilege = switch parse_privilege(request) {
+        case .ok(let value): value
+        case .err(let reason): return invalid(request.id, reason)
+        }
+        let space = switch parse_space(request) {
+        case .ok(let value): value
+        case .err(let reason): return invalid(request.id, reason)
+        }
+        let address = request.unsigned(.address) ?? 0
+        var length: u64 = 0
+        var kind = InspectionKind.state
+        var work = session.DebugRequest.state
+        if monitor_wire.equal(name, "cpu.state") {
+            if request.has(.sections) {
+                guard let names = request.strings(.sections) else { return invalid(request.id, "sections must be a string array") }
+                if names.count() == 0 { return invalid(request.id, "sections must name at least one section") }
+            }
+        } else if monitor_wire.equal(name, "memory.read") {
+            length = request.unsigned(.length) ?? 0
+            if length == 0 || length > maximum_read_bytes { return invalid(request.id, "length must be 1 through 32768") }
+            if address > ~u64(0) - (length - 1) { return invalid(request.id, "address range wraps the 64-bit space") }
+            kind = .read
+            work = .read(space, address, Int(length), cpu, privilege)
+        } else if monitor_wire.equal(name, "memory.write") {
+            guard let encoded = request.string(.data_base64) else { return invalid(request.id, "memory.write requires data_base64") }
+            let data = switch base64.decode(encoded.span(), maximum: maximum_write_bytes) {
+            case .ok(let value): value
+            case .err(_): return invalid(request.id, "data_base64 must be canonical base64 of at most 16 KiB")
+            }
+            if data.count() == 0 { return invalid(request.id, "memory.write needs at least one byte") }
+            length = u64(data.count())
+            if address > ~u64(0) - (length - 1) { return invalid(request.id, "address range wraps the 64-bit space") }
+            kind = .write
+            work = .write(space, address, sync.share_array(consume data), cpu, privilege)
+        } else if monitor_wire.equal(name, "memory.translate") {
+            if request.has(.space) { return invalid(request.id, "memory.translate always translates a virtual address") }
+            let access = switch parse_access(request) {
+            case .ok(let value): value
+            case .err(let reason): return invalid(request.id, reason)
+            }
+            kind = .translate
+            work = .translate(address, cpu, access, privilege)
+        } else { return invalid(request.id, "unknown debug command") }
+        let generation = switch machine.debug_request(work) {
+        case .ok(let value): value
+        case .err(let reason): return monitor_reply.error(request.id, "unavailable", reason)
+        }
+        self.inspection = .some(Inspection(client: client, id: request.id, generation: generation, kind: kind,
+            address: address, length: length, space: space, cpu: request.unsigned(.cpu), sections: request.strings(.sections)))
+        return monitor_reply.accepted(request.id)
+    }
+    public mutating func progress(_ machine: borrowing session.Session) {
+        let snapshot = machine.snapshot()
+        let finished = snapshot.state == .stopped || snapshot.state == .failed || snapshot.state == .suspended
+        if let pending = self.inspection {
+            let result = machine.debug_result()
+            if result.generation != pending.generation {
+                self.inspection = .none
+                self.send(pending.client, monitor_reply.completed(pending.id, false, "debug request was superseded"))
+            } else if result.state == .complete || result.state == .failed {
+                self.inspection = .none
+                self.send(pending.client, inspection_reply(pending, result))
+            } else if finished {
+                self.inspection = .none
+                self.send(pending.client, monitor_reply.completed(pending.id, false, "VM stopped before the debug request ran"))
+            }
+        }
+        let status = machine.debug_status()
+        if let pending = inout self.resume {
+            if snapshot.state == .running { pending.pointee.ran = true }
+            let client = pending.pointee.client
+            let id = pending.pointee.id
+            if status.stop.generation != pending.pointee.baseline {
+                self.resume = .none
+                self.send(client, stop_reply(id, status.stop))
+            } else if finished {
+                self.resume = .none
+                self.send(client, monitor_reply.completed(id, false, "VM stopped before a debug stop"))
+            } else if pending.pointee.ran && snapshot.state == .paused {
+                // Paused by pause/capture/terminal control, not by the debugger.
+                self.resume = .none
+                self.send(client, monitor_reply.completed(id, false, "VM was paused before a breakpoint or step completed"))
+            }
+        }
+        if status.stop.generation != self.announced {
+            self.announced = status.stop.generation
+            var bytes = monitor_reply.message("{\"event\":\"debug\",\"data\":")
+            append_stop(&bytes, status.stop)
+            bytes.append(b'}')
+            self.outgoing.append(DebugOutgoing(client: 0, bytes: monitor_reply.finish(consume bytes)))
+        }
+    }
+}
+public func lane() -> DebugLane { return DebugLane(outgoing: core.buffer<DebugOutgoing>(capacity: 2)) }
+func starts_with(_ bytes: ReadSpan<u8>, _ prefix: StaticString) -> Bool {
+    let other = core.string_bytes(prefix)
+    if bytes.count < other.count { return false }
+    for index in 0..<other.count { if bytes[index] != other[index] { return false } }
+    return true
+}
+func invalid(_ id: u64, _ reason: StaticString) -> core.Array<u8> { return monitor_reply.error(id, "invalid-command", reason) }
+func parse_privilege(_ request: borrowing monitor_wire.Request) -> Result<aarch64.Privilege, StaticString> {
+    guard let name = request.string(.privilege) else { return .ok(.current) }
+    if monitor_wire.equal(name.span(), "current") { return .ok(.current) }
+    if monitor_wire.equal(name.span(), "el0") { return .ok(.el0) }
+    if monitor_wire.equal(name.span(), "el1") { return .ok(.el1) }
+    return .err("privilege must be current, el0 or el1")
+}
+func parse_space(_ request: borrowing monitor_wire.Request) -> Result<session.DebugSpace, StaticString> {
+    guard let name = request.string(.space) else { return .ok(.physical) }
+    if monitor_wire.equal(name.span(), "physical") { return .ok(.physical) }
+    if monitor_wire.equal(name.span(), "virtual") { return .ok(.virtual) }
+    return .err("space must be physical or virtual")
+}
+func parse_access(_ request: borrowing monitor_wire.Request) -> Result<aarch64.AccessKind, StaticString> {
+    guard let name = request.string(.access) else { return .ok(.read) }
+    if monitor_wire.equal(name.span(), "read") { return .ok(.read) }
+    if monitor_wire.equal(name.span(), "write") { return .ok(.write) }
+    if monitor_wire.equal(name.span(), "execute") { return .ok(.fetch) }
+    return .err("access must be read, write or execute")
+}
+func reason_name(_ reason: session.DebugReason) -> StaticString {
+    switch reason {
+    case .none: return "none"
+    case .breakpoint: return "breakpoint"
+    case .step: return "step"
+    }
+}
+func append_stop(_ bytes: inout core.Buffer<u8>, _ stop: session.DebugStop) {
+    monitor_wire.text(&bytes, "{\"generation\":")
+    monitor_wire.number(&bytes, stop.generation)
+    monitor_wire.text(&bytes, ",\"reason\":")
+    monitor_reply.string(&bytes, reason_name(stop.reason))
+    monitor_wire.text(&bytes, ",\"pc\":")
+    monitor_wire.append_address(&bytes, stop.pc)
+    bytes.append(b'}')
+}
+func begin(_ id: u64) -> core.Buffer<u8> {
+    var bytes = monitor_reply.message("{\"id\":")
+    monitor_wire.number(&bytes, id)
+    monitor_wire.text(&bytes, ",\"return\":")
+    return consume bytes
+}
+func end(_ bytes: core.Buffer<u8>) -> core.Array<u8> {
+    var result = consume bytes
+    result.append(b'}')
+    return monitor_reply.finish(consume result)
+}
+func status_reply(_ id: u64, _ machine: borrowing session.Session) -> core.Array<u8> {
+    let status = machine.debug_status()
+    var bytes = begin(id)
+    monitor_wire.text(&bytes, "{\"enabled\":")
+    monitor_reply.boolean(&bytes, status.enabled)
+    monitor_wire.text(&bytes, ",\"execution_control\":")
+    monitor_reply.boolean(&bytes, status.execution_control)
+    monitor_wire.text(&bytes, ",\"breakpoints\":[")
+    for index in 0..<status.breakpoints.count() {
+        if index != 0 { bytes.append(b',') }
+        monitor_wire.append_address(&bytes, status.breakpoints[index])
+    }
+    monitor_wire.text(&bytes, "],\"steps_remaining\":")
+    monitor_wire.number(&bytes, status.steps)
+    monitor_wire.text(&bytes, ",\"stop\":")
+    append_stop(&bytes, status.stop)
+    bytes.append(b'}')
+    return end(consume bytes)
+}
+func stop_reply(_ id: u64, _ stop: session.DebugStop) -> core.Array<u8> {
+    var bytes = begin(id)
+    append_stop(&bytes, stop)
+    return end(consume bytes)
+}
+func fault_message(_ fault: aarch64.DebugFault) -> StaticString {
+    let name = core.string_bytes(fault.kind)
+    if monitor_wire.equal(name, "translation") { return "virtual address has no valid stage-1 mapping (translation fault)" }
+    if monitor_wire.equal(name, "access-flag") { return "virtual address mapping has AF clear (access-flag fault); AF is never set by inspection" }
+    if monitor_wire.equal(name, "permission") { return "virtual access is not permitted at that privilege (permission fault)" }
+    if monitor_wire.equal(name, "address-size") { return "translation produced an out-of-range address (address-size fault)" }
+    if monitor_wire.equal(name, "device") { return "virtual address maps device memory; inspection never accesses MMIO" }
+    // Unsupported translation controls and physical-access failures carry their own reason.
+    return fault.message
+}
+func wanted(_ value: diagnostics.Value, _ pending: borrowing Inspection) -> Bool {
+    if let names = pending.sections {
+        var listed = false
+        for index in 0..<names.count() {
+            if monitor_wire.equal(names[index].span(), value.section) { listed = true }
+        }
+        if !listed { return false }
+    }
+    if let cpu = pending.cpu {
+        // CPU affinity is the instance only in architectural CPU sections.
+        if monitor_wire.equal(core.string_bytes(value.section), "aarch64.cpu") && value.instance != cpu { return false }
+    }
+    return true
+}
+func inspection_reply(_ pending: borrowing Inspection, _ result: session.DebugResult) -> core.Array<u8> {
+    if pending.kind == .translate {
+        guard let translation = result.translation else { return monitor_reply.completed(pending.id, false, result.message) }
+        var bytes = begin(pending.id)
+        monitor_wire.text(&bytes, "{\"address\":")
+        monitor_wire.append_address(&bytes, pending.address)
+        switch translation {
+        case .mapped(let mapping):
+            monitor_wire.text(&bytes, ",\"mapped\":true,\"physical\":")
+            monitor_wire.append_address(&bytes, mapping.address)
+            monitor_wire.text(&bytes, ",\"device\":")
+            monitor_reply.boolean(&bytes, mapping.device)
+        case .fault(let fault):
+            monitor_wire.text(&bytes, ",\"mapped\":false,\"fault\":")
+            monitor_reply.string(&bytes, fault.kind)
+            monitor_wire.text(&bytes, ",\"level\":")
+            if fault.level >= 0 { monitor_wire.number(&bytes, u64(fault.level)) } else { monitor_wire.text(&bytes, "null") }
+            monitor_wire.text(&bytes, ",\"message\":")
+            monitor_reply.string(&bytes, fault.message)
+        }
+        bytes.append(b'}')
+        return end(consume bytes)
+    }
+    if result.state != .complete {
+        if let translation = result.translation {
+            if case .fault(let fault) = translation { return monitor_reply.completed(pending.id, false, fault_message(fault)) }
+        }
+        return monitor_reply.completed(pending.id, false, result.message)
+    }
+    var bytes = begin(pending.id)
+    switch pending.kind {
+    case .state:
+        monitor_wire.text(&bytes, "{\"records\":[")
+        var first = true
+        if let records = result.records {
+            for index in 0..<records.count() {
+                let value = records[index]
+                if !wanted(value, pending) { continue }
+                if !first { bytes.append(b',') }
+                first = false
+                monitor_wire.text(&bytes, "{\"section\":")
+                monitor_reply.string(&bytes, value.section)
+                monitor_reply.number_field(&bytes, "instance", value.instance)
+                monitor_wire.text(&bytes, ",\"name\":")
+                monitor_reply.string(&bytes, value.name)
+                monitor_reply.number_field(&bytes, "index", value.index)
+                monitor_wire.text(&bytes, ",\"value\":")
+                monitor_wire.append_address(&bytes, value.value)
+                bytes.append(b'}')
+                if bytes.count() > maximum_state_reply_bytes {
+                    return monitor_reply.completed(pending.id, false, "state exceeds the reply bound; filter with sections or cpu")
+                }
+            }
+        }
+        monitor_wire.text(&bytes, "]}")
+    case .read, .write:
+        monitor_wire.text(&bytes, "{\"address\":")
+        monitor_wire.append_address(&bytes, pending.address)
+        monitor_wire.text(&bytes, ",\"space\":")
+        monitor_reply.string(&bytes, if pending.space == .physical { "physical" } else { "virtual" })
+        monitor_reply.number_field(&bytes, "length", pending.length)
+        if pending.kind == .read {
+            monitor_wire.text(&bytes, ",\"data_base64\":")
+            if let data = result.bytes { monitor_wire.quote(&bytes, base64.encode(data.span()).span()) }
+            else { monitor_wire.text(&bytes, "\"\"") }
+        }
+        bytes.append(b'}')
+    case .translate: {}
+    }
+    return end(consume bytes)
+}

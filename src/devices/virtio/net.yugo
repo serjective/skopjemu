@@ -1,0 +1,143 @@
+import core
+import base.checkpoint
+import base.memory
+import devices.network
+
+const net_device_id: u32 = 1
+const net_feature_mac: u64 = 1 << 5
+const net_feature_status: u64 = 1 << 16
+const net_receive_queue: Int = 0
+const net_transmit_queue: Int = 1
+const net_header_bytes: u64 = 12 // modern virtio_net_hdr includes num_buffers
+const net_header_flags: u64 = 0 // u8 checksum flags
+const net_header_gso_type: u64 = 1 // u8 segmentation kind; zero = GSO_NONE
+const net_header_num_buffers: u64 = 10 // little-endian u16
+const net_status_link_up: u8 = 1 // config status bit 0
+const net_config_bytes: u64 = 8 // mac[6], status le16; later feature fields absent
+
+public struct Net: Device {
+    public mutating func checkpoint(_ archive: inout checkpoint.Archive) -> Result<(), StaticString> {
+        archive.tag("virtio-net")?
+        // The address is guest-visible configuration: a resumed guest keeps it.
+        archive.expect(self.mac)?
+        self.backend.pointee.checkpoint(&archive)?
+        archive.field(&self.link)?
+        archive.field(&self.generation)?
+        return .ok(())
+    }
+    private var backend: Unique<any network.Backend>
+    // Chosen by the launcher (network.default_user_mac unless configured);
+    // stable across device and machine resets.
+    private let mac: network.MacAddress
+    private let receive_notifications: Bool
+    private var link: Bool = false
+    private var generation: u32 = 0
+    public func device_id() -> u32 { return net_device_id }
+    public func features() -> u64 { return net_feature_mac | net_feature_status }
+    public func queue_count() -> Int { return 2 }
+    // Each chain is one bounded frame copy, so a poll may move a whole burst:
+    // the host side queues far more frames between vCPU exits than one.
+    public func chains_per_poll(_ queue: Int) -> Int { return Int(queue_limit) }
+    // Receive buffers are found on every poll. A machine whose idle CPU polls
+    // devices before it waits (virt: machines.virt.session route) needs no
+    // refill notification, which is then only an exit: about one per 45
+    // frames in a download. Transmit keeps notifications; they start a guest
+    // send at once.
+    public func notifications_needed(_ queue: Int) -> Bool {
+        return queue != net_receive_queue || self.receive_notifications
+    }
+    public func config_generation() -> u32 { return self.generation }
+    public func config_size() -> u64 { return net_config_bytes }
+    public func config_read(_ offset: u64, _ width: Int) -> Result<u64, StaticString> {
+        if (width != 1 && width != 2 && width != 4) || offset >= net_config_bytes || u64(width) > net_config_bytes - offset {
+            return .err("invalid virtio-net config read")
+        }
+        var value: u64 = 0
+        for i in 0..<width {
+            let field = Int(offset) + i
+            var byte: u8 = 0
+            if field < network.mac_octets { byte = self.mac.octets[field] }
+            else if field == network.mac_octets && self.link { byte = net_status_link_up }
+            value |= u64(byte) << u64(i * 8)
+        }
+        return .ok(value)
+    }
+    public mutating func config_write(_ offset: u64, _ width: Int, _ value: u64) -> Result<(), StaticString> {
+        return .err("virtio-net config is read-only")
+    }
+    public mutating func poll() -> Result<(), StaticString> {
+        self.backend.pointee.poll()?
+        self.refresh_link()
+        return .ok(())
+    }
+    public mutating func poll_controls() {
+        self.backend.pointee.poll_controls()
+        self.refresh_link()
+    }
+    // Only a posted RX buffer can take a frame, and a disconnected cable
+    // delivers none, so only then is waiting for the backend useful.
+    public mutating func idle_descriptor(pending_queues: u64) -> Optional<i32> {
+        if pending_queues & (u64(1) << u64(net_receive_queue)) == 0 || !self.link { return .none }
+        return self.backend.pointee.idle_descriptor()
+    }
+    public mutating func pause(_ paused: Bool) { self.backend.pointee.pause(paused) }
+    mutating func refresh_link() {
+        let link = self.backend.pointee.link_up()
+        if link != self.link { self.link = link; self.generation &+= 1 }
+    }
+    public mutating func reset() {
+        self.backend.pointee.reset()
+        self.link = self.backend.pointee.link_up()
+        self.generation &+= 1
+    }
+    public mutating func stop_queue(_ queue: Int) {
+        // No DMA or host operation retains the chain; Mmio discards its snapshot.
+        // Stopping one queue must not close connections used by the other queue.
+    }
+    public mutating func process(_ queue: Int, _ chain: borrowing Chain, _ ram: inout any memory.Dma, _ features: u64) -> Result<Optional<u32>, StaticString> {
+        if queue == net_receive_queue { return self.receive(chain, &ram) }
+        if queue == net_transmit_queue { return self.transmit(chain, ram) }
+        return .err("invalid virtio-net queue")
+    }
+    mutating func receive(_ chain: borrowing Chain, _ ram: inout any memory.Dma) -> Result<Optional<u32>, StaticString> {
+        if chain.readable != 0 || chain.writable < net_header_bytes {
+            return .err("virtio-net RX requires writable header and packet space")
+        }
+        guard case .some(let frame) = self.backend.pointee.receive()? else { return .ok(.none) }
+        // Congestion/oversize drops do not complete a truncated packet. Keep the
+        // posted buffer available for the next frame; no guest bytes are changed.
+        let length = frame.count()
+        if length < network.ethernet_header_bytes || length > network.frame_limit || u64(length) > chain.writable - net_header_bytes {
+            return .ok(.none)
+        }
+        var header: [u8; 12] = [0; 12]
+        // A split descriptor chain still consumes one buffer; no checksum/GSO offload is negotiated.
+        header[Int(net_header_num_buffers)] = 1
+        chain.scatter(&ram, 0, header[0..<12])?
+        chain.scatter(&ram, net_header_bytes, frame.span())?
+        return .ok(.some(u32(net_header_bytes) + u32(length)))
+    }
+    mutating func transmit(_ chain: borrowing Chain, _ ram: borrowing any memory.Dma) -> Result<Optional<u32>, StaticString> {
+        let minimum = net_header_bytes + u64(network.ethernet_header_bytes)
+        let maximum = net_header_bytes + u64(network.frame_limit)
+        if chain.writable != 0 || chain.readable < minimum || chain.readable > maximum {
+            return .err("invalid virtio-net TX frame length or descriptor direction")
+        }
+        // Drivers need not initialize checksum/GSO hints when their flags are clear.
+        let captured = chain.capture(ram, 0, Int(net_header_bytes))?
+        if captured.read(Int(net_header_flags), 1)? != 0 || captured.read(Int(net_header_gso_type), 1)? != 0 || captured.read(Int(net_header_num_buffers), 2)? != 0 {
+            return .err("virtio-net TX requests unnegotiated offload or invalid num_buffers")
+        }
+        let frame = chain.gather(ram, net_header_bytes, Int(chain.readable - net_header_bytes))?
+        // Hand over the only handle: a backend that queues the frame for another
+        // thread then converts it in place instead of copying it.
+        self.backend.pointee.transmit(consume frame)?
+        return .ok(.some(0)) // TX writes no bytes into the descriptor chain
+    }
+}
+// Suppress receive notifications only when the machine polls devices before idle waits.
+public func net(_ backend: Unique<any network.Backend>, mac: network.MacAddress = network.default_user_mac,
+                receive_notifications: Bool = true) -> Net {
+    let link = backend.pointee.link_up()
+    return Net(backend: consume backend, mac: mac, receive_notifications: receive_notifications, link: link)
+}

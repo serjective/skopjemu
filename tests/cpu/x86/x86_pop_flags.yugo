@@ -1,0 +1,341 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import x86_page_fixture as paged
+import base.memory
+import test
+
+const stack_address: u64 = 0x3003 // Unaligned stack images are legal with CR0.AM disabled.
+const image_trap: u64 = 1 << 8 // TF requests the still-unsupported debug-delivery path.
+const old_high_flags: u64 = (1 << 18) | (1 << 19) | (1 << 20) | (1 << 21) // AC/VIF/VIP/ID.
+func ram() -> memory.Ram {
+    let ranges = [memory.Range(base: 0, bytes: 16384)]
+    return test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+}
+struct Encoding { var bytes: [u8; 2] = [0; 2]; var length: Int = 1 }
+func encoded(_ bytes: Int) -> Encoding {
+    if bytes == 2 { return Encoding(bytes: [0x66,0x9d], length: 2) }
+    return Encoding(bytes: [0x9d,0], length: 1)
+}
+func expected_flags(_ old: u64, image: u64, bytes: Int, privilege: Int) -> u64 {
+    let status_bits: [Int; 9] = [0,2,4,6,7,8,10,11,14] // Arithmetic, TF, DF, NT.
+    let old_iopl = Int((old >> 12) & 3)
+    var result: u64 = 0
+    for bit in 0..<64 {
+        var writable = false
+        for status in status_bits { if bit == status { writable = true } }
+        if bit == 9 { writable = privilege <= old_iopl }
+        if bit == 12 || bit == 13 { writable = privilege == 0 }
+        if bit == 18 || bit == 21 { writable = bytes > 2 }
+        let source = if writable { image } else { old }
+        if bit != 16 && (source >> u64(bit)) & 1 != 0 { result |= u64(1) << u64(bit) }
+    }
+    return result | 2
+}
+@test func pop_flags_decode_separates_data_size_from_address_size_and_rex_order() {
+    for mode in [x86.Mode.real16,.protected32,.long64] {
+        let code: [u8; 1] = [0x9d]
+        let instruction = test.expect_ok(x86.decode(code[0..<1], mode: mode))
+        assert(instruction.operation == .pop_flags)
+        assert(instruction.source.width == (if mode == .long64 { 8 } else { if mode == .real16 { 2 } else { 4 } }))
+        let override: [u8; 3] = [0x67,0x66,0x9d] // Address size does not select the implicit stack address size.
+        assert(test.expect_ok(x86.decode(override[0..<3], mode: mode)).source.width == (if mode == .real16 { 4 } else { 2 }))
+    }
+    let wide: [u8; 3] = [0x66,0x48,0x9d] // Default-64 stack data size: final REX.W wins.
+    let narrow: [u8; 3] = [0x48,0x66,0x9d] // A following legacy prefix cancels REX.
+    assert(test.expect_ok(x86.decode(wide[0..<3])).source.width == 8)
+    assert(test.expect_ok(x86.decode(narrow[0..<3])).source.width == 2)
+    for count in 0..<3 { assert(test.expect_err(x86.decode(wide[0..<count])) == .need_byte) }
+    let locked: [u8; 2] = [0xf0,0x9d]
+    assert(test.expect_err(x86.decode(locked[0..<2])) == .invalid)
+}
+@test func pop_flags_each_image_bit_obeys_old_iopl_privilege_and_word_preservation() {
+    for mode in [x86.Mode.protected32,.long64] {
+        for word in [false,true] {
+            let bytes = if word { 2 } else { if mode == .long64 { 8 } else { 4 } }
+            var memory = ram()
+            let code = encoded(bytes)
+            test.expect_ok(memory.copy(code.bytes[0..<code.length], at: 0))
+            var jit = test.expect_ok(x86_jit.create(x86.interpreter(mode: mode), fallback: .error))
+            for privilege in 0..<4 {
+                for iopl in 0..<4 {
+                    for high in [false,true] {
+                        let old = x86.arithmetic_flags | x86.interrupt_flag | (u64(iopl) << 12) |
+                            (if high { old_high_flags } else { u64(0) }) | x86.reserved_flag
+                        for bit in 0..<64 {
+                            for complement in [false,true] {
+                                let single = u64(1) << u64(bit)
+                                let image = (if complement { ~single } else { single }) & ~image_trap
+                                test.expect_ok(memory.write(stack_address, bytes, image))
+                                var cpu = x86.interpreter(mode: mode)
+                                cpu.cpu.privilege = u8(privilege)
+                                cpu.cpu.gpr[4] = stack_address
+                                cpu.cpu.flags.set(old)
+                                cpu.cpu.mxcsr = 0xffbf
+                                jit.machine.cpu = cpu.cpu
+                                assert(cpu.run(&memory, budget: 1).kind == .timeslice && jit.run(&memory, budget: 1).kind == .timeslice)
+                                let wanted = expected_flags(old, image: image, bytes: bytes, privilege: privilege)
+                                for actual in [cpu.cpu,jit.machine.cpu] {
+                                    assert(actual.flags.read() == wanted && actual.flags.operation == x86.flags_materialized)
+                                    assert(actual.gpr[4] == stack_address + u64(bytes) && actual.retired == 1 && actual.mxcsr == 0xffbf)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assert(jit.statistics.fallback_instructions == 0 && jit.statistics.predicate_helpers == 0 && jit.statistics.memory_helpers == 0)
+        }
+    }
+}
+@test func popped_status_forwards_to_lahf_seto_and_push_flags_in_the_same_block() {
+    var memory = ram()
+    // POPFQ; LAHF; SETO DL; PUSHFQ; POP RBX. AH observes five arithmetic
+    // flags, DL observes OF, and RBX observes the complete restored image.
+    // Unexecuted UD2 ends lookahead at five instructions so a small budget
+    // does not select single-instruction tails beyond this complete fixture.
+    let code: [u8; 9] = [0x9d,0x9f,0x0f,0x90,0xc2,0x9c,0x5b,0x0f,0x0b]
+    test.expect_ok(memory.copy(code[0..<9], at: 0))
+    var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+    let positions: [Int; 6] = [0,2,4,6,7,11]
+    for pattern in 0..<64 {
+        var image: u64 = 2
+        for bit in 0..<6 { if (pattern >> bit) & 1 != 0 { image |= u64(1) << u64(positions[bit]) } }
+        test.expect_ok(memory.write(stack_address, 8, image))
+        var cpu = x86.interpreter()
+        cpu.cpu.gpr[4] = stack_address
+        cpu.cpu.flags.defer_arithmetic(x86.flags_subtract, width: 4, left: 0, right: 1, result: 0xffffffff)
+        jit.machine.cpu = cpu.cpu
+        assert(cpu.run(&memory, budget: 5).kind == .timeslice && jit.run(&memory, budget: 5).kind == .timeslice)
+        for actual in [cpu.cpu,jit.machine.cpu] {
+            assert(actual.gpr[0] == ((image & 255) << 8) && actual.gpr[2] == ((image >> 11) & 1))
+            assert(actual.gpr[3] == image && actual.flags.read() == image && actual.gpr[4] == stack_address + 8)
+        }
+    }
+    assert(jit.statistics.compilations == 1 && jit.statistics.fallback_instructions == 0 && jit.statistics.predicate_helpers == 0)
+}
+@test func restoring_trap_flag_retires_pop_but_never_executes_a_linked_successor() {
+    for native in [false,true] {
+        var memory = ram()
+        // POPFQ; MOV EAX,99; unexecuted UD2 bounds the cached block.
+        let code: [u8; 8] = [0x9d,0xb8,99,0,0,0,0x0f,0x0b]
+        test.expect_ok(memory.copy(code[0..<8], at: 0))
+        var cpu = x86.interpreter()
+        cpu.cpu.gpr[4] = stack_address
+        cpu.cpu.gpr[0] = 7
+        var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+        jit.machine.cpu = cpu.cpu
+        if native {
+            // Cache the complete safe block, then change only the stack image.
+            // A compiled TF check must remain live on the next invocation.
+            test.expect_ok(memory.write(stack_address, 8, 2))
+            assert(jit.run(&memory, budget: 2).kind == .timeslice && jit.machine.cpu.gpr[0] == 99)
+            jit.machine.cpu = cpu.cpu
+        }
+        let compiled = jit.statistics.compilations
+        test.expect_ok(memory.write(stack_address, 8, image_trap | 2))
+        let event = if native { jit.run(&memory, budget: 2) } else { cpu.run(&memory, budget: 2) }
+        let actual = if native { jit.machine.cpu } else { cpu.cpu }
+        assert(event.kind == .fault && actual.retired == 1 && actual.rip == 1 && actual.gpr[0] == 7)
+        assert(actual.gpr[4] == stack_address + 8 && actual.flags.read() == (image_trap | 2))
+        if native { assert(jit.statistics.compilations == compiled && jit.statistics.predicate_helpers == 1 && jit.statistics.fallback_instructions == 0) }
+    }
+}
+@test func pop_flags_stack_pointer_width_and_address_zero_are_independent_of_data_size() {
+    for word in [false,true] {
+        for stack16 in [false,true] {
+            let ranges = [memory.Range(base: 0, bytes: 131072)] // Include both sides of the 64-KiB SP wrap.
+            var memory = test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+            let code = encoded(if word { 2 } else { 4 })
+            test.expect_ok(memory.copy(code.bytes[0..<code.length], at: 0x100))
+            let offset: u64 = if stack16 { 0xfffe } else { 0 }
+            let pointer = offset | (if stack16 { u64(0x1234567800010000) } else { u64(0x1234567800000000) })
+            test.expect_ok(memory.write(offset, 8, 0x8d5)) // All six arithmetic flags, no TF.
+            var cpu = x86.interpreter(entry: 0x100, mode: .protected32)
+            cpu.cpu.ss.default32 = !stack16
+            cpu.cpu.gpr[4] = pointer
+            cpu.cpu.flags.set(old_high_flags)
+            let bytes = if word { 2 } else { 4 }
+            let wanted = expected_flags(old_high_flags | 2, image: 0x8d5, bytes: bytes, privilege: 0)
+            var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+            jit.machine.cpu = cpu.cpu
+            assert(cpu.run(&memory, budget: 1).kind == .timeslice && jit.run(&memory, budget: 1).kind == .timeslice)
+            let advanced = if stack16 { (pointer & ~u64(65535)) | ((offset + u64(bytes)) & 65535) } else { offset + u64(bytes) }
+            assert(cpu.cpu.gpr[4] == advanced && jit.machine.cpu.gpr[4] == advanced)
+            assert(cpu.cpu.flags.read() == wanted && jit.machine.cpu.flags.read() == wanted)
+            assert(jit.statistics.fallback_instructions == 0)
+        }
+    }
+}
+@test func pop_flags_all_page_splits_preserve_sp_and_lazy_flags_until_complete_read() {
+    for paging in [x86.PagingMode.legacy32,.pae32,.long64] {
+        for word in [false,true] {
+            let bytes = if word { 2 } else { if paging == .long64 { 8 } else { 4 } }
+            for available in 0..<(bytes + 1) {
+                for native in [false,true] {
+                    var memory = paged.ram()
+                    var cpu = paged.engine(&memory, paging)
+                    let code = encoded(bytes)
+                    test.expect_ok(memory.copy(code.bytes[0..<code.length], at: paged.code_physical))
+                    let first = paged.data_physical + paged.page_bytes - u64(available)
+                    let image: u64 = 0x8d5
+                    for byte in 0..<available { test.expect_ok(memory.write(first + u64(byte), 1, (image >> u64(byte * 8)) & 255)) }
+                    let pointer = paged.data_linear + paged.page_bytes - u64(available)
+                    cpu.cpu.gpr[4] = pointer
+                    cpu.cpu.flags.set(old_high_flags)
+                    cpu.cpu.flags.defer_arithmetic(x86.flags_add, width: 1, left: 127, right: 1, result: 128)
+                    let previous = cpu.cpu.flags
+                    var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+                    jit.machine.cpu = cpu.cpu
+                    var event = if native { jit.run(&memory, budget: 1) } else { cpu.run(&memory, budget: 1) }
+                    if available < bytes {
+                        let stopped = if native { jit.machine.cpu } else { cpu.cpu }
+                        assert(event.kind == .guest_trap && event.value == 14 && stopped.retired == 0 && stopped.gpr[4] == pointer)
+                        assert(stopped.flags.read() == previous.read() && stopped.flags.operation == previous.operation && stopped.flags.changed == previous.changed)
+                        assert(stopped.paging.cr2 == paged.data_linear + paged.page_bytes)
+                        paged.map(&memory, paging, linear: paged.data_linear + paged.page_bytes, physical: paged.other_data)
+                        for byte in available..<bytes { test.expect_ok(memory.write(paged.other_data + u64(byte - available), 1, (image >> u64(byte * 8)) & 255)) }
+                        event = if native { jit.run(&memory, budget: 1) } else { cpu.run(&memory, budget: 1) }
+                    }
+                    let actual = if native { jit.machine.cpu } else { cpu.cpu }
+                    assert(event.kind == .timeslice && actual.retired == 1 && actual.gpr[4] == pointer + u64(bytes))
+                    assert(actual.flags.read() == expected_flags(previous.read(), image: image, bytes: bytes, privilege: 0))
+                    if native { assert(jit.statistics.fallback_instructions == 0) }
+                }
+            }
+        }
+    }
+}
+@test func pop_flags_full_stack_fault_precedes_trap_boundary_then_retry_commits_once() {
+    for native in [false,true] {
+        var memory = paged.ram()
+        var cpu = paged.engine(&memory, .long64)
+        test.expect_ok(memory.write(paged.code_physical, 1, 0x9d))
+        let pointer = paged.data_linear + paged.page_bytes - 4
+        test.expect_ok(memory.write(paged.data_physical + paged.page_bytes - 4, 4, image_trap | 2))
+        cpu.cpu.gpr[4] = pointer
+        cpu.cpu.flags.defer_arithmetic(x86.flags_add, width: 1, left: 127, right: 1, result: 128)
+        let previous = cpu.cpu.flags.read()
+        var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+        jit.machine.cpu = cpu.cpu
+        let fault = if native { jit.run(&memory, budget: 1) } else { cpu.run(&memory, budget: 1) }
+        let stopped = if native { jit.machine.cpu } else { cpu.cpu }
+        assert(fault.kind == .guest_trap && fault.value == 14 && stopped.gpr[4] == pointer && stopped.flags.read() == previous && stopped.retired == 0)
+        paged.map(&memory, .long64, linear: paged.data_linear + paged.page_bytes, physical: paged.other_data)
+        let retry = if native { jit.run(&memory, budget: 1) } else { cpu.run(&memory, budget: 1) }
+        let actual = if native { jit.machine.cpu } else { cpu.cpu }
+        assert(retry.kind == .fault && actual.retired == 1 && actual.gpr[4] == pointer + 8)
+        assert(actual.rip == paged.code_linear + 1 && actual.flags.read() == (image_trap | 2))
+        if native { assert(jit.statistics.fallback_instructions == 0) }
+    }
+}
+@test func pop_flags_reads_user_read_only_stack_and_denies_only_privileged_flag_changes() {
+    for paging in [x86.PagingMode.legacy32,.pae32,.long64] {
+        var memory = paged.ram()
+        var cpu = paged.engine(&memory, paging)
+        test.expect_ok(memory.write(paged.code_physical, 1, 0x9d))
+        paged.map(&memory, paging, linear: paged.data_linear, physical: paged.data_physical, flags: paged.present | paged.user)
+        let bytes = if paging == .long64 { 8 } else { 4 }
+        let image: u64 = ~image_trap
+        test.expect_ok(memory.write(paged.data_physical, bytes, image))
+        cpu.cpu.privilege = 3
+        cpu.cpu.gpr[4] = paged.data_linear
+        var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+        jit.machine.cpu = cpu.cpu
+        assert(cpu.run(&memory, budget: 1).kind == .timeslice && jit.run(&memory, budget: 1).kind == .timeslice)
+        let wanted = expected_flags(2, image: image, bytes: bytes, privilege: 3)
+        assert(cpu.cpu.flags.read() == wanted && jit.machine.cpu.flags.read() == wanted)
+        assert(wanted & (x86.iopl_flags | x86.interrupt_flag) == 0 && jit.statistics.fallback_instructions == 0)
+    }
+}
+@test func pop_flags_noncanonical_stack_fault_and_vm86_iopl_denial_preserve_state() {
+    for virtual in [false,true] {
+        for native in [false,true] {
+            var memory = ram()
+            test.expect_ok(memory.write(0, 1, 0x9d))
+            test.expect_ok(memory.write(stack_address, 8, 2))
+            var cpu = x86.interpreter(mode: if virtual { .protected32 } else { .long64 })
+            cpu.cpu.gpr[4] = if virtual { stack_address } else { 0x0000800000000000 } // Noncanonical long-mode stack.
+            cpu.cpu.paging.cr2 = 73
+            cpu.cpu.flags.set(if virtual { x86.virtual_mode_flag | 2 } else { 2 })
+            let pointer = cpu.cpu.gpr[4]
+            let previous = cpu.cpu.flags.read()
+            var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+            jit.machine.cpu = cpu.cpu
+            let event = if native { jit.run(&memory, budget: 1) } else { cpu.run(&memory, budget: 1) }
+            let actual = if native { jit.machine.cpu } else { cpu.cpu }
+            assert(event.kind == .guest_trap && event.value == (if virtual { 13 } else { 12 }))
+            if virtual && native { assert(jit.statistics.predicate_helpers == 1) } // VM86 uses precise IOPL recovery even in strict mode.
+            assert(actual.gpr[4] == pointer && actual.flags.read() == previous && actual.retired == 0 && actual.paging.cr2 == 73)
+            if native { assert(jit.statistics.fallback_instructions == 0) }
+        }
+    }
+}
+@test func dense_pop_flags_frames_fit_native_reservations_at_both_privilege_levels() {
+    for privilege in [u8(0),u8(3)] {
+        var memory = ram()
+        let count = 96
+        for index in 0..<count {
+            test.expect_ok(memory.write(u64(index), 1, 0x9d))
+            let image = (u64(index) | x86.overflow_flag | x86.interrupt_flag) & ~image_trap
+            test.expect_ok(memory.write(stack_address + u64(index * 8), 8, image))
+        }
+        test.expect_ok(memory.write(u64(count), 2, 0x0b0f)) // Unexecuted UD2 bounds lookahead.
+        var cpu = x86.interpreter()
+        cpu.cpu.privilege = privilege
+        cpu.cpu.gpr[4] = stack_address
+        cpu.cpu.flags.set(x86.iopl_flags | old_high_flags)
+        let final_image = u64(count - 1) | x86.overflow_flag | x86.interrupt_flag
+        var wanted = cpu.cpu.flags.read()
+        for index in 0..<count {
+            wanted = expected_flags(wanted, image: u64(index) | x86.overflow_flag | x86.interrupt_flag, bytes: 8, privilege: Int(privilege))
+        }
+        assert(final_image & image_trap == 0)
+        var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+        assert(jit.run(&memory, budget: count).kind == .timeslice && jit.machine.cpu.retired == u64(count))
+        assert(jit.machine.cpu.flags.read() == wanted && jit.machine.cpu.gpr[4] == stack_address + u64(count * 8))
+        // The first image enables IF and returns through checked completion;
+        // the remaining dense POPFs retain native forwarding and reservations.
+        assert(jit.statistics.native_instructions == u64(count - 1) && jit.statistics.compilations > 1)
+        assert(jit.statistics.fallback_instructions == 0 && jit.statistics.memory_helpers == 0 && jit.statistics.predicate_helpers == 1)
+    }
+}
+@test func popped_direction_controls_immediately_following_native_string_moves() {
+    for backward in [false,true] {
+        var memory = ram()
+        let code: [u8; 5] = [0x9d,0xa4,0xa4,0x0f,0x0b] // POPFQ; MOVSB; MOVSB; unexecuted UD2.
+        test.expect_ok(memory.copy(code[0..<5], at: 0))
+        let source: u64 = 0x3100
+        let destination: u64 = 0x3200
+        test.expect_ok(memory.write(source, 2, 0x6311))
+        test.expect_ok(memory.write(destination + 2, 1, 77))
+        let image = if backward { x86.direction_flag | 2 } else { u64(2) }
+        test.expect_ok(memory.write(stack_address, 8, image))
+        var cpu = x86.interpreter()
+        cpu.cpu.gpr[4] = stack_address
+        cpu.cpu.gpr[6] = source + (if backward { 1 } else { 0 })
+        cpu.cpu.gpr[7] = destination + (if backward { 1 } else { 0 })
+        var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+        assert(jit.run(&memory, budget: 3).kind == .timeslice && jit.machine.cpu.retired == 3)
+        assert(test.expect_ok(memory.read(destination, 2)) == 0x6311 && test.expect_ok(memory.read(destination + 2, 1)) == 77)
+        assert(jit.machine.cpu.gpr[6] == (if backward { source - 1 } else { source + 2 }))
+        assert(jit.machine.cpu.gpr[7] == (if backward { destination - 1 } else { destination + 2 }))
+        assert(jit.machine.cpu.flags.read() == image && jit.statistics.fallback_instructions == 0)
+    }
+}
+@test func pop_flags_cannot_restore_resume_and_failed_reads_keep_the_old_resume_state() {
+    var memory = paged.ram()
+    var cpu = paged.engine(&memory, .long64)
+    test.expect_ok(memory.write(paged.code_physical, 1, 0x9d))
+    cpu.cpu.gpr[4] = paged.data_linear + paged.page_bytes
+    cpu.cpu.flags.set(x86.resume_flag | x86.carry_flag | 2)
+    var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+    let fault = jit.run(&memory, budget: 1)
+    assert(fault.kind == .guest_trap && fault.value == 14 && jit.machine.cpu.retired == 0)
+    assert(jit.machine.cpu.flags.read() == (x86.resume_flag | x86.carry_flag | 2))
+    paged.map(&memory, .long64, linear: paged.data_linear + paged.page_bytes, physical: paged.other_data)
+    test.expect_ok(memory.write(paged.other_data, 8, x86.resume_flag | x86.overflow_flag | 2))
+    assert(jit.run(&memory, budget: 1).kind == .timeslice && jit.machine.cpu.retired == 1)
+    assert(jit.machine.cpu.flags.read() == (x86.overflow_flag | 2))
+    assert(jit.machine.cpu.gpr[4] == paged.data_linear + paged.page_bytes + 8)
+    assert(jit.statistics.resume_helpers == 2 && jit.statistics.fallback_instructions == 0)
+}

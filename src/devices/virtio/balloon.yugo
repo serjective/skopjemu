@@ -1,0 +1,164 @@
+import core
+import base.memory
+import system
+import sync
+import services.balloon_control
+
+// Balloon PFNs always use 4 KiB pages, regardless of guest page size.
+const balloon_page_bytes: u64 = 4096
+const balloon_stats_feature: u64 = 1 << 1
+const balloon_oom_feature: u64 = 1 << 2
+// Bound capture, sorting and coordinator work to 4 MiB of candidate RAM per
+// request. Linux uses up to 256 PFNs; oversized guest requests need device reset.
+const balloon_pfn_bytes_limit: u64 = 4096
+const balloon_stats_interval_ns: Int = 2000000000 // two seconds, host monotonic time
+
+// Reclaim only complete host pages present in THIS unacknowledged inflate
+// request. Without MUST_TELL_HOST a previously acknowledged page can already
+// be in guest use before its deflate notification arrives. Combining partial
+// pages across requests would therefore discard live neighbors on 16 KiB hosts.
+public func balloon_ranges(_ captured: borrowing memory.Snapshot, _ ram: borrowing any memory.Dma,
+                           host_page_bytes: u64) -> Result<core.Array<memory.Range>, StaticString> {
+    let count = captured.bytes().count
+    if count == 0 || u64(count) > balloon_pfn_bytes_limit || count % 4 != 0 { return .err("invalid balloon PFN array length") }
+    if host_page_bytes < balloon_page_bytes || host_page_bytes % balloon_page_bytes != 0 { return .err("unsupported balloon host page size") }
+    var pages = core.buffer<u64>(capacity: count / 4)
+    for index in 0..<count / 4 {
+        let address = captured.read(index * 4, 4)? * balloon_page_bytes
+        if !ram.contains(address, balloon_page_bytes) { return .err("balloon PFN outside guest RAM") }
+        pages.append(address)
+    }
+    var before = { [] (a: borrowing u64, b: borrowing u64) -> Bool in return a < b }
+    core.sort(pages.mutable_span(), &before)
+    for index in 1..<pages.count() {
+        if pages[index] == pages[index - 1] { return .err("duplicate balloon PFN") }
+    }
+    var ranges = core.buffer<memory.Range>(capacity: pages.count())
+    let per_host = Int(host_page_bytes / balloon_page_bytes)
+    var index = 0
+    while index < pages.count() {
+        let start = pages[index]
+        var complete = start % host_page_bytes == 0 && pages.count() - index >= per_host
+        if complete {
+            for part in 0..<per_host {
+                if pages[index + part] != start + u64(part) * balloon_page_bytes { complete = false }
+            }
+        }
+        if complete {
+            // A host page must be in one actual RAM region, not across a hole.
+            if !ram.contains(start, host_page_bytes) { return .err("balloon host page crosses RAM boundary") }
+            if ranges.count() > 0 && ranges[ranges.count() - 1].base + ranges[ranges.count() - 1].bytes == start {
+                let old = ranges[ranges.count() - 1]
+                ranges[ranges.count() - 1] = memory.Range(base: old.base, bytes: old.bytes + host_page_bytes)
+            } else { ranges.append(memory.Range(base: start, bytes: host_page_bytes)) }
+            index += per_host
+        } else { index += 1 }
+    }
+    return .ok(core.freeze(consume ranges))
+}
+
+public struct Balloon: Device {
+    private let control: balloon_control.Channel
+    private var target: u32 = 0
+    private var actual: u32 = 0
+    private var generation: u32 = 0
+    private var inflating: Bool = false
+    private var stats_started: Bool = false
+    private var stats_held: Bool = false
+    private var stats_deadline: Int = 0
+    private var now: Int = 0
+    public func device_id() -> u32 { return 5 }
+    public func features() -> u64 { return balloon_stats_feature | balloon_oom_feature }
+    public func queue_count() -> Int { return 3 }
+    public func config_size() -> u64 { return 8 } // num_pages:u32, actual:u32
+    public func config_generation() -> u32 { return self.generation }
+    public mutating func poll() -> Result<(), StaticString> {
+        unsafe { self.poll_at(sync.monotonic_nanoseconds()) }
+        return .ok(())
+    }
+    public mutating func poll_at(_ now: Int) {
+        self.now = now
+        let target = self.control.activate()
+        if target != self.target { self.target = target; self.generation &+= 1 }
+    }
+    public func config_read(_ offset: u64, _ width: Int) -> Result<u64, StaticString> {
+        if (width != 1 && width != 2 && width != 4) || offset >= 8 || u64(width) > 8 - offset { return .err("invalid balloon config read") }
+        let config = u64(self.target) | (u64(self.actual) << 32)
+        let mask = (u64(1) << u64(width * 8)) - 1
+        return .ok((config >> (offset * 8)) & mask)
+    }
+    public mutating func config_write(_ offset: u64, _ width: Int, _ value: u64) -> Result<(), StaticString> {
+        if (width != 1 && width != 2 && width != 4) || offset < 4 || offset >= 8 || u64(width) > 8 - offset { return .err("invalid balloon actual write") }
+        let shift = (offset - 4) * 8
+        let mask = ((u64(1) << u64(width * 8)) - 1) << shift
+        self.actual = u32((u64(self.actual) & ~mask) | ((value << shift) & mask))
+        self.control.actual(self.actual)
+        return .ok(())
+    }
+    public mutating func reset() {
+        self.control.reset()
+        self.target = 0
+        self.actual = 0
+        self.generation &+= 1
+        self.inflating = false
+        self.stats_started = false
+        self.stats_held = false
+    }
+    public mutating func stop_queue(_ queue: Int) {
+        if queue == 0 { self.control.cancel_discard(); self.inflating = false }
+        if queue == 2 { self.control.clear_statistics(); self.stats_started = false; self.stats_held = false }
+    }
+    public mutating func begin_retirement() { self.reset() }
+    public mutating func process(_ queue: Int, _ chain: borrowing Chain, _ ram: inout any memory.Dma, _ features: u64) -> Result<Optional<u32>, StaticString> {
+        if chain.writable != 0 { return .err("balloon requires device-readable buffers") }
+        if queue == 2 { return self.statistics(chain, ram, features) }
+        if queue != 0 && queue != 1 { return .err("invalid balloon queue") }
+        if queue == 0 && self.inflating {
+            if !self.control.completed() { return .ok(.none) }
+            self.inflating = false
+            return .ok(.some(0))
+        }
+        if chain.readable == 0 || chain.readable > balloon_pfn_bytes_limit || chain.readable % 4 != 0 { return .err("invalid balloon PFN array length") }
+        let captured = chain.capture(ram, 0, Int(chain.readable))?
+        let ranges = balloon_ranges(captured, ram, host_page_bytes: u64(system.page_size()))?
+        if queue == 1 || ranges.count() == 0 { return .ok(.some(0)) }
+        self.control.request_discard(consume ranges)
+        self.inflating = true
+        // The session acknowledges only after quiesce/unmap/discard/remap.
+        return .ok(.none)
+    }
+    mutating func statistics(_ chain: borrowing Chain, _ ram: borrowing any memory.Dma, _ features: u64) -> Result<Optional<u32>, StaticString> {
+        if features & balloon_stats_feature == 0 { return .err("balloon statistics not negotiated") }
+        self.control.statistics_enabled()
+        // Packed entries are tag:u16 + value:u64 (10 bytes), not ABI padded.
+        // One 4 KiB metadata snapshot bounds work even for unknown future tags.
+        if chain.readable > 4096 || chain.readable % 10 != 0 { return .err("invalid balloon statistics length") }
+        if !self.stats_started {
+            // Return the initial buffer immediately to request a fresh sample.
+            self.stats_started = true
+            return .ok(.some(0))
+        }
+        if !self.stats_held {
+            let captured = chain.capture(ram, 0, Int(chain.readable))?
+            var values: [u64; 10] = [0; 10]
+            var mask: u32 = 0
+            for offset in 0..<Int(chain.readable) / 10 {
+                let tag = captured.read(offset * 10, 2)?
+                let value = captured.read(offset * 10 + 2, 8)?
+                // Unknown tags and drivers' all-ones unavailable values do not
+                // masquerade as valid zero/free-memory statistics.
+                if tag < 10 && value != u64.max_value {
+                    values[Int(tag)] = value
+                    mask |= u32(1) << u32(tag)
+                }
+            }
+            self.control.statistics(values, mask: mask, now: self.now)
+            self.stats_deadline = self.now + balloon_stats_interval_ns
+            self.stats_held = true
+        }
+        if self.now < self.stats_deadline { return .ok(.none) }
+        self.stats_held = false
+        return .ok(.some(0))
+    }
+}
+public func balloon(_ channel: balloon_control.Channel) -> Balloon { return Balloon(control: channel) }

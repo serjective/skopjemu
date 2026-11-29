@@ -1,0 +1,676 @@
+import core
+import base.checkpoint
+import sync
+import arm64
+import base.execution
+import base.diagnostics
+import base.memory
+import base.mapped_memory
+import host.hvf as host_hvf
+import host.hvf.vm as host_hvf_vm
+import host.hvf.hvf_run
+import cpu.aarch64
+import cpu.aarch64.pair as aarch64_pair
+
+// One native owner per CPU, including CPU0. The coordinator owns only device
+// state, mapping lifetime and owned requests. At most one run/reply is outstanding
+// per CPU; a trapped CPU waits for its own completion while peers keep running.
+enum Completion {
+    case scalar(u64)
+    case pair(u64, u64)
+}
+enum CompletionKind: core.Equatable { case none; case scalar; case pair }
+func completion_kind(_ event: execution.Exit) -> CompletionKind {
+    if let _ = event.second { return .pair }
+    switch event.kind {
+    case .read: return .scalar
+    case .write: return .scalar
+    case .sys_read: return .scalar
+    case .sys_write: return .scalar
+    case .firmware: return .scalar
+    default: return .none
+    }
+}
+enum Command {
+    case run(Bool, Optional<Completion>)
+    case complete(u64)
+    case complete_pair(u64, u64)
+    case memory_context
+    case prepare_pair(aarch64_pair.Plan)
+    case capture
+    case checkpoint(Optional<sync.Array<u8>>)
+    case start(execution.CpuStart, u64, u64)
+    case clock(u64)
+    case map(memory.Range)
+    case unmap(u64)
+}
+struct Reply {
+    var event: execution.Exit = execution.Exit(kind: .timeslice)
+    var pc: u64 = 0
+    var performance_irq: Bool = false
+    var decode_memory: Bool = false
+    var context: Optional<aarch64.Cpu> = .none
+    var captured: Optional<sync.Array<diagnostics.Value>> = .none
+    var checkpoint_bytes: Optional<sync.Array<u8>> = .none
+    var ready_ns: Int = 0 // host monotonic time just before request publication
+    var owner_runs: u64 = 0 // run_cpu calls, including CPU-local continuations
+    var completed: Bool = false // response applied with this run command
+    var completion_failed: Bool = false // fatal native error; no guest entry followed
+}
+// Bounded cumulative evidence for a paused diagnostic capture. Queue delay
+// includes host scheduling and coordinator device work, not guest CPU run time.
+struct Metrics {
+    var requests: u64 = 0
+    var owner_runs: u64 = 0
+    var memory_requests: u64 = 0
+    var system_requests: u64 = 0
+    var timer_requests: u64 = 0
+    var idle_requests: u64 = 0
+    var firmware_requests: u64 = 0
+    var fault_requests: u64 = 0
+    var checkpoint_requests: u64 = 0
+    var queue_nanoseconds: u64 = 0
+    var longest_queue_nanoseconds: u64 = 0
+    var batched_completions: u64 = 0
+    mutating func record(_ reply: Reply) {
+        self.requests &+= 1
+        self.owner_runs &+= reply.owner_runs
+        if reply.completed { self.batched_completions &+= 1 }
+        switch reply.event.kind {
+        case .read: self.memory_requests &+= 1
+        case .write: self.memory_requests &+= 1
+        case .sys_read: self.system_requests &+= 1
+        case .sys_write: self.system_requests &+= 1
+        case .timer: self.timer_requests &+= 1
+        case .idle: self.idle_requests &+= 1
+        case .firmware: self.firmware_requests &+= 1
+        case .fault: self.fault_requests &+= 1
+        default: self.checkpoint_requests &+= 1
+        }
+        var now_ns: Int = 0
+        unsafe { now_ns = sync.monotonic_nanoseconds() }
+        let delay = u64(if now_ns > reply.ready_ns { now_ns - reply.ready_ns } else { 0 })
+        self.queue_nanoseconds &+= delay
+        if delay > self.longest_queue_nanoseconds { self.longest_queue_nanoseconds = delay }
+    }
+    func capture(_ report: inout diagnostics.Report, cpu: Int) {
+        report.group("hvf.requests", u64(cpu))
+        report.value("requests", self.requests)
+        report.value("owner_runs", self.owner_runs)
+        report.value("memory", self.memory_requests)
+        report.value("system", self.system_requests)
+        report.value("timer", self.timer_requests)
+        report.value("idle", self.idle_requests)
+        report.value("firmware", self.firmware_requests)
+        report.value("fault", self.fault_requests)
+        report.value("checkpoint", self.checkpoint_requests)
+        report.value("queue_nanoseconds", self.queue_nanoseconds)
+        report.value("longest_queue_nanoseconds", self.longest_queue_nanoseconds)
+        report.value("batched_completions", self.batched_completions)
+    }
+}
+struct Job {
+    let cpu: Int
+    let token: hvf_run.Token
+    let offset: u64
+    let cycles: Bool
+    let commands: sync.Receiver<Command>
+    let replies: sync.Sender<Result<Reply, StaticString>>
+    let events: sync.Sender<Reply>
+}
+func finish(_ cpu: inout host_hvf.Hvf, _ completion: Completion) -> Result<(), StaticString> {
+    switch completion {
+    case .scalar(let value): return cpu.complete(value)
+    case .pair(let first, let second): return cpu.complete_pair(first, second)
+    }
+}
+func run_owner(_ cpu: inout host_hvf.Hvf, _ job: borrowing Job, _ irq: Bool,
+               _ completion: Optional<Completion>) -> Reply {
+    cpu.set_irq(irq)
+    var event = execution.Exit(kind: .timeslice)
+    var owner_runs: u64 = 0
+    var completed = false
+    var completion_failed = false
+    if let response = completion {
+        // Apply even if a kick has already closed the entry gate. Device side
+        // effects precede this command; cancellation must not lose its response.
+        // A native error is terminal and must never re-enter a partial context.
+        switch finish(&cpu, response) {
+        case .ok(_): completed = true
+        case .err(let detail):
+            event = execution.fault(cpu.pc(), 0, detail)
+            completion_failed = true
+        }
+    }
+    while !completion_failed && job.token.continuing_cpu(job.cpu) {
+        let performance_before = cpu.performance_interrupt(0)
+        event = cpu.run_cpu()
+        owner_runs &+= 1
+        if performance_before != cpu.performance_interrupt(0) { break }
+        if event.kind != .cpu_local && event.kind != .timeslice { break }
+        // A stale native cancellation can be consumed here. A targeted kick or
+        // watchdog closes this owner's entry gate and bounds local continuation.
+    }
+    event.cpu = job.cpu
+    var ready_ns: Int = 0
+    unsafe { ready_ns = sync.monotonic_nanoseconds() }
+    return Reply(event: event, pc: cpu.pc(), performance_irq: cpu.performance_interrupt(0),
+        decode_memory: cpu.needs_memory_decode(), ready_ns: ready_ns, owner_runs: owner_runs,
+        completed: completed, completion_failed: completion_failed)
+}
+func control(_ cpu: inout host_hvf.Hvf, _ command: Command) -> Result<Reply, StaticString> {
+    var reply = Reply()
+    switch command {
+    case .run(_, _): return .err("run command used on the control path")
+    case .complete(let value): cpu.complete(value)?
+    case .complete_pair(let first, let second): cpu.complete_pair(first, second)?
+    case .memory_context: reply.context = .some(cpu.memory_context()?)
+    case .prepare_pair(let plan): cpu.prepare_pair(plan)?
+    case .checkpoint(let bytes):
+        var archive = checkpoint.saving()
+        // Copies one vCPU's saved registers into this owner thread's archive.
+        if let bytes = bytes { archive = checkpoint.restoring(sync.local_array(bytes))? }
+        cpu.checkpoint_cpu(&archive)?
+        reply.checkpoint_bytes = .some(sync.share_array(archive.finish()?))
+    case .capture:
+        var report = diagnostics.report()
+        cpu.capture_state(&report)?
+        reply.captured = .some(sync.share_array(report.finish()))
+    case .start(let start, let offset, let stack): cpu.restart(start, offset, stack: stack)?
+    case .clock(let offset): cpu.synchronize_clock(offset)?
+    case .map(let range): cpu.remember_readonly(range)
+    case .unmap(let base): cpu.forget_readonly(base)
+    }
+    reply.pc = cpu.pc()
+    reply.performance_irq = cpu.performance_interrupt(0)
+    return .ok(reply)
+}
+func serve(_ cpu: inout host_hvf.Hvf, _ job: borrowing Job) -> Int {
+    if case .err(_) = job.replies.send(.ok(Reply())) { return 1 }
+    while let command = job.commands.recv() {
+        if case .run(let irq, let completion) = command {
+            // sync channels publish with release and consume with acquire.
+            // The native exit precedes publication of this request, so device
+            // DMA observes the guest's preceding writes. Completion/run commands
+            // carry the reverse ordering before the owner re-enters hardware.
+            if case .err(_) = job.events.send(run_owner(&cpu, job, irq, completion)) { break }
+        } else {
+            if case .err(_) = job.replies.send(control(&cpu, command)) { break }
+        }
+    }
+    switch cpu.close() { case .ok(_): return 0; case .err(_): return 1 }
+}
+func owner(_ job: Job) -> Int {
+    unsafe {
+        switch host_hvf.create_secondary(job.cpu, job.token, job.offset, cycles: job.cycles) {
+        case .err(let detail):
+            let _ = job.replies.send(.err(detail))
+            return 1
+        case .ok(var cpu): return serve(&cpu, job)
+        }
+    }
+}
+struct Remote {
+    let commands: sync.Sender<Command>
+    let replies: sync.Receiver<Result<Reply, StaticString>>
+    var threads: core.Buffer<Thread<Int>>
+    func send(_ command: Command) -> Result<(), StaticString> {
+        if case .err(_) = self.commands.send(command) { return .err("vCPU command channel closed") }
+        return .ok(())
+    }
+    func receive() -> Result<Reply, StaticString> {
+        if let reply = self.replies.recv() { return reply }
+        return .err("vCPU control channel closed")
+    }
+    func request(_ command: Command) -> Result<Reply, StaticString> {
+        self.send(command)?
+        return self.receive()
+    }
+    mutating func close() -> Result<(), StaticString> {
+        self.commands.close()
+        self.replies.close()
+        var failed = false
+        while let thread = self.threads.pop() { if core.join(consume thread) != 0 { failed = true } }
+        if failed { return .err("vCPU owner cleanup failed") }
+        return .ok(())
+    }
+    deinit { let _ = self.close() }
+}
+const maximum_cpus: Int = hvf_run.maximum_cpus
+const idle_poll_nanoseconds: Int = 1000 * 1000 // native virtual-timer check for WFI
+const device_poll_nanoseconds: Int = 100 * 1000 // maximum event wait before polling devices/input
+public struct Pool: execution.Backend {
+    public mutating func checkpoint(_ archive: inout checkpoint.Archive) -> Result<(), StaticString> {
+        if !self.paused || self.closed { return .err("CPU pool must be paused before saving state") }
+        self.quiesce()?
+        if self.expected_completion != .none { return .err("CPU pool has an unrouted completion") }
+        archive.expect(self.count)?
+        archive.expect(self.cycles)?
+        archive.expect(self.frequency())?
+        var ticks = self.counter()
+        archive.field(&ticks)?
+        archive.field(&self.online)?
+        archive.field(&self.irqs)?
+        archive.field(&self.performance_irqs)?
+        archive.field(&self.parked)?
+        archive.field(&self.last_pc)?
+        // The last routed exit has already completed. Only the FIFO contains
+        // unconsumed exits; rebuild held from that queue on the new coordinator.
+        if let cpu = self.last_cpu { self.held[cpu] = false }
+        self.last_cpu = .none
+        for cpu in 0..<self.count {
+            // One vCPU's saved state, exchanged with its owner thread; the
+            // archive encodes a thread-safe array like a single-threaded one.
+            var bytes = sync.freeze(core.buffer<u8>(capacity: 0))
+            if !archive.restoring() {
+                let reply = self.owners[cpu].request(.checkpoint(.none))?
+                guard let result = reply.checkpoint_bytes else { return .err("CPU owner omitted checkpoint") }
+                bytes = result
+            }
+            archive.field(&bytes)?
+            if archive.restoring() { let _ = self.owners[cpu].request(.checkpoint(.some(bytes)))? }
+        }
+        var pending = core.buffer<Reply>(capacity: self.saved.count())
+        for _ in 0..<self.saved.count() {
+            guard let current = self.saved.pop_front() else { return .err("missing buffered CPU exit") }
+            pending.append(current)
+            self.saved.push_back(current)
+        }
+        var count = pending.count()
+        archive.field(&count)?
+        if count < 0 || count > self.count { return .err("invalid saved CPU exit count") }
+        var held: [Bool; maximum_cpus] = [false; maximum_cpus]
+        for index in 0..<count {
+            var reply = if archive.restoring() { Reply() } else { pending[index] }
+            checkpoint_reply(&reply, &archive)?
+            let cpu = reply.event.cpu
+            if cpu < 0 || cpu >= self.count || held[cpu] || !self.online[cpu] {
+                return .err("invalid buffered CPU ownership")
+            }
+            held[cpu] = true
+            if archive.restoring() { self.saved.push_back(reply) }
+        }
+        self.held = held
+        if archive.restoring() {
+            self.paused_at = host_hvf.timer_clock()
+            self.offset = self.paused_at &- ticks
+            for cpu in 0..<self.count { let _ = self.owners[cpu].request(.clock(self.offset))? }
+        }
+        return .ok(())
+    }
+
+    public mutating func discard_shared(_ range: memory.Range) -> Result<(), StaticString> {
+        self.quiesce()?
+        return self.vm.discard(range)
+    }
+
+    private var vm: host_hvf_vm.Vm
+    private let ram: memory.DevicePort
+    private let token: hvf_run.Token
+    private var owners: core.Buffer<Remote>
+    private let events: sync.Receiver<Reply>
+    private var saved: core.Deque<Reply>
+    private let count: Int
+    private let cycles: Bool
+    private var offset: u64
+    private var paused_at: u64 = 0
+    private var paused: Bool = false
+    private var online: [Bool; maximum_cpus] = [false; maximum_cpus]
+    private var running: [Bool; maximum_cpus] = [false; maximum_cpus]
+    // held includes a saved exit and the currently routed exit. Re-entry becomes
+    // eligible only at the next coordinator poll, after completion/IRQ updates.
+    private var held: [Bool; maximum_cpus] = [false; maximum_cpus]
+    private var irqs: [Bool; maximum_cpus] = [false; maximum_cpus]
+    private var performance_irqs: [Bool; maximum_cpus] = [false; maximum_cpus]
+    private var parked: [Bool; maximum_cpus] = [false; maximum_cpus]
+    private var poll_at_ns: [Int; maximum_cpus] = [0; maximum_cpus]
+    private var last_cpu: Optional<Int> = .none
+    private var expected_completion: CompletionKind = .none
+    // Accepted responses stay host-owned until the next run command. Lifecycle
+    // barriers flush this bounded slot without allowing another guest instruction.
+    private var completions: [Optional<Completion>; maximum_cpus] = [.none; maximum_cpus]
+    private var completion_failure: Optional<execution.Exit> = .none
+    private var last_pc: u64 = 0
+    private var closed: Bool = false
+    private var metrics: [Metrics; maximum_cpus] = [Metrics(); maximum_cpus]
+    private var irq_kicks: u64 = 0
+    private var quiescence_requests: u64 = 0
+    private var flushed_completions: u64 = 0
+
+    public func capabilities() -> execution.Capabilities {
+        return execution.Capabilities(precise_instructions: false, deterministic_time: false,
+            performance_mode: if self.cycles { .cycles } else { .none })
+    }
+    public func cpu_count() -> Int { return self.count }
+    public func cpu_online(_ cpu: Int) -> Bool { return cpu >= 0 && cpu < self.count && self.online[cpu] }
+    public func pc() -> u64 { return self.last_pc }
+    public func frequency() -> u64 { return arm64.counter_frequency() }
+    public func counter() -> u64 {
+        return (if self.paused { self.paused_at } else { host_hvf.timer_clock() }) &- self.offset
+    }
+    public func performance_interrupt(_ cpu: Int) -> Bool { return self.online[cpu] && self.performance_irqs[cpu] }
+    // Synthetic idle jumps belong to the interpreter. HVF's counter follows
+    // host time, as advertised by deterministic_time=false above.
+    public mutating func advance_idle(_ deadline: u64) {}
+    public mutating func set_irq(_ asserted: Bool) { self.set_cpu_irq(0, asserted) }
+    public mutating func set_cpu_irq(_ cpu: Int, _ asserted: Bool) {
+        assert(cpu >= 0 && cpu < self.count)
+        if asserted { self.parked[cpu] = false }
+        if self.irqs[cpu] == asserted { return }
+        self.irqs[cpu] = asserted
+        // Both assertion and deassertion must reach the owner before re-entry.
+        // Closing the gate also catches a run command that has not entered yet.
+        if self.running[cpu] {
+            self.irq_kicks &+= 1
+            self.token.kick_cpu(cpu)
+        }
+    }
+    func any_running() -> Bool {
+        for cpu in 0..<self.count { if self.running[cpu] { return true } }
+        return false
+    }
+    mutating func collect(_ reply: Reply) {
+        let cpu = reply.event.cpu
+        assert(cpu >= 0 && cpu < self.count && self.running[cpu] && !self.held[cpu])
+        self.running[cpu] = false
+        self.held[cpu] = true
+        self.metrics[cpu].record(reply)
+        if reply.completion_failed { self.completion_failure = .some(reply.event) }
+        self.performance_irqs[cpu] = reply.performance_irq
+        if reply.event.kind == .idle { self.parked[cpu] = !self.irqs[cpu] }
+        else if reply.event.kind != .timeslice { self.parked[cpu] = false }
+        self.saved.push_back(reply)
+    }
+    public mutating func quiesce() -> Result<(), StaticString> {
+        if self.closed { return .ok(()) }
+        self.quiescence_requests &+= 1
+        // No run commands are sent until the next run_shared. Keep every reply,
+        // including MMIO that raced cancellation; never replay a device access.
+        self.token.kick()
+        while self.any_running() {
+            guard let reply = self.events.recv() else { return .err("vCPU event channel closed while stopping") }
+            self.collect(reply)
+        }
+        if self.token.failed() { return .err("HVF cancellation failed") }
+        if let failure = self.completion_failure { return .err(failure.detail) }
+        // A response can be queued between run calls when pause/reset arrives.
+        // Complete it on its owner, synchronously, with all entry gates closed.
+        // Captures must see committed registers rather than an accepted message.
+        for cpu in 0..<self.count {
+            if let response = self.completions[cpu] {
+                // Consume the slot before sending: a failed native register
+                // update must never be replayed by a later cleanup attempt.
+                self.completions[cpu] = .none
+                self.finish_stopped(cpu, response)?
+                self.flushed_completions &+= 1
+            }
+        }
+        return .ok(())
+    }
+    public mutating func pause(_ enabled: Bool) -> Result<(), StaticString> {
+        if self.paused == enabled {
+            // An already-paused caller may have accepted a device response
+            // since the last checkpoint. Repeating pause still commits it.
+            if enabled { return self.quiesce() }
+            return .ok(())
+        }
+        self.quiesce()?
+        if enabled { self.paused_at = host_hvf.timer_clock() }
+        else {
+            self.offset &+= host_hvf.timer_clock() &- self.paused_at
+            for cpu in 0..<self.owners.count() { let _ = self.owners[cpu].request(.clock(self.offset))? }
+        }
+        self.paused = enabled
+        return .ok(())
+    }
+    public mutating func start_cpu(_ cpu: Int, _ start: execution.CpuStart) -> Result<(), StaticString> {
+        if cpu < 0 || cpu >= self.count || self.online[cpu] { return .err("invalid CPU start transition") }
+        assert(!self.running[cpu] && !self.held[cpu])
+        let _ = self.owners[cpu].request(.start(start, self.offset, 0))?
+        self.online[cpu] = true
+        self.parked[cpu] = false
+        self.performance_irqs[cpu] = false
+        return .ok(())
+    }
+    public mutating func stop_cpu(_ cpu: Int) -> Result<(), StaticString> {
+        if cpu < 0 || cpu >= self.count || !self.online[cpu] || self.running[cpu] {
+            return .err("invalid CPU stop transition")
+        }
+        if let _ = self.completions[cpu] { return .err("cannot power off a CPU with a queued response") }
+        // CPU_OFF is the currently routed request. Its native pending state is
+        // discarded by restart, while other CPUs and their requests stay live.
+        self.online[cpu] = false
+        self.held[cpu] = false
+        if let current = self.last_cpu {
+            if current == cpu { self.expected_completion = .none }
+        }
+        return .ok(())
+    }
+    mutating func launch() -> Result<(), StaticString> {
+        var now_ns: Int = 0
+        unsafe { now_ns = sync.monotonic_nanoseconds() }
+        for cpu in 0..<self.count {
+            if !self.online[cpu] || self.running[cpu] || self.held[cpu] { continue }
+            if self.parked[cpu] && now_ns < self.poll_at_ns[cpu] { continue }
+            self.poll_at_ns[cpu] = now_ns + idle_poll_nanoseconds
+            self.token.allow_cpu(cpu)
+            self.owners[cpu].send(.run(self.irqs[cpu], self.completions[cpu]))?
+            self.completions[cpu] = .none
+            self.running[cpu] = true
+        }
+        return .ok(())
+    }
+    public mutating func run(_ ram: inout memory.Ram, budget: Int) -> execution.Exit {
+        // Even a rejected legacy call must honor Backend.run's stopped-return
+        // contract. No ordinary RAM alias is substituted for this pool's lease.
+        if case .err(let detail) = self.quiesce() { return execution.fault(self.last_pc, 0, detail) }
+        return execution.fault(self.last_pc, 0, "independent CPUs require concurrent RAM")
+    }
+    public mutating func run_shared(budget: Int) -> execution.Exit {
+        if self.closed || self.paused { return execution.fault(self.last_pc, 0, "cannot run a closed or paused CPU pool") }
+        if let failure = self.completion_failure { return failure }
+        if let cpu = self.last_cpu {
+            if self.expected_completion != .none {
+                return execution.fault(self.last_pc, 0, "CPU request has no completion")
+            }
+            self.held[cpu] = false
+            self.last_cpu = .none
+        }
+        switch self.launch() {
+        case .err(let detail): return execution.fault(self.last_pc, 0, detail)
+        case .ok(_): {}
+        }
+        // Collect all already-published levels before returning any board exit.
+        // The FIFO prevents a fast CPU from starving another saved request.
+        while let reply = self.events.try_recv() { self.collect(reply) }
+        if self.saved.count() == 0 && self.any_running() {
+            if let reply = self.events.recv_timeout(nanoseconds: device_poll_nanoseconds) { self.collect(reply) }
+        }
+        if let reply = self.saved.pop_front() {
+            self.last_cpu = .some(reply.event.cpu)
+            self.last_pc = reply.pc
+            var event = reply.event
+            if reply.decode_memory {
+                switch self.resolve_pair(event) {
+                case .ok(let decoded): event = decoded
+                case .err(let detail): return host_hvf.memory_failure(event, detail)
+                }
+            }
+            self.expected_completion = completion_kind(event)
+            if event.kind == .idle { event.kind = .progress }
+            return event
+        }
+        return execution.Exit(kind: if self.any_running() { .timeslice } else { .idle })
+    }
+    mutating func resolve_pair(_ event: execution.Exit) -> Result<execution.Exit, StaticString> {
+        // Rare ISV=0 instructions need a software instruction/table walk. Keep
+        // this explicit stopped fallback until native address translation is
+        // available; ordinary scalar MMIO never stops a peer.
+        self.quiesce()?
+        let reply = self.owners[event.cpu].request(.memory_context)?
+        guard let context = reply.context else { return .err("vCPU omitted memory context") }
+        let plan = aarch64_pair.prepare(context, event, self.ram)?
+        let _ = self.owners[event.cpu].request(.prepare_pair(plan))?
+        return .ok(plan.event)
+    }
+    func completion_cpu(_ kind: CompletionKind) -> Result<Int, StaticString> {
+        if self.closed { return .err("completion on a closed CPU pool") }
+        if let failure = self.completion_failure { return .err(failure.detail) }
+        guard let cpu = self.last_cpu else { return .err("completion without a CPU request") }
+        if self.expected_completion != kind { return .err("completion does not match the CPU request") }
+        return .ok(cpu)
+    }
+    mutating func finish_stopped(_ cpu: Int, _ response: Completion) -> Result<(), StaticString> {
+        let command = switch response {
+            case .scalar(let value): Command.complete(value)
+            case .pair(let first, let second): Command.complete_pair(first, second)
+        }
+        switch self.owners[cpu].request(command) {
+        case .ok(let reply):
+            if let current = self.last_cpu { if current == cpu { self.last_pc = reply.pc } }
+            return .ok(())
+        case .err(let detail):
+            var failure = execution.fault(self.last_pc, 0, detail)
+            failure.cpu = cpu
+            self.completion_failure = .some(failure)
+            return .err(detail)
+        }
+    }
+    public mutating func complete(_ value: u64) -> Result<(), StaticString> {
+        let cpu = self.completion_cpu(.scalar)?
+        self.finish_stopped(cpu, .scalar(value))?
+        self.expected_completion = .none
+        return .ok(())
+    }
+    public mutating func complete_pair(_ first: u64, _ second: u64) -> Result<(), StaticString> {
+        let cpu = self.completion_cpu(.pair)?
+        self.finish_stopped(cpu, .pair(first, second))?
+        self.expected_completion = .none
+        return .ok(())
+    }
+    public mutating func queue_completion(_ value: u64) -> Result<(), StaticString> {
+        let cpu = self.completion_cpu(.scalar)?
+        self.completions[cpu] = .some(.scalar(value))
+        self.expected_completion = .none
+        return .ok(())
+    }
+    public mutating func queue_pair_completion(_ first: u64, _ second: u64) -> Result<(), StaticString> {
+        let cpu = self.completion_cpu(.pair)?
+        self.completions[cpu] = .some(.pair(first, second))
+        self.expected_completion = .none
+        return .ok(())
+    }
+    public mutating func map_readonly(_ region: borrowing mapped_memory.Region, executable: Bool) -> Result<(), StaticString> {
+        self.quiesce()?
+        self.vm.map_readonly(region, executable: executable)?
+        for cpu in 0..<self.owners.count() {
+            let _ = self.owners[cpu].request(.map(memory.Range(base: region.base, bytes: region.size)))?
+        }
+        return .ok(())
+    }
+    public mutating func unmap_readonly(_ base: u64, _ size: u64) -> Result<(), StaticString> {
+        self.quiesce()?
+        self.vm.unmap_readonly(base, size)?
+        for cpu in 0..<self.owners.count() { let _ = self.owners[cpu].request(.unmap(base))? }
+        return .ok(())
+    }
+    public mutating func capture_state(_ report: inout diagnostics.Report) -> Result<(), StaticString> {
+        if self.closed { return .err("cannot capture a closed CPU pool") }
+        self.quiesce()?
+        self.token.capture_state(&report)
+        report.group("hvf.pool")
+        report.flag("independent", true)
+        report.value("cpu_count", u64(self.count))
+        report.value("buffered_exits", u64(self.saved.count()))
+        report.value("irq_kicks", self.irq_kicks)
+        report.value("quiescence_requests", self.quiescence_requests)
+        report.value("flushed_completions", self.flushed_completions)
+        if let cpu = self.last_cpu { report.value("last_cpu", u64(cpu)) }
+        for index in 0..<self.saved.count() {
+            let event = self.saved[index].event
+            report.group("hvf.buffered_exit", u64(index))
+            report.value("cpu", u64(event.cpu))
+            report.value("PC", event.pc)
+            report.value("address", event.address)
+            report.value("value", event.value)
+            report.flag("read", event.kind == .read || event.kind == .sys_read)
+            report.flag("write", event.kind == .write || event.kind == .sys_write)
+            report.flag("timer", event.kind == .timer)
+            report.flag("memory_decode", self.saved[index].decode_memory)
+        }
+        for cpu in 0..<self.count {
+            self.metrics[cpu].capture(&report, cpu: cpu)
+            report.group("hvf.scheduler", u64(cpu))
+            report.flag("online", self.online[cpu])
+            report.flag("parked", self.parked[cpu])
+            report.flag("irq", self.irqs[cpu])
+            report.flag("pmu_irq", self.performance_irqs[cpu])
+            report.flag("held", self.held[cpu])
+            let reply = self.owners[cpu].request(.capture)?
+            guard let captured = reply.captured else { return .err("vCPU omitted diagnostic state") }
+            report.append(captured.span())
+        }
+        return .ok(())
+    }
+    public mutating func close() -> Result<(), StaticString> {
+        if self.closed { return .ok(()) }
+        var failed = false
+        if case .err(_) = self.quiesce() { failed = true }
+        while var remote = self.owners.pop() { if case .err(_) = remote.close() { failed = true } }
+        self.events.close()
+        self.token.finish_independent()
+        if case .err(_) = self.vm.close() { failed = true }
+        self.closed = true
+        if failed { return .err("independent HVF pool cleanup failed") }
+        return .ok(())
+    }
+    deinit { let _ = self.close() }
+}
+public func create(_ ram: memory.ConcurrentRam, entry: u64, stack: u64, dtb: u64,
+                   cpus: Int, token: hvf_run.Token, cycles: Bool = false) -> Result<Pool, StaticString> {
+    if cpus < 1 || cpus > maximum_cpus { return .err("unsupported HVF CPU count") }
+    let vm = host_hvf_vm.create(ram.mapping_lease())?
+    let (events, receive) = sync.channel<Reply>(capacity: cpus)
+    token.begin_independent()
+    var pool = Pool(vm: consume vm, ram: ram.device_port(), token: token,
+        owners: core.buffer<Remote>(capacity: cpus), events: consume receive,
+        saved: core.deque<Reply>(capacity: cpus), count: cpus, cycles: cycles,
+        offset: host_hvf.timer_clock(), last_pc: entry)
+    for cpu in 0..<cpus {
+        let (commands, receiver) = sync.channel<Command>(capacity: 1)
+        let (replies, response) = sync.channel<Result<Reply, StaticString>>(capacity: 1)
+        let job = Job(cpu: cpu, token: token, offset: pool.offset, cycles: cycles,
+            commands: consume receiver, replies: consume replies, events: events.clone())
+        var remote = Remote(commands: consume commands, replies: consume response, threads: core.buffer<Thread<Int>>(capacity: 1))
+        switch core.try_spawn(owner, consume job) {
+        case .err(_): return .err("could not create vCPU owner thread")
+        case .ok(let thread): remote.threads.append(consume thread)
+        }
+        let _ = remote.receive()?
+        pool.owners.append(consume remote)
+    }
+    let _ = pool.owners[0].request(.start(execution.CpuStart(entry: entry, context: dtb), pool.offset, stack))?
+    pool.online[0] = true
+    return .ok(consume pool)
+}
+
+func checkpoint_reply(_ reply: inout Reply, _ archive: inout checkpoint.Archive) -> Result<(), StaticString> {
+    archive.field(&reply.decode_memory)?
+    archive.field(&reply.performance_irq)?
+    archive.field(&reply.pc)?
+    archive.field(&reply.event.kind)?
+    archive.field(&reply.event.cpu)?
+    archive.field(&reply.event.address)?
+    archive.field(&reply.event.virtual_address)?
+    archive.field(&reply.event.value)?
+    archive.field(&reply.event.argument2)?
+    archive.field(&reply.event.argument3)?
+    archive.field(&reply.event.width)?
+    archive.field(&reply.event.second)?
+    archive.field(&reply.event.pc)?
+    archive.field(&reply.event.instruction)?
+    if reply.completion_failed || (reply.event.kind == .fault && !reply.decode_memory) {
+        return .err("cannot suspend a failed CPU exit")
+    }
+    return .ok(())
+}

@@ -1,0 +1,138 @@
+import core
+import base.memory
+import cpu.powerpc
+import jit.ir as jit_ir
+import jit.memory as jit_memory
+import jit.runtime.ram as jit_ram
+
+// Long-lived PPC contexts need more than the shared default's 4-MiB hash
+// period. Sixteen page bits distinguish every RAM page in a 256-MiB machine.
+// Four 512-KiB guard banks remain heap-backed; larger RAM and ROM can still
+// collide conservatively. The emitted extraction uses this same layout.
+const store_guard_bits: Int = 16
+func store_guard_layout() -> jit_memory.GuardLayout { return jit_memory.GuardLayout(index_bits: store_guard_bits) }
+
+// Only ordinary scalar GPR transfers use the shared RAM ABI. Reservations,
+// external-control, FP and multi-register accesses keep canonical preflight.
+func ordinary_memory(_ transfer: powerpc.ScalarTransfer) -> Bool {
+    return transfer.bank == .general && !transfer.reserve && !transfer.conditional && !transfer.external_control
+}
+func memory_candidate(_ instruction: u32) -> Bool {
+    let primary = instruction >> 26
+    if primary >= 32 && primary <= 45 { return true }
+    if primary != 31 { return false }
+    switch (instruction >> 1) & 1023 {
+    case 23, 55, 87, 119, 151, 183, 215, 247, 279, 311, 343, 375, 407, 439, 534, 790, 662, 918: return true
+    default: return false
+    }
+}
+func memory_order(_ program: inout jit_ir.Program, _ value: Int, _ transfer: powerpc.ScalarTransfer) -> Int {
+    if transfer.byte_reverse || transfer.width == 1 { return value }
+    // Shared RAM uses host byte order. PPC ordinary transfers are big-endian;
+    // reverse forms already match the little-endian ARM64 host.
+    let reversed = program.emit(.reverse_bytes, value)
+    return immediate(&program, .shift_right, reversed, u64(64 - transfer.width * 8))
+}
+func lower_memory(_ instruction: u32, pc: u32, prefix: Int) -> Optional<jit_ir.Program> {
+    let decoding_cpu = powerpc.Cpu()
+    guard case .scalar(let transfer) = powerpc.decode_memory(decoding_cpu, instruction) else { return .none }
+    if !ordinary_memory(transfer) { return .none }
+    var program = jit_ir.program()
+    let base = read_gpr(&program, Int((instruction >> 16) & 31), zero_base: true)
+    let displacement = if instruction >> 26 == 31 { read_gpr(&program, Int((instruction >> 11) & 31)) }
+        else { program.constant(u64(u32(truncating: i32(i16(truncating: instruction))))) }
+    let sum = program.emit(.add, base, displacement)
+    let address = word(&program, sum)
+    let descriptor = jit_memory.descriptor(transfer.width, stack: false, prefix: prefix)
+    if transfer.store {
+        let source = read_gpr(&program, transfer.register)
+        let bytes = memory_order(&program, source, transfer)
+        let _ = program.emit(.ram_store, address, bytes, third: base, value: descriptor)
+    } else {
+        let bytes = program.emit(.ram_load, address, base, value: descriptor)
+        var value = memory_order(&program, bytes, transfer)
+        if transfer.sign_extend { value = signed(&program, value, bits: transfer.width * 8) }
+        write_gpr(&program, transfer.register, value)
+    }
+    if let update = transfer.update_register { write_gpr(&program, update, address) }
+    program.store32(pc_offset(), program.constant(u64(pc &+ 4)))
+    return .some(consume program)
+}
+
+// PowerPC policy over the shared RAM-window tables (jit.runtime.ram): one
+// bank per saved execution context, matching the dispatch and validation banks.
+struct RamCache {
+    // Selected by the JIT with the matching saved controls and dependency
+    // witness (windows.bank). Dispatch/fetch entries and these guards share it.
+    var windows: jit_ram.RamWindows
+    func guarded_page(_ physical_page: u64, epoch: u64) -> Bool {
+        return self.windows.guarded(physical_page, epoch: epoch)
+    }
+    func miss(_ transfer: powerpc.ScalarTransfer, epoch: u64) -> jit_memory.WindowMiss {
+        let address = u64(transfer.effective_address)
+        let entry = self.windows.window(address >> u64(jit_memory.page_shift))
+        let protected_page = self.guarded_page(entry.physical_page, epoch: epoch)
+        return jit_memory.window_miss(entry, address: address, bytes: transfer.width,
+            store: transfer.store, epoch: epoch, protected_store: protected_page)
+    }
+    func protected_store(_ mapping: powerpc.NativeRamPage, _ first: powerpc.PreparedInstruction) -> Bool {
+        // The next native entry will protect its fetch and both translation
+        // dependencies. Include them even before publishing the current block.
+        let layout = store_guard_layout()
+        let target = layout.slot(u64(mapping.physical_page))
+        if target == layout.slot(u64(first.mapping.physical_address >> 12)) { return true }
+        if let page = first.history_page() { if target == layout.slot(u64(page)) { return true } }
+        if let page = mapping.history_page { if target == layout.slot(u64(page)) { return true } }
+        for page in [first.dependencies.primary, first.dependencies.secondary,
+                     mapping.dependencies.primary, mapping.dependencies.secondary] {
+            if let physical = page { if target == layout.slot(u64(physical)) { return true } }
+        }
+        return false
+    }
+    func permits(_ transfer: powerpc.ScalarTransfer, epoch: u64) -> Bool {
+        let virtual_page = u64(transfer.effective_address) >> 12
+        let entry = self.windows.window(virtual_page)
+        let permission = if transfer.store { jit_memory.writable } else { jit_memory.readable }
+        let offset = u64(transfer.effective_address) & (jit_memory.page_bytes - 1)
+        if entry.epoch != epoch || entry.virtual_page != virtual_page || entry.permissions & permission == 0 ||
+           offset < entry.first_byte || offset + u64(transfer.width) > entry.end_byte { return false }
+        return !transfer.store || !self.guarded_page(entry.physical_page, epoch: epoch)
+    }
+    mutating func clear() { self.windows.clear() }
+    mutating func protect(_ physical_page: u32, epoch: u64) {
+        self.windows.protect(u64(physical_page), epoch: epoch)
+    }
+    mutating func protect_fetch(_ first: powerpc.PreparedInstruction, epoch: u64) {
+        self.protect(first.mapping.physical_address >> 12, epoch: epoch)
+        if let page = first.history_page() { self.protect(page, epoch: epoch) }
+        self.protect_dependencies(first.dependencies, epoch: epoch)
+    }
+    mutating func protect_dependencies(_ dependencies: powerpc.TranslationDependencies, epoch: u64) {
+        if let page = dependencies.primary { self.protect(page, epoch: epoch) }
+        if let page = dependencies.secondary { self.protect(page, epoch: epoch) }
+    }
+    mutating func fill(_ mapping: powerpc.NativeRamPage, _ transfer: powerpc.ScalarTransfer,
+                      _ ram: borrowing memory.Ram, epoch: u64) -> Bool {
+        if let page = mapping.history_page { self.protect(page, epoch: epoch) }
+        self.protect_dependencies(mapping.dependencies, epoch: epoch)
+        let physical_base = u64(mapping.physical_page) * jit_memory.page_bytes
+        // A source watch survives run/translation epochs and may belong to a
+        // different JIT. Its first store must pass through Ram.write to retire
+        // that generation. New watches revoke all older writable entries.
+        if transfer.store && ram.page_watched(physical_base) { return false }
+        let virtual_page = u64(transfer.effective_address) >> 12
+        var permissions = if transfer.store { jit_memory.writable } else { jit_memory.readable }
+        let old = self.windows.window(virtual_page)
+        if old.epoch == epoch && old.virtual_page == virtual_page && old.physical_page == u64(mapping.physical_page) {
+            permissions |= old.permissions
+        }
+        if !self.windows.install(ram, virtual_page: virtual_page, physical_page: u64(mapping.physical_page),
+                                 permissions: permissions, epoch: epoch) { return false }
+        // An epoch-matching code/PTE guard still forces canonical stores,
+        // including conservative hash aliases of otherwise ordinary data.
+        return !transfer.store || !self.guarded_page(u64(mapping.physical_page), epoch: epoch)
+    }
+}
+func ram_cache(_ enabled: Bool) -> RamCache {
+    return RamCache(windows: jit_ram.ram_windows(banks: context_banks, layout: store_guard_layout(), enabled: enabled))
+}

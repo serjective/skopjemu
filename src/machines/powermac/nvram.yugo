@@ -1,0 +1,311 @@
+import core
+import base.diagnostics
+import devices.storage
+import host.filelock as host_filelock
+import base.wake_signal
+import sync
+
+// Both byte lanes alias the same NVRAM cell; the CPU owns endian conversion.
+public const nvram_bytes: Int = 8192
+const nvram_stride: Int = 2
+public const nvram_window_bytes: u64 = u64(nvram_bytes * nvram_stride)
+const bank_bytes: Int = nvram_bytes / 2
+const partition_header_bytes: Int = 16
+const partition_length_unit: Int = 16 // Header length counts 16-byte units, including header.
+const system_partition_bytes: Int = 0xc10 // OpenBIOS needs room to grow its variable strings.
+const signature_system: u8 = 0x70 // CHRP Open Firmware environment partition.
+const signature_free: u8 = 0x7f // CHRP unallocated partition.
+const signature_apple: u8 = 0x5a // Apple backup bank; format compatibility, not OS X support.
+const apple_checksum_offset: Int = 16 // BE Adler-32 of bytes starting at generation.
+const apple_generation_offset: Int = 20
+const adler_modulus: u32 = 65521 // Adler-32's largest prime below 2^16.
+const maximum_changed_cells: Int = 3 // An unaligned four-byte access spans at most three cells.
+
+func partition(_ bytes: inout core.Buffer<u8>, offset: Int, size: Int,
+               signature: u8, name: StaticString) {
+    bytes[offset] = signature
+    let units = size / partition_length_unit
+    bytes[offset + 2] = u8(truncating: units >> 8)
+    bytes[offset + 3] = u8(truncating: units)
+    let text = core.string_bytes(name)
+    // All callers provide at most eleven bytes; the zero-filled twelfth byte
+    // terminates the fixed-width name in the NewWorld firmware convention.
+    assert(text.count < 12)
+    for index in 0..<text.count { bytes[offset + 4 + index] = text[index] }
+    var checksum = u16(signature)
+    for index in 2..<partition_header_bytes {
+        let sum = checksum + u16(bytes[offset + index])
+        checksum = (sum & 255) + (sum >> 8) // CHRP end-around carry, omitting checksum itself.
+    }
+    bytes[offset + 1] = u8(checksum)
+}
+
+func store_be32(_ bytes: inout core.Buffer<u8>, offset: Int, value: u32) {
+    for index in 0..<4 { bytes[offset + index] = u8(truncating: value >> u32((3 - index) * 8)) }
+}
+
+public func initial_nvram() -> core.Array<u8> {
+    var bytes = core.buffer_repeating<u8>(0, count: nvram_bytes)
+    partition(&bytes, offset: 0, size: system_partition_bytes,
+        signature: signature_system, name: "system")
+    partition(&bytes, offset: system_partition_bytes, size: bank_bytes - system_partition_bytes,
+        signature: signature_free, name: "free")
+    // Match the NewWorld two-bank layout. The OF bank is active and empty; its
+    // first payload NUL terminates the environment. The other bank has an empty
+    // Apple header, generation 2, and an Adler checksum initialized to zero.
+    partition(&bytes, offset: bank_bytes, size: bank_bytes,
+        signature: signature_apple, name: "wwwwwwwwwww")
+    store_be32(&bytes, offset: bank_bytes + apple_generation_offset, value: 2)
+    var sum: u32 = 0
+    var weighted: u32 = 0
+    for index in (bank_bytes + apple_generation_offset)..<nvram_bytes {
+        sum = (sum + u32(bytes[index])) % adler_modulus
+        weighted = (weighted + sum) % adler_modulus
+    }
+    store_be32(&bytes, offset: bank_bytes + apple_checksum_offset, value: (weighted << 16) | sum)
+    return core.freeze(consume bytes)
+}
+
+public enum NvramAccess { case pending; case ready(u64) }
+public enum NvramDurability: core.Equatable { case pending; case stable }
+struct NvramWrite {
+    let physical: u64
+    let width: Int
+    let value: u64
+    var durable: Bool = false
+    var detached: Bool = false // Reset abandoned the old CPU completion, not its storage write.
+}
+
+public struct Nvram {
+    private var bytes: core.Buffer<u8>
+    private var backing: Optional<Unique<any storage.Image & Send>>
+    private var writeback: Optional<storage.Writeback>
+    private var pending: Optional<NvramWrite> = .none
+    // A host failure may leave a partial durable write. Stop using the device
+    // until reopened; reset must not convert uncertain persistence into success.
+    private var persistence_failed: Bool = false
+
+    // Evidence only: never poll storage or consume a pending CPU completion.
+    // Unlike snapshot(), this remains available for unresolved/failed writes.
+    public func capture_state(_ report: inout diagnostics.Report) {
+        report.group("powermac.nvram")
+        report.value("cells", u64(nvram_bytes))
+        report.flag("deferred", if let _ = borrow self.writeback { true } else { false })
+        report.flag("persistence_failed", self.persistence_failed)
+        if let pending = self.pending {
+            report.flag("pending", true)
+            report.value("physical", pending.physical)
+            report.value("width", u64(pending.width))
+            report.value("value", pending.value)
+            report.flag("durable", pending.durable)
+            report.flag("detached", pending.detached)
+        } else { report.flag("pending", false) }
+    }
+    public func contains(_ physical: u64) -> Bool {
+        return physical >= nvram_base && physical - nvram_base < nvram_window_bytes
+    }
+    public mutating func reset() -> Result<(), StaticString> {
+        if self.persistence_failed { return .err("PowerMac NVRAM requires reopening after a persistence failure") }
+        // The CPU can be retired immediately. Keep the image owner, accepted
+        // write and any uncertain durability across the volatile board reset.
+        if let pending = inout self.pending { pending.pointee.detached = true }
+        return .ok(())
+    }
+    public func snapshot() -> Result<core.Array<u8>, StaticString> {
+        if self.persistence_failed { return .err("cannot snapshot failed PowerMac NVRAM") }
+        if let _ = self.pending { return .err("cannot snapshot PowerMac NVRAM with an unresolved write") }
+        var bytes = core.buffer<u8>(capacity: nvram_bytes)
+        for byte in self.bytes.span() { bytes.append(byte) }
+        return .ok(core.freeze(consume bytes))
+    }
+    mutating func persist(_ offset: Int, _ bytes: ReadSpan<u8>) -> Result<(), StaticString> {
+        self.persistence_failed = true
+        if let backing = inout self.backing {
+            var completed = 0
+            while completed < bytes.count {
+                switch backing.pointee.pointee.write_at(bytes[completed..<bytes.count], offset: offset + completed) {
+                case .err(let error):
+                    if error.kind != .interrupted { return .err("PowerMac NVRAM write failed") }
+                case .ok(let count):
+                    if count <= 0 || count > bytes.count - completed { return .err("PowerMac NVRAM short write") }
+                    completed += count
+                }
+            }
+            guard case .ok(_) = backing.pointee.pointee.sync() else { return .err("PowerMac NVRAM sync failed") }
+        }
+        // Publish guest-visible bytes only after durable completion. A volatile
+        // probe has no backing; it uses the same device semantics within its run.
+        for index in 0..<bytes.count { self.bytes[offset + index] = bytes[index] }
+        self.persistence_failed = false
+        return .ok(())
+    }
+    func access_offset(_ physical: u64, _ width: Int) -> Result<Int, StaticString> {
+        if width != 1 && width != 2 && width != 4 { return .err("unsupported PowerMac NVRAM width") }
+        if !self.contains(physical) { return .err("PowerMac NVRAM access outside window") }
+        let offset = physical - nvram_base
+        if u64(width) > nvram_window_bytes - offset { return .err("PowerMac NVRAM access crosses window") }
+        return .ok(Int(offset))
+    }
+    func read_cells(_ byte_offset: Int, _ width: Int) -> u64 {
+        var reply: u64 = 0
+        for index in 0..<width {
+            let cell = (byte_offset + index) / nvram_stride
+            reply |= u64(self.bytes[cell]) << u64(index * 8)
+        }
+        return reply
+    }
+    func stage_write(_ byte_offset: Int, _ width: Int, _ value: u64) -> storage.WritePatch {
+        // Preflight the entire access, then apply byte lanes in address order.
+        // An alias written twice retains the later lane. Stage the contiguous
+        // cell range so short host writes can be completed without new guest work.
+        let first_cell = byte_offset / nvram_stride
+        let count = (byte_offset + width - 1) / nvram_stride - first_cell + 1
+        var changed: [u8; maximum_changed_cells] = [0; maximum_changed_cells]
+        for index in 0..<count { changed[index] = self.bytes[first_cell + index] }
+        for index in 0..<width {
+            let cell = (byte_offset + index) / nvram_stride - first_cell
+            changed[cell] = u8(truncating: value >> u64(index * 8))
+        }
+        var bytes = core.buffer<u8>(capacity: count)
+        for index in 0..<count { bytes.append(changed[index]) }
+        return storage.WritePatch(offset: u64(first_cell), bytes: sync.freeze(consume bytes))
+    }
+    public mutating func access(_ physical: u64, width: Int, write: Bool,
+                                value: u64 = 0) -> Result<u64, StaticString> {
+        if self.persistence_failed { return .err("PowerMac NVRAM requires reopening after a persistence failure") }
+        if let _ = borrow self.writeback { return .err("deferred PowerMac NVRAM requires access_step") }
+        let byte_offset = self.access_offset(physical, width)?
+        if !write { return .ok(self.read_cells(byte_offset, width)) }
+        let patch = self.stage_write(byte_offset, width, value)
+        self.persist(Int(patch.offset), patch.bytes.span())?
+        return .ok(0)
+    }
+    // Poll independently of the old CPU/board, including after reset. A stable
+    // live request retains its completion until access_step consumes it; a
+    // detached request can be forgotten after publishing its durable bytes.
+    public mutating func poll_durability() -> Result<NvramDurability, StaticString> {
+        if self.persistence_failed { return .err("PowerMac NVRAM requires reopening after a persistence failure") }
+        guard let pending = self.pending else { return .ok(.stable) }
+        if !pending.durable {
+            guard let writer = inout self.writeback else { return .err("PowerMac NVRAM pending write has no owner") }
+            switch writer.pointee.poll() {
+            case .err(let message):
+                self.persistence_failed = true
+                return .err(message)
+            case .ok(let progress):
+                switch progress {
+                case .pending: return .ok(.pending)
+                case .idle: return .err("PowerMac NVRAM pending write has no storage request")
+                case .committed(let patch):
+                    for index in 0..<patch.bytes.count() { self.bytes[Int(patch.offset) + index] = patch.bytes[index] }
+                }
+            }
+            self.pending = .some(NvramWrite(physical: pending.physical, width: pending.width,
+                value: pending.value, durable: true, detached: pending.detached))
+        }
+        if pending.detached { self.pending = .none }
+        return .ok(.stable)
+    }
+    public mutating func access_step(_ physical: u64, width: Int, write: Bool,
+                                     value: u64 = 0) -> Result<NvramAccess, StaticString> {
+        if self.persistence_failed { return .err("PowerMac NVRAM requires reopening after a persistence failure") }
+        // A bounded machine worker must opt into a storage worker at startup;
+        // never silently fall back to synchronous host I/O from this entry point.
+        if let _ = borrow self.backing { return .err("PowerMac NVRAM backing must be converted to deferred I/O") }
+        let byte_offset = self.access_offset(physical, width)?
+        if let pending = self.pending {
+            if !pending.detached && (!write || pending.physical != physical || pending.width != width || pending.value != value) {
+                return .err("PowerMac NVRAM has a different unresolved access")
+            }
+            if self.poll_durability()? == .pending { return .ok(.pending) }
+            if !pending.detached {
+                self.pending = .none
+                return .ok(.ready(0)) // Retrying a completed store consumes it; never submit it twice.
+            }
+        }
+        if !write { return .ok(.ready(self.read_cells(byte_offset, width))) }
+        let patch = self.stage_write(byte_offset, width, value)
+        if let writer = inout self.writeback {
+            writer.pointee.begin(patch)?
+            self.pending = .some(NvramWrite(physical: physical, width: width, value: value))
+            if self.poll_durability()? == .pending { return .ok(.pending) }
+            self.pending = .none
+        } else {
+            // A volatile probe has no host I/O, but shares lane/bounds semantics.
+            for index in 0..<patch.bytes.count() { self.bytes[Int(patch.offset) + index] = patch.bytes[index] }
+        }
+        return .ok(.ready(0))
+    }
+}
+
+public func nvram_from_bytes(_ image: ReadSpan<u8>) -> Result<Nvram, StaticString> {
+    if image.count != nvram_bytes { return .err("PowerMac NVRAM image must contain exactly 8192 bytes") }
+    var bytes = core.buffer<u8>(capacity: nvram_bytes)
+    for byte in image { bytes.append(byte) }
+    // Preserve even malformed guest contents. Only explicit creation formats an
+    // image; silently repairing one here would destroy firmware/OS-owned data.
+    return .ok(Nvram(bytes: consume bytes, backing: .none, writeback: .none))
+}
+public func nvram() -> Nvram {
+    let image = initial_nvram()
+    var bytes = core.buffer<u8>(capacity: nvram_bytes)
+    for byte in image.span() { bytes.append(byte) }
+    return Nvram(bytes: consume bytes, backing: .none, writeback: .none)
+}
+public func backed_nvram(_ backing: Unique<any storage.Image & Send>) -> Result<Nvram, StaticString> {
+    var image = consume backing
+    var bytes = core.buffer_repeating<u8>(0, count: nvram_bytes)
+    var offset = 0
+    while offset < nvram_bytes {
+        let destination = bytes.mutable_span()
+        switch image.pointee.read_at(inout destination[offset..<nvram_bytes], offset: offset) {
+        case .err(let error):
+            if error.kind != .interrupted { return .err("could not read PowerMac NVRAM image") }
+        case .ok(let count):
+            if count <= 0 || count > nvram_bytes - offset { return .err("truncated PowerMac NVRAM image") }
+            offset += count
+        }
+    }
+    return .ok(Nvram(bytes: consume bytes, backing: .some(consume image), writeback: .none))
+}
+public func open_nvram(_ path: ReadSpan<u8>) -> Result<Nvram, StaticString> {
+    let file = host_filelock.open(path, writable: true)?
+    switch file.info() {
+    case .err(_): return .err("could not stat PowerMac NVRAM image")
+    case .ok(let info):
+        if info.kind != .regular || info.size != nvram_bytes {
+            return .err("PowerMac NVRAM must be a regular file of exactly 8192 bytes")
+        }
+    }
+    return backed_nvram(storage.raw_image(consume file))
+}
+
+// Explicit creation is the only path that formats persistent firmware data.
+// Existing names, including symlinks, fail without modification. Reuse the
+// durable write path so short/interrupted I/O and sync failure cannot publish
+// a usable device. The successful result retains the exclusive image lock.
+public func create_nvram(_ path: ReadSpan<u8>) -> Result<Nvram, StaticString> {
+    let file = host_filelock.create_new(path)?
+    let initial = initial_nvram()
+    var device = Nvram(bytes: core.buffer_repeating<u8>(0, count: nvram_bytes),
+        backing: .some(storage.raw_image(consume file)), writeback: .none)
+    device.persist(0, initial.span())?
+    return .ok(consume device)
+}
+
+// Open/read or create/format at startup first, then transfer the same locked
+// image into a worker. No reopen race, format change or guest RAM pointer is
+// introduced. Startup and final destruction may wait for host I/O; access_step,
+// reset and poll_durability never do. Volatile owners pass through; an already-
+// deferred owner retains its request and rebinds its optional wakeup signal.
+public func deferred_nvram(_ device: Nvram, wakeup: Optional<wake_signal.Signal> = .none) -> Result<Nvram, StaticString> {
+    var result = consume device
+    if result.persistence_failed { return .err("cannot defer failed PowerMac NVRAM") }
+    let backing = core.replace(&result.backing, Optional<Unique<any storage.Image & Send>>.none)
+    if let image = consume backing {
+        let disk = storage.start_image(consume image, capacity: nvram_bytes, writable: true)?
+        result.writeback = .some(storage.writeback(consume disk)?)
+    }
+    if let writer = borrow result.writeback { writer.pointee.set_wakeup(wakeup) }
+    return .ok(consume result)
+}

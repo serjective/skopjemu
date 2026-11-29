@@ -1,0 +1,401 @@
+import core
+import test
+import dma_fixture
+import base.memory
+import devices.nvme
+import devices.storage
+import devices.pci
+import machines.virt.cli
+import sync
+
+// Independent NVMe wire fixtures. These do not import production encodings.
+const ram_base: u64 = 0x40000000
+const admin_sq: u64 = ram_base + 0x1000
+const admin_cq: u64 = ram_base + 0x2000
+const io_sq: u64 = ram_base + 0x3000
+const io_cq: u64 = ram_base + 0x4000
+const data: u64 = ram_base + 0x5000
+const prp_list: u64 = ram_base + 0x15000
+const depth: Int = 8
+struct State {
+    var bytes: core.Buffer<u8>
+    var physical: u32 = 512
+    var submits: Int = 0
+    var flushes: Int = 0
+    var writes: Int = 0
+    var resets: Int = 0
+    var stable: Bool = false
+    var hold: Bool = false
+    var busy: Bool = false
+    var fail: Bool = false
+}
+struct Disk: storage.Backend {
+    let state: sync.Shared<Mutex<State>>
+    let readonly: Bool
+    var completion: Optional<storage.Completion>
+    func capacity_bytes() -> u64 { return u64(core.lock_mutex(self.state.pointee).pointee.bytes.count()) }
+    func read_only() -> Bool { return self.readonly }
+    func geometry() -> storage.Geometry { return storage.Geometry(physical_bytes: core.lock_mutex(self.state.pointee).pointee.physical) }
+    mutating func reset() { self.completion = .none; core.lock_mutex(self.state.pointee).pointee.resets += 1 }
+    mutating func submit(_ request: storage.Request) -> Bool {
+        let state = core.lock_mutex(self.state.pointee)
+        if state.pointee.busy { return false }
+        state.pointee.submits += 1
+        var bytes = core.buffer<u8>(capacity: request.count)
+        if !state.pointee.fail {
+            if request.operation == .read {
+                for index in 0..<request.count { bytes.append(state.pointee.bytes[Int(request.offset) + index]) }
+            } else if request.operation == .write {
+                state.pointee.writes += 1
+                state.pointee.stable = request.stable
+                for index in 0..<request.count { state.pointee.bytes[Int(request.offset) + index] = request.bytes[index] }
+            } else { state.pointee.flushes += 1 }
+        }
+        self.completion = .some(storage.Completion(success: !state.pointee.fail, bytes: sync.freeze(consume bytes)))
+        return true
+    }
+    mutating func poll() -> Optional<storage.Completion> {
+        if core.lock_mutex(self.state.pointee).pointee.hold { return .none }
+        let result = self.completion
+        self.completion = .none
+        return result
+    }
+}
+func state() -> sync.Shared<Mutex<State>> { return sync.shared(core.mutex(State(bytes: core.buffer_repeating<u8>(0x5a, count: 256 * 1024)))) }
+func device(_ state: sync.Shared<Mutex<State>>, _ readonly: Bool = false) -> nvme.Controller {
+    let identifier: [u8; 16] = [0x73, 0x6b, 0x6f, 0x70, 0x6a, 0x65, 0x4d, 0x75, 0x80, 0, 0, 0, 0, 0, 0, 1]
+    return nvme.controller(Unique<any storage.Backend>(core.unique(Disk(state: state, readonly: readonly, completion: .none))), identifier: identifier)
+}
+func put(_ ram: inout memory.DevicePort, _ address: u64, _ width: Int, _ value: u64) { test.expect_ok(ram.write(address, width, value)) }
+func get(_ ram: borrowing memory.DevicePort, _ address: u64, _ width: Int) -> u64 { return test.expect_ok(ram.read(address, width)) }
+func write(_ device: inout nvme.Controller, _ ram: borrowing memory.DevicePort, _ offset: u64, _ value: u64, _ width: Int = 4) {
+    let _ = test.expect_ok(device.access(0, offset, width, true, value, memory.dma(ram).pointee))
+}
+func read(_ device: inout nvme.Controller, _ ram: borrowing memory.DevicePort, _ offset: u64, _ width: Int = 4) -> u64 {
+    return test.expect_ok(device.access(0, offset, width, false, 0, memory.dma(ram).pointee))
+}
+func initialize(_ device: inout nvme.Controller, _ ram: borrowing memory.DevicePort) {
+    write(&device, ram, 0x24, u64((depth - 1) | ((depth - 1) << 16))) // AQA zero-based depths
+    write(&device, ram, 0x28, admin_sq, 8)
+    write(&device, ram, 0x30, admin_cq, 8)
+    write(&device, ram, 0x14, 0x00460001) // CC: EN, IOSQES=6, IOCQES=4, MPS=0
+    assert(read(&device, ram, 0x1c) == 1) // CSTS.RDY
+}
+func command(_ ram: inout memory.DevicePort, _ address: u64, _ opcode: u8, _ cid: u16,
+    _ nsid: u32 = 0, _ prp1: u64 = 0, _ prp2: u64 = 0, _ cdw10: u32 = 0, _ cdw11: u32 = 0, _ cdw12: u32 = 0) {
+    for index in 0..<8 { put(&ram, address + u64(index * 8), 8, 0) }
+    put(&ram, address, 4, u64(opcode) | (u64(cid) << 16))
+    put(&ram, address + 4, 4, u64(nsid))
+    put(&ram, address + 24, 8, prp1)
+    put(&ram, address + 32, 8, prp2)
+    put(&ram, address + 40, 4, u64(cdw10))
+    put(&ram, address + 44, 4, u64(cdw11))
+    put(&ram, address + 48, 4, u64(cdw12))
+}
+func drive(_ device: inout nvme.Controller, _ ram: inout memory.DevicePort) { for _ in 0..<4 { device.poll(&memory.dma_mut(&ram).pointee) } }
+func io_queues(_ device: inout nvme.Controller, _ ram: inout memory.DevicePort) {
+    // Create CQ1 (PC=1/IEN=1/vector1), then SQ1 (PC=1/CQID1), each eight entries.
+    command(&ram, admin_sq, 5, 1, 0, io_cq, 0, 0x00070001, 0x00010003)
+    command(&ram, admin_sq + 64, 1, 2, 0, io_sq, 0, 0x00070001, 0x00010001)
+    write(&device, ram, 0x1000, 2)
+    drive(&device, &ram)
+    assert(get(ram, admin_cq + 14, 2) == 1 && get(ram, admin_cq + 30, 2) == 1)
+    write(&device, ram, 0x1004, 2)
+}
+@test func identity_admin_dma_and_interrupts() {
+    var ram = memory.into_concurrent(test.expect_ok(memory.allocate(1024 * 1024))).device_port()
+    let shared = state()
+    var controller = device(shared)
+    assert(controller.identity().class_code == 0x010802)
+    assert(read(&controller, ram, 0, 8) == 0x20010100ff) // MQES255/CQR/TO1/CSS.NVM
+    initialize(&controller, ram)
+    command(&ram, admin_sq, 6, 0x1234, 0, data, 0, 1) // Identify Controller
+    write(&controller, ram, 0x1000, 1)
+    drive(&controller, &ram)
+    // Identify: VID matches PCI; MDTS at77 is log2(128 KiB / 4 KiB).
+    assert(get(ram, data, 2) == 0x1b36 && get(ram, data + 77, 1) == 5)
+    assert(read(&controller, ram, 8) == 0x00010400 && get(ram, data + 80, 4) == 0x00010400)
+    assert(get(ram, data + 78, 2) == 1 && get(ram, data + 111, 1) == 1)
+    assert(get(ram, data + 261, 1) == 4 && get(ram, data + 768, 1) == u64(b'n'))
+    // Identify.NN at516 is one namespace; VWC at525 reports a volatile cache.
+    assert(get(ram, data + 516, 4) == 1 && get(ram, data + 525, 1) == 1)
+    assert(get(ram, admin_cq + 8, 4) == 1 && get(ram, admin_cq + 12, 4) == 0x00011234)
+    assert(controller.irq())
+    write(&controller, ram, 0x0c, 1) // INTMS masks legacy vector0
+    assert(!controller.irq())
+    write(&controller, ram, 0x10, 1)
+    assert(controller.irq())
+    // Program MSI-X vector0 and enable: common PCI message, unrelated to Arm.
+    write(&controller, ram, 0x2000, 0x1234567887650000, 8)
+    write(&controller, ram, 0x2008, 29)
+    write(&controller, ram, 0x200c, 0)
+    let _ = test.expect_ok(controller.config_access(0x42, 2, true, 0x8000, memory.dma(ram).pointee))
+    let message = test.expect_some(controller.next_message())
+    assert(message.address == 0x1234567887650000 && message.data == 29)
+    assert(!controller.irq())
+    write(&controller, ram, 0x1004, 1)
+    test.expect_none(controller.next_message())
+    assert(core.lock_mutex(shared.pointee).pointee.submits == 0)
+}
+@test func preferred_geometry_uuid_and_extended_log_offsets() {
+    var ram = memory.into_concurrent(test.expect_ok(memory.allocate(1024 * 1024))).device_port()
+    let shared = state()
+    core.lock_mutex(shared.pointee).pointee.physical = 4096
+    var controller = device(shared)
+    initialize(&controller, ram)
+    command(&ram, admin_sq, 6, 1, 1, data, 0, 0)
+    write(&controller, ram, 0x1000, 1)
+    drive(&controller, &ram)
+    assert(get(ram, data + 24, 1) == 16 && get(ram, data + 130, 1) == 9)
+    assert(get(ram, data + 64, 2) == 7 && get(ram, data + 66, 2) == 7 && get(ram, data + 72, 2) == 7)
+    assert(get(ram, data + 34, 2) == 0 && get(ram, data + 36, 2) == 0) // no larger atomic guarantee
+    command(&ram, admin_sq + 64, 6, 2, 1, data, 0, 3)
+    write(&controller, ram, 0x1000, 2)
+    drive(&controller, &ram)
+    assert(get(ram, data, 4) == 0x1003 && get(ram, data + 19, 1) == 1 && get(ram, data + 20, 4) == 0)
+    command(&ram, admin_sq + 128, 2, 3, 0xffffffff, data, 0, 3 | (1 << 15), 0, 8) // firmware log, RAE, offset8
+    write(&controller, ram, 0x1000, 3)
+    drive(&controller, &ram)
+    assert(get(ram, data, 4) == 0x20312e30) // space-padded "0.1 "
+    command(&ram, admin_sq + 192, 2, 4, 0xffffffff, data, 0, 2, 1) // NUMDU=1 exceeds MDTS
+    command(&ram, admin_sq + 256, 2, 5, 0xffffffff, data, 0, 2, 0, 512) // outside SMART log
+    write(&controller, ram, 0x1000, 5)
+    drive(&controller, &ram)
+    assert(get(ram, admin_cq + 3 * 16 + 14, 2) != 1 && get(ram, admin_cq + 4 * 16 + 14, 2) != 1)
+}
+@test func write_read_flush_busy_and_reset() {
+    var ram = memory.into_concurrent(test.expect_ok(memory.allocate(1024 * 1024))).device_port()
+    let shared = state()
+    var controller = device(shared)
+    initialize(&controller, ram)
+    io_queues(&controller, &ram)
+    for index in 0..<512 { put(&ram, data + u64(index), 1, u64(index % 251)) }
+    command(&ram, io_sq, 1, 3, 1, data, 0, 7, 0, 1 << 30) // one sector, LBA7, FUA
+    write(&controller, ram, 0x1008, 1)
+    core.lock_mutex(shared.pointee).pointee.busy = true
+    drive(&controller, &ram)
+    assert(get(ram, io_cq + 14, 2) == 0)
+    core.lock_mutex(shared.pointee).pointee.busy = false
+    drive(&controller, &ram)
+    assert(get(ram, io_cq + 14, 2) == 1)
+    assert(core.lock_mutex(shared.pointee).pointee.stable)
+    assert(core.lock_mutex(shared.pointee).pointee.writes == 1)
+    command(&ram, io_sq + 64, 2, 4, 1, data + 4096, 0, 7)
+    write(&controller, ram, 0x1008, 2)
+    drive(&controller, &ram)
+    for index in 0..<512 { assert(get(ram, data + 4096 + u64(index), 1) == u64(index % 251)) }
+    command(&ram, io_sq + 128, 0, 5, 0xffffffff) // Flush all namespaces
+    write(&controller, ram, 0x1008, 3)
+    drive(&controller, &ram)
+    assert(core.lock_mutex(shared.pointee).pointee.flushes == 1)
+    core.lock_mutex(shared.pointee).pointee.hold = true
+    command(&ram, io_sq + 192, 2, 6, 1, data + 8192)
+    write(&controller, ram, 0x1008, 4)
+    drive(&controller, &ram)
+    write(&controller, ram, 0x14, 0) // controller disable discards captured DMA plan
+    core.lock_mutex(shared.pointee).pointee.hold = false
+    drive(&controller, &ram)
+    assert(read(&controller, ram, 0x1c) == 0)
+    assert(get(ram, io_cq + 3 * 16 + 14, 2) == 0 && get(ram, data + 8192, 8) == 0)
+    assert(core.lock_mutex(shared.pointee).pointee.resets == 1)
+}
+@test func prp_validation_precedes_dma_and_storage() {
+    var ram = memory.into_concurrent(test.expect_ok(memory.allocate(1024 * 1024))).device_port()
+    let shared = state()
+    var controller = device(shared)
+    initialize(&controller, ram)
+    io_queues(&controller, &ram)
+    // Three data pages via PRP list; the last address is deliberately outside
+    // RAM. Failure may neither submit storage nor copy the valid first page.
+    put(&ram, prp_list, 8, data + 4096)
+    put(&ram, prp_list + 8, 8, 0xfffffffffffff000)
+    command(&ram, io_sq, 2, 7, 1, data, prp_list, 0, 0, 23) // 24 * 512 = 12 KiB
+    write(&controller, ram, 0x1008, 1)
+    drive(&controller, &ram)
+    assert(get(ram, io_cq + 14, 2) == 9) // SC4 Data Transfer Error, phase1
+    assert(get(ram, data, 8) == 0 && core.lock_mutex(shared.pointee).pointee.submits == 0)
+    put(&ram, prp_list + 8, 8, data + 8192)
+    command(&ram, io_sq + 64, 2, 8, 1, data, prp_list, 0, 0, 23)
+    write(&controller, ram, 0x1008, 2)
+    drive(&controller, &ram)
+    assert(get(ram, io_cq + 30, 2) == 1)
+    assert(get(ram, data, 8) == 0x5a5a5a5a5a5a5a5a && get(ram, data + 8192, 8) == 0x5a5a5a5a5a5a5a5a)
+    command(&ram, io_sq + 128, 1, 9, 1, data, 0, 0xffffffff, 0xffffffff)
+    write(&controller, ram, 0x1008, 3)
+    drive(&controller, &ram)
+    assert(get(ram, io_cq + 46, 2) == 0x101) // SC0x80 LBA Out of Range
+    assert(core.lock_mutex(shared.pointee).pointee.writes == 0)
+}
+@test func completion_backpressure_and_phase_wrap() {
+    var ram = memory.into_concurrent(test.expect_ok(memory.allocate(1024 * 1024))).device_port()
+    var controller = device(state())
+    initialize(&controller, ram)
+    for index in 0..<depth - 1 { command(&ram, admin_sq + u64(index * 64), 0xff, u16(index)) } // unsupported opcode
+    write(&controller, ram, 0x1000, 7)
+    drive(&controller, &ram)
+    assert(get(ram, admin_cq + 6 * 16 + 14, 2) == 3) // Invalid Opcode, phase1
+    command(&ram, admin_sq + 7 * 64, 0xff, 7)
+    write(&controller, ram, 0x1000, 0)
+    drive(&controller, &ram)
+    assert(get(ram, admin_cq + 7 * 16 + 14, 2) == 0) // full CQ stalls, no overwrite
+    write(&controller, ram, 0x1004, 7)
+    drive(&controller, &ram)
+    assert(get(ram, admin_cq + 7 * 16 + 14, 2) == 3)
+    command(&ram, admin_sq, 0xff, 8)
+    write(&controller, ram, 0x1000, 1)
+    drive(&controller, &ram)
+    assert(get(ram, admin_cq + 12, 4) == 0x00020008) // second lap P=0, CID8
+    write(&controller, ram, 0x1004, 5) // acknowledges more than produced: fatal, no DMA
+    assert(read(&controller, ram, 0x1c) & 2 != 0)
+}
+@test func read_only_failures_and_cache_flush_ordering() {
+    var ram = memory.into_concurrent(test.expect_ok(memory.allocate(1024 * 1024))).device_port()
+    let shared = state()
+    var readonly = device(shared, true)
+    initialize(&readonly, ram)
+    io_queues(&readonly, &ram)
+    command(&ram, io_sq, 1, 3, 1, data)
+    write(&readonly, ram, 0x1008, 1)
+    drive(&readonly, &ram)
+    assert(get(ram, io_cq + 14, 2) == 0x41) // SC0x20 Namespace Write Protected
+    assert(core.lock_mutex(shared.pointee).pointee.submits == 0)
+    var controller = device(shared)
+    initialize(&controller, ram)
+    // Disabling VWC must wait for the host flush, including a failed flush.
+    put(&ram, admin_cq + 14, 2, 0)
+    core.lock_mutex(shared.pointee).pointee.hold = true
+    command(&ram, admin_sq, 9, 1, 0, 0, 0, 6, 0)
+    write(&controller, ram, 0x1000, 1)
+    drive(&controller, &ram)
+    assert(get(ram, admin_cq + 14, 2) == 0)
+    assert(core.lock_mutex(shared.pointee).pointee.flushes == 1)
+    core.lock_mutex(shared.pointee).pointee.hold = false
+    drive(&controller, &ram)
+    command(&ram, admin_sq + 64, 10, 2, 0, 0, 0, 6) // Get VWC
+    write(&controller, ram, 0x1000, 2)
+    drive(&controller, &ram)
+    assert(get(ram, admin_cq + 16, 4) == 0)
+    write(&controller, ram, 0x14, 0x00464001) // normal shutdown notification
+    drive(&controller, &ram)
+    assert(read(&controller, ram, 0x1c) == 9) // RDY + SHST complete
+    assert(core.lock_mutex(shared.pointee).pointee.flushes == 2)
+}
+@test func namespace_identify_zero_address_and_async_limit() {
+    let ranges: [memory.Range; 1] = [memory.Range(base: 0, bytes: 128 * 1024)]
+    var ram = memory.into_concurrent(test.expect_ok(memory.allocate_ranges(ranges[0..<1]))).device_port()
+    var controller = device(state())
+    write(&controller, ram, 0x24, 0x00070007)
+    write(&controller, ram, 0x28, 0x1000, 8)
+    write(&controller, ram, 0x30, 0x2000, 8)
+    write(&controller, ram, 0x14, 0x00460001)
+    command(&ram, 0x1000, 6, 1, 1, 0) // namespace Identify writes a valid GPA zero
+    write(&controller, ram, 0x1000, 1)
+    drive(&controller, &ram)
+    assert(get(ram, 0, 8) == 512 && get(ram, 130, 1) == 9)
+    for index in 1..<6 { command(&ram, 0x1000 + u64(index * 64), 12, u16(index + 1)) } // AER
+    write(&controller, ram, 0x1000, 6)
+    drive(&controller, &ram)
+    assert(get(ram, 0x2000 + 30, 2) == 0x20b) // fifth AER exceeds AERL+1
+    assert(get(ram, 0x2000 + 24, 4) == 6) // current SQ head, not the older AER head
+}
+@test func chained_prp_list_and_failed_storage_do_not_scatter() {
+    var ram = memory.into_concurrent(test.expect_ok(memory.allocate(1024 * 1024))).device_port()
+    let shared = state()
+    var controller = device(shared)
+    initialize(&controller, ram)
+    io_queues(&controller, &ram)
+    // The initial list begins at a page's final QWORD, so that entry links
+    // another list. The data spans a short first page plus two complete pages.
+    let link = prp_list + 4096 - 8
+    let next = prp_list + 4096
+    put(&ram, link, 8, next)
+    put(&ram, next, 8, data + 4096)
+    put(&ram, next + 8, 8, data + 8192)
+    command(&ram, io_sq, 2, 3, 1, data + 3584, link, 0, 0, 16) // 17 sectors = 512 + 8192
+    core.lock_mutex(shared.pointee).pointee.fail = true
+    write(&controller, ram, 0x1008, 1)
+    drive(&controller, &ram)
+    assert(get(ram, io_cq + 14, 2) == 13) // Internal Error, phase1
+    assert(get(ram, data + 3584, 8) == 0 && get(ram, data + 8192, 8) == 0)
+    core.lock_mutex(shared.pointee).pointee.fail = false
+    command(&ram, io_sq + 64, 2, 4, 1, data + 3584, link, 0, 0, 16)
+    put(&ram, io_sq + 64 + 52, 4, 0x46) // advisory DSM: prefetch + sequential
+    write(&controller, ram, 0x1008, 2)
+    drive(&controller, &ram)
+    assert(get(ram, io_cq + 30, 2) == 1)
+    assert(get(ram, data + 3584, 8) == 0x5a5a5a5a5a5a5a5a)
+    assert(get(ram, data + 8192 + 4088, 8) == 0x5a5a5a5a5a5a5a5a)
+    command(&ram, admin_sq + 128, 2, 5, 0xffffffff, data, 0, (15 << 16) | 1) // 64-byte Error Information log
+    write(&controller, ram, 0x1000, 3)
+    drive(&controller, &ram)
+    assert(get(ram, data, 8) == 1 && get(ram, data + 8, 2) == 1)
+    assert(get(ram, data + 10, 2) == 3 && get(ram, data + 12, 2) == 12)
+}
+@test func invalid_controller_configuration_and_missing_queue_are_fatal() {
+    var ram = memory.into_concurrent(test.expect_ok(memory.allocate(1024 * 1024))).device_port()
+    let shared = state()
+    var controller = device(shared)
+    write(&controller, ram, 0x24, 0x00070007)
+    write(&controller, ram, 0x28, admin_sq, 8)
+    write(&controller, ram, 0x30, admin_cq, 8)
+    write(&controller, ram, 0x14, 0x00460081) // unsupported CC.MPS=1 (8 KiB)
+    assert(read(&controller, ram, 0x1c) == 2 && !controller.irq())
+    drive(&controller, &ram)
+    assert(core.lock_mutex(shared.pointee).pointee.submits == 0)
+    write(&controller, ram, 0x14, 0)
+    initialize(&controller, ram)
+    write(&controller, ram, 0x1008, 1) // SQ1 has not been created
+    assert(read(&controller, ram, 0x1c) == 3)
+    drive(&controller, &ram)
+    assert(core.lock_mutex(shared.pointee).pointee.submits == 0)
+}
+
+func arguments(_ words: ReadSpan<StaticString>) -> core.Array<core.Array<u8>> {
+    var result = core.buffer<core.Array<u8>>(capacity: words.count)
+    for word in words {
+        let text = core.string_bytes(word)
+        var bytes = core.buffer<u8>(capacity: text.count)
+        for byte in text { bytes.append(byte) }
+        result.append(core.freeze(consume bytes))
+    }
+    return core.freeze(consume result)
+}
+@test func disk_interface_cli_preserves_modes_and_requires_pci_disk() {
+    let valid = ["skopjemu-aarch64", "--machine", "virt-aarch64-v2", "--image", "unused", "--disk", "unused", "--disk-interface", "nvme", "--disk-ephemeral"]
+    let args = arguments(valid[0..<10])
+    let options = test.expect_ok(cli.parse(args))
+    assert(options.disks.count() == 1 && options.disks[0].slot == 1)
+    let settings = options.disks[0].options
+    assert(settings.interface == .nvme && settings.mode == .ephemeral)
+    let missing = ["skopjemu-aarch64", "--machine", "virt-aarch64-v2", "--image", "unused", "--disk-interface", "nvme"]
+    test.expect_err(cli.parse(arguments(missing[0..<7])))
+    let v1 = ["skopjemu-aarch64", "--image", "unused", "--disk", "unused", "--disk-interface", "nvme"]
+    test.expect_err(cli.parse(arguments(v1[0..<7])))
+    let invalid = ["skopjemu-aarch64", "--image", "unused", "--disk", "unused", "--disk-interface", "unknown"]
+    test.expect_err(cli.parse(arguments(invalid[0..<7])))
+}
+@test func disk_format_cli_is_per_attachment_and_requires_its_disk() {
+    let words = ["skopjemu-aarch64", "--machine", "virt-aarch64-v2", "--image", "unused", "--disk", "main", "--disk-format", "qcow2", "--usb-disk", "usb", "--usb-disk-format", "vhdx"]
+    let args = arguments(words[0..<13])
+    let options = test.expect_ok(cli.parse(args))
+    assert(options.disks.count() == 1 && options.disks[0].options.format == .qcow2)
+    assert(test.expect_some(options.usb_disk).format == .vhdx)
+    let missing = ["skopjemu-aarch64", "--image", "unused", "--disk-format", "qcow2"]
+    test.expect_err(cli.parse(arguments(missing[0..<5])))
+    let invalid = ["skopjemu-aarch64", "--image", "unused", "--disk", "main", "--disk-format", "qcow"]
+    test.expect_err(cli.parse(arguments(invalid[0..<7])))
+}
+
+@test func submission_capture_keeps_validated_prp_after_guest_rewrite() {
+    var ram = memory.into_concurrent(test.expect_ok(memory.allocate(1024 * 1024))).device_port()
+    var controller = device(state())
+    initialize(&controller, ram)
+    command(&ram, admin_sq, 6, 67, 0, data, 0, 1) // Identify Controller
+    var hostile = dma_fixture.RewriteAfterCapture(port: ram, target: admin_sq,
+        changed: admin_sq + 24, width: 8, value: 0xfffffffffffff000) // invalid PRP1 replacement
+    write(&controller, ram, 0x1000, 1)
+    controller.poll(&memory.dma_mut(&hostile).pointee)
+    assert(get(ram, admin_sq + 24, 8) == 0xfffffffffffff000)
+    assert(get(ram, data, 2) == 0x1b36) // original Identify destination
+    assert(get(ram, admin_cq + 12, 4) == (1 << 16) | 67) // success, phase1, original CID
+}

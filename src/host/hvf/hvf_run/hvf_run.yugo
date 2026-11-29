@@ -1,0 +1,155 @@
+import base.diagnostics
+import core
+import sync
+import hv
+import base.execution
+
+// Host execution coordination only. No guest addresses, RAM aliases, device
+// state or architectural registers cross this boundary.
+public const maximum_cpus: Int = 4 // bounded by the current board's CPU topology
+struct State {
+    var ids: [Optional<u64>; maximum_cpus] = [.none; maximum_cpus]
+    var batch: Bool = false
+    var stopping: Bool = false
+    var expected: u64 = 0 // logical-CPU bitmask, never native HVF handle bits
+    var arrived: u64 = 0
+    var failed: Bool = false
+    var independent: Bool = false
+    var blocked: u64 = 0 // per-owner entry gates for independent scheduling
+}
+struct Control {
+    let state: Mutex<State>
+    let changed: sync.Condvar
+}
+public struct Token {
+    private let control: sync.Shared<Control>
+
+    public func begin_independent() {
+        let locked = core.lock_mutex(self.control.pointee.state)
+        assert(!locked.pointee.batch && !locked.pointee.independent)
+        for id in locked.pointee.ids { assert(if let _ = id { false } else { true }) }
+        locked.pointee.independent = true
+        locked.pointee.blocked = (u64(1) << u64(maximum_cpus)) - 1
+    }
+    public func finish_independent() {
+        let locked = core.lock_mutex(self.control.pointee.state)
+        for id in locked.pointee.ids { assert(if let _ = id { false } else { true }) }
+        locked.pointee.independent = false
+    }
+    // Called before sending a new run command, never while an old run or reply
+    // is outstanding for this CPU. A concurrent kick closes this same gate.
+    public func allow_cpu(_ cpu: Int) {
+        let locked = core.lock_mutex(self.control.pointee.state)
+        assert(locked.pointee.independent)
+        locked.pointee.blocked &= ~(u64(1) << u64(cpu))
+    }
+    public func continuing_cpu(_ cpu: Int) -> Bool {
+        let locked = core.lock_mutex(self.control.pointee.state)
+        return locked.pointee.independent && locked.pointee.blocked & (u64(1) << u64(cpu)) == 0
+    }
+    public func kick_cpu(_ cpu: Int) {
+        let locked = core.lock_mutex(self.control.pointee.state)
+        assert(locked.pointee.independent)
+        locked.pointee.blocked |= u64(1) << u64(cpu)
+        cancel_registered(&locked.pointee, cpu)
+    }
+
+    public func capture_state(_ report: inout diagnostics.Report) {
+        let locked = core.lock_mutex(self.control.pointee.state)
+        report.group("hvf.gate")
+        report.flag("batch", locked.pointee.batch)
+        report.flag("stopping", locked.pointee.stopping)
+        report.flag("failed", locked.pointee.failed)
+        report.flag("independent", locked.pointee.independent)
+        report.value("blocked_cpu_mask", locked.pointee.blocked)
+        report.value("expected_cpu_mask", locked.pointee.expected)
+        report.value("arrived_cpu_mask", locked.pointee.arrived)
+        var active: u64 = 0
+        for cpu in 0..<maximum_cpus {
+            if let _ = locked.pointee.ids[cpu] { active |= u64(1) << u64(cpu) }
+        }
+        report.value("native_run_cpu_mask", active)
+        assert(active == 0 && !locked.pointee.batch)
+    }
+    // Called only with every previous owner reply collected. A start barrier
+    // prevents a fast primary trap from repeatedly starving unstarted workers.
+    public func begin_batch(_ participants: u64) {
+        let locked = core.lock_mutex(self.control.pointee.state)
+        let valid_cpus = (u64(1) << u64(maximum_cpus)) - 1
+        assert(!locked.pointee.batch && !locked.pointee.independent && participants != 0 && participants & ~valid_cpus == 0)
+        for id in locked.pointee.ids { assert(if let _ = id { false } else { true }) }
+        locked.pointee.batch = true
+        locked.pointee.stopping = false
+        locked.pointee.expected = participants
+        locked.pointee.arrived = 0
+    }
+    public func arrive(_ cpu: Int) -> Bool {
+        let bit = u64(1) << u64(cpu)
+        let locked = core.lock_mutex(self.control.pointee.state)
+        assert(locked.pointee.batch && locked.pointee.expected & bit != 0)
+        assert(locked.pointee.arrived & bit == 0)
+        locked.pointee.arrived |= bit
+        self.control.pointee.changed.notify_all()
+        var waiting = { [] (state: borrowing State) -> Bool in
+            return !state.stopping && state.arrived != state.expected
+        }
+        let ready = self.control.pointee.changed.wait_while(consume locked, self.control.pointee.state, &waiting)
+        return !ready.pointee.stopping
+    }
+    public func continuing() -> Bool {
+        let locked = core.lock_mutex(self.control.pointee.state)
+        return locked.pointee.batch && !locked.pointee.stopping
+    }
+    public func may_resume(_ kind: execution.Kind, performance_before: Bool, performance_after: Bool) -> Bool {
+        // Even a stale cancellation/WFE exit can coincide with elapsed PMU
+        // overflow. Publish either level transition before another native entry.
+        if performance_before != performance_after { return false }
+        if kind != .cpu_local && kind != .timeslice { return false }
+        // enter() rechecks this gate under the handle-registration lock, closing
+        // the race with a peer exit or watchdog kick after this decision.
+        return self.continuing()
+    }
+    public func finish_batch() {
+        let locked = core.lock_mutex(self.control.pointee.state)
+        for id in locked.pointee.ids { assert(if let _ = id { false } else { true }) }
+        locked.pointee.batch = false
+    }
+    // Registration and closing the gate use the same lock: a late owner either
+    // registers before cancellation or skips native entry. Handle zero is valid.
+    public func enter(_ cpu: Int, _ id: u64) -> Bool {
+        let locked = core.lock_mutex(self.control.pointee.state)
+        if locked.pointee.batch && locked.pointee.stopping { return false }
+        if locked.pointee.independent && locked.pointee.blocked & (u64(1) << u64(cpu)) != 0 { return false }
+        assert(if let _ = locked.pointee.ids[cpu] { false } else { true })
+        locked.pointee.ids[cpu] = .some(id)
+        return true
+    }
+    public func leave(_ cpu: Int) {
+        let locked = core.lock_mutex(self.control.pointee.state)
+        assert(if let _ = locked.pointee.ids[cpu] { true } else { false })
+        locked.pointee.ids[cpu] = .none
+    }
+    public func kick() {
+        let locked = core.lock_mutex(self.control.pointee.state)
+        if locked.pointee.batch { locked.pointee.stopping = true }
+        if locked.pointee.independent { locked.pointee.blocked = (u64(1) << u64(maximum_cpus)) - 1 }
+        self.control.pointee.changed.notify_all()
+        // Keep the lock through the SDK call. An owner cannot unregister and
+        // destroy a handle while cancellation still references it. Apple's
+        // hv_vcpus_exit also cancels the next run when entry has not happened yet.
+        for slot in 0..<maximum_cpus {
+            cancel_registered(&locked.pointee, slot)
+        }
+    }
+    public func failed() -> Bool { return core.lock_mutex(self.control.pointee.state).pointee.failed }
+}
+func cancel_registered(_ state: inout State, _ cpu: Int) {
+    if var id = state.ids[cpu] {
+        unsafe {
+            if hv.hv_vcpus_exit(&id, 1) != hv.HV_SUCCESS { state.failed = true }
+        }
+    }
+}
+public func token() -> Token {
+    return Token(control: sync.shared(Control(state: core.mutex(State()), changed: sync.condvar())))
+}

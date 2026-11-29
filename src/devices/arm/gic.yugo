@@ -1,0 +1,359 @@
+import base.checkpoint
+import base.diagnostics
+import core
+import base.memory
+
+const gic_route_offset: u64 = 0x6000 // IROUTER<n>: 8-byte register for INTID n
+const gic_route_any: u64 = 1 << 31 // IROUTER.IRM: any participating PE
+const gicr_waker: u64 = 0x14
+const gicr_processor_sleep: u64 = 1 << 1
+const gicr_children_asleep: u64 = 1 << 2 // model completes sleep/wake synchronously
+const gicr_last: u64 = 1 << 4 // GICR_TYPER.Last: final implemented redistributor
+const gic_iidr: u64 = 0x43b // IIDR.Implementer[11:0]=Arm; revision/product fields zero
+const gicd_group1_enable: u64 = 1 << 1 // GICD_CTLR.EnableGrp1 with DS=1
+const gicd_fixed_control: u64 = (1 << 6) | (1 << 4) // DS=1, ARE=1: one security state, affinity routing
+const gicd_type: u64 = (5 << 19) | 1 // IDbits=6-1; ITLinesNumber=64/32-1; no LPIs/security extensions
+const icc_split_eoi: u64 = 1 << 1 // ICC_CTLR_EL1.EOImode: EOI drops priority, DIR deactivates
+const icc_sre_enabled: u64 = (1 << 2) | (1 << 1) | 1 // ICC_SRE_EL1: DIB, DFB, SRE
+// Packed system selectors: op0[15:14], op1[13:11], CRn[10:7], CRm[6:3], op2[2:0].
+const icc_iar1_el1: u64 = 0xc660 // S3_0_C12_C12_0: acknowledge
+const icc_eoir1_el1: u64 = 0xc661 // S3_0_C12_C12_1: end interrupt
+const icc_hppir1_el1: u64 = 0xc662 // S3_0_C12_C12_2: highest pending
+const icc_bpr1_el1: u64 = 0xc663 // S3_0_C12_C12_3: binary point
+const icc_ctlr_el1: u64 = 0xc664 // S3_0_C12_C12_4: CPU interface control
+const icc_sre_el1: u64 = 0xc665 // S3_0_C12_C12_5: system register interface enable
+const icc_igrpen1_el1: u64 = 0xc667 // S3_0_C12_C12_7: Group 1 enable
+const icc_pmr_el1: u64 = 0xc230 // S3_0_C4_C6_0: priority mask
+const icc_dir_el1: u64 = 0xc659 // S3_0_C12_C11_1: deactivate
+const icc_rpr_el1: u64 = 0xc65b // S3_0_C12_C11_3: running priority
+const icc_sgi1r_el1: u64 = 0xc65d // S3_0_C12_C11_5: generate SGI
+// GIC PIDR2[7:4] identifies architecture version 3; low bits are Arm's
+// JEP106 identity. Linux probes this in both distributor and redistributor.
+const gic_pidr2_offset: u64 = 0xffe8
+const gic_pidr2_v3: u64 = 0x3b
+// Active-priority register selectors: S3_0_C12_C8_4 and S3_0_C12_C9_0.
+const icc_ap0r0_el1: u64 = 0xc644
+const icc_ap1r0_el1: u64 = 0xc648
+public const gic_max_cpus: Int = 4 // bounded machine profile, not an architectural GIC limit
+const gic_spi_count: Int = 32
+const gic_no_owner: Int = -1 // CPU zero is a valid active owner
+const gic_route_affinity: u64 = (0xff << 32) | 0xffffff // Aff3, Aff2, Aff1, Aff0
+const sgi_broadcast: u64 = 1 << 40 // SGI1R.IRM targets every PE except the sender
+const sgi_cluster_affinity: u64 = (0xff << 48) | (0xff << 32) | (0xff << 16)
+const sgi_range_selector: u64 = 15 << 44 // RS requires RSS, which we do not advertise
+
+// One distributor and distinct banked interfaces. Device SPI state is stored
+// once; changing its route cannot duplicate it or deactivate another PE's IRQ.
+// The board worker owns all state, regardless of how vCPU execution is scheduled.
+public struct Gic: checkpoint.Record {
+    public func valid_checkpoint() -> Bool {
+        if self.count < 1 || self.count > gic_max_cpus || self.priority_bits < 5 || self.priority_bits > 8 { return false }
+        if self.lpis.count() != 0 && self.lpis.count() != self.count { return false }
+        for owner in self.owners { if owner < gic_no_owner || owner >= self.count { return false } }
+        return true
+    }
+    public var priority_bits: Int = 8
+    public var distributor: Bool = false
+    private var shared: GicBank = GicBank()
+    private var cpus: [GicCpu; gic_max_cpus] = [GicCpu(); gic_max_cpus]
+    private let count: Int
+    private var routes: [u64; gic_spi_count] = [0; gic_spi_count]
+    private var owners: [Int; gic_spi_count] = [gic_no_owner; gic_spi_count]
+    private var lpis: core.Buffer<Lpis> // empty on v1, one per redistributor on v2
+
+    public func capture_state(_ report: inout diagnostics.Report) {
+        report.group("gic.distributor")
+        report.flag("enabled", self.distributor)
+        report.value("priority_bits", u64(self.priority_bits))
+        report.group("gic.spi")
+        self.shared.capture_state(&report)
+        for index in 0..<gic_spi_count {
+            let first_spi: Int = 32 // SGIs 0..15 and PPIs 16..31 precede shared interrupts
+            let intid = u64(index + first_spi)
+            report.value("route", self.routes[index], index: intid)
+            // Zero means no owner; CPU0 is encoded as one. GPA0 is unrelated.
+            report.value("owner_plus_one", u64(self.owners[index] + 1), index: intid)
+        }
+        for cpu in 0..<self.count {
+            report.group("gic.cpu", u64(cpu))
+            self.cpus[cpu].capture_state(&report)
+            // next() is a pure priority query, unlike IAR's acknowledge read.
+            report.value("next_intid", u64(self.next(cpu: cpu)))
+            if self.lpis.count() > cpu {
+                report.group("gic.lpi", u64(cpu))
+                self.lpis[cpu].capture_state(&report)
+            }
+        }
+    }
+
+    public func cpu_count() -> Int { return self.count }
+    public mutating func set_processor_sleep(_ asleep: Bool, cpu: Int) {
+        assert(cpu >= 0 && cpu < self.count)
+        // GICR_WAKER handshake completes synchronously in this model. Sleep
+        // gates delivery; it does not discard pending interrupts or programming.
+        // The platform power controller uses this same transition for PSCI.
+        self.cpus[cpu].asleep = asleep
+    }
+    public mutating func line(_ id: Int, _ high: Bool, cpu: Int = 0) {
+        assert(id >= 0 && id < gic_interrupt_count && cpu >= 0 && cpu < self.count)
+        if id < gic_private_count { self.cpus[cpu].interrupts.line(id, high) }
+        else { self.shared.line(id, high) }
+    }
+    func routed_to(_ id: Int, _ cpu: Int) -> Bool {
+        if id < gic_private_count { return true }
+        let route = self.routes[id - gic_private_count]
+        if route & gic_route_any == 0 { return route & gic_route_affinity == u64(cpu) }
+        // Deterministic 1-of-N routing: the first awake Group-1 interface wins.
+        // PMR/preemption do not move an interrupt between CPUs. If that PE masks
+        // it, it remains pending there until the priority becomes eligible.
+        for candidate in 0..<self.count {
+            if !self.cpus[candidate].asleep && self.cpus[candidate].cpu_enabled {
+                return candidate == cpu
+            }
+        }
+        return false
+    }
+    func priority(_ id: Int, _ cpu: Int) -> u64 {
+        if id >= gic_lpi_first { return self.lpis[cpu].priority(id, self.priority_mask()) }
+        return u64(if id < gic_private_count { self.cpus[cpu].interrupts.priority[id] } else { self.shared.priority[id] })
+    }
+    // Wired interrupts this PE may take: its own SGIs and PPIs, plus the SPIs
+    // currently routed to it. Each bank stores state only at its own INTIDs.
+    func wired_candidates(_ cpu: Int) -> u64 {
+        var eligible = self.cpus[cpu].interrupts.candidates() & gic_bank_bits
+        let shared_candidates = self.shared.candidates()
+        for id in gic_private_count..<gic_interrupt_count {
+            let bit = u64(1) << u64(id)
+            if shared_candidates & bit != 0 && self.routed_to(id, cpu) { eligible |= bit }
+        }
+        return eligible
+    }
+    public func next(cpu: Int = 0) -> Int {
+        assert(cpu >= 0 && cpu < self.count)
+        if !self.distributor || !self.cpus[cpu].cpu_enabled || self.cpus[cpu].asleep { return gic_spurious_intid }
+        let running = self.cpus[cpu].running_priority()
+        let gate = DeliveryGate(priority_mask: self.cpus[cpu].pmr, running_priority: running,
+            binary_point: self.cpus[cpu].effective_binary_point(self.priority_bits))
+        // Verified selection: smallest admitted priority value, lowest INTID among equals.
+        var best = highest_priority_wired_interrupt(self.wired_candidates(cpu),
+            self.cpus[cpu].interrupts.priority, self.shared.priority, gate)
+        var best_priority = if best == gic_spurious_intid { gic_no_priority } else { self.priority(best, cpu) }
+        if self.lpis.count() != 0 && self.lpis[cpu].enabled {
+            for index in 0..<self.lpis[cpu].pending.count() {
+                let pending = self.lpis[cpu].pending[index]
+                let priority = u64(pending.property & lpi_property_priority) & self.priority_mask()
+                if pending.property & lpi_property_enable != 0 && priority < self.cpus[cpu].pmr &&
+                   self.cpus[cpu].group_priority(priority, self.priority_bits) < running &&
+                   (priority < best_priority || (priority == best_priority && pending.id < best)) {
+                    best = pending.id
+                    best_priority = priority
+                }
+            }
+        }
+        return best
+    }
+    public mutating func acknowledge(cpu: Int = 0) -> u64 {
+        let id = self.next(cpu: cpu)
+        if id == gic_spurious_intid { return u64(id) }
+        assert(id < gic_interrupt_count) // LPIs require acknowledge_with_ram for bitmap DMA
+        let bit = u64(1) << u64(id)
+        if id < gic_private_count {
+            self.cpus[cpu].interrupts.pending &= ~bit
+            self.cpus[cpu].interrupts.active |= bit
+        } else {
+            self.shared.pending &= ~bit
+            self.shared.active |= bit
+            self.owners[id - gic_private_count] = cpu
+        }
+        let priority = self.priority(id, cpu)
+        self.cpus[cpu].activate(id, priority, self.priority_bits)
+        return u64(id)
+    }
+    mutating func deactivate(_ id: Int, _ cpu: Int) {
+        if id >= gic_lpi_first { return } // LPIs have no active state
+        let bit = u64(1) << u64(id)
+        if id < gic_private_count { self.cpus[cpu].interrupts.active &= ~bit }
+        else if self.owners[id - gic_private_count] == cpu {
+            self.shared.active &= ~bit
+            self.owners[id - gic_private_count] = gic_no_owner
+        }
+        // DIR for another PE's SPI is architecturally UNPREDICTABLE. Ignore it
+        // rather than allowing one CPU to corrupt another CPU's active state.
+    }
+    public mutating func eoi(_ id: Int, cpu: Int = 0) -> Result<(), StaticString> {
+        if id == gic_spurious_intid { return .ok(()) }
+        self.cpus[cpu].drop_priority(id)?
+        if !self.cpus[cpu].split_eoi { self.deactivate(id, cpu) }
+        return .ok(())
+    }
+    func priority_mask() -> u64 {
+        return (u64(255) << u64(8 - self.priority_bits)) & 255
+    }
+    public mutating func sys_read(_ reg: u64, cpu: Int = 0) -> Result<u64, StaticString> {
+        if cpu < 0 || cpu >= self.count { return .err("invalid GIC CPU interface") }
+        switch reg {
+        case icc_ap0r0_el1: return .ok(0) // Group 0 is absent in the nonsecure profile.
+        case icc_ap1r0_el1: return .ok(self.cpus[cpu].active_priority(self.priority_bits))
+        case icc_iar1_el1: return .ok(self.acknowledge(cpu: cpu))
+        case icc_hppir1_el1: return .ok(u64(self.next(cpu: cpu)))
+        case icc_pmr_el1: return .ok(self.cpus[cpu].pmr)
+        case icc_bpr1_el1: return .ok(self.cpus[cpu].effective_binary_point(self.priority_bits))
+        case icc_ctlr_el1:
+            return .ok((u64(self.priority_bits - 1) << 8) | (if self.cpus[cpu].split_eoi { icc_split_eoi } else { 0 }))
+        case icc_sre_el1: return .ok(icc_sre_enabled)
+        case icc_igrpen1_el1: return .ok(if self.cpus[cpu].cpu_enabled { 1 } else { 0 })
+        case icc_rpr_el1:
+            return .ok(if self.cpus[cpu].active.depth > 0 { self.cpus[cpu].running_priority() } else { gic_lowest_priority })
+        default: return .err("unsupported GIC system register")
+        }
+    }
+    public mutating func acknowledge_with_ram(_ ram: inout any memory.Dma, cpu: Int = 0) -> Result<u64, StaticString> {
+        let id = self.next(cpu: cpu)
+        if id < gic_lpi_first { return .ok(self.acknowledge(cpu: cpu)) }
+        let priority = self.priority(id, cpu)
+        // Finish pending-table DMA before committing the CPU's priority stack.
+        self.lpis[cpu].set_pending(id, false, &ram)?
+        self.cpus[cpu].activate(id, priority, self.priority_bits)
+        return .ok(u64(id))
+    }
+    public mutating func sys_read_with_ram(_ reg: u64, _ ram: inout any memory.Dma, cpu: Int = 0) -> Result<u64, StaticString> {
+        if reg == icc_iar1_el1 { return self.acknowledge_with_ram(&ram, cpu: cpu) }
+        return self.sys_read(reg, cpu: cpu)
+    }
+    public mutating func lpi_pending(_ id: Int, _ value: Bool, cpu: Int, _ ram: inout any memory.Dma) -> Result<(), StaticString> {
+        if cpu < 0 || cpu >= self.lpis.count() { return .err("invalid LPI redistributor") }
+        return self.lpis[cpu].set_pending(id, value, &ram)
+    }
+    public mutating func invalidate_lpis(_ ram: borrowing any memory.Dma) -> Result<(), StaticString> {
+        for cpu in 0..<self.lpis.count() { self.lpis[cpu].invalidate(ram)? }
+        return .ok(())
+    }
+    public mutating func move_lpi(_ id: Int, from source: Int, to target: Int, _ ram: inout any memory.Dma) -> Result<(), StaticString> {
+        if source == target { return .ok(()) }
+        if source < 0 || target < 0 || source >= self.lpis.count() || target >= self.lpis.count() { return .err("invalid LPI move target") }
+        if self.lpis[source].is_pending(id) {
+            self.lpis[target].set_pending(id, true, &ram)?
+            self.lpis[source].set_pending(id, false, &ram)?
+        }
+        return .ok(())
+    }
+    public mutating func move_all_lpis(from source: Int, to target: Int, _ ram: inout any memory.Dma) -> Result<(), StaticString> {
+        if source == target { return .ok(()) }
+        if source < 0 || target < 0 || source >= self.lpis.count() || target >= self.lpis.count() { return .err("invalid LPI move target") }
+        while self.lpis[source].pending.count() != 0 {
+            let id = self.lpis[source].pending[0].id
+            self.move_lpi(id, from: source, to: target, &ram)?
+        }
+        return .ok(())
+    }
+    public mutating func sys_write(_ reg: u64, _ value: u64, cpu: Int = 0) -> Result<(), StaticString> {
+        if cpu < 0 || cpu >= self.count { return .err("invalid GIC CPU interface") }
+        switch reg {
+        case icc_ap0r0_el1:
+            if value != 0 { return .err("GIC Group 0 active priorities are unsupported") }
+        case icc_ap1r0_el1:
+            if value != 0 || self.cpus[cpu].active.depth != 0 { return .err("GIC active-priority restoration is unsupported") }
+        case icc_eoir1_el1: return self.eoi(Int(value & 0xffffff), cpu: cpu) // INTID[23:0]
+        case icc_dir_el1:
+            if value >= u64(gic_lpi_first) && value < u64(gic_lpi_limit) { return .ok(()) } // LPIs have no deactivate operation
+            if value >= u64(gic_interrupt_count) { return .err("invalid GIC interrupt deactivation") }
+            self.deactivate(Int(value), cpu)
+        case icc_pmr_el1: self.cpus[cpu].pmr = value & self.priority_mask()
+        case icc_bpr1_el1: self.cpus[cpu].binary_point = value & 7 // BinaryPoint[2:0], upper RES0
+        case icc_ctlr_el1: self.cpus[cpu].split_eoi = value & icc_split_eoi != 0
+        case icc_sre_el1: if value & 1 == 0 { return .err("GIC memory CPU interface is not implemented") }
+        case icc_igrpen1_el1: self.cpus[cpu].cpu_enabled = value & 1 != 0
+        case icc_sgi1r_el1: self.send_sgi(value, cpu)
+        default: return .err("unsupported GIC system register write")
+        }
+        return .ok(())
+    }
+    mutating func send_sgi(_ value: u64, _ sender: Int) {
+        let id = (value >> 24) & 15 // SGI1R.INTID[27:24]
+        let broadcast = value & sgi_broadcast != 0
+        if !broadcast && value & (sgi_cluster_affinity | sgi_range_selector) != 0 { return }
+        for cpu in 0..<self.count {
+            let target = if broadcast { cpu != sender } else { value & (u64(1) << u64(cpu)) != 0 }
+            if target { self.cpus[cpu].interrupts.pending |= u64(1) << id }
+        }
+    }
+    public mutating func mmio(_ address: u64, _ width: Int, _ write: Bool, _ value: u64) -> Result<u64, StaticString> {
+        if width != 1 && width != 2 && width != 4 && width != 8 { return .err("invalid GIC access width") }
+        if address % u64(width) != 0 { return .err("unaligned GIC access") }
+        if address >= gic_redistributor_base && address - gic_redistributor_base < u64(self.count) * gic_redistributor_size {
+            let relative = address - gic_redistributor_base
+            let cpu = Int(relative / gic_redistributor_size)
+            let offset = relative % gic_redistributor_size
+            if offset == gic_pidr2_offset && width == 4 && !write { return .ok(gic_pidr2_v3) }
+            if offset < gic_sgi_frame_offset { return self.redistributor(cpu, offset, width, write, value) }
+            return self.cpus[cpu].interrupts.registers(offset - gic_sgi_frame_offset, width, write, value, 0, self.priority_mask())
+        }
+        if address < gic_distributor_base || address - gic_distributor_base >= gic_distributor_size { return .err("unmapped GIC address") }
+        let offset = address - gic_distributor_base
+        if offset == gic_pidr2_offset && width == 4 && !write { return .ok(gic_pidr2_v3) }
+        if offset < gic_igroup { return self.distributor_access(offset, width, write, value) }
+        if offset >= gic_route_offset + u64(gic_private_count * 8) && offset < gic_route_offset + u64(gic_interrupt_count * 8) {
+            return self.route_access(offset, width, write, value)
+        }
+        return self.shared.registers(offset, width, write, value, gic_private_count, self.priority_mask())
+    }
+    public mutating func access(_ address: u64, _ width: Int, _ write: Bool, _ value: u64, _ ram: borrowing any memory.Dma) -> Result<u64, StaticString> {
+        if width <= 0 || address % u64(width) != 0 { return .err("unaligned GIC access") }
+        if self.lpis.count() != 0 && address >= gic_redistributor_base && address - gic_redistributor_base < u64(self.count) * gic_redistributor_size {
+            let relative = address - gic_redistributor_base
+            let cpu = Int(relative / gic_redistributor_size)
+            if let result = self.lpis[cpu].registers(relative % gic_redistributor_size, width, write, value, ram)? { return .ok(result) }
+        }
+        return self.mmio(address, width, write, value)
+    }
+    mutating func redistributor(_ cpu: Int, _ offset: u64, _ width: Int, _ write: Bool, _ value: u64) -> Result<u64, StaticString> {
+        if offset == gicr_waker && width == 4 {
+            if write { self.set_processor_sleep(value & gicr_processor_sleep != 0, cpu: cpu) }
+            return .ok(if self.cpus[cpu].asleep { gicr_processor_sleep | gicr_children_asleep } else { 0 })
+        }
+        if write { return .err("unsupported GIC redistributor write") }
+        if offset == 0 && width == 4 { return .ok(0) } // GICR_CTLR: LPIs not yet advertised
+        if offset == 4 && width == 4 { return .ok(gic_iidr) }
+        // GICR_TYPER: Affinity_Value[63:32], Processor_Number[23:8], Last[4].
+        let typer = (u64(cpu) << 32) | (u64(cpu) << 8) | (if cpu == self.count - 1 { gicr_last } else { 0 }) |
+            (if self.lpis.count() != 0 { 1 } else { 0 }) // PLPIS[0], no direct-LPI or GICv4 extension
+        if offset == 8 && width == 8 { return .ok(typer) }
+        if offset == 8 && width == 4 { return .ok(typer & gic_bank_bits) }
+        if offset == 12 && width == 4 { return .ok(typer >> 32) }
+        return .err("unsupported GIC redistributor register")
+    }
+    mutating func distributor_access(_ offset: u64, _ width: Int, _ write: Bool, _ value: u64) -> Result<u64, StaticString> {
+        if width != 4 { return .err("invalid GIC distributor access width") }
+        if offset == 0 { // GICD_CTLR
+            if write { self.distributor = value & gicd_group1_enable != 0 }
+            return .ok(gicd_fixed_control | (if self.distributor { gicd_group1_enable } else { 0 }))
+        }
+        if write { return .err("unsupported GIC distributor write") }
+        switch offset {
+        case 4:
+            // v2 IDbits=14-1 and LPIS[17]; still only 64 SGI/PPI/SPI INTIDs.
+            return .ok(if self.lpis.count() != 0 { (13 << 19) | (1 << 17) | 1 } else { gicd_type })
+        case 8: return .ok(gic_iidr)
+        case 12: return .ok(0) // GICD_TYPER2: no optional extensions
+        default: return .err("unsupported GIC distributor register")
+        }
+    }
+    mutating func route_access(_ offset: u64, _ width: Int, _ write: Bool, _ value: u64) -> Result<u64, StaticString> {
+        if width != 4 && width != 8 { return .err("invalid GIC route access width") }
+        let index = Int((offset - gic_route_offset) / 8) - gic_private_count
+        let shift = (offset & 7) * 8
+        let field_mask: u64 = if width == 8 { ~u64(0) } else { gic_bank_bits << shift }
+        if write {
+            let route = (self.routes[index] & ~field_mask) | ((value << shift) & field_mask)
+            self.routes[index] = route & (gic_route_any | gic_route_affinity)
+        }
+        return .ok((self.routes[index] >> shift) & (if width == 8 { 0xffffffffffffffff } else { gic_bank_bits }))
+    }
+}
+
+public func gic(cpu_count: Int = 1, lpi: Bool = false) -> Gic {
+    assert(cpu_count >= 1 && cpu_count <= gic_max_cpus)
+    var redistributors = core.buffer<Lpis>(capacity: cpu_count)
+    if lpi { for _ in 0..<cpu_count { redistributors.append(lpis()) } }
+    return Gic(count: cpu_count, lpis: consume redistributors)
+}

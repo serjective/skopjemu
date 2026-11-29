@@ -1,0 +1,153 @@
+import core
+import sync
+import system
+
+public struct Owner {
+    let channel: Channel
+    var threads: core.Buffer<Thread<Int>>
+    deinit {
+        {
+            let state = core.lock_mutex(self.channel.control.pointee.state)
+            state.pointee.stop = true
+            if active(state.pointee.status.phase) { terminal(&state.pointee, .failed, "session stopped during file transfer") }
+            self.channel.control.pointee.changed.notify_one()
+        }
+        // No detached I/O: final shutdown can wait for a host syscall, but
+        // pause/reset and cancellation never join or borrow the file descriptor.
+        while let thread = self.threads.pop() { let _ = core.join(consume thread) }
+    }
+}
+struct HostFile {
+    var file: Optional<system.File>
+    mutating func perform(_ work: Work) -> Result<HostReply, StaticString> {
+        let request = work.request
+        if request.operation == .open {
+            self.file = .none
+            let opened = open_file(work.options)?
+            var size: Optional<u64> = .none
+            if work.options.direction == .put {
+                switch opened.info() {
+                case .err(_): return .err("could not inspect upload source")
+                case .ok(let info):
+                    if info.kind != .regular || info.size < 0 || u64(info.size) > maximum_bytes {
+                        return .err("upload source must be a regular file of at most 64 MiB")
+                    }
+                    size = .some(u64(info.size))
+                }
+            }
+            self.file = .some(consume opened)
+            return .ok(HostReply(bytes: empty(), size: size))
+        }
+        guard let file = inout self.file else {
+            if request.operation == .finish { return .ok(HostReply(bytes: empty())) }
+            return .err("host transfer file is not open")
+        }
+        if request.operation == .finish {
+            if work.options.direction == .get {
+                switch file.pointee.sync() { case .err(_): return .err("download file sync failed"); case .ok(_): {} }
+            }
+            switch file.pointee.close() { case .err(_): return .err("host transfer file close failed"); case .ok(_): {} }
+            return .ok(HostReply(bytes: empty()))
+        }
+        if request.count < 0 || request.count > chunk_bytes || request.offset > maximum_bytes ||
+            u64(request.count) > maximum_bytes - request.offset { return .err("host file transfer exceeds bounds") }
+        var result = core.buffer<u8>(capacity: request.count)
+        var scratch = core.buffer_repeating<u8>(0, count: request.count)
+        var done = 0
+        while done < request.count {
+            var count = 0
+            if request.operation == .read {
+                let span = scratch.mutable_span()
+                switch file.pointee.read_at(inout span[done..<request.count], offset: Int(request.offset) + done) {
+                case .err(let error): if error.kind == .interrupted { continue }; return .err("upload source read failed")
+                case .ok(let amount): count = amount
+                }
+            } else {
+                if request.bytes.count() != request.count { return .err("invalid host download chunk") }
+                let span = request.bytes.span()
+                switch file.pointee.write_at(span[done..<request.count], offset: Int(request.offset) + done) {
+                case .err(let error): if error.kind == .interrupted { continue }; return .err("download file write failed")
+                case .ok(let amount): count = amount
+                }
+            }
+            if count <= 0 || count > request.count - done { return .err("short host file transfer; source may have changed") }
+            done += count
+        }
+        if request.operation == .read {
+            if !core.try_append_bytes(&result, scratch.span()) { return .err("upload chunk allocation failed") }
+        }
+        return .ok(HostReply(bytes: sync.freeze(consume result)))
+    }
+}
+func open_file(_ options: Options) -> Result<system.File, StaticString> {
+    unsafe {
+        let allocator = core.allocator()
+        let path = options.host_path.span()
+        if options.direction == .put {
+            // Like raw disks, ordinary FIFO/device paths are rejected before
+            // open. Concurrent external path replacement is outside this file
+            // contract; the opened descriptor's regular-file check is final.
+            switch system.os_files().directory(core.string_bytes("."), allocator: allocator) {
+            case .err(_): return .err("could not inspect upload directory")
+            case .ok(let directory):
+                switch directory.info(path, follow_links: true, allocator: allocator) {
+                case .err(_): return .err("could not inspect upload source")
+                case .ok(let info): if info.kind != .regular { return .err("upload source must be a regular file") }
+                }
+            }
+        }
+        // Downloads create a new private file. O_EXCL also rejects a symlink
+        // destination and preserves existing files, including on a failed copy.
+        let settings = system.OpenOptions(access: if options.direction == .put { .read } else { .write },
+            creation: if options.direction == .put { .existing } else { .create_new }, permissions: 384) // 0600
+        switch system.open_with(path, options: settings, allocator: allocator) {
+        case .err(_): return .err("could not open transfer file; downloads require a new host path")
+        case .ok(let descriptor): return .ok(system.adopt_descriptor(descriptor))
+        }
+    }
+}
+func worker(_ channel: Channel) -> Int {
+    var host = HostFile(file: .none)
+    while true {
+        var work: Optional<Work> = .none
+        var cleanup = false
+        {
+            let locked = core.lock_mutex(channel.control.pointee.state)
+            var waiting = { [] (state: borrowing State) -> Bool in
+                if let _ = state.request { return false }
+                return !state.stop && !state.cleanup
+            }
+            let state = channel.control.pointee.changed.wait_while(consume locked, channel.control.pointee.state, &waiting)
+            if state.pointee.stop { return 0 }
+            cleanup = state.pointee.cleanup
+            work = state.pointee.request
+            state.pointee.request = .none
+        }
+        if cleanup {
+            host.file = .none
+            let state = core.lock_mutex(channel.control.pointee.state)
+            state.pointee.cleanup = false
+            state.pointee.busy = false
+        } else if let item = work {
+            let result = host.perform(item)
+            let state = core.lock_mutex(channel.control.pointee.state)
+            if item.generation == state.pointee.status.generation {
+                if item.request.operation == .open && item.options.direction == .get {
+                    if case .ok(_) = result { state.pointee.status.destination_started = true }
+                }
+                if active(state.pointee.status.phase) { state.pointee.reply = .some(result) }
+            }
+            state.pointee.busy = false
+        }
+    }
+}
+public func start(_ channel: Channel, enabled: Bool) -> Result<Owner, StaticString> {
+    var threads = core.buffer<Thread<Int>>(capacity: 1)
+    if enabled {
+        switch core.try_spawn(worker, channel) {
+        case .err(_): return .err("could not start guest file-transfer worker")
+        case .ok(let thread): threads.append(consume thread)
+        }
+    }
+    return .ok(Owner(channel: channel, threads: consume threads))
+}

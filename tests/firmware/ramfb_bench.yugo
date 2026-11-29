@@ -1,0 +1,140 @@
+// Actual firmware scanout with no VM, window, native presenter or guest disk.
+// Measure only Ramfb.poll; setup, guest writes, validation and output are outside
+// the timer. Stopped RAM is a comparison for copy cost, not a safe substitute for
+// the concurrent port in a running multi-CPU VM.
+import core
+import sync
+import system
+import test
+import machines.virt.cli
+import base.memory
+import firmware
+import frontend.display
+
+const iterations: Int = 60 // a bounded sample set, not a host-speed pass threshold
+const sample_step_us: u64 = 20000 // beyond ramfb's 16,667-us sample interval
+const ram_bytes: Int = 32 * 1024 * 1024 // holds the 20,736,000-byte 2880x1800 BGRA image
+const pixel_gpa: u64 = memory.ram_base
+const dark: u8 = 0x25 // arbitrary distinct patterns; every channel changes
+const light: u8 = 0xa6
+enum Workload: Int, core.Equatable { case unchanged; case pixel; case full }
+func now() -> Int { unsafe { return sync.monotonic_nanoseconds() } }
+func write_big_endian_field(_ bytes: WriteSpan<u8>, _ offset: Int,
+                           _ field_bytes: Int, _ value: u64) {
+    for index in 0..<field_bytes {
+        bytes[offset + index] = u8(truncating: value >> u64((field_bytes - index - 1) * 8))
+    }
+}
+func config(_ width: Int, _ height: Int) -> core.Array<u8> {
+    var bytes = core.buffer_repeating<u8>(0, count: 28)
+    // Independent ramfb wire record: big-endian address:u64, fourcc:u32, flags:u32,
+    // width:u32, height:u32, stride:u32. Zero flags select the supported profile.
+    write_big_endian_field(bytes.mutable_span(), 0, 8, pixel_gpa)
+    write_big_endian_field(bytes.mutable_span(), 8, 4, 0x34325258) // DRM fourcc XR24, bytes B,G,R,X
+    write_big_endian_field(bytes.mutable_span(), 16, 4, u64(width))
+    write_big_endian_field(bytes.mutable_span(), 20, 4, u64(height))
+    write_big_endian_field(bytes.mutable_span(), 24, 4, u64(width * display.bytes_per_pixel))
+    return core.freeze(consume bytes)
+}
+func copy_image(_ ram: inout any memory.Dma, _ pixels: ReadSpan<u8>, _ row_bytes: Int) -> Result<(), StaticString> {
+    // Concurrent DMA deliberately bounds each payload operation. Whole images
+    // exceed that bound; row copies keep benchmark setup within the real API.
+    var offset = 0
+    while offset < pixels.count {
+        ram.copy(pixels[offset..<offset + row_bytes], at: pixel_gpa + u64(offset))?
+        offset += row_bytes
+    }
+    return .ok(())
+}
+func complete_scan(_ scanout: inout firmware.Ramfb, _ ram: borrowing any memory.Dma,
+                   polls: Int, microseconds: u64) -> Result<(), StaticString> {
+    // Ramfb yields after four tiles. Time all batches of one full scan so the
+    // old one-poll baseline remains comparable; this is total work, not the
+    // duration of a single interruption to device/CPU servicing.
+    for _ in 0..<polls { scanout.poll(ram, microseconds: microseconds)? }
+    return .ok(())
+}
+func measure(_ ram: inout any memory.Dma, _ width: Int, _ height: Int,
+             concurrent: Bool) -> Result<(), StaticString> {
+    let columns = (width + display.tile_edge - 1) / display.tile_edge
+    let rows = (height + display.tile_edge - 1) / display.tile_edge
+    let polls_per_scan = (columns * rows + 3) / 4 // four-tile checkpoint budget
+    let image_bytes = width * height * display.bytes_per_pixel
+    let patterns: [core.Array<u8>; 2] = [
+        core.freeze(core.buffer_repeating<u8>(dark, count: image_bytes)),
+        core.freeze(core.buffer_repeating<u8>(light, count: image_bytes))]
+    let configuration = config(width, height)
+    let workloads: [Workload; 3] = [.unchanged, .pixel, .full]
+    for scenario in workloads[0..<3] {
+        copy_image(&ram, patterns[0].span(), width * display.bytes_per_pixel)?
+        let output = display.port()
+        var scanout = firmware.ramfb(output)
+        scanout.apply(configuration.span(), ram)?
+        complete_scan(&scanout, ram, polls: polls_per_scan, microseconds: 0)?
+        var timestamp_us = sample_step_us
+        // Warm allocator/cache state with real scans without including cold setup.
+        for _warmup in 0..<4 {
+            complete_scan(&scanout, ram, polls: polls_per_scan, microseconds: timestamp_us)?
+            timestamp_us += sample_step_us
+        }
+        var times = core.buffer<Int>(capacity: iterations)
+        var revision = output.snapshot().revision
+        for iteration in 0..<iterations {
+            let pattern = (iteration + 1) % 2
+            if scenario == .full { copy_image(&ram, patterns[pattern].span(), width * display.bytes_per_pixel)? }
+            if scenario == .pixel {
+                // Only the final pixel changes; all earlier tiles stay identical.
+                let source = patterns[pattern].span()
+                ram.copy(source[0..<display.bytes_per_pixel],
+                    at: pixel_gpa + u64(image_bytes - display.bytes_per_pixel))?
+            }
+            let started = now()
+            complete_scan(&scanout, ram, polls: polls_per_scan, microseconds: timestamp_us)?
+            times.append(now() - started)
+            timestamp_us += sample_step_us
+            let next = output.snapshot().revision
+            if scenario == .unchanged { assert(next == revision) }
+            else { assert(next != revision) }
+            revision = next
+        }
+        // An even iteration count returns all three scenarios to the dark
+        // pattern. Check every captured byte, outside the measured interval.
+        let frame = test.expect_some(display.capture(output.snapshot()))
+        assert(frame.width == width && frame.height == height)
+        assert(frame.pixels.count() == image_bytes)
+        for byte in frame.pixels.span() { assert(byte == dark) }
+        // Header followed by one elapsed-nanosecond value per complete scan.
+        print(width)
+        print(height)
+        let mode: Int = if concurrent { 1 } else { 0 }
+        print(mode)
+        print(scenario.raw_value())
+        print(iterations)
+        for elapsed in times.span() { print(elapsed) }
+    }
+    return .ok(())
+}
+func run_size(_ width: Int, _ height: Int, reverse: Bool) -> Result<(), StaticString> {
+    for slot in 0..<2 {
+        let concurrent = if reverse { slot == 0 } else { slot == 1 }
+        var ram = memory.allocate(ram_bytes)?
+        if concurrent {
+            let shared = memory.into_concurrent(consume ram)
+            var port = shared.device_port()
+            measure(&memory.dma_mut(&port).pointee, width, height, concurrent: true)?
+        } else {
+            measure(&memory.dma_mut(&ram).pointee, width, height, concurrent: false)?
+        }
+    }
+    return .ok(())
+}
+func main() -> Int {
+    let args = test.expect_ok(system.Environment.arguments(allocator: core.allocator()))
+    assert(args.count() == 2)
+    let reverse = cli.equal(args[1].span(), "concurrent-first")
+    assert(reverse || cli.equal(args[1].span(), "stopped-first"))
+    test.expect_ok(run_size(1024, 768, reverse: reverse))
+    test.expect_ok(run_size(1920, 1080, reverse: reverse))
+    test.expect_ok(run_size(2880, 1800, reverse: reverse))
+    return 0
+}

@@ -1,0 +1,242 @@
+import core
+import devices.storage
+import host.filelock as host_filelock
+import sync
+
+enum RebaseOption: core.Equatable {
+    case help
+    case format
+    case backing_format
+    case backing
+    case header_only // -u changes only the backing reference in the header.
+    case progress
+    case quiet
+    case rejected(StaticString)
+}
+func rebase_option_table() -> [OptionSpec<RebaseOption>; 12] {
+    return [
+        OptionSpec<RebaseOption>(short: b'h', long: "help", takes_value: false, id: .help),
+        OptionSpec<RebaseOption>(short: b'f', long: "", takes_value: true, id: .format),
+        OptionSpec<RebaseOption>(short: b'F', long: "", takes_value: true, id: .backing_format),
+        OptionSpec<RebaseOption>(short: b'b', long: "", takes_value: true, id: .backing),
+        OptionSpec<RebaseOption>(short: b'u', long: "", takes_value: false, id: .header_only),
+        OptionSpec<RebaseOption>(short: b'p', long: "", takes_value: false, id: .progress),
+        OptionSpec<RebaseOption>(short: b'q', long: "", takes_value: false, id: .quiet),
+        OptionSpec<RebaseOption>(short: b't', long: "", takes_value: true, id: .rejected("option '-t' (QEMU cache modes)")),
+        OptionSpec<RebaseOption>(short: b'T', long: "", takes_value: true, id: .rejected("option '-T' (QEMU cache modes)")),
+        OptionSpec<RebaseOption>(short: b'U', long: "force-share", takes_value: false, id: .rejected("option '-U' (--force-share); skopjemu-img always takes the image's advisory lock")),
+        OptionSpec<RebaseOption>(short: b'c', long: "compress", takes_value: false, id: .rejected("option '-c' (compressed rebase)")),
+        OptionSpec<RebaseOption>(short: 0, long: "image-opts", takes_value: false, id: .rejected("option '--image-opts' (block-driver option strings)")),
+    ]
+}
+
+struct RebaseRequest {
+    var filename: Int = -1
+    var positionals: Int = 0
+    var format_name: Optional<OptionValue> = .none
+    var backing_format: Optional<OptionValue> = .none
+    var backing: Optional<OptionValue> = .none
+    var header_only: Bool = false // -u
+    var progress: Bool = false
+    var quiet: Bool = false
+}
+
+func parse_rebase(_ args: borrowing core.Array<core.Array<u8>>, _ first: Int) -> Result<Optional<RebaseRequest>, Failure> {
+    let table = rebase_option_table()
+    var scanner = scanner(first: first)
+    var request = RebaseRequest()
+    while let token = scanner.next(args, table[0..<12])? {
+        switch token {
+        case .positional(let index):
+            request.filename = index
+            request.positionals += 1
+        case .option(let option, let value):
+            switch option {
+            case .help: return .ok(.none)
+            case .format: request.format_name = value
+            case .backing_format: request.backing_format = value
+            case .backing: request.backing = value
+            case .header_only: request.header_only = true
+            case .progress: request.progress = true
+            case .quiet: request.quiet = true
+            case .rejected(let message): return .err(unsupported_message(message))
+            }
+        }
+    }
+    if request.positionals != 1 { return .err(usage_message("Expecting one image file name")) }
+    if !request.header_only {
+        if case .none = request.backing { return .err(usage_message("Must specify backing file (-b) or use unsafe mode (-u)")) }
+    }
+    return .ok(.some(request))
+}
+
+// An unsupported -F format can be recognized here but cannot be opened.
+func backing_format_argument(_ name: ReadSpan<u8>) -> Result<storage.Format, Failure> {
+    for format in [storage.Format.raw, .qcow2, .vhdx] {
+        if same_bytes(name, core.string_bytes(storage.format_name(format))) { return .ok(format) }
+    }
+    if qemu_driver_known(name) {
+        var message = text_of("backing format ")
+        message.quoted(name)
+        message.literal(" (skopjemu-img supports raw, qcow2 and vhdx)")
+        return .err(unsupported_failure(consume message))
+    }
+    var message = text_of("Invalid format name: ")
+    message.quoted(name)
+    return .err(operation_failure(consume message))
+}
+
+// "Could not change the backing file to 'NAME': REASON". Display an
+// absent -b name as "(null)".
+func backing_change_failure(_ args: borrowing core.Array<core.Array<u8>>, _ backing: Optional<OptionValue>,
+                            _ reason: StaticString) -> Failure {
+    var message = text_of("Could not change the backing file to ")
+    if let value = backing { message.quoted(value_bytes(args, value)) } else { message.literal("'(null)'") }
+    message.literal(": ")
+    message.literal(reason)
+    return operation_failure(consume message)
+}
+
+public func rebase_command(_ args: borrowing core.Array<core.Array<u8>>, _ first: Int) -> Result<Completion, Failure> {
+    guard let request = parse_rebase(args, first)? else { return .ok(.help_requested) }
+    var progress = percent_progress(request.progress && !request.quiet, step: rebase_progress_step)
+    progress.print(0)
+    // Report completion after attempting the header switch, even on failure.
+    var switch_attempted = false
+    let result = if request.header_only { rebase_unsafe(args, request, &switch_attempted) }
+                 else { rebase_safe(args, request, &progress, &switch_attempted) }
+    if switch_attempted { progress.print(progress_complete) }
+    progress.end()
+    return result
+}
+
+// The format named by -F, and the reference the header will hold: an empty
+// -b, like none, removes it, and -F is then ignored.
+struct RebaseTarget {
+    let reference: Optional<storage.BackingReference>
+    let format: storage.Format // -F, or .auto to detect the new backing file's format
+}
+func rebase_target(_ args: borrowing core.Array<core.Array<u8>>, _ request: borrowing RebaseRequest) -> Result<RebaseTarget, Failure> {
+    var backing_format: Optional<storage.Format> = .none
+    if let name = request.backing_format { backing_format = .some(backing_format_argument(value_bytes(args, name))?) }
+    var reference: Optional<storage.BackingReference> = .none
+    if let value = request.backing {
+        let name = value_bytes(args, value)
+        if name.count > 0 { reference = .some(storage.BackingReference(name: sync.share_array(bytes_of(name)), format: backing_format)) }
+    }
+    return .ok(RebaseTarget(reference: reference, format: backing_format ?? .auto))
+}
+
+func open_rebased_image(_ args: borrowing core.Array<core.Array<u8>>, _ request: borrowing RebaseRequest,
+                        _ parents: storage.ParentAccess) -> Result<storage.EditableImage, Failure> {
+    let filename = args[request.filename]
+    var format = storage.Format.auto
+    if let name = request.format_name { format = requested_format(value_bytes(args, name), image: filename.span())? }
+    let image = open_editable_image(filename, format, parents)?
+    if format == .auto && image.format == .raw { probed_raw_warning(filename.span()) }
+    return .ok(consume image)
+}
+
+func header_failure(_ args: borrowing core.Array<core.Array<u8>>, _ request: borrowing RebaseRequest,
+                    _ failure: storage.BackingChangeFailure) -> Failure {
+    switch failure {
+    case .format_required: return backing_change_failure(args, request.backing, "backing format must be specified")
+    case .not_supported: return backing_change_failure(args, request.backing, "Operation not supported")
+    case .invalid_argument: return backing_change_failure(args, request.backing, "Invalid argument")
+    case .no_space: return backing_change_failure(args, request.backing, "No space left in the file header")
+    case .unsupported(let reason): return unsupported_message(reason)
+    case .failed: return backing_change_failure(args, request.backing, "Input/output error")
+    }
+}
+
+func rebase_unsafe(_ args: borrowing core.Array<core.Array<u8>>, _ request: borrowing RebaseRequest,
+                   _ switch_attempted: inout Bool) -> Result<Completion, Failure> {
+    let image = open_rebased_image(args, request, .none)?
+    let target = rebase_target(args, request)?
+    let RebaseTarget(reference: reference, format: _format) = consume target
+    switch_attempted = true
+    switch storage.change_backing(consume image, reference) {
+    case .ok(_): return .ok(.success)
+    case .err(let failure): return .err(header_failure(args, request, failure))
+    }
+}
+
+// The new backing file, opened read-only like the old chain, and its depth
+// in that chain when it is already part of it. A relative name is resolved
+// against the image's directory.
+struct NewBacking {
+    var opened: Optional<storage.OpenedImage>
+    let prefix_depth: Optional<u32>
+}
+func open_new_backing(_ args: borrowing core.Array<core.Array<u8>>, _ request: borrowing RebaseRequest,
+                      _ image: borrowing storage.EditableImage, _ format: storage.Format) -> Result<NewBacking, Failure> {
+    guard let value = request.backing else { return .ok(NewBacking(opened: .none, prefix_depth: .none)) }
+    let name = value_bytes(args, value)
+    if name.count == 0 { return .ok(NewBacking(opened: .none, prefix_depth: .none)) }
+    let filename = args[request.filename]
+    let path: core.Array<u8>
+    switch storage.backing_path(child: .some(filename), name: name) {
+    case .err(let reason): return .err(new_backing_failure(name, open_failure(name, reason)))
+    case .ok(let found): path = found
+    }
+    let locked: host_filelock.Opened
+    switch host_filelock.open_identified(path.span(), writable: false) {
+    case .err(let reason): return .err(new_backing_failure(name, open_failure(path.span(), reason)))
+    case .ok(let found): locked = consume found
+    }
+    let host_filelock.Opened(file: file, identity: identity) = consume locked
+    let prefix_depth = storage.chain_depth(image, identity)
+    switch storage.decode_image(consume file, format: format, mode: .read_only, path: .some(path), identity: .some(identity)) {
+    case .err(let reason): return .err(new_backing_failure(name, open_failure(path.span(), reason)))
+    case .ok(let opened): return .ok(NewBacking(opened: .some(consume opened), prefix_depth: prefix_depth))
+    }
+}
+// "Could not open new backing file 'NAME': " before the open failure.
+func new_backing_failure(_ name: ReadSpan<u8>, _ failure: Failure) -> Failure {
+    var message = text_of("Could not open new backing file ")
+    message.quoted(name)
+    message.literal(": ")
+    message.raw(failure.message.span())
+    return operation_failure(consume message)
+}
+
+// Advance progress by 100 / (size / 2 MiB) per compared chunk,
+// computed as int64 division and then in single precision.
+struct RebaseMeter: storage.RebaseProgress {
+    var percent: PercentProgress
+    let per_chunk: f32
+    mutating func rebase_chunk_done() { self.percent.advance(self.per_chunk) }
+}
+func rebase_chunk_percent(_ capacity: u64) -> f32 {
+    let chunk: u64 = 2 * 1024 * 1024 // Maximum bytes compared per step.
+    let chunks = capacity / core.min(capacity, chunk)
+    let whole: f32 = 100.0
+    return whole / f32(chunks)
+}
+
+func rebase_safe(_ args: borrowing core.Array<core.Array<u8>>, _ request: borrowing RebaseRequest,
+                 _ progress: inout PercentProgress, _ switch_attempted: inout Bool) -> Result<Completion, Failure> {
+    let image = open_rebased_image(args, request, .chain)?
+    let target = rebase_target(args, request)?
+    let RebaseTarget(reference: reference, format: format) = consume target
+    let new_backing = open_new_backing(args, request, image, format)?
+    let NewBacking(opened: opened, prefix_depth: prefix_depth) = consume new_backing
+    var meter = RebaseMeter(percent: progress, per_chunk: rebase_chunk_percent(image.capacity))
+    let result = storage.rebase_image(consume image, consume opened, prefix_depth: prefix_depth, reference, &meter)
+    progress = meter.percent
+    switch result {
+    case .ok(_):
+        switch_attempted = true
+        return .ok(.success)
+    case .err(let failure):
+        switch failure {
+        case .metadata: return .err(operation_message("error while reading image metadata: Input/output error"))
+        case .old_backing: return .err(operation_message("error while reading from old backing file"))
+        case .new_backing: return .err(operation_message("error while reading from new backing file"))
+        case .write: return .err(operation_message("Error while writing to COW image: Input/output error"))
+        case .header(let header):
+            switch_attempted = true
+            return .err(header_failure(args, request, header))
+        }
+    }
+}

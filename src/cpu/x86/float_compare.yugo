@@ -1,0 +1,132 @@
+import base.memory
+
+// IEEE binary32/64 layouts, interpreted as integers to keep guest semantics
+// independent of host FPCR, FPSR, NaN propagation and exception masks.
+public struct FloatComparisonFormat {
+    public var sign: u64
+    public var infinity: u64 // All exponent bits one, fraction zero.
+    public var minimum_normal: u64 // Exponent one, fraction zero.
+    public var quiet_nan: u64 // Most significant fraction bit distinguishes QNaN.
+}
+public func float_comparison_format(_ width: Int) -> FloatComparisonFormat {
+    assert(width == 4 || width == 8)
+    let fraction_bits: u64 = if width == 4 { 23 } else { 52 }
+    let exponent_bits: u64 = if width == 4 { 8 } else { 11 }
+    return FloatComparisonFormat(sign: u64(1) << u64(width * 8 - 1),
+        infinity: ((u64(1) << exponent_bits) - 1) << fraction_bits,
+        minimum_normal: u64(1) << fraction_bits, quiet_nan: u64(1) << (fraction_bits - 1))
+}
+public func float_compare_operation(_ operation: Operation) -> Bool {
+    return float_extremum_operation(operation) || operation == .compare_float_ordered || operation == .compare_float_quiet ||
+        operation == .compare_float_mask || packed_float_compare_operation(operation)
+}
+public func packed_float_compare_operation(_ operation: Operation) -> Bool {
+    return operation == .compare_packed_float_mask || operation == .packed_float_minimum || operation == .packed_float_maximum
+}
+public func float_extremum_operation(_ operation: Operation) -> Bool {
+    return operation == .float_minimum || operation == .float_maximum
+}
+struct FloatComparison {
+    var left: u64 // Low scalar values after DAZ conversion; NaN encodings are unaltered.
+    var right: u64
+    var less: Bool = false
+    var equal: Bool = false
+    var unordered: Bool = false
+    var status: u64 = 0
+}
+public func float_predicate_signaling(_ predicate: u64) -> Bool {
+    return predicate == 1 || predicate == 2 || predicate == 5 || predicate == 6
+}
+func float_predicate(_ comparison: FloatComparison, _ predicate: u64) -> Bool {
+    switch predicate {
+    case 0: return comparison.equal // EQ ordered, quiet.
+    case 1: return comparison.less // LT ordered, signaling.
+    case 2: return comparison.less || comparison.equal // LE ordered, signaling.
+    case 3: return comparison.unordered
+    case 4: return !comparison.equal // NEQ unordered, quiet.
+    case 5: return !comparison.less // NLT unordered, signaling.
+    case 6: return !comparison.less && !comparison.equal // NLE unordered, signaling.
+    case 7: return !comparison.unordered
+    default:
+        assert(false)
+        return false
+    }
+}
+func compare_float_bits(_ left_bits: u64, _ right_bits: u64, width: Int, ordered: Bool, daz: Bool) -> FloatComparison {
+    let format = float_comparison_format(width)
+    var left = left_bits & width_mask(width)
+    var right = right_bits & width_mask(width)
+    let left_magnitude = left & ~format.sign
+    let right_magnitude = right & ~format.sign
+    let left_nan = left_magnitude > format.infinity
+    let right_nan = right_magnitude > format.infinity
+    let left_denormal = left_magnitude != 0 && left_magnitude < format.minimum_normal
+    let right_denormal = right_magnitude != 0 && right_magnitude < format.minimum_normal
+    // DAZ converts inputs before computation, including a MIN/MAX source
+    // selected beside a NaN. It never changes the sign of a zero or a NaN.
+    if daz {
+        if left_denormal { left &= format.sign }
+        if right_denormal { right &= format.sign }
+    }
+    var result = FloatComparison(left: left, right: right)
+    if left_nan || right_nan {
+        // NaNs outrank denormals, even quiet NaNs accepted by UCOMIS.
+        let signaling = (left_nan && left & format.quiet_nan == 0) ||
+            (right_nan && right & format.quiet_nan == 0)
+        result.unordered = true
+        result.status = if ordered || signaling { mxcsr_invalid } else { 0 }
+        return result
+    }
+    if !daz && (left_denormal || right_denormal) { result.status = mxcsr_denormal }
+    let both_zero = (left | right) & ~format.sign == 0
+    if left == right || both_zero { result.equal = true }
+    else {
+        // Positive encodings increase with magnitude; negative encodings run
+        // in reverse. Opposite signs are ordered by sign except equal zeros.
+        let left_negative = left & format.sign != 0
+        let right_negative = right & format.sign != 0
+        let less = if left_negative != right_negative { left_negative }
+            else { if left_negative { left > right } else { left < right } }
+        result.less = less
+    }
+    return result
+}
+func select_float_extremum(_ comparison: FloatComparison, maximum: Bool) -> u64 {
+    // MIN/MAX forward source two for equal zeros or either NaN, without quieting its SNaN.
+    let select_left = if maximum { !comparison.less && !comparison.equal && !comparison.unordered }
+        else { comparison.less }
+    return if select_left { comparison.left } else { comparison.right }
+}
+func execute_float_compare(_ cpu: inout Cpu, _ ram: inout memory.Ram, _ instruction: Instruction, next: u64) -> Result<(), CpuError> {
+    if packed_float_compare_operation(instruction.operation) { return execute_packed_float_compare(&cpu, &ram, instruction, next: next) }
+    let source = instruction.source
+    let right = if source.kind == .vector_register { cpu.xmm[source.register].low }
+        else { read_operand(&cpu, &ram, source, next: next)? }
+    let destination = instruction.destination.register
+    let old = cpu.xmm[destination]
+    let mask_result = instruction.operation == .compare_float_mask
+    let predicate = instruction.second_source.immediate
+    let extremum = float_extremum_operation(instruction.operation)
+    let signaling = if mask_result { float_predicate_signaling(predicate) } else { extremum || instruction.operation == .compare_float_ordered }
+    let result = compare_float_bits(old.low, right,
+        width: source.width, ordered: signaling,
+        daz: cpu.mxcsr & mxcsr_denormals_zero != 0)
+    commit_float_status(&cpu, result.status)?
+    if mask_result || extremum {
+        let lane_mask = width_mask(source.width)
+        var value: u64
+        if extremum {
+            value = select_float_extremum(result, maximum: instruction.operation == .float_maximum)
+        } else { value = if float_predicate(result, predicate) { lane_mask } else { 0 } }
+        // Legacy scalar comparisons retain every upper destination bit and
+        // all integer flags, including the deferred arithmetic representation.
+        cpu.xmm[destination].low = (old.low & ~lane_mask) | value
+    } else {
+        var flags = cpu.flags.read() & ~arithmetic_flags
+        if result.less || result.unordered { flags |= carry_flag }
+        if result.equal || result.unordered { flags |= zero_flag }
+        if result.unordered { flags |= parity_flag }
+        cpu.flags.set(flags)
+    }
+    return .ok(())
+}

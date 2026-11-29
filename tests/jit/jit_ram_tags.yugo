@@ -1,0 +1,362 @@
+import core
+import jit.host as host_jit
+import jit.aarch64 as jit_aarch64
+import jit.dispatch as jit_dispatch
+import jit.ir as jit_ir
+import jit.memory as jit_memory
+import raw
+import test
+
+const context_bytes: Int = 32
+const pc_offset: Int = 24
+const epoch: u64 = 7
+const live_tag: u64 = 5 // Any tag in 1...4094; tables below use only this one.
+const page_bytes: u64 = 4096
+const sentinel: u64 = 0xdead // Loaded-value slot before a native entry.
+const table_slots: Int = 1024 // jit_memory.slots, restated.
+const top_page: u64 = (1 << 52) - 1 // The page holding the last 64-bit VA.
+
+func expected_slot(_ page: u64) -> Int { return Int((page &+ (page >> 10)) & 1023) }
+func xor_slot(_ page: u64) -> Int { return Int((page ^ (page >> 10)) & 1023) } // The previous fold.
+func tag(_ page: u64) -> u64 { return (page << 12) | live_tag }
+
+struct Tables {
+    var links: core.Buffer<jit_dispatch.Entry>
+    var exact: core.Buffer<jit_memory.Entry>
+    var fast: core.Buffer<jit_memory.FastEntry>
+    var guards: core.Buffer<u64>
+    var backing: core.Buffer<u64> // Two host pages of guest data, 512 words each.
+}
+func make_tables() -> Tables {
+    var backing = core.buffer_repeating<u64>(0, count: 1024)
+    for index in 0..<1024 { backing[index] = u64(1000 + index) }
+    return Tables(links: core.buffer_repeating<jit_dispatch.Entry>(jit_dispatch.Entry(host_entry: nil), count: jit_dispatch.slots),
+        exact: core.buffer_repeating<jit_memory.Entry>(jit_memory.Entry(host_page: nil), count: table_slots),
+        fast: core.buffer_repeating<jit_memory.FastEntry>(jit_memory.FastEntry(), count: table_slots),
+        guards: core.buffer_repeating<u64>(0, count: jit_memory.guard_slots), backing: consume backing)
+}
+// Map a guest page to one backing page (0 or 1). The exact entry is always
+// installed; `exact_live` false gives it an expired epoch, so only a fast
+// hit can succeed. Fast tags are optional per direction.
+func map_page(_ tables: inout Tables, page: u64, backing_page: Int, exact_live: Bool, read: Bool, write: Bool) {
+    let slot = expected_slot(page)
+    assert(jit_memory.slot(page) == slot)
+    let words = tables.backing.mutable_span()
+    unsafe {
+        let host_page = raw.cast<u64, u8>(&words[backing_page * 512])
+        tables.exact[slot] = jit_memory.Entry(virtual_page: page, epoch: if exact_live { epoch } else { epoch - 1 },
+            host_page: host_page, first_byte: 0, end_byte: page_bytes,
+            permissions: jit_memory.readable | jit_memory.writable, physical_page: u64(backing_page))
+        let host_address = u64(raw.address(raw.as_const(host_page)))
+        tables.fast[slot] = jit_memory.FastEntry(read_tag: if read { tag(page) } else { 0 },
+            addend: host_address &- (page << 12), write_tag: if write { tag(page) } else { 0 },
+            physical_page: u64(backing_page))
+    }
+}
+func unmap(_ tables: inout Tables, page: u64) {
+    tables.exact[expected_slot(page)] = jit_memory.Entry(host_page: nil)
+    tables.fast[expected_slot(page)] = jit_memory.FastEntry()
+}
+struct Outcome {
+    let executed: u64
+    let memory_exit: u64
+    let memory_address: u64
+    let memory_store: u64
+    let native_memory: u64
+    let loaded: u64
+    let ram_tag: u64 // Frame.ram_tag after native entry.
+}
+func emit(width: Int, store: Bool) -> host_jit.Code {
+    var program = jit_ir.program()
+    let address = program.load(0)
+    let zero = program.constant(0)
+    let descriptor = jit_memory.descriptor(width, stack: false, prefix: 0)
+    if store {
+        let value = program.load(16)
+        let _ = program.emit(.ram_store, address, value, third: zero, value: descriptor)
+    } else {
+        let loaded = program.emit(.ram_load, address, zero, value: descriptor)
+        program.store(8, loaded)
+    }
+    program.store(pc_offset, zero)
+    let words = test.expect_ok(jit_aarch64.emit(program, state_bytes: context_bytes,
+        link: .some(jit_dispatch.Block(instructions: 1, key_offset: pc_offset))))
+    var code = test.expect_ok(host_jit.allocate())
+    let entry = test.expect_ok(code.publish(words.span()))
+    assert(entry == host_jit.routine_area_bytes) // The shared RAM routines precede the first block.
+    return consume code
+}
+// `fast_table` false leaves Frame.ram_fast zero: native entry substitutes
+// its shared all-zero table.
+func run(_ code: borrowing host_jit.Code, _ tables: inout Tables, address: u64, stored: u64 = 0,
+         ram_tag: u64 = live_tag, fast_table: Bool = true) -> Outcome {
+    var state: [u64; 4] = [address, sentinel, stored, 0]
+    let links = tables.links.span()
+    let exact = tables.exact.span()
+    let fast = tables.fast.span()
+    let guards = tables.guards.span()
+    unsafe {
+        var frame = jit_dispatch.Frame(entries: &links[0], ram: &exact[0], store_guards: &guards[0],
+            epoch: epoch, remaining: 1, ram_fast: if fast_table { u64(raw.address(&fast[0])) } else { 0 }, ram_tag: ram_tag)
+        code.execute_linked(host_jit.routine_area_bytes, state: raw.erase(&state), frame: &frame)
+        return Outcome(executed: frame.executed, memory_exit: frame.memory_exit, memory_address: frame.memory_address,
+            memory_store: frame.memory_store, native_memory: frame.native_memory, loaded: state[1], ram_tag: frame.ram_tag)
+    }
+}
+func hit(_ outcome: Outcome) -> Bool { return outcome.executed == 1 && outcome.memory_exit == 0 && outcome.native_memory == 1 }
+func exited(_ outcome: Outcome, at address: u64) -> Bool {
+    return outcome.executed == 0 && outcome.memory_exit == 1 && outcome.memory_address == address && outcome.loaded == sentinel
+}
+
+@test func additive_slot_fold_never_maps_adjacent_pages_to_one_slot() {
+    // The fast path indexes by an access's first page and compares its last
+    // page, so adjacent pages must never share a slot. The XOR fold failed
+    // this at carries into bit 10: pages 0x7ffff and 0x80000 both used slot 512.
+    assert(xor_slot(0x7ffff) == 512 && xor_slot(0x80000) == 512)
+    assert(jit_memory.slot(0x7ffff) == 510 && jit_memory.slot(0x80000) == 512)
+    var page: u64 = 0
+    while page < (1 << 21) {
+        assert(jit_memory.slot(page) == expected_slot(page) && jit_memory.slot(page) != jit_memory.slot(page + 1))
+        page += 1
+    }
+    page = top_page - (1 << 21)
+    while page < top_page {
+        assert(jit_memory.slot(page) != jit_memory.slot(page + 1))
+        page += 1
+    }
+    // The last page and its wrapped successor, page zero.
+    assert(jit_memory.slot(top_page) != jit_memory.slot(0))
+}
+
+@test func fast_hits_bypass_exact_checks_and_misses_fall_back_to_them() {
+    let load = emit(width: 8, store: false)
+    var tables = make_tables()
+    let page: u64 = 0x12345
+    let address = (page << 12) | 8
+    // A fast tag with an expired exact entry: only the fast path can succeed.
+    map_page(&tables, page: page, backing_page: 0, exact_live: false, read: true, write: false)
+    var outcome = run(load, &tables, address: address)
+    assert(hit(outcome) && outcome.loaded == 1001)
+    // Another live tag in the frame: the entry's tag is stale.
+    assert(exited(run(load, &tables, address: address, ram_tag: live_tag + 1), at: address))
+    // No fast tag and a live exact entry: the cold exact path succeeds.
+    map_page(&tables, page: page, backing_page: 0, exact_live: true, read: false, write: false)
+    outcome = run(load, &tables, address: address)
+    assert(hit(outcome) && outcome.loaded == 1001)
+    // Neither: a memory exit at the guest VA before the destination changes.
+    map_page(&tables, page: page, backing_page: 0, exact_live: false, read: false, write: false)
+    assert(exited(run(load, &tables, address: address), at: address))
+}
+
+@test func shared_exact_checks_survive_clearing_and_recycling_the_lease() {
+    // Clearing or recycling region zero must preserve the shared exact-check routine used by republished blocks.
+    var code = emit(width: 8, store: false)
+    var tables = make_tables()
+    let page: u64 = 0x12345
+    let address = (page << 12) | 8
+    // No fast tag and a live exact entry: only the shared exact check succeeds.
+    map_page(&tables, page: page, backing_page: 0, exact_live: true, read: false, write: false)
+    assert(hit(run(code, &tables, address: address)))
+    var program = jit_ir.program()
+    let loaded = program.emit(.ram_load, program.load(0), program.constant(0), value: jit_memory.descriptor(8, stack: false, prefix: 0))
+    program.store(8, loaded)
+    program.store(pc_offset, program.constant(0))
+    let words = test.expect_ok(jit_aarch64.emit(program, state_bytes: context_bytes,
+        link: .some(jit_dispatch.Block(instructions: 1, key_offset: pc_offset))))
+    code.clear()
+    assert(test.expect_ok(code.publish(words.span())) == host_jit.routine_area_bytes)
+    assert(hit(run(code, &tables, address: address)))
+    // Fill the lease with return-only words, then recycle region 0.
+    let filler = core.buffer_repeating<u32>(0xd65f03c0, count: host_jit.region_bytes / 4) // RET.
+    while code.fits(filler.count()) { let _ = test.expect_ok(code.publish(filler.span())) }
+    code.recycle_oldest_region()
+    assert(test.expect_ok(code.publish(words.span())) == host_jit.routine_area_bytes)
+    let outcome = run(code, &tables, address: address)
+    assert(hit(outcome) && outcome.loaded == 1001)
+    // A page that is not mapped still fails the same check precisely.
+    unmap(&tables, page: page)
+    assert(exited(run(code, &tables, address: address), at: address))
+}
+
+@test func page_crossing_and_wrapping_accesses_take_the_exact_path() {
+    let load8 = emit(width: 8, store: false)
+    let load4 = emit(width: 4, store: false)
+    var tables = make_tables()
+    // Adjacent fast pages with expired exact entries.
+    let page: u64 = 0x12345
+    map_page(&tables, page: page, backing_page: 0, exact_live: false, read: true, write: false)
+    map_page(&tables, page: page + 1, backing_page: 1, exact_live: false, read: true, write: false)
+    let last_word = (page << 12) | 0xff8
+    let outcome = run(load8, &tables, address: last_word)
+    assert(hit(outcome) && outcome.loaded == 1511) // Backing word 511 ends page 0.
+    // Eight bytes from offset 0xffc cross into the next page: never fast.
+    let crossing = (page << 12) | 0xffc
+    assert(exited(run(load8, &tables, address: crossing), at: crossing))
+    // Four bytes from 0xffc end on 0xfff: fast.
+    assert(hit(run(load4, &tables, address: crossing)))
+    // The XOR fold's counterexample: only page 0x80000 has a fast entry. A
+    // load crossing from 0x7ffff into it indexes 0x7ffff's empty slot.
+    unmap(&tables, page: page)
+    unmap(&tables, page: page + 1)
+    map_page(&tables, page: 0x80000, backing_page: 1, exact_live: false, read: true, write: false)
+    let carry = (u64(0x7ffff) << 12) | 0xffc
+    assert(exited(run(load8, &tables, address: carry), at: carry))
+    // The last eight bytes of the address space hit; four more wrap to page 0.
+    map_page(&tables, page: top_page, backing_page: 0, exact_live: false, read: true, write: false)
+    map_page(&tables, page: 0, backing_page: 1, exact_live: false, read: true, write: false)
+    assert(hit(run(load8, &tables, address: 0xfffffffffffffff8)))
+    assert(exited(run(load8, &tables, address: 0xfffffffffffffffc), at: 0xfffffffffffffffc))
+}
+
+@test func address_zero_hits_and_frames_without_a_fast_table_use_exact_checks() {
+    let load = emit(width: 8, store: false)
+    var tables = make_tables()
+    // Page zero's tag is the bare epoch tag. Address zero is ordinary.
+    map_page(&tables, page: 0, backing_page: 1, exact_live: false, read: true, write: false)
+    var outcome = run(load, &tables, address: 0)
+    assert(hit(outcome) && outcome.loaded == 1512 && outcome.ram_tag == live_tag)
+    // Without a fast table the same expired exact entry denies the access,
+    // and native entry records the never-stored "no table" tag 4095.
+    outcome = run(load, &tables, address: 0, fast_table: false)
+    assert(exited(outcome, at: 0) && outcome.ram_tag == 4095)
+    map_page(&tables, page: 0, backing_page: 1, exact_live: true, read: true, write: false)
+    outcome = run(load, &tables, address: 0, fast_table: false)
+    assert(hit(outcome) && outcome.loaded == 1512)
+}
+
+@test func stores_require_the_write_tag_and_loads_the_read_tag() {
+    let store = emit(width: 8, store: true)
+    let load = emit(width: 8, store: false)
+    var tables = make_tables()
+    let page: u64 = 0x40
+    let address = (page << 12) | 16
+    map_page(&tables, page: page, backing_page: 0, exact_live: false, read: true, write: false)
+    assert(hit(run(load, &tables, address: address)))
+    var outcome = run(store, &tables, address: address, stored: 77)
+    assert(exited(outcome, at: address) && outcome.memory_store == 1 && tables.backing[2] == 1002)
+    map_page(&tables, page: page, backing_page: 0, exact_live: false, read: false, write: true)
+    outcome = run(store, &tables, address: address, stored: 77)
+    assert(outcome.executed == 1 && outcome.memory_exit == 0 && tables.backing[2] == 77)
+    assert(exited(run(load, &tables, address: address), at: address))
+}
+
+const counted_context_bytes: Int = 40
+const predicate_offset: Int = 24
+const counted_pc_offset: Int = 32
+struct Counts {
+    let executed: u64
+    let memory_exit: u64
+    let predicate_exit: u64
+    let memory_address: u64
+    let transfers: u64 // Frame.native_memory
+    let stores: u64 // Frame.native_stores
+}
+func publish(_ program: borrowing jit_ir.Program) -> host_jit.Code {
+    let words = test.expect_ok(jit_aarch64.emit(program, state_bytes: counted_context_bytes,
+        link: .some(jit_dispatch.Block(instructions: 1, key_offset: counted_pc_offset))))
+    var code = test.expect_ok(host_jit.allocate())
+    let entry = test.expect_ok(code.publish(words.span()))
+    assert(entry == host_jit.routine_area_bytes) // The shared RAM routines precede the first block.
+    return consume code
+}
+func run_counted(_ code: borrowing host_jit.Code, _ tables: inout Tables, address: u64, predicate: u64 = 1,
+                 remaining: u64 = 1) -> Counts {
+    var state: [u64; 5] = [address, sentinel, 77, predicate, 0]
+    let links = tables.links.span()
+    let exact = tables.exact.span()
+    let fast = tables.fast.span()
+    let guards = tables.guards.span()
+    unsafe {
+        var frame = jit_dispatch.Frame(entries: &links[0], ram: &exact[0], store_guards: &guards[0],
+            epoch: epoch, remaining: remaining, ram_fast: u64(raw.address(&fast[0])), ram_tag: live_tag)
+        code.execute_linked(host_jit.routine_area_bytes, state: raw.erase(&state), frame: &frame)
+        return Counts(executed: frame.executed, memory_exit: frame.memory_exit, predicate_exit: frame.predicate_exit,
+            memory_address: frame.memory_address, transfers: frame.native_memory, stores: frame.native_stores)
+    }
+}
+
+@test func transfer_counters_cover_exactly_the_transfers_before_each_exit() {
+    var program = jit_ir.program()
+    let address = program.load(0)
+    let zero = program.constant(0)
+    let descriptor = jit_memory.descriptor(8, stack: false, prefix: 0)
+    let first = program.emit(.ram_load, address, zero, value: descriptor)
+    program.store(8, first)
+    let next_page = program.constant(page_bytes)
+    let store_address = program.emit(.add, address, next_page)
+    let value = program.load(16)
+    let _ = program.emit(.ram_store, store_address, value, third: zero, value: descriptor)
+    let third_address = program.emit(.add, store_address, next_page)
+    let third = program.emit(.ram_load, third_address, zero, value: descriptor)
+    program.store(8, third)
+    program.store(counted_pc_offset, zero)
+    let code = publish(program)
+    var tables = make_tables()
+    let page: u64 = 0x300
+    let base = page << 12
+    // Through the fast path, then through the exact cold path: identical totals.
+    for fast in [true, false] {
+        for offset in 0..<3 {
+            map_page(&tables, page: page + u64(offset), backing_page: offset % 2, exact_live: true, read: fast, write: fast)
+        }
+        let complete = run_counted(code, &tables, address: base)
+        assert(complete.executed == 1 && complete.memory_exit == 0 && complete.transfers == 3 && complete.stores == 1)
+    }
+    // A store refused at P+1: only the first load completed.
+    unmap(&tables, page: page + 1)
+    var counts = run_counted(code, &tables, address: base)
+    assert(counts.executed == 0 && counts.memory_exit == 1 && counts.memory_address == base + page_bytes)
+    assert(counts.transfers == 1 && counts.stores == 0)
+    // A load refused at P+2: the load and the store completed.
+    map_page(&tables, page: page + 1, backing_page: 1, exact_live: true, read: true, write: true)
+    unmap(&tables, page: page + 2)
+    counts = run_counted(code, &tables, address: base)
+    assert(counts.memory_exit == 1 && counts.memory_address == base + 2 * page_bytes)
+    assert(counts.transfers == 2 && counts.stores == 1 && tables.backing[512] == 77)
+    // The budget check at word zero returns before any transfer.
+    counts = run_counted(code, &tables, address: base, remaining: 0)
+    assert(counts.executed == 0 && counts.memory_exit == 0 && counts.transfers == 0 && counts.stores == 0)
+}
+
+@test func predicate_exits_and_skipped_conditional_stores_count_only_completed_transfers() {
+    // A load, then a predicate guard on context[3], then a store.
+    var guarded = jit_ir.program()
+    let address = guarded.load(0)
+    let zero = guarded.constant(0)
+    let descriptor = jit_memory.descriptor(8, stack: false, prefix: 0)
+    let loaded = guarded.emit(.ram_load, address, zero, value: descriptor)
+    guarded.store(8, loaded)
+    let predicate = guarded.load(predicate_offset)
+    let _ = guarded.emit(.predicate_guard, predicate, value: 0)
+    let value = guarded.load(16)
+    let _ = guarded.emit(.ram_store, address, value, third: zero, value: descriptor)
+    guarded.store(counted_pc_offset, zero)
+    let guarded_code = publish(guarded)
+    var tables = make_tables()
+    let page: u64 = 0x310
+    map_page(&tables, page: page, backing_page: 0, exact_live: true, read: true, write: true)
+    var counts = run_counted(guarded_code, &tables, address: page << 12, predicate: 0)
+    assert(counts.predicate_exit == 1 && counts.transfers == 1 && counts.stores == 0)
+    counts = run_counted(guarded_code, &tables, address: page << 12, predicate: 1)
+    assert(counts.executed == 1 && counts.predicate_exit == 0 && counts.transfers == 2 && counts.stores == 1)
+
+    // One 16-byte range guard, a conditional store at offset 0 and an
+    // unconditional store at offset 8. A disabled store counts nothing.
+    var conditional = jit_ir.program()
+    let start = conditional.load(0)
+    let none = conditional.constant(0)
+    let checked = conditional.emit(.ram_check_write, start, none,
+        value: jit_memory.range_descriptor(8, bytes: 16, stack: false, prefix: 0))
+    let enabled = conditional.load(predicate_offset)
+    let first = conditional.load(16)
+    let _ = conditional.emit(.checked_store_if, checked, first, third: enabled, value: 0)
+    let _ = conditional.emit(.checked_store, checked, first, value: 8)
+    conditional.store(counted_pc_offset, none)
+    let conditional_code = publish(conditional)
+    for flag in [u64(0), 1] {
+        tables.backing[0] = 5
+        counts = run_counted(conditional_code, &tables, address: page << 12, predicate: flag)
+        assert(counts.executed == 1 && counts.transfers == 1 + flag && counts.stores == 1 + flag)
+        assert(tables.backing[0] == (if flag == 1 { u64(77) } else { u64(5) }) && tables.backing[1] == 77)
+    }
+}

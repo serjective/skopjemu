@@ -1,0 +1,233 @@
+import core
+import base.json_wire
+import services.guest_transfer
+import base.base64
+import sync
+
+// `bytes` is a chunk on its way to the host file worker, so it is a thread-safe array.
+public struct FileResult { public let count: Int; public let eof: Bool; public let bytes: sync.Array<u8> }
+public func file_result(_ value: core.Array<u8>, reading: Bool) -> Result<FileResult, StaticString> {
+    if value.count() > maximum_reply_bytes { return .err("guest file result exceeds reply bound") }
+    var reader = json_wire.Reader(bytes: value)
+    if !reader.take(b'{') { return .err("guest file result must be an object") }
+    var count: Optional<u64> = .none
+    var eof: Optional<Bool> = .none
+    var data: Optional<core.Array<u8>> = .none
+    while true {
+        let key = reader.string()?
+        if !reader.take(b':') { return .err("missing guest file result colon") }
+        if equal(key.span(), "count") {
+            if let _ = count { return .err("duplicate guest file count") }
+            count = .some(reader.unsigned()?)
+        } else if equal(key.span(), "eof") {
+            if let _ = eof { return .err("duplicate guest file EOF") }
+            eof = .some(reader.boolean()?)
+        } else if equal(key.span(), "buf-b64") {
+            if !reading { return .err("unexpected guest write payload") }
+            if let _ = data { return .err("duplicate guest file payload") }
+            data = .some(base64.decode(reader.string()?.span(), maximum: guest_transfer.chunk_bytes)?)
+        } else { return .err("unknown guest file result field") }
+        if reader.take(b'}') { break }
+        if !reader.take(b',') { return .err("missing guest file result separator") }
+    }
+    reader.whitespace()
+    guard let amount = count else { return .err("guest file result has no count") }
+    guard let end = eof else { return .err("guest file result has no EOF") }
+    if amount > u64(guest_transfer.chunk_bytes) || reader.index != value.count() { return .err("invalid guest file count or trailing data") }
+    var bytes = guest_transfer.empty()
+    // The decoded payload has no other handle; it changes family in place.
+    if let decoded = consume data { bytes = sync.share_array(consume decoded) }
+    if reading && u64(bytes.count()) != amount { return .err("guest file count does not match decoded payload") }
+    // QGA can omit empty data at EOF. Zero bytes without EOF cannot advance a
+    // sequential copy and must not create an unbounded read loop.
+    if reading && amount == 0 && !end { return .err("guest file read made no progress") }
+    return .ok(FileResult(count: Int(amount), eof: end, bytes: bytes))
+}
+public func file_handle(_ value: core.Array<u8>) -> Result<u64, StaticString> {
+    var reader = json_wire.Reader(bytes: value)
+    let handle = reader.unsigned()?
+    reader.whitespace()
+    // QGA int is signed 64-bit. Zero is a valid handle, never an absence sentinel.
+    if handle > 9223372036854775807 || reader.index != value.count() { return .err("invalid guest file handle") }
+    return .ok(handle)
+}
+public func file_write_count(_ value: core.Array<u8>, remaining: Int) -> Result<Int, StaticString> {
+    let result = file_result(value, reading: false)?
+    if remaining <= 0 || remaining > guest_transfer.chunk_bytes || result.count <= 0 || result.count > remaining || result.eof {
+        return .err("invalid or zero-progress guest file write")
+    }
+    return .ok(result.count)
+}
+func empty_result(_ value: core.Array<u8>) -> Bool {
+    var reader = json_wire.Reader(bytes: value)
+    if !reader.take(b'{') || !reader.take(b'}') { return false }
+    reader.whitespace()
+    return reader.index == value.count()
+}
+struct FileCommand { let name: StaticString; let arguments: core.Array<u8> }
+func file_frame(_ command: FileCommand, _ id: u64) -> core.Array<u8> {
+    var bytes = core.buffer<u8>(capacity: 128 + command.arguments.count())
+    json_wire.text(&bytes, "{\"execute\":")
+    json_wire.quote(&bytes, core.string_bytes(command.name))
+    json_wire.text(&bytes, ",\"id\":")
+    json_wire.number(&bytes, id)
+    json_wire.text(&bytes, ",\"arguments\":")
+    for byte in command.arguments.span() { bytes.append(byte) }
+    json_wire.text(&bytes, "}\n")
+    return core.freeze(consume bytes)
+}
+enum FileStage: core.Equatable {
+    case host_open; case guest_open; case host_read; case guest_read; case guest_write
+    case host_write; case guest_flush; case guest_close; case host_finish; case done
+}
+// One request at a time. Host stages exchange owned chunks with the file worker;
+// guest stages use Agent's correlated framing and deadline, never direct I/O.
+struct FileTransfer {
+    let channel: guest_transfer.Channel
+    let generation: u64
+    let options: guest_transfer.Options
+    var stage: FileStage = .host_open
+    var waiting: Bool = false
+    var handle: Optional<u64> = .none
+    var count: u64 = 0
+    var total: u64 = 0
+    var chunk: sync.Array<u8>
+    var chunk_sent: Int = 0
+    var eof: Bool = false
+    var failure: Optional<StaticString> = .none
+    mutating func remote_error(_ value: core.Array<u8>) {
+        self.channel.error(self.generation, value)
+        if self.stage == .guest_open { self.channel.guest_closed(self.generation) }
+        self.reject("guest agent returned a file error; destination may be incomplete")
+    }
+    mutating func reject(_ reason: StaticString) {
+        if let _ = self.failure {} else { self.failure = .some(reason) }
+        self.waiting = false
+        if self.stage == .guest_close { self.handle = .none } // do not retry an ambiguous close
+        if let _ = self.handle { self.stage = .guest_close }
+        else { self.stage = .host_finish }
+    }
+    mutating func advance(_ now: Int) -> Optional<FileCommand> {
+        let status = self.channel.status()
+        if status.generation != self.generation || !guest_transfer.active(status.phase) { return .none }
+        if self.waiting {
+            if let result = self.channel.take(self.generation) {
+                self.waiting = false
+                switch result {
+                case .err(let reason):
+                    if self.stage == .host_finish {
+                        self.channel.finish(self.generation, success: false, reason: reason)
+                        self.stage = .done
+                    } else { self.reject(reason) }
+                case .ok(let reply): self.host_reply(reply, now)
+                }
+            } else { return .none }
+        }
+        if status.phase == .cancelling && self.stage != .guest_close && self.stage != .host_finish && self.stage != .done {
+            self.reject("file transfer cancelled; destination may be incomplete")
+        }
+        if self.stage == .done { return .none }
+        if self.stage == .host_open || self.stage == .host_read || self.stage == .host_write || self.stage == .host_finish {
+            let operation: guest_transfer.HostOperation = if self.stage == .host_open { .open }
+                else if self.stage == .host_read { .read } else if self.stage == .host_write { .write } else { .finish }
+            let remaining = if self.total >= self.count { self.total - self.count } else { u64(0) }
+            let wanted = if remaining > u64(guest_transfer.chunk_bytes) { guest_transfer.chunk_bytes } else { Int(remaining) }
+            let count = if self.stage == .host_write { self.chunk.count() } else if self.stage == .host_read { wanted } else { 0 }
+            self.waiting = self.channel.submit(self.generation, guest_transfer.HostRequest(operation: operation,
+                offset: self.count, count: count, bytes: self.chunk))
+            return .none
+        }
+        var arguments = core.buffer<u8>(capacity: 128)
+        var name: StaticString = "guest-file-close"
+        if self.stage == .guest_open {
+            name = "guest-file-open"
+            json_wire.text(&arguments, "{\"path\":")
+            json_wire.quote(&arguments, self.options.guest_path.span())
+            json_wire.text(&arguments, ",\"mode\":")
+            json_wire.quote(&arguments, core.string_bytes(if self.options.direction == .put { "wb" } else { "rb" }))
+            self.channel.guest_opening(self.generation)
+        } else {
+            guard let handle = self.handle else { self.reject("guest transfer has no file handle"); return .none }
+            json_wire.text(&arguments, "{\"handle\":")
+            json_wire.number(&arguments, handle)
+            if self.stage == .guest_read {
+                name = "guest-file-read"
+                json_wire.text(&arguments, ",\"count\":")
+                // At the size limit, probe one more byte for EOF but never write
+                // it to the host. Exact-limit files therefore remain valid.
+                let remaining = guest_transfer.maximum_bytes - self.count
+                let count = if remaining >= u64(guest_transfer.chunk_bytes) { guest_transfer.chunk_bytes } else { Int(remaining) + 1 }
+                json_wire.number(&arguments, u64(count))
+            } else if self.stage == .guest_write {
+                name = "guest-file-write"
+                json_wire.text(&arguments, ",\"buf-b64\":")
+                let span = self.chunk.span()
+                json_wire.quote(&arguments, base64.encode(span[self.chunk_sent..<span.count]).span())
+            } else if self.stage == .guest_flush { name = "guest-file-flush" }
+        }
+        arguments.append(b'}')
+        self.waiting = true
+        return .some(FileCommand(name: name, arguments: core.freeze(consume arguments)))
+    }
+    mutating func host_reply(_ reply: guest_transfer.HostReply, _ now: Int) {
+        switch self.stage {
+        case .host_open:
+            if let size = reply.size { self.total = size }
+            self.stage = .guest_open
+        case .host_read:
+            self.chunk = reply.bytes
+            self.chunk_sent = 0
+            self.stage = .guest_write
+        case .host_write:
+            self.count += u64(self.chunk.count())
+            self.chunk = guest_transfer.empty()
+            self.stage = if self.eof { .guest_close } else { .guest_read }
+        case .host_finish:
+            let status = self.channel.status()
+            let reason = if let failure = self.failure { failure }
+                else if status.phase == .cancelling { "file transfer cancelled; destination may be incomplete" }
+                else { "file transfer complete" }
+            self.channel.finish(self.generation, success: self.failure == .none, reason: reason)
+            self.stage = .done
+        default: self.reject("unexpected host transfer completion")
+        }
+        let final_size = self.count + if self.stage == .host_write { u64(self.chunk.count()) } else { u64(0) }
+        self.channel.progress(self.generation, bytes: self.count,
+            total: if self.options.direction == .put { .some(self.total) } else if self.eof { .some(final_size) } else { .none }, now: now)
+    }
+    mutating func response(_ value: core.Array<u8>, _ now: Int) -> Result<(), StaticString> {
+        self.waiting = false
+        switch self.stage {
+        case .guest_open:
+            self.handle = .some(file_handle(value)?)
+            self.stage = if self.options.direction == .get { .guest_read } else if self.total == 0 { .guest_flush } else { .host_read }
+        case .guest_read:
+            let result = file_result(value, reading: true)?
+            if u64(result.count) > guest_transfer.maximum_bytes - self.count { return .err("guest file exceeds the 64-MiB transfer limit") }
+            self.chunk = result.bytes
+            self.eof = result.eof
+            self.stage = if result.count == 0 { .guest_close } else { .host_write }
+        case .guest_write:
+            let written = file_write_count(value, remaining: self.chunk.count() - self.chunk_sent)?
+            self.chunk_sent += written
+            self.count += u64(written)
+            if self.chunk_sent == self.chunk.count() {
+                self.chunk = guest_transfer.empty()
+                self.stage = if self.count == self.total { .guest_flush } else { .host_read }
+            } // partial writes send only the unacknowledged suffix; never retry a lost response
+        case .guest_flush:
+            if !empty_result(value) { return .err("invalid guest file flush result") }
+            self.stage = .guest_close
+        case .guest_close:
+            if !empty_result(value) { return .err("invalid guest file close result") }
+            self.handle = .none
+            self.channel.guest_closed(self.generation)
+            self.stage = .host_finish
+        default: return .err("unexpected guest file response")
+        }
+        let final_size = self.count + if self.stage == .host_write { u64(self.chunk.count()) } else { u64(0) }
+        self.channel.progress(self.generation, bytes: self.count,
+            total: if self.options.direction == .put { .some(self.total) } else if self.eof { .some(final_size) } else { .none }, now: now)
+        return .ok(())
+    }
+}

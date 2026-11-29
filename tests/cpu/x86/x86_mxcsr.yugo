@@ -1,0 +1,255 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import x86_page_fixture as paged
+import base.memory
+import test
+
+const data_address: u64 = 0x2003 // Unaligned m32 access; MXCSR does not require XMM alignment.
+const valid_mask: u64 = 0xffff // Independent profile: bits 0..15, including optional DAZ.
+const reset_value: u64 = 0x1f80 // All six exceptions masked; status/DAZ/RC/FZ clear.
+const changed_value: u64 = 0x9fc0 // FZ, DAZ and all exception masks.
+const sentinel: u64 = 0x8877665544332211
+struct Encoding {
+    var bytes: [u8; 8] = [0; 8]
+    var count: Int = 0
+}
+func code(_ mode: x86.Mode, store: Bool, alternate: Bool = false, rex: Bool = false, fs: Bool = false) -> Encoding {
+    var result = Encoding()
+    if fs {
+        result.bytes[result.count] = 0x64
+        result.count += 1
+    }
+    if alternate {
+        result.bytes[result.count] = 0x67
+        result.count += 1
+    }
+    if rex {
+        result.bytes[result.count] = 0x4c // W ignored for m32, R ignored for /2 and /3, B=0 keeps RBX.
+        result.count += 1
+    }
+    result.bytes[result.count] = 0x0f
+    result.bytes[result.count + 1] = 0xae
+    let group: u8 = if store { 3 } else { 2 }
+    result.bytes[result.count + 2] = (group << 3) | (if mode == .protected32 && alternate { u8(7) } else { 3 }) // [BX] or [EBX/RBX].
+    result.count += 3
+    return result
+}
+func fixture() -> memory.Ram {
+    let ranges = [memory.Range(base: 0, bytes: 16384)]
+    return test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+}
+func enable(_ cpu: inout x86.Cpu) {
+    if let saved = cpu.controls {
+        var controls = saved
+        controls.cr4 |= x86.cr4_osfxsr
+        cpu.controls = .some(controls)
+    }
+}
+@test func mxcsr_reset_and_decode_keep_fixed_m32_width_and_memory_only_operands() {
+    let cpu = x86.Cpu()
+    assert(cpu.mxcsr == reset_value && x86.mxcsr_valid_mask == valid_mask)
+    for mode in [x86.Mode.protected32, .long64] {
+        for store in [false, true] {
+            let bytes = code(mode, store: store, alternate: true, rex: mode == .long64, fs: true)
+            let decoded = test.expect_ok(x86.decode(bytes.bytes[0..<bytes.count], mode: mode))
+            let operand = if store { decoded.destination } else { decoded.source }
+            assert(decoded.operation == (if store { x86.Operation.store_mxcsr } else { .load_mxcsr }))
+            assert(operand.kind == .memory && operand.width == 4 && operand.address.segment == .fs)
+            assert(operand.address.width == (if mode == .long64 { 4 } else { 2 }))
+            for count in 0..<bytes.count { assert(test.expect_err(x86.decode(bytes.bytes[0..<count], mode: mode)) == .need_byte) }
+            let reg: [u8; 3] = [0x0f,0xae,if store { 0xd8 } else { 0xd0 }]
+            assert(test.expect_err(x86.decode(reg[0..<3], mode: mode)) == .invalid)
+            for prefix in [u8(0x66),0xf2,0xf3,0xf0] {
+                let prefixed: [u8; 4] = [prefix,0x0f,0xae,if store { 0x1b } else { 0x13 }]
+                // LOCK is forbidden. F3 now selects register-only FSGSBASE,
+                // so these memory encodings are invalid rather than unknown.
+                let expected: x86.DecodeError = if prefix == 0xf0 || prefix == 0xf3 { .invalid } else { .unsupported }
+                assert(test.expect_err(x86.decode(prefixed[0..<4], mode: mode)) == expected)
+            }
+        }
+    }
+}
+@test func mxcsr_load_store_matrix_preserves_flags_xmm_gprs_and_neighboring_bytes() {
+    for mode in [x86.Mode.protected32, .long64] {
+        for store in [false, true] {
+            for alternate in [false, true] {
+                for rex in [false, true] {
+                    if mode == .protected32 && rex { continue }
+                    var ram = fixture()
+                    let bytes = code(mode, store: store, alternate: alternate, rex: rex, fs: true)
+                    test.expect_ok(ram.copy(bytes.bytes[0..<bytes.count], at: 0))
+                    var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+                    for iteration in 0..<25 {
+                        let values: [u64; 9] = [0,0x3f,0x40,0x1f80,0x1fc0,0x6000,0x8000,0xffbf,0xffff]
+                        let value = if iteration < 9 { values[iteration] } else { u64(1) << u64(iteration - 9) }
+                        test.expect_ok(ram.write(data_address, 8, if store { sentinel } else { value | (sentinel & ~u64(0xffffffff)) }))
+                        var cpu = x86.interpreter(mode: mode)
+                        enable(&cpu.cpu)
+                        cpu.cpu.gpr[0] = 73
+                        cpu.cpu.gpr[3] = (data_address - 0x1000) | (if alternate { if mode == .long64 { u64(0x1234567800000000) } else { 0x12340000 } } else { 0 })
+                        cpu.cpu.fs.base = 0x1000
+                        cpu.cpu.xmm[0] = x86.Xmm(low: sentinel, high: ~sentinel)
+                        cpu.cpu.mxcsr = if store { value } else { reset_value }
+                        cpu.cpu.flags.defer_arithmetic(x86.flags_add, width: 1, left: 127, right: 1, result: 128)
+                        let flags = cpu.cpu.flags.read()
+                        jit.machine.cpu = cpu.cpu
+                        assert(cpu.run(&ram, budget: 1).kind == .timeslice && jit.run(&ram, budget: 1).kind == .timeslice)
+                        for actual in [cpu.cpu, jit.machine.cpu] {
+                            assert(actual.mxcsr == value && actual.gpr[0] == 73 && actual.retired == 1 && actual.rip == u64(bytes.count))
+                            assert(actual.xmm[0].low == sentinel && actual.xmm[0].high == ~sentinel)
+                            assert(actual.flags.read() == flags && actual.flags.operation == x86.flags_add)
+                        }
+                        assert(test.expect_ok(ram.read(data_address, 8)) == value | (sentinel & ~u64(0xffffffff)))
+                    }
+                    assert(jit.statistics.native_instructions == 25 && jit.statistics.fallback_instructions == 0 && jit.statistics.compilations == 1)
+                }
+            }
+        }
+    }
+}
+@test func every_reserved_mxcsr_bit_faults_before_commit_and_unmasked_status_alone_does_not_trap() {
+    for native in [false, true] {
+        var ram = fixture()
+        // LDMXCSR [RBX]; PXOR XMM0,XMM0. Integer vector work must not
+        // deliver a pre-existing unmasked floating-point status bit.
+        let bytes: [u8; 7] = [0x0f,0xae,0x13, 0x66,0x0f,0xef,0xc0]
+        test.expect_ok(ram.copy(bytes[0..<7], at: 0))
+        var cpu = x86.interpreter()
+        cpu.cpu.gpr[3] = data_address
+        cpu.cpu.mxcsr = changed_value
+        var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+        jit.machine.cpu = cpu.cpu
+        for bit in 16..<32 {
+            test.expect_ok(ram.write(data_address, 4, (u64(1) << u64(bit)) | reset_value))
+            let fault = if native { jit.run(&ram, budget: 1) } else { cpu.run(&ram, budget: 1) }
+            let actual = if native { jit.machine.cpu } else { cpu.cpu }
+            assert(fault.kind == .guest_trap && fault.value == 13 && actual.mxcsr == changed_value && actual.rip == 0 && actual.retired == 0)
+        }
+        test.expect_ok(ram.write(data_address, 4, 0x3f)) // Status set, all exception masks cleared.
+        let loaded = if native { jit.run(&ram, budget: 2) } else { cpu.run(&ram, budget: 2) }
+        let actual = if native { jit.machine.cpu } else { cpu.cpu }
+        assert(loaded.kind == .timeslice && actual.mxcsr == 0x3f && actual.retired == 2 && actual.rip == 7)
+        if native { assert(jit.statistics.native_instructions == 2 && jit.statistics.predicate_helpers == 16 && jit.statistics.fallback_instructions == 0) }
+    }
+}
+@test func mxcsr_enable_checks_precede_invalid_addresses_and_reserved_values() {
+    for store in [false, true] {
+        for scenario in 0..<3 {
+            for native in [false, true] {
+                var ram = fixture()
+                let bytes = code(.protected32, store: store)
+                test.expect_ok(ram.copy(bytes.bytes[0..<bytes.count], at: 0))
+                var cpu = x86.interpreter(mode: .protected32)
+                var controls = x86.protected_controls
+                controls.cr4 = if scenario == 0 { 0 } else { x86.cr4_osfxsr }
+                controls.cr0 |= x86.cr0_ts
+                if scenario == 1 { controls.cr0 |= x86.cr0_em }
+                cpu.cpu.controls = .some(controls)
+                cpu.cpu.gpr[3] = 0x8000 // Unbacked RAM must not be reached before #UD/#NM.
+                cpu.cpu.mxcsr = changed_value
+                var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+                jit.machine.cpu = cpu.cpu
+                let fault = if native { jit.run(&ram, budget: 1) } else { cpu.run(&ram, budget: 1) }
+                let actual = if native { jit.machine.cpu } else { cpu.cpu }
+                assert(fault.kind == .guest_trap && fault.value == (if scenario < 2 { 6 } else { 7 }))
+                assert(actual.mxcsr == changed_value && actual.retired == 0 && actual.rip == 0)
+                if native { assert(jit.statistics.predicate_helpers == 1 && jit.statistics.native_memory == 0 && jit.statistics.fallback_instructions == 0) }
+            }
+        }
+    }
+}
+@test func mxcsr_split_access_faults_preserve_control_state_and_all_store_bytes() {
+    for paging in [x86.PagingMode.legacy32, .pae32, .long64] {
+        for store in [false, true] {
+            for native in [false, true] {
+                var ram = paged.ram()
+                var cpu = paged.engine(&ram, paging)
+                enable(&cpu.cpu)
+                let bytes = code(cpu.cpu.mode, store: store)
+                test.expect_ok(ram.copy(bytes.bytes[0..<bytes.count], at: paged.code_physical))
+                let address = paged.data_linear + paged.page_bytes - 2
+                cpu.cpu.gpr[3] = address
+                cpu.cpu.mxcsr = changed_value
+                test.expect_ok(ram.write(paged.data_physical + paged.page_bytes - 2, 2, if store { 0xa5a5 } else { reset_value }))
+                test.expect_ok(ram.write(paged.other_data, 2, 1)) // If loaded, bit 16 would be reserved.
+                var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+                jit.machine.cpu = cpu.cpu
+                let fault = if native { jit.run(&ram, budget: 1) } else { cpu.run(&ram, budget: 1) }
+                let stopped = if native { jit.machine.cpu } else { cpu.cpu }
+                assert(fault.kind == .guest_trap && fault.value == 14 && stopped.paging.cr2 == address + 2)
+                assert(stopped.mxcsr == changed_value && stopped.retired == 0 && stopped.rip == paged.code_linear)
+                assert(test.expect_ok(ram.read(paged.data_physical + paged.page_bytes - 2, 2)) == (if store { 0xa5a5 } else { reset_value }))
+                paged.map(&ram, paging, linear: address + 2, physical: paged.other_data)
+                if !store {
+                    let invalid = if native { jit.run(&ram, budget: 1) } else { cpu.run(&ram, budget: 1) }
+                    let unchanged = if native { jit.machine.cpu } else { cpu.cpu }
+                    assert(invalid.kind == .guest_trap && invalid.value == 13 && unchanged.mxcsr == changed_value && unchanged.retired == 0)
+                    test.expect_ok(ram.write(paged.other_data, 2, 0))
+                }
+                let retry = if native { jit.run(&ram, budget: 1) } else { cpu.run(&ram, budget: 1) }
+                let actual = if native { jit.machine.cpu } else { cpu.cpu }
+                assert(retry.kind == .timeslice && actual.retired == 1 && actual.mxcsr == (if store { changed_value } else { reset_value }))
+                assert(test.expect_ok(ram.read(paged.data_physical + paged.page_bytes - 2, 2)) == (if store { changed_value } else { reset_value }))
+                assert(test.expect_ok(ram.read(paged.other_data, 2)) == 0)
+                if native { assert(jit.statistics.fallback_instructions == 0) }
+            }
+        }
+    }
+}
+@test func mxcsr_store_to_read_only_page_faults_without_changing_memory_or_status() {
+    for paging in [x86.PagingMode.legacy32, .pae32, .long64] {
+        for native in [false, true] {
+            var ram = paged.ram()
+            var cpu = paged.engine(&ram, paging)
+            enable(&cpu.cpu)
+            let bytes = code(cpu.cpu.mode, store: true)
+            test.expect_ok(ram.copy(bytes.bytes[0..<bytes.count], at: paged.code_physical))
+            paged.map(&ram, paging, linear: paged.data_linear, physical: paged.data_physical,
+                flags: paged.present | paged.user | paged.accessed)
+            test.expect_ok(ram.write(paged.data_physical, 8, sentinel))
+            cpu.cpu.gpr[3] = paged.data_linear
+            cpu.cpu.mxcsr = changed_value
+            var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+            jit.machine.cpu = cpu.cpu
+            let fault = if native { jit.run(&ram, budget: 1) } else { cpu.run(&ram, budget: 1) }
+            let actual = if native { jit.machine.cpu } else { cpu.cpu }
+            assert(fault.kind == .guest_trap && fault.value == 14 && actual.paging.cr2 == paged.data_linear)
+            assert(actual.mxcsr == changed_value && actual.retired == 0 && test.expect_ok(ram.read(paged.data_physical, 8)) == sentinel)
+            if native { assert(jit.statistics.fallback_instructions == 0) }
+        }
+    }
+}
+@test func later_native_guard_recovers_the_completed_mxcsr_load_and_deferred_flags() {
+    for paging in [x86.PagingMode.legacy32, .pae32, .long64] {
+        for store_fault in [false, true] {
+            var ram = paged.ram()
+            var cpu = paged.engine(&ram, paging)
+            enable(&cpu.cpu)
+            // LDMXCSR [RBX]; ADD AL,1; STMXCSR [RCX] or LDMXCSR [RCX].
+            let bytes: [u8; 8] = [0x0f,0xae,0x13, 0x04,1, 0x0f,0xae,if store_fault { 0x19 } else { 0x11 }]
+            test.expect_ok(ram.copy(bytes[0..<8], at: paged.code_physical))
+            paged.map(&ram, paging, linear: paged.data_linear, physical: paged.data_physical,
+                flags: paged.user_rw | paged.accessed | paged.dirty)
+            test.expect_ok(ram.write(paged.data_physical, 4, changed_value))
+            test.expect_ok(ram.write(paged.data_physical + 4, 4, 0x10000 | reset_value))
+            cpu.cpu.gpr[0] = 127
+            cpu.cpu.gpr[3] = paged.data_linear
+            cpu.cpu.gpr[1] = paged.data_linear + (if store_fault { paged.page_bytes } else { 4 })
+            var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+            let fault = jit.run(&ram, budget: 3)
+            assert(fault.kind == .guest_trap && fault.value == (if store_fault { 14 } else { 13 }))
+            assert(jit.machine.cpu.mxcsr == changed_value && jit.machine.cpu.gpr[0] == 128 && jit.machine.cpu.retired == 2)
+            assert(jit.machine.cpu.rip == paged.code_linear + 5 && jit.machine.cpu.flags.operation == x86.flags_add)
+            assert(jit.machine.cpu.flags.read() & x86.arithmetic_flags == 0x890) // OF|SF|AF from 127+1.
+            assert(jit.statistics.native_instructions == 2 && jit.statistics.fallback_instructions == 0)
+            test.expect_ok(ram.write(paged.data_physical, 4, reset_value)) // A retry must not reload the completed first source.
+            if store_fault {
+                paged.map(&ram, paging, linear: paged.data_linear + paged.page_bytes, physical: paged.other_data,
+                    flags: paged.user_rw | paged.accessed | paged.dirty)
+            } else { test.expect_ok(ram.write(paged.data_physical + 4, 4, 0x3f)) }
+            assert(jit.run(&ram, budget: 1).kind == .timeslice && jit.machine.cpu.retired == 3)
+            assert(jit.machine.cpu.mxcsr == (if store_fault { changed_value } else { 0x3f }))
+            if store_fault { assert(test.expect_ok(ram.read(paged.other_data, 4)) == changed_value) }
+        }
+    }
+}

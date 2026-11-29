@@ -1,0 +1,288 @@
+import cpu.aarch64
+import cpu.aarch64.jit as aarch64_jit
+import base.memory
+import raw
+import test
+import machines.user_mode
+
+@test func enabling_ram_invalidates_earlier_unprotected_links() {
+    check_ram_activation(floating: false)
+    check_ram_activation(floating: true)
+}
+func check_ram_activation(floating: Bool) {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    let target = memory.ram_base + 4096
+    // BL target; LDR W9,[X1]; STR W2,[X1]; BL target; B . . The first
+    // call publishes a pure block before RAM guards are active. Patching that
+    // target is then safe only if its earlier native link has been retired.
+    var words: [u32; 5] = [0x94000400, 0xb9400029, 0xb9000022, 0x940003fd, 0x14000000]
+    if floating {
+        words[1] = 0xbd400029 // LDR S9,[X1]
+        words[2] = 0xbd000022 // STR S2,[X1]
+    }
+    for index in 0..<5 { test.expect_ok(ram.write(memory.ram_base + u64(index * 4), 4, u64(words[index]))) }
+    test.expect_ok(ram.write(target, 4, 0xd2800020)) // MOV X0,#1
+    test.expect_ok(ram.write(target + 4, 4, 0xd65f03c0)) // RET
+    var machine = aarch64.interpreter(entry: memory.ram_base, stack: 0, dtb: 0)
+    machine.cpu.cpacr = 3 << 20 // CPACR_EL1.FPEN=11
+    machine.cpu.v[2].low = 0xd28000e0 // replacement MOV X0,#7 bits
+    machine.cpu.x[1] = target
+    machine.cpu.x[2] = 0xd28000e0 // replacement MOV X0,#7
+    var compiled = test.expect_ok(aarch64_jit.create(machine, policy: .error))
+    assert(compiled.run(&ram, budget: 9).kind == .timeslice)
+    assert(compiled.machine.cpu.x[0] == 7 && compiled.machine.cpu.ticks == 9)
+    assert(compiled.statistics.native_memory == 1 && compiled.statistics.invalidations == 1)
+}
+
+@test func native_ram_loop_matches_separate_memory_at_exact_budgets() {
+    check_ram_loop(pair: false)
+    check_ram_loop(pair: true)
+}
+func check_ram_loop(pair: Bool) {
+    var expected_ram = test.expect_ok(memory.allocate(1024 * 1024))
+    var actual_ram = test.expect_ok(memory.allocate(1024 * 1024))
+    let data = memory.ram_base + 0x8000 // different physical page from code
+    // LDR X0,[X1]; ADD X0,X0,#1; STR X0,[X1]; SUBS X2,X2,#1;
+    // B.NE back four instructions; B . . No helper is needed on a cache hit.
+    var words: [u32; 6] = [0xf9400020, 0x91000400, 0xf9000020, 0xf1000442, 0x54ffff81, 0x14000000]
+    if pair {
+        words[0] = 0xa9401c20 // LDP X0,X7,[X1]
+        words[2] = 0xa9001c20 // STP X0,X7,[X1]
+    }
+    for index in 0..<6 {
+        test.expect_ok(expected_ram.write(memory.ram_base + u64(index * 4), 4, u64(words[index])))
+        test.expect_ok(actual_ram.write(memory.ram_base + u64(index * 4), 4, u64(words[index])))
+    }
+    var reference = aarch64.interpreter(entry: memory.ram_base, stack: 0, dtb: 0)
+    reference.cpu.x[1] = data
+    reference.cpu.x[2] = 79
+    var compiled = test.expect_ok(aarch64_jit.create(reference, policy: .error))
+    let budgets: [Int; 8] = [1, 2, 3, 5, 17, 64, 129, 256]
+    for budget in budgets {
+        let expected = reference.run(&expected_ram, budget: budget)
+        let actual = compiled.run(&actual_ram, budget: budget)
+        assert(user_mode.same_exit(actual, expected) && user_mode.same_cpu(compiled.machine.cpu, reference.cpu))
+        assert(user_mode.same_memory(actual_ram, expected_ram))
+    }
+    assert(test.expect_ok(actual_ram.read(data, 8)) == 79)
+    assert(compiled.statistics.native_memory > 50 && compiled.statistics.linked_blocks > 0)
+    assert(compiled.statistics.memory_exits < 79 && compiled.statistics.fallback == 0)
+}
+@test func guarded_load_fault_preserves_the_native_prefix_and_failed_writeback() {
+    // A user permission boundary inside one backed page forces a guard miss
+    // after a successful native read. LDR XZR must fault even though its result
+    // is discarded. Raw words independently cover both destinations.
+    let faulting_loads: [u32; 2] = [0xf8408423, 0xf840843f] // LDR X3/XZR,[X1],#8
+    for faulting_load in faulting_loads {
+        var ram = test.expect_ok(memory.allocate(1024 * 1024))
+        let data = memory.ram_base + 0x8000
+        test.expect_ok(ram.protect(memory.Range(base: memory.ram_base, bytes: 4096), permissions: 5)) // ELF R/X
+        test.expect_ok(ram.protect(memory.Range(base: data, bytes: 8), permissions: 4)) // exactly eight readable bytes
+        test.expect_ok(ram.write(data, 8, 67))
+        // ADD X4,X4,#1; LDR X0,[X1]; LDR X2,[X1]; ADD X1,X1,#8;
+        // faulting post-index load; MOV X4,#99 (must never execute).
+        let words: [u32; 6] = [0x91000484, 0xf9400020, 0xf9400022, 0x91002021, faulting_load, 0xd2800c64]
+        for index in 0..<6 { test.expect_ok(ram.write(memory.ram_base + u64(index * 4), 4, u64(words[index]))) }
+        var reference = aarch64.interpreter(entry: memory.ram_base, stack: 0, dtb: 0)
+        reference.cpu.user_environment = true
+        reference.cpu.pstate = 0 // EL0t
+        reference.cpu.x[1] = data
+        reference.cpu.x[3] = 77
+        var compiled = test.expect_ok(aarch64_jit.create(reference, policy: .error))
+        let expected = reference.run(&ram, budget: 32)
+        let actual = compiled.run(&ram, budget: 32)
+        assert(user_mode.same_exit(actual, expected) && user_mode.same_cpu(compiled.machine.cpu, reference.cpu))
+        assert(actual.kind == .guest_trap && actual.pc == memory.ram_base + 16 && actual.address == data + 8)
+        assert(compiled.machine.cpu.x[0] == 67 && compiled.machine.cpu.x[2] == 67 && compiled.machine.cpu.x[4] == 1)
+        assert(compiled.machine.cpu.x[1] == data + 8 && compiled.machine.cpu.x[3] == 77 && compiled.machine.cpu.ticks == 5)
+        assert(compiled.statistics.native_memory == 1 && compiled.statistics.memory_exits == 2)
+    }
+}
+
+@test func native_integer_pairs_capture_overlapping_bases_and_select_the_stack_bank() {
+    // LLVM-assembled offset LDP X1,X7 / X7,X1 / W1,W7 / W7,W1,[X1].
+    // These overlaps are legal because there is no base writeback.
+    let overlap: [u32; 4] = [0xa9401c21, 0xa9400427, 0x29401c21, 0x29400427]
+    for scenario in 0..<4 {
+        var ram = test.expect_ok(memory.allocate(1024 * 1024))
+        let data = memory.ram_base + 0x8000 // separate data page
+        let width = if scenario < 2 { 8 } else { 4 }
+        let first: u64 = 0x80000042
+        let second: u64 = 0xfedcba98
+        test.expect_ok(ram.write(data, width, first))
+        test.expect_ok(ram.write(data + u64(width), width, second))
+        test.expect_ok(ram.write(memory.ram_base, 4, 0xb9400029)) // LDR W9,[X1]: warm window
+        test.expect_ok(ram.write(memory.ram_base + 4, 4, u64(overlap[scenario])))
+        test.expect_ok(ram.write(memory.ram_base + 8, 4, 0x14000000)) // B . avoids one-attempt tail
+        var machine = aarch64.interpreter(entry: memory.ram_base, stack: 0, dtb: 0)
+        machine.cpu.x[1] = data
+        machine.cpu.x[7] = 0xffffffffffffffff
+        var compiled = test.expect_ok(aarch64_jit.create(machine, policy: .error))
+        assert(compiled.run(&ram, budget: 3).kind == .timeslice)
+        assert(compiled.machine.cpu.x[1] == (if scenario % 2 == 0 { first } else { second }))
+        assert(compiled.machine.cpu.x[7] == (if scenario % 2 == 0 { second } else { first }))
+        assert(compiled.statistics.native_memory == 2 && compiled.statistics.memory_exits == 1)
+    }
+    for stack_el1 in [false, true] {
+        for store in [false, true] {
+            var ram = test.expect_ok(memory.allocate(1024 * 1024))
+            let data = memory.ram_base + 0x8000
+            test.expect_ok(ram.write(data, 8, 17))
+            test.expect_ok(ram.write(data + 8, 8, 29))
+            test.expect_ok(ram.write(memory.ram_base, 4, 0xb9400029)) // LDR W9,[X1]
+            // STP/LDP X0,X7,[SP],#16. Register 31 is the selected SP only in Rn.
+            let pair: u32 = if store { 0xa8811fe0 } else { 0xa8c11fe0 }
+            test.expect_ok(ram.write(memory.ram_base + 4, 4, u64(pair)))
+            test.expect_ok(ram.write(memory.ram_base + 8, 4, 0x14000000)) // B .
+            var machine = aarch64.interpreter(entry: memory.ram_base, stack: 99, dtb: 0)
+            machine.cpu.pstate = if stack_el1 { 5 } else { 4 } // EL1h / EL1t
+            machine.cpu.sp0 = 99 // unselected bank sentinel, deliberately misaligned
+            if stack_el1 { machine.cpu.sp = data } else { machine.cpu.sp0 = data }
+            machine.cpu.sctlr |= 1 << 3 // SCTLR_EL1.SA: selected SP must be aligned
+            machine.cpu.x[0] = 123
+            machine.cpu.x[7] = 456
+            machine.cpu.x[1] = data
+            var compiled = test.expect_ok(aarch64_jit.create(machine, policy: .error))
+            assert(compiled.run(&ram, budget: 3).kind == .timeslice)
+            assert(compiled.statistics.native_memory == 2 && compiled.statistics.memory_exits == 1)
+            assert(compiled.machine.cpu.sp == (if stack_el1 { data + 16 } else { 99 }))
+            assert(compiled.machine.cpu.sp0 == (if stack_el1 { 99 } else { data + 16 }))
+            if store {
+                assert(test.expect_ok(ram.read(data, 8)) == 123 && test.expect_ok(ram.read(data + 8, 8)) == 456)
+            } else { assert(compiled.machine.cpu.x[0] == 17 && compiled.machine.cpu.x[7] == 29) }
+        }
+    }
+}
+
+@test func unsupported_integer_pair_forms_remain_rejected() {
+    // Deliberately unallocated signed-word STP, signed-word LDNP, and opc=11
+    // pairs. The final words encode constrained-unpredictable LDP
+    // X0,X0,[X1] (Rt2=Rt), and LDP/STP X1,X7,[X1],#16 (Rn=Rt with writeback).
+    for word in [u32(0x69001c20), u32(0x68401c20), u32(0xe9401c20),
+                 u32(0xa9400020), u32(0xa8c11c21), u32(0xa8811c21)] {
+        test.expect_none(aarch64.decode_memory(word))
+        var ram = test.expect_ok(memory.allocate(1024 * 1024))
+        test.expect_ok(ram.write(memory.ram_base, 4, 0x91000484)) // ADD X4,X4,#1 before unsupported word
+        test.expect_ok(ram.write(memory.ram_base + 4, 4, u64(word)))
+        let machine = aarch64.interpreter(entry: memory.ram_base, stack: 0, dtb: 0)
+        var compiled = test.expect_ok(aarch64_jit.create(machine, policy: .error))
+        let result = compiled.run(&ram, budget: 2)
+        assert(result.kind == .fault && compiled.machine.cpu.x[4] == 1)
+        assert(compiled.statistics.native_memory == 0 && compiled.statistics.fallback == 0)
+    }
+}
+
+@test func code_changes_in_the_middle_of_a_cached_block_are_observed() {
+    // ADD X0,X0,#1; ADD X0,X0,#2; B back two instructions. Patch the
+    // second word through each stopped-owner write interface, keeping PC fixed.
+    let base = memory.ram_base
+    let add_one: u64 = 0x91000400
+    let add_two: u64 = 0x91000800
+    let add_five: u64 = 0x91001400
+    for mutation in 0..<4 {
+        var ram = test.expect_ok(memory.allocate(1024 * 1024))
+        test.expect_ok(ram.write(base, 4, add_one))
+        test.expect_ok(ram.write(base + 4, 4, add_two))
+        test.expect_ok(ram.write(base + 8, 4, 0x17fffffe))
+        var compiled = test.expect_ok(aarch64_jit.create(aarch64.interpreter(entry: base, stack: 0, dtb: 0), policy: .error))
+        assert(compiled.run(&ram, budget: 6).kind == .timeslice)
+        assert(compiled.machine.cpu.x[0] == 6)
+        if mutation == 0 { test.expect_ok(ram.write(base + 4, 4, add_five)) }
+        if mutation == 1 {
+            let bytes: [u8; 4] = [0, 0x14, 0, 0x91] // little-endian ADD X0,X0,#5
+            test.expect_ok(ram.copy(bytes[0..<4], at: base + 4))
+        }
+        if mutation == 2 { test.expect_ok(ram.store_release(base + 4, width: .word, value: add_five)) }
+        if mutation == 3 {
+            unsafe { raw.write_unaligned(raw.cast<u8, u32>(raw.offset(ram.host_pointer(0), by: 4)), value: u32(add_five)) }
+        }
+        assert(compiled.run(&ram, budget: 6).kind == .timeslice)
+        assert(compiled.machine.cpu.x[0] == 18 && compiled.machine.cpu.ticks == 12)
+        assert(compiled.statistics.invalidations == 1 && compiled.statistics.linked_blocks > 0)
+        // Clearing that word creates UDF #0. The earlier ADD retires, but UDF
+        // must trap before the old block's final branch or any following work.
+        test.expect_ok(ram.clear(base + 4, count: 4))
+        assert(compiled.run(&ram, budget: 2).kind == .timeslice)
+        assert(compiled.machine.cpu.x[0] == 19 && compiled.machine.cpu.elr == base + 4)
+        assert(compiled.machine.cpu.ticks == 14)
+    }
+}
+@test func blocks_stop_at_page_and_size_limits_and_select_the_current_stack_bank() {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    // Start two words before a 4-KiB page boundary; 130 ADDs exceed both
+    // that boundary and the 64-instruction block limit. ADD SP,SP,#16 uses
+    // the selected guest SP, which must never alias the host spill stack.
+    let start = memory.ram_base + 4096 - 8
+    for index in 0..<130 { test.expect_ok(ram.write(start + u64(index * 4), 4, 0x910043ff)) }
+    test.expect_ok(ram.write(start + 130 * 4, 4, 0x14000000)) // B .
+    var reference = aarch64.interpreter(entry: start, stack: 0x8000, dtb: 0)
+    reference.cpu.sp0 = 0x4000
+    var compiled = test.expect_ok(aarch64_jit.create(reference, policy: .error))
+    for bank in 0..<2 {
+        reference.cpu.pc = start
+        compiled.machine.cpu.pc = start
+        reference.cpu.pstate = u64(4 + bank) // EL1t (SP_EL0) then EL1h (SP_EL1)
+        compiled.machine.cpu.pstate = reference.cpu.pstate
+        let expected = reference.run(&ram, budget: 130)
+        let actual = compiled.run(&ram, budget: 130)
+        assert(user_mode.same_exit(actual, expected) && user_mode.same_cpu(compiled.machine.cpu, reference.cpu))
+    }
+    assert(compiled.machine.cpu.sp0 == 0x4000 + 130 * 16)
+    assert(compiled.machine.cpu.sp == 0x8000 + 130 * 16)
+    assert(compiled.statistics.blocks >= 6 && compiled.statistics.fallback == 0)
+}
+
+@test func blocks_link_and_stop_at_exact_instruction_budgets() {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    // MOV X1,#37; MOV X2,#7; ADD X2,X2,#3; SUBS X1,X1,#1;
+    // B.NE back two instructions; B . after 37 iterations.
+    let words: [u32; 6] = [0xd28004a1, 0xd28000e2, 0x91000c42, 0xf1000421, 0x54ffffc1, 0x14000000]
+    for index in 0..<6 { test.expect_ok(ram.write(memory.ram_base + u64(index * 4), 4, u64(words[index]))) }
+    var reference = aarch64.interpreter(entry: memory.ram_base, stack: 0, dtb: 0)
+    var compiled = test.expect_ok(aarch64_jit.create(reference, policy: .error))
+    let budgets: [Int; 10] = [1, 2, 3, 5, 17, 31, 64, 65, 127, 256]
+    for budget in budgets {
+        let expected = reference.run(&ram, budget: budget)
+        let actual = compiled.run(&ram, budget: budget)
+        assert(user_mode.same_exit(actual, expected))
+        assert(user_mode.same_cpu(compiled.machine.cpu, reference.cpu))
+    }
+    assert(compiled.machine.cpu.x[1] == 0 && compiled.machine.cpu.x[2] == 118)
+    assert(compiled.statistics.blocks > 0 && compiled.statistics.linked_blocks > 0)
+    assert(compiled.statistics.native_entries < compiled.statistics.compiled)
+    assert(compiled.statistics.fallback == 0)
+}
+@test func interpreter_and_compiled_state_agree_with_system_helper() {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    // MOVN X1,#0; ADDS X2,X1,#1; ADC X3,X2,X2; MOV W4,#7; SVC #0.
+    let words: [u32; 5] = [0x92800001, 0xb1000422, 0x9a020043, 0x528000e4, 0xd4000001]
+    for i in 0..<5 { test.expect_ok(ram.write(memory.ram_base + u64(i * 4), 4, u64(words[i]))) }
+    var reference = aarch64.interpreter(entry: memory.ram_base, stack: 0, dtb: 0)
+    var compiled = test.expect_ok(aarch64_jit.create(reference))
+    for _ in 0..<5 {
+        let expected = reference.run(&ram, budget: 1)
+        let actual = compiled.run(&ram, budget: 1)
+        assert(actual.kind == expected.kind)
+        for r in 0..<31 { assert(compiled.machine.cpu.x[r] == reference.cpu.x[r]) }
+        assert(compiled.machine.cpu.pc == reference.cpu.pc)
+        assert(compiled.machine.cpu.pstate == reference.cpu.pstate)
+        assert(compiled.machine.cpu.ticks == reference.cpu.ticks)
+    }
+    assert(compiled.machine.cpu.x[2] == 0 && compiled.machine.cpu.x[3] == 1)
+    assert(compiled.statistics.compiled == 4 && compiled.statistics.helpers == 1 && compiled.statistics.fallback == 0)
+}
+@test func fallback_policy_reports_unimplemented_instructions() {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    // Reserved A64 encoding, intentionally outside every implemented decoder.
+    test.expect_ok(ram.write(memory.ram_base, 4, 0xffffffff))
+    let machine = aarch64.interpreter(entry: memory.ram_base, stack: 0, dtb: 0)
+    var permissive = test.expect_ok(aarch64_jit.create(machine))
+    var strict = test.expect_ok(aarch64_jit.create(machine, policy: .error))
+    let fallback = permissive.run(&ram, budget: 1)
+    let rejected = strict.run(&ram, budget: 1)
+    assert(fallback.kind == .fault && rejected.kind == .fault)
+    assert(fallback.instruction == 0xffffffff && rejected.instruction == 0xffffffff)
+    assert(permissive.statistics.fallback == 1 && strict.statistics.fallback == 0)
+    assert(permissive.machine.cpu.pc == memory.ram_base && strict.machine.cpu.pc == memory.ram_base)
+    assert(permissive.machine.cpu.ticks == 1 && strict.machine.cpu.ticks == 1)
+}

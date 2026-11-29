@@ -1,0 +1,385 @@
+import core
+import frontend.display
+import host.bytes as host_bytes
+import host.digest as host_digest
+import services.monitor.wire as monitor_wire
+import services.monitor.reply as monitor_reply
+import frontend.screenshot
+import sync
+
+public const digest_hex_digits: Int = 64 // SHA-256, lowercase hexadecimal
+const maximum_stable_ms: u64 = 60 * 1000
+
+struct CaptureResult {
+    var done: Bool = false
+    var message: StaticString = ""
+    var success: Bool = false
+}
+struct CaptureWork {
+    let path: sync.Array<u8>
+    let update: display.Update
+    let result: sync.Shared<Mutex<CaptureResult>>
+}
+func capture_worker(_ work: CaptureWork) -> Int {
+    var success = false
+    var message: StaticString = "screenshot written"
+    if let frame = display.capture(work.update) {
+        switch screenshot.save(work.path.span(), frame) {
+        case .ok(_): success = true
+        case .err(let reason): message = reason
+        }
+    } else { message = "scanout disappeared before capture" }
+    let result = core.lock_mutex(work.result.pointee)
+    result.pointee.done = true
+    result.pointee.success = success
+    result.pointee.message = message
+    return 0
+}
+// Owns screenshot writer threads; dropping or finishing joins them.
+struct Writer {
+    var threads: core.Buffer<Thread<Int>>
+    mutating func join() { while let thread = self.threads.pop() { let _ = core.join(consume thread) } }
+    deinit { while let thread = self.threads.pop() { let _ = core.join(consume thread) } }
+}
+func writer() -> Writer { return Writer(threads: core.buffer<Thread<Int>>(capacity: 1)) }
+struct PendingCapture {
+    var client: u64
+    let id: u64
+    let width: Int
+    let height: Int
+    let revision: u64
+    let surface_revision: u64
+    let cursor: Bool
+    let result: sync.Shared<Mutex<CaptureResult>>
+}
+func validate_path(_ path: ReadSpan<u8>) -> Result<(), StaticString> {
+    if path.count == 0 { return .err("path must not be empty") }
+    for byte in path {
+        if byte < 32 || byte == 127 { return .err("path contains a control character") }
+    }
+    return .ok(())
+}
+func capture_progress(_ controls: inout Controls) {
+    guard let capture = controls.capture else { return }
+    var done = false
+    var success = false
+    var message: StaticString = ""
+    {
+        let result = core.lock_mutex(capture.result.pointee)
+        done = result.pointee.done
+        success = result.pointee.success
+        message = result.pointee.message
+    }
+    if !done { return }
+    controls.writer.join() // the worker has published its result and returns immediately
+    controls.capture = .none
+    if !success {
+        controls.send(capture.client, monitor_reply.completed(capture.id, false, message))
+        return
+    }
+    var reply = return_object(capture.id)
+    reply.string("format", "ppm")
+    reply.number("width", u64(capture.width))
+    reply.number("height", u64(capture.height))
+    reply.number("revision", capture.revision)
+    reply.number("surface_revision", capture.surface_revision)
+    reply.boolean("cursor", capture.cursor)
+    controls.send(capture.client, reply.finish())
+}
+func start_capture<T: Target>(_ controls: inout Controls, _ request: borrowing monitor_wire.Request,
+                              _ machine: borrowing T, client: u64) -> core.Array<u8> {
+    if let _ = controls.capture { return unavailable(request.id, "a screen capture is already being written") }
+    guard let path = request.path else { return invalid(request.id, "screen.capture requires path") }
+    if case .err(let reason) = validate_path(path.span()) { return invalid(request.id, reason) }
+    var update = machine.agent_display()
+    guard let surface = update.surface else { return unavailable(request.id, "no active scanout to capture") }
+    let cursor = request.boolean(.cursor) ?? true
+    if !cursor { update.cursor = .none }
+    let result = sync.shared(core.mutex(CaptureResult()))
+    let work = CaptureWork(path: sync.share_array(path), update: update, result: result)
+    switch core.try_spawn(capture_worker, work) {
+    case .err(_): return unavailable(request.id, "could not start the screenshot writer")
+    case .ok(let thread): controls.writer.threads.append(consume thread)
+    }
+    controls.capture = .some(PendingCapture(client: client, id: request.id, width: surface.width, height: surface.height,
+        revision: update.revision, surface_revision: surface.revision, cursor: cursor, result: result))
+    return monitor_reply.accepted(request.id)
+}
+
+public struct Area {
+    public let left: Int
+    public let top: Int
+    public let width: Int
+    public let height: Int
+}
+func intersect(_ a: Area, _ b: display.Region) -> Optional<Area> {
+    let left = core.max(a.left, b.x)
+    let top = core.max(a.top, b.y)
+    let right = core.min(a.left + a.width, b.x + b.width)
+    let bottom = core.min(a.top + a.height, b.y + b.height)
+    if right <= left || bottom <= top { return .none }
+    return .some(Area(left: left, top: top, width: right - left, height: bottom - top))
+}
+// The tiles that cover one requested area of one surface, retained by
+// reference so a later revision can be compared pixel-for-pixel.
+struct Observation {
+    let present: Bool
+    let identity: u64
+    let width: Int
+    let height: Int
+    let tiles: core.Array<display.Tile>
+    let indices: core.Array<Int>
+}
+func observe(_ update: display.Update, _ area: Optional<Area>) -> Observation {
+    guard let surface = update.surface else {
+        return Observation(present: false, identity: 0, width: 0, height: 0,
+            tiles: core.freeze(core.buffer<display.Tile>(capacity: 0)), indices: core.freeze(core.buffer<Int>(capacity: 0)))
+    }
+    let wanted = area ?? Area(left: 0, top: 0, width: surface.width, height: surface.height)
+    var tiles = core.buffer<display.Tile>(capacity: 8)
+    var indices = core.buffer<Int>(capacity: 8)
+    for index in 0..<surface.tiles.count() {
+        if let _ = intersect(wanted, surface.region(index)) {
+            tiles.append(surface.tiles[index])
+            indices.append(index)
+        }
+    }
+    return Observation(present: true, identity: surface.identity, width: surface.width, height: surface.height,
+        tiles: core.freeze(consume tiles), indices: core.freeze(consume indices))
+}
+// True when pixels inside `area` differ between two observations. A changed
+// tile revision with identical pixels in the area is not a visible change.
+func differs(_ before: borrowing Observation, _ after: borrowing Observation, _ area: Optional<Area>) -> Bool {
+    if before.present != after.present { return true }
+    if !before.present { return false }
+    if before.identity != after.identity || before.width != after.width || before.height != after.height { return true }
+    if before.tiles.count() != after.tiles.count() { return true }
+    let wanted = area ?? Area(left: 0, top: 0, width: after.width, height: after.height)
+    let columns = (after.width + display.tile_edge - 1) / display.tile_edge
+    for slot in 0..<after.tiles.count() {
+        let old = before.tiles[slot]
+        let new = after.tiles[slot]
+        if old.revision == new.revision { continue }
+        let index = after.indices[slot]
+        let region = display.Region(x: index % columns * display.tile_edge, y: index / columns * display.tile_edge,
+            width: core.min(display.tile_edge, after.width - index % columns * display.tile_edge),
+            height: core.min(display.tile_edge, after.height - index / columns * display.tile_edge))
+        guard let overlap = intersect(wanted, region) else { continue }
+        let row_bytes = overlap.width * display.bytes_per_pixel
+        for row in 0..<overlap.height {
+            let local_y = overlap.top - region.y + row
+            let local_x = overlap.left - region.x
+            let start = (local_y * region.width + local_x) * display.bytes_per_pixel
+            let old_pixels = old.pixels.span()
+            let new_pixels = new.pixels.span()
+            if !host_bytes.equal(old_pixels[start..<start + row_bytes], new_pixels[start..<start + row_bytes]) { return true }
+        }
+    }
+    return false
+}
+// SHA-256 of the area's pixels as RGB triplets, rows top to bottom: the same
+// bytes a client gets by cropping the PPM payload written by screen.capture.
+func region_digest(_ update: display.Update, _ area: Optional<Area>) -> Optional<core.Array<u8>> {
+    guard let surface = update.surface else { return .none }
+    let wanted = area ?? Area(left: 0, top: 0, width: surface.width, height: surface.height)
+    let rgb_bytes_per_pixel = 3
+    var rgb = core.buffer_repeating<u8>(0, count: wanted.width * wanted.height * rgb_bytes_per_pixel)
+    for index in 0..<surface.tiles.count() {
+        let region = surface.region(index)
+        guard let overlap = intersect(wanted, region) else { continue }
+        let pixels = surface.tiles[index].pixels.span()
+        for row in 0..<overlap.height {
+            for column in 0..<overlap.width {
+                let source = ((overlap.top - region.y + row) * region.width + overlap.left - region.x + column) * display.bytes_per_pixel
+                let target = ((overlap.top - wanted.top + row) * wanted.width + overlap.left - wanted.left + column) * rgb_bytes_per_pixel
+                // Published pixels are BGRA8: blue, green, red, ignored alpha.
+                rgb[target] = pixels[source + 2]
+                rgb[target + 1] = pixels[source + 1]
+                rgb[target + 2] = pixels[source]
+            }
+        }
+    }
+    guard case .ok(let digest) = host_digest.sha256(rgb.span()) else { return .none }
+    let digits = core.string_bytes("0123456789abcdef")
+    var text = core.buffer<u8>(capacity: digest_hex_digits)
+    for byte in digest {
+        text.append(digits[Int(byte >> 4)])
+        text.append(digits[Int(byte & 15)])
+    }
+    return .some(core.freeze(consume text))
+}
+enum Condition: core.Equatable { case changed; case stable; case digest }
+struct ScreenWait {
+    let client: u64
+    let id: u64
+    let condition: Condition
+    let area: Optional<Area>
+    let since_revision: Optional<u64>
+    let stable_ns: Int
+    let target_digest: core.Array<u8>
+    let started: Int
+    let deadline: Int
+    var baseline: Observation
+    var last_change: Int
+    var hashed: Bool // the digest condition has hashed the current baseline
+}
+func parse_area(_ request: borrowing monitor_wire.Request) -> Result<Optional<Area>, StaticString> {
+    let count = (if request.has(.left) { 1 } else { 0 }) + (if request.has(.top) { 1 } else { 0 }) +
+        (if request.has(.width) { 1 } else { 0 }) + (if request.has(.height) { 1 } else { 0 })
+    if count == 0 { return .ok(.none) }
+    if count != 4 { return .err("a region needs left, top, width and height") }
+    let left = request.unsigned(.left) ?? 0
+    let top = request.unsigned(.top) ?? 0
+    let width = request.unsigned(.width) ?? 0
+    let height = request.unsigned(.height) ?? 0
+    let limit = u64(display.maximum_dimension)
+    if width == 0 || height == 0 || left >= limit || top >= limit || width > limit - left || height > limit - top {
+        return .err("region must be non-empty and within the 3072-pixel scanout bound")
+    }
+    return .ok(.some(Area(left: Int(left), top: Int(top), width: Int(width), height: Int(height))))
+}
+func area_fits(_ area: Optional<Area>, _ update: display.Update) -> Bool {
+    guard let wanted = area else { return true }
+    guard let surface = update.surface else { return true }
+    return wanted.left + wanted.width <= surface.width && wanted.top + wanted.height <= surface.height
+}
+func start_wait<T: Target>(_ controls: inout Controls, _ request: borrowing monitor_wire.Request,
+                           _ machine: borrowing T, client: u64) -> core.Array<u8> {
+    if let _ = controls.screen_wait { return unavailable(request.id, "a screen wait is already pending") }
+    guard let name = request.string(.condition) else { return invalid(request.id, "screen.wait requires condition") }
+    let condition: Condition = if monitor_wire.equal(name.span(), "changed") { .changed }
+        else if monitor_wire.equal(name.span(), "stable") { .stable }
+        else if monitor_wire.equal(name.span(), "digest") { .digest }
+        else { return invalid(request.id, "condition must be changed, stable or digest") }
+    let timeout = switch timeout_ns(request) {
+    case .ok(let value): value
+    case .err(let reason): return invalid(request.id, reason)
+    }
+    let area = switch parse_area(request) {
+    case .ok(let value): value
+    case .err(let reason): return invalid(request.id, reason)
+    }
+    if request.has(.since_revision) && (condition != .changed || request.has(.left)) {
+        return invalid(request.id, "since_revision applies only to a whole-screen changed condition")
+    }
+    var stable_ns = 0
+    if condition == .stable {
+        guard let milliseconds = request.unsigned(.stable_ms) else { return invalid(request.id, "stable requires stable_ms") }
+        if milliseconds == 0 || milliseconds > maximum_stable_ms { return invalid(request.id, "stable_ms must be 1 through 60000") }
+        stable_ns = Int(milliseconds) * nanoseconds_per_millisecond
+    } else if request.has(.stable_ms) { return invalid(request.id, "stable_ms applies only to the stable condition") }
+    var target = core.freeze(core.buffer<u8>(capacity: 0))
+    if condition == .digest {
+        guard let digest = request.string(.digest) else { return invalid(request.id, "digest condition requires digest") }
+        if digest.count() != digest_hex_digits { return invalid(request.id, "digest must be 64 lowercase hexadecimal digits") }
+        for byte in digest.span() {
+            if !((byte >= b'0' && byte <= b'9') || (byte >= b'a' && byte <= b'f')) { return invalid(request.id, "digest must be 64 lowercase hexadecimal digits") }
+        }
+        target = digest
+    } else if request.has(.digest) { return invalid(request.id, "digest applies only to the digest condition") }
+    let update = machine.agent_display()
+    if !area_fits(area, update) { return invalid(request.id, "region lies outside the current scanout") }
+    let started = now()
+    controls.screen_wait = .some(ScreenWait(client: client, id: request.id, condition: condition, area: area,
+        since_revision: request.unsigned(.since_revision), stable_ns: stable_ns, target_digest: target,
+        started: started, deadline: started + timeout, baseline: observe(update, area), last_change: started, hashed: false))
+    return monitor_reply.accepted(request.id)
+}
+func condition_name(_ condition: Condition) -> StaticString {
+    switch condition {
+    case .changed: return "changed"
+    case .stable: return "stable"
+    case .digest: return "digest"
+    }
+}
+func wait_reply(_ wait: borrowing ScreenWait, _ update: display.Update, _ digest: Optional<core.Array<u8>>, _ time: Int) -> core.Array<u8> {
+    var reply = return_object(wait.id)
+    reply.string("condition", condition_name(wait.condition))
+    reply.number("revision", update.revision)
+    if let surface = update.surface {
+        reply.boolean("active", true)
+        reply.number("surface_revision", surface.revision)
+        reply.number("width", u64(surface.width))
+        reply.number("height", u64(surface.height))
+    } else { reply.boolean("active", false) }
+    if let value = digest { reply.bytes_text("digest", value.span()) }
+    reply.number("elapsed_ms", u64(core.max(0, time - wait.started) / nanoseconds_per_millisecond))
+    return reply.finish()
+}
+func screen_progress<T: Target>(_ controls: inout Controls, _ machine: borrowing T, _ finished: Bool) {
+    guard let current = inout controls.screen_wait else { return }
+    let time = now()
+    let update = machine.agent_display()
+    var done = false
+    var digest: Optional<core.Array<u8>> = .none
+    let observation = observe(update, current.pointee.area)
+    let changed = differs(current.pointee.baseline, observation, current.pointee.area)
+    switch current.pointee.condition {
+    case .changed:
+        if let since = current.pointee.since_revision { done = update.revision != since }
+        else { done = changed }
+    case .stable:
+        if changed {
+            current.pointee.baseline = observation
+            current.pointee.last_change = time
+        }
+        done = time - current.pointee.last_change >= current.pointee.stable_ns
+    case .digest:
+        // Hash only on the first poll and after a visible change.
+        if changed || !current.pointee.hashed {
+            current.pointee.baseline = observation
+            current.pointee.hashed = true
+            if area_fits(current.pointee.area, update) {
+                if let value = region_digest(update, current.pointee.area) {
+                    done = host_bytes.equal(value.span(), current.pointee.target_digest.span())
+                    digest = .some(value)
+                }
+            }
+        }
+    }
+    if done {
+        let reply = wait_reply(current.pointee, update, digest, time)
+        let client = current.pointee.client
+        controls.screen_wait = .none
+        controls.send(client, reply)
+        return
+    }
+    if finished || time >= current.pointee.deadline {
+        let client = current.pointee.client
+        let id = current.pointee.id
+        controls.screen_wait = .none
+        controls.send(client, monitor_reply.completed(id, false,
+            if finished { "VM stopped before the screen condition was met" } else { "screen condition was not met before timeout" }))
+    }
+}
+
+func screen_info<T: Target>(_ request: borrowing monitor_wire.Request, _ machine: borrowing T) -> core.Array<u8> {
+    let update = machine.agent_display()
+    let profile = machine.agent_input_profile()
+    var reply = return_object(request.id)
+    reply.number("revision", update.revision)
+    if let surface = update.surface {
+        reply.boolean("active", true)
+        reply.number("width", u64(surface.width))
+        reply.number("height", u64(surface.height))
+        reply.number("identity", surface.identity)
+        reply.number("surface_revision", surface.revision)
+    } else {
+        reply.boolean("active", false)
+        reply.null("width")
+        reply.null("height")
+    }
+    reply.boolean("cursor", if let _ = update.cursor { true } else { false })
+    reply.string("pointer", pointer_name(profile.pointer))
+    reply.boolean("keyboard", profile.keyboard)
+    reply.boolean("input_enabled", profile.enabled)
+    return reply.finish()
+}
+func screen_dispatch<T: Target>(_ controls: inout Controls, _ request: borrowing monitor_wire.Request,
+                                _ machine: borrowing T, client: u64) -> core.Array<u8> {
+    let name = request.command.span()
+    if monitor_wire.equal(name, "screen.info") { return screen_info(request, machine) }
+    if monitor_wire.equal(name, "screen.capture") { return start_capture(&controls, request, machine, client: client) }
+    if monitor_wire.equal(name, "screen.wait") { return start_wait(&controls, request, machine, client: client) }
+    return invalid(request.id, "unknown screen command")
+}

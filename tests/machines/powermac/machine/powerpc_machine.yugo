@@ -1,0 +1,589 @@
+import core
+import base.diagnostics
+import base.execution
+import devices.ide
+import base.lifecycle
+import base.mapped_memory
+import base.memory
+import devices.ohci
+import machines.powermac.machine as powerpc_machine
+import machines.powermac
+import test
+import devices.usb
+import writeback_fixture as storage_fixture
+import sync
+
+const mib: u64 = 1024 * 1024
+const ram_bytes: u64 = 128 * mib // Minimum whole-board RAM profile, backed by sparse host mappings.
+const rom_base: u64 = 0xfff00000
+const rom_bytes: Int = 1024 * 1024
+const reset_vector: u64 = rom_base + 0x100
+const stop_instruction: u32 = 0x7c1c42a6 // mfspr r0,284: unsupported read of TBL's write-only alias.
+func put(_ rom: inout mapped_memory.Region, _ offset: Int, _ word: u32) {
+    let bytes: [u8; 4] = [u8(truncating: word >> 24), u8(truncating: word >> 16),
+        u8(truncating: word >> 8), u8(truncating: word)] // PPC instruction bytes, independently big-endian.
+    rom.write(offset, bytes[0..<4])
+}
+func firmware(_ words: ReadSpan<u32>) -> mapped_memory.Region {
+    var rom = test.expect_ok(mapped_memory.allocate_region(rom_base, rom_bytes))
+    for index in 0..<words.count { put(&rom, 0x100 + index * 4, words[index]) }
+    return consume rom
+}
+func ram(_ bytes: u64 = ram_bytes) -> memory.Ram {
+    let ranges = [memory.Range(base: 0, bytes: bytes)]
+    return test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+}
+func ports() -> powermac.BoardPorts {
+    return powermac.BoardPorts(console: powermac.serial_console(), interrupt: powermac.interrupt_line())
+}
+func construct(_ rom: borrowing mapped_memory.Region, _ ports: powermac.BoardPorts,
+               engine: execution.Engine = .interp) -> powerpc_machine.Epoch {
+    return test.expect_ok(powerpc_machine.construct(ram(), rom: rom,
+        options: powermac.BoardOptions(ram_bytes: ram_bytes), ports: ports,
+        primary: ide.empty_channel(), secondary: ide.empty_channel(), usb: ohci.controller(), engine: engine))
+}
+func value(_ epoch: inout powerpc_machine.Epoch, _ name: StaticString, index: u64 = 0) -> u64 {
+    var report = diagnostics.report()
+    test.expect_ok(epoch.capture_state(&report))
+    for field in report.span() { if field.name == name && field.index == index { return field.value } }
+    test.fail("missing CPU diagnostic field")
+}
+func progress(_ step: powerpc_machine.Step) {
+    guard case .progress = step else { test.fail("expected completed epoch progress") }
+}
+func failure(_ step: powerpc_machine.Step) -> powerpc_machine.Failure {
+    guard case .failed(let failure) = step else { test.fail("expected latched epoch failure") }
+    return failure
+}
+func retire(_ epoch: inout powerpc_machine.Epoch) {
+    epoch.begin_retirement()
+    assert(test.expect_ok(epoch.poll_retirement()) == .retired)
+    assert(test.expect_ok(epoch.poll_retirement()) == .retired) // Idempotent CPU close/board retirement.
+}
+
+func waiting(_ step: powerpc_machine.Step) {
+    guard case .waiting = step else { test.fail("expected pending host-backed access") }
+}
+func deferred_nvram(_ control: sync.Shared<storage_fixture.Control>) -> powermac.Nvram {
+    return test.expect_ok(powermac.deferred_nvram(test.expect_ok(powermac.backed_nvram(storage_fixture.image(control)))))
+}
+func finish_storage(_ epoch: inout powerpc_machine.Epoch, _ nvram: inout powermac.Nvram) -> powerpc_machine.Step {
+    let deadline = storage_fixture.now() + storage_fixture.deadline_ns
+    while true {
+        let step = epoch.step(&nvram, budget: 256)
+        if case .waiting = step {
+            assert(storage_fixture.now() < deadline)
+            storage_fixture.pause()
+            continue
+        }
+        return step
+    }
+}
+func nvram_firmware() -> mapped_memory.Region {
+    let words: [u32; 5] = [
+        0x3c80ffe0, 0x3860005a, 0x9c640004, // lis r4,0xffe0; li r3,0x5a; stbu r3,4(r4).
+        0x38a50001, stop_instruction, // addi r5,r5,1; stop marker.
+    ]
+    return firmware(words[0..<5])
+}
+
+@test func host_backed_store_yields_without_reexecuting_cpu_or_committing_update_register() {
+    let rom = nvram_firmware()
+    var epoch = construct(rom, ports())
+    let control = storage_fixture.control(8192)
+    var nvram = deferred_nvram(control)
+    waiting(epoch.step(&nvram, budget: 256))
+    storage_fixture.wait_calls(control, 1)
+    for _ in 0..<8 { waiting(epoch.step(&nvram, budget: 256)) }
+    progress(epoch.step(&nvram, budget: 0))
+    assert(epoch.pc() == reset_vector + 8 && epoch.instruction_attempts() == 3 && epoch.counter() == 3)
+    assert(value(&epoch, "GPR", index: 4) == 0xffe00000 && value(&epoch, "GPR", index: 5) == 0)
+    assert(value(&epoch, "pending_memory") == 1 && value(&epoch, "pending_physical") == 0xffe00004)
+    assert(value(&epoch, "pending_effective") == 0xffe00004 && value(&epoch, "pending_width") == 1)
+    storage_fixture.allow(control, 1)
+    storage_fixture.wait_calls(control, 2)
+    waiting(epoch.step(&nvram, budget: 256))
+    storage_fixture.allow(control, 2)
+    progress(finish_storage(&epoch, &nvram))
+    assert(epoch.pc() == reset_vector + 12 && epoch.instruction_attempts() == 3 && epoch.counter() == 3)
+    assert(value(&epoch, "pending_memory") == 0)
+    assert(value(&epoch, "GPR", index: 4) == 0xffe00004 && value(&epoch, "GPR", index: 5) == 0)
+    assert(test.expect_ok(nvram.snapshot())[2] == 0x5a)
+    assert(failure(epoch.step(&nvram, budget: 256)).stage == .backend)
+    assert(epoch.instruction_attempts() == 5 && value(&epoch, "GPR", index: 5) == 1)
+    assert(core.lock_mutex(control.pointee.state).pointee.calls.count() == 2)
+    retire(&epoch)
+}
+
+@test func durable_store_failure_latches_memory_context_without_cpu_commit() {
+    let rom = nvram_firmware()
+    var epoch = construct(rom, ports())
+    let control = storage_fixture.control(8192)
+    core.lock_mutex(control.pointee.state).pointee.fail_sync = true
+    var nvram = deferred_nvram(control)
+    waiting(epoch.step(&nvram, budget: 256))
+    storage_fixture.wait_calls(control, 1)
+    storage_fixture.allow(control, 2)
+    let stopped = failure(finish_storage(&epoch, &nvram))
+    assert(stopped.stage == .memory && stopped.event.kind == .write)
+    assert(stopped.event.address == 0xffe00004 && stopped.event.virtual_address == .some(0xffe00004))
+    assert(stopped.event.pc == reset_vector + 8 && stopped.event.width == 1)
+    for _ in 0..<3 { assert(failure(epoch.step(&nvram, budget: 256)).stage == .memory) }
+    assert(epoch.pc() == reset_vector + 8 && epoch.instruction_attempts() == 3)
+    assert(value(&epoch, "GPR", index: 4) == 0xffe00000 && value(&epoch, "GPR", index: 5) == 0)
+    test.expect_err(nvram.reset())
+    test.expect_err(nvram.snapshot())
+    retire(&epoch)
+}
+
+@test func pending_nvram_can_outlive_retired_epoch_without_satisfying_next_epochs_store() {
+    let rom = nvram_firmware()
+    let control = storage_fixture.control(8192)
+    var nvram = deferred_nvram(control)
+    let shared_ports = ports()
+    {
+        var old = construct(rom, shared_ports)
+        waiting(old.step(&nvram, budget: 256))
+        storage_fixture.wait_calls(control, 1)
+        old.begin_retirement() // Gate old execution before detaching its NVRAM consumer.
+        test.expect_ok(nvram.reset())
+        assert(test.expect_ok(old.poll_retirement()) == .retired)
+        assert(old.instruction_attempts() == 3 && old.pc() == reset_vector + 8)
+    }
+    assert(!core.lock_mutex(control.pointee.state).pointee.destroyed)
+    var next = construct(rom, shared_ports)
+    waiting(next.step(&nvram, budget: 256))
+    assert(core.lock_mutex(control.pointee.state).pointee.calls.count() == 1)
+    storage_fixture.allow(control, 2)
+    let deadline = storage_fixture.now() + storage_fixture.deadline_ns
+    while core.lock_mutex(control.pointee.state).pointee.calls.count() < 3 {
+        waiting(next.step(&nvram, budget: 256))
+        assert(storage_fixture.now() < deadline)
+        storage_fixture.pause()
+    }
+    // Same address and value, but a new CPU instruction requires its own
+    // completion. The old image write cannot satisfy the new epoch's request.
+    waiting(next.step(&nvram, budget: 256))
+    assert(next.pc() == reset_vector + 8 && next.instruction_attempts() == 3)
+    storage_fixture.allow(control, 4)
+    progress(finish_storage(&next, &nvram))
+    assert(next.pc() == reset_vector + 12 && next.instruction_attempts() == 3)
+    assert(core.lock_mutex(control.pointee.state).pointee.calls.count() == 4)
+    retire(&next)
+}
+
+@test func epoch_rejects_synchronous_backing_before_any_host_write() {
+    let rom = nvram_firmware()
+    var epoch = construct(rom, ports())
+    let control = storage_fixture.control(8192)
+    var nvram = test.expect_ok(powermac.backed_nvram(storage_fixture.image(control)))
+    let stopped = failure(epoch.step(&nvram, budget: 256))
+    assert(stopped.stage == .memory && stopped.event.address == 0xffe00004)
+    assert(core.lock_mutex(control.pointee.state).pointee.calls.count() == 0)
+    assert(epoch.pc() == reset_vector + 8 && value(&epoch, "GPR", index: 4) == 0xffe00000)
+    retire(&epoch)
+}
+
+@test func epoch_owns_rom_snapshot_and_bounds_batches_without_spurious_attempts() {
+    let words: [u32; 3] = [0x38600001, 0x38630001, 0x4bfffffc] // li r3,1; addi r3,r3,1; b -4.
+    var rom = firmware(words[0..<3])
+    var epoch = construct(rom, ports())
+    var nvram = powermac.nvram()
+    put(&rom, 0x100, stop_instruction) // Source mutation cannot change the CPU-owned ROM snapshot.
+    progress(epoch.step(&nvram, budget: 0))
+    assert(epoch.pc() == reset_vector && epoch.counter() == 0 && epoch.instruction_attempts() == 0)
+    assert(value(&epoch, "board_services") == 0 && value(&epoch, "cpu_slices") == 0)
+    progress(epoch.step(&nvram, budget: 10000))
+    assert(epoch.instruction_attempts() == 4096 && epoch.counter() == 4096) // Independent scheduling bound.
+    assert(epoch.pc() == reset_vector + 8 && value(&epoch, "GPR", index: 3) == 2049)
+    retire(&epoch)
+    guard case .retiring = epoch.step(&nvram, budget: 10) else { test.fail("retired epoch executed") }
+    assert(epoch.instruction_attempts() == 4096)
+}
+
+@test func successful_mmio_commits_before_backend_failure_and_failure_is_not_reexecuted() {
+    let words: [u32; 3] = [0x3c80f800, 0x80640000, stop_instruction] // lis r4,0xf800; lwz r3,0(r4); stop.
+    let rom = firmware(words[0..<3])
+    var epoch = construct(rom, ports())
+    var nvram = powermac.nvram()
+    progress(epoch.step(&nvram, budget: 256))
+    assert(epoch.pc() == reset_vector + 8 && epoch.instruction_attempts() == 2)
+    assert(value(&epoch, "GPR", index: 3) == 7) // UniNorth revision, CPU big-endian load.
+    let stopped = failure(epoch.step(&nvram, budget: 256))
+    assert(stopped.stage == .backend && stopped.event.instruction == stop_instruction)
+    for _ in 0..<3 {
+        assert(failure(epoch.step(&nvram, budget: 256)).stage == .backend)
+        assert(epoch.pc() == reset_vector + 8 && epoch.instruction_attempts() == 3)
+    }
+    retire(&epoch)
+}
+
+@test func failed_mmio_retains_effective_and_physical_context_and_pending_cpu_state() {
+    let hole: u64 = 0xfe000000 // Unmapped range below the approved high inert interval.
+    let words: [u32; 3] = [0x3c80fe00, 0x84640004, 0x38630001] // lis; lwzu r3,4(r4); unreachable addi.
+    let rom = firmware(words[0..<3])
+    var epoch = construct(rom, ports())
+    var nvram = powermac.nvram()
+    let stopped = failure(epoch.step(&nvram, budget: 256))
+    assert(stopped.stage == .memory && stopped.event.kind == .read)
+    assert(stopped.event.address == hole + 4 && stopped.event.virtual_address == .some(hole + 4))
+    assert(stopped.event.pc == reset_vector + 4 && stopped.event.width == 4)
+    assert(value(&epoch, "GPR", index: 4) == hole && value(&epoch, "GPR", index: 3) == 0)
+    assert(failure(epoch.step(&nvram, budget: 256)).stage == .memory)
+    assert(epoch.instruction_attempts() == 2 && epoch.pc() == reset_vector + 4)
+    retire(&epoch)
+}
+
+func idle_firmware(_ long_deadline: Bool = false) -> mapped_memory.Region {
+    let words: [u32; 7] = [
+        0x3c800080, 0x7c90fba6, // lis r4,0x80; mtspr HID0,r4: DOZE bit23.
+        if long_deadline { 0x3ca00010 } else { 0x38a00064 }, // lis r5,0x10 / li r5,100: DEC ticks.
+        0x7cb603a6, // mtdec r5.
+        0x3cc00004, 0x60c68040, 0x7cc00124, // MSR POW|EE|IP via lis/ori/mtmsr.
+    ]
+    var rom = firmware(words[0..<7])
+    put(&rom, 0x900, 0x38630001) // High DEC handler: addi r3,r3,1.
+    put(&rom, 0x904, stop_instruction)
+    return consume rom
+}
+func idle_deadline(_ step: powerpc_machine.Step) -> u64 {
+    guard case .idle(let deadline) = step else { test.fail("expected epoch idle boundary") }
+    return test.expect_some(deadline)
+}
+
+@test func idle_deadlines_wake_before_handler_execution_and_do_not_charge_instruction_budget() {
+    let rom = idle_firmware()
+    var epoch = construct(rom, ports())
+    var nvram = powermac.nvram()
+    let deadline = idle_deadline(epoch.step(&nvram, budget: 256))
+    assert(epoch.instruction_attempts() == 7 && epoch.counter() == 7 && deadline == 105)
+    progress(epoch.step(&nvram, budget: 0)) // Zero budget preserves the idle boundary.
+    progress(epoch.advance_idle(deadline))
+    assert(epoch.counter() == 105 && epoch.instruction_attempts() == 7)
+    progress(epoch.step(&nvram, budget: 256)) // Exception entry consumes no instruction attempt.
+    assert(epoch.pc() == rom_base + 0x900 && epoch.instruction_attempts() == 7)
+    assert(value(&epoch, "GPR", index: 3) == 0)
+    let stopped = failure(epoch.step(&nvram, budget: 256))
+    assert(stopped.stage == .backend && epoch.instruction_attempts() == 9 && epoch.counter() == 107)
+    assert(value(&epoch, "GPR", index: 3) == 1 && value(&epoch, "SRR0") == reset_vector + 28)
+    retire(&epoch)
+}
+
+@test func idle_advance_is_bounded_and_cannot_skip_the_next_supported_event() {
+    let rom = idle_firmware(true)
+    var epoch = construct(rom, ports())
+    var nvram = powermac.nvram()
+    let deadline = idle_deadline(epoch.step(&nvram, budget: 256))
+    progress(epoch.advance_idle(deadline))
+    assert(epoch.counter() == 7 + 250000 && epoch.instruction_attempts() == 7) // 10 ms at 25 MHz.
+    let next = idle_deadline(epoch.step(&nvram, budget: 256))
+    assert(next == deadline)
+    assert(failure(epoch.advance_idle(next + 1)).stage == .control)
+    assert(epoch.counter() == 250007 && epoch.instruction_attempts() == 7)
+    retire(&epoch)
+}
+
+func write_mmio(_ words: inout core.Buffer<u32>, _ address: u32, _ value: u32, byte: Bool = false) {
+    // Encode lis/ori into r4 (address) and r5 (physical LE bus bytes for stw).
+    let wire = if byte { value } else {
+        ((value & 255) << 24) | ((value & 0xff00) << 8) | ((value >> 8) & 0xff00) | (value >> 24)
+    }
+    words.append(0x3c800000 | (address >> 16))
+    words.append(0x60840000 | (address & 0xffff))
+    words.append(0x3ca00000 | (wire >> 16))
+    words.append(0x60a50000 | (wire & 0xffff))
+    words.append(if byte { 0x98a40000 } else { 0x90a40000 }) // stb / stw r5,0(r4).
+}
+@test func cuda_transition_is_latched_after_triggering_instruction_and_before_following_code() {
+    for reset in [false, true] {
+        var words = core.buffer<u32>(capacity: 80)
+        let selector: u32 = 0xf2800000 // Main UniNorth configuration selector/data.
+        let config_data: u32 = 0xf2c00000
+        let macio_selection: u32 = 0x80006000 // Enable + bus0/device12/function0.
+        let macio_base: u32 = 0x80000000
+        write_mmio(&words, selector, macio_selection + 0x10) // BAR0.
+        write_mmio(&words, config_data, macio_base)
+        write_mmio(&words, selector, macio_selection + 4) // PCI Command: memory decode only.
+        write_mmio(&words, config_data, 2)
+        let cuda_base = macio_base + 0x16000
+        // VIA output handshake: /TIP and /TACK frame type1 plus CUDA command.
+        // The final /TIP rising edge must commit before the transition is seen.
+        let offsets: [u32; 8] = [0, 0x1600, 0x1400, 0, 0x1400, 0, 0x1600, 0]
+        let values: [u32; 8] = [0x28, 0x10, 1, 8, if reset { 0x11 } else { 0x0a }, 0x18, 0, 0x38]
+        for index in 0..<8 { write_mmio(&words, cuda_base + offsets[index], values[index], byte: true) }
+        let expected_attempts = u64(words.count())
+        words.append(0x38630001) // Unreachable addi r3,r3,1.
+        let rom = firmware(words.span())
+        var epoch = construct(rom, ports())
+        var nvram = powermac.nvram()
+        var reached = false
+        for _ in 0..<20 { // Twelve MMIO exits, bounded independent of CPU slice size.
+            let step = epoch.step(&nvram, budget: 256)
+            if case .transition(let request) = step {
+                assert(request == (if reset { lifecycle.MachineRequest.reset } else { .power_off }))
+                reached = true
+                break
+            }
+            progress(step)
+        }
+        assert(reached && epoch.instruction_attempts() == expected_attempts)
+        assert(epoch.pc() == reset_vector + expected_attempts * 4 && value(&epoch, "GPR", index: 3) == 0)
+        guard case .transition(_) = epoch.step(&nvram, budget: 256) else { test.fail("transition was not retained") }
+        assert(epoch.instruction_attempts() == expected_attempts)
+        retire(&epoch)
+    }
+}
+
+@test func invalid_backing_does_not_change_frontend_generations() {
+    let words: [u32; 1] = [stop_instruction]
+    let rom = firmware(words[0..<1])
+    let ports = ports()
+    let generation = ports.console.input(.a).generation()
+    test.expect_err(powerpc_machine.construct(ram(mib), rom: rom,
+        options: powermac.BoardOptions(ram_bytes: ram_bytes), ports: ports,
+        primary: ide.empty_channel(), secondary: ide.empty_channel(), usb: ohci.controller()))
+    let wrong_rom = test.expect_ok(mapped_memory.allocate_region(rom_base - mib, rom_bytes))
+    test.expect_err(powerpc_machine.construct(ram(), rom: wrong_rom,
+        options: powermac.BoardOptions(ram_bytes: ram_bytes), ports: ports,
+        primary: ide.empty_channel(), secondary: ide.empty_channel(), usb: ohci.controller()))
+    assert(ports.console.input(.a).generation() == generation)
+}
+
+@test func idle_without_a_supported_deadline_allows_polling_but_not_invented_time() {
+    var rom = idle_firmware()
+    put(&rom, 0x100 + 5 * 4, 0x60c60040) // MSR keeps POW/IP, but masks EE; DEC cannot wake the CPU.
+    var epoch = construct(rom, ports())
+    var nvram = powermac.nvram()
+    for _ in 0..<2 {
+        guard case .idle(let deadline) = epoch.step(&nvram, budget: 256) else { test.fail("expected doze") }
+        assert(deadline == .none)
+        progress(epoch.advance_idle(epoch.counter())) // External activity can be polled without fabricating a deadline.
+    }
+    guard case .idle(_) = epoch.step(&nvram, budget: 256) else { test.fail("expected doze") }
+    assert(failure(epoch.advance_idle(epoch.counter() + 1)).stage == .control)
+    assert(epoch.counter() == 7 && epoch.instruction_attempts() == 7)
+    retire(&epoch)
+}
+
+struct RetirementState {
+    var pending: Bool = true
+    var fail: Bool = false
+    var cancellations: Int = 0
+    var polls: Int = 0
+    var destroyed: Bool = false
+}
+struct DeferredPeripheral: usb.Device {
+    let state: sync.Shared<Mutex<RetirementState>>
+    func speed() -> usb.Speed { return .full }
+    func descriptor(_ kind: u8, _ index: u8) -> Optional<core.Array<u8>> { return .none }
+    mutating func control(_ setup: usb.Setup, _ output: ReadSpan<u8>) -> usb.Transfer { return .stall }
+    func endpoint(_ address: u8) -> Bool { return false }
+    mutating func transfer(_ address: u8, _ output: ReadSpan<u8>, maximum: Int) -> usb.Transfer { return .stall }
+    mutating func poll(_ milliseconds: u64) {}
+    mutating func reset() {}
+    mutating func begin_retirement() { core.lock_mutex(self.state.pointee).pointee.cancellations += 1 }
+    mutating func poll_retirement() -> Result<lifecycle.Retirement, StaticString> {
+        let state = core.lock_mutex(self.state.pointee)
+        state.pointee.polls += 1
+        if state.pointee.fail { return .err("injected host retirement failure") }
+        return .ok(if state.pointee.pending { .pending } else { .retired })
+    }
+    deinit { core.lock_mutex(self.state.pointee).pointee.destroyed = true }
+}
+@test func pending_retirement_retains_owners_and_gates_all_further_guest_progress() {
+    let state = sync.shared(core.mutex(RetirementState()))
+    let words: [u32; 1] = [0x48000000] // b .: a running CPU before retirement.
+    let rom = firmware(words[0..<1])
+    {
+        var controller = ohci.controller()
+        let device = Unique<any usb.Device>(core.unique(DeferredPeripheral(state: state)))
+        test.expect_ok(controller.attach_at(1, usb.peripheral(consume device)))
+        var epoch = test.expect_ok(powerpc_machine.construct(ram(), rom: rom,
+            options: powermac.BoardOptions(ram_bytes: ram_bytes), ports: ports(),
+            primary: ide.empty_channel(), secondary: ide.empty_channel(), usb: consume controller))
+        var nvram = powermac.nvram()
+        progress(epoch.step(&nvram, budget: 16))
+        test.expect_err(epoch.poll_retirement())
+        epoch.begin_retirement()
+        epoch.begin_retirement()
+        assert(test.expect_ok(epoch.poll_retirement()) == .pending)
+        core.lock_mutex(state.pointee).pointee.fail = true
+        test.expect_err(epoch.poll_retirement())
+        guard case .retiring = epoch.step(&nvram, budget: 256) else { test.fail("retiring CPU ran") }
+        guard case .retiring = epoch.advance_idle(1000) else { test.fail("retiring board advanced") }
+        assert(epoch.instruction_attempts() == 16 && epoch.counter() == 16)
+        assert(!core.lock_mutex(state.pointee).pointee.destroyed)
+        core.lock_mutex(state.pointee).pointee.fail = false
+        core.lock_mutex(state.pointee).pointee.pending = false
+        assert(test.expect_ok(epoch.poll_retirement()) == .retired)
+        assert(test.expect_ok(epoch.poll_retirement()) == .retired)
+        let locked = core.lock_mutex(state.pointee)
+        assert(locked.pointee.cancellations == 1 && locked.pointee.polls == 3 && !locked.pointee.destroyed)
+    }
+    assert(core.lock_mutex(state.pointee).pointee.destroyed)
+}
+
+func configure_macio(_ words: inout core.Buffer<u32>) {
+    // Main UniNorth CFA1 selectors: bus0/device12/function0, BAR0 at 0x80000000.
+    write_mmio(&words, 0xf2800000, 0x80006010)
+    write_mmio(&words, 0xf2c00000, 0x80000000)
+    write_mmio(&words, 0xf2800000, 0x80006004)
+    write_mmio(&words, 0xf2c00000, 2) // PCI memory decode; integrated DMA does not require bus mastering.
+}
+
+@test func early_cpu_exception_exits_defer_board_work_but_keep_a_bounded_service_interval() {
+    for engine in [execution.Engine.interp, execution.Engine.jit] {
+        let words: [u32; 2] = [0x44000002, 0x4bfffffc] // sc; b back to sc.
+        var rom = firmware(words[0..<2])
+        put(&rom, 0xc00, 0x4c000064) // High system-call vector: rfi to the branch.
+        var epoch = construct(rom, ports(), engine: engine)
+        var nvram = powermac.nvram()
+        for _ in 0..<64 { progress(epoch.step(&nvram, budget: 10000)) }
+        // First sc takes one attempt, then rfi/branch/sc take three per call.
+        // No device deadline is pending; a CPU exception is not a board event.
+        assert(epoch.pc() == rom_base + 0xc00 && epoch.counter() == 190)
+        assert(epoch.instruction_attempts() == 190 && value(&epoch, "board_services") == 0)
+        for _ in 0..<1400 { progress(epoch.step(&nvram, budget: 10000)) }
+        assert(epoch.counter() == 4390 && epoch.instruction_attempts() == 4390)
+        assert(value(&epoch, "board_services") == 1) // The 4,096-tick fallback service bound still applies.
+        assert(value(&epoch, "deferred_board_services") == 1463)
+        retire(&epoch)
+    }
+}
+
+@test func repeated_single_instruction_slices_cannot_starve_background_service() {
+    for engine in [execution.Engine.interp, execution.Engine.jit] {
+        let words: [u32; 2] = [0x38630001, 0x4bfffffc] // addi r3,r3,1; b -4.
+        let rom = firmware(words[0..<2])
+        var epoch = construct(rom, ports(), engine: engine)
+        var nvram = powermac.nvram()
+        for _ in 0..<4095 { progress(epoch.step(&nvram, budget: 1)) }
+        assert(epoch.counter() == 4095 && value(&epoch, "board_services") == 0)
+        progress(epoch.step(&nvram, budget: 1))
+        assert(epoch.counter() == 4096 && value(&epoch, "board_services") == 1)
+        assert(value(&epoch, "GPR", index: 3) == 2048)
+        retire(&epoch)
+    }
+}
+
+@test func memory_exits_and_backend_failures_still_service_the_board_before_completion() {
+    for engine in [execution.Engine.interp, execution.Engine.jit] {
+        let rom = nvram_firmware()
+        var epoch = construct(rom, ports(), engine: engine)
+        var nvram = powermac.nvram()
+        progress(epoch.step(&nvram, budget: 10000)) // The MMIO store completes at attempt3.
+        assert(epoch.counter() == 3 && value(&epoch, "board_services") == 1)
+        assert(value(&epoch, "GPR", index: 4) == 0xffe00004)
+        assert(failure(epoch.step(&nvram, budget: 10000)).stage == .backend)
+        assert(epoch.counter() == 5 && value(&epoch, "board_services") == 2)
+        retire(&epoch)
+    }
+}
+
+@test func running_cpu_stops_at_openpic_expiry_before_executing_an_interrupt_handler() {
+    for engine in [execution.Engine.interp, execution.Engine.jit] {
+        var words = core.buffer<u32>(capacity: 64)
+        configure_macio(&words)
+        words.append(0x3cc00000) // lis r6,0; ori r6,r6,EE|IP; mtmsr r6.
+        words.append(0x60c68040)
+        words.append(0x7cc00124)
+        const pic: u32 = 0x80040000 // KeyLargo OpenPIC within MacIO BAR0.
+        write_mmio(&words, pic + 0x1120, 0x00050060) // Timer0 VPR: unmasked, priority5, vector0x60.
+        write_mmio(&words, pic + 0x1130, 1) // Timer0 destination CPU0.
+        write_mmio(&words, pic + 0x20080, 0) // CTPR0: allow priority5.
+        write_mmio(&words, pic + 0x1110, 104) // Timer0 BCR: 104 oscillator ticks = 25 us.
+        let setup_instructions = words.count()
+        assert(setup_instructions == 43)
+        words.append(0x38630001) // addi r3,r3,1; b -4, running without MMIO.
+        words.append(0x4bfffffc)
+        var rom = firmware(words.span())
+        put(&rom, 0x500, 0x38e70001) // External interrupt handler: addi r7,r7,1, then stop.
+        put(&rom, 0x504, stop_instruction)
+        let shared_ports = ports()
+        var epoch = construct(rom, shared_ports, engine: engine)
+        var nvram = powermac.nvram()
+        for _ in 0..<8 { progress(epoch.step(&nvram, budget: 10000)) }
+        assert(epoch.instruction_attempts() == 43 && !shared_ports.interrupt.asserted())
+        // The final MMIO was committed at floor(43/25)=1 us. OpenPIC's
+        // 4.16-MHz fractional clock puts expiry at board time26 us = tick650.
+        progress(epoch.step(&nvram, budget: 10000))
+        assert(epoch.counter() == 650 && epoch.instruction_attempts() == 650)
+        assert(shared_ports.interrupt.asserted() && value(&epoch, "GPR", index: 3) == 304)
+        assert(value(&epoch, "GPR", index: 7) == 0 && value(&epoch, "deadline_limited_slices") == 1)
+        progress(epoch.step(&nvram, budget: 10000)) // IRQ entry has no instruction/tick charge.
+        assert(epoch.pc() == rom_base + 0x500 && epoch.counter() == 650)
+        assert(value(&epoch, "SRR0") == reset_vector + u64(setup_instructions * 4) + 4)
+        assert(value(&epoch, "GPR", index: 7) == 0)
+        progress(epoch.step(&nvram, budget: 1))
+        assert(epoch.counter() == 651 && value(&epoch, "GPR", index: 7) == 1)
+        retire(&epoch)
+    }
+}
+
+@test func continuously_ready_dma_is_serviced_without_starving_guest_execution() {
+    for engine in [execution.Engine.interp, execution.Engine.jit] {
+        var words = core.buffer<u32>(capacity: 40)
+        configure_macio(&words)
+        const channel: u32 = 0x80008000 + 0x16 * 128 // MacIO primary IDE DBDMA channel.
+        write_mmio(&words, channel + 12, 0) // Command list at valid physical address zero.
+        write_mmio(&words, channel, 0x80008000) // DBDMA control: mask RUN and set RUN.
+        words.append(0x38630001) // addi r3,r3,1; b -4.
+        words.append(0x4bfffffc)
+        let rom = firmware(words.span())
+        var backing = ram()
+        // CHRP descriptor fields are little endian: NOP with BR_ALWAYS,
+        // count0, command-dependent branch target0. Each bounded DMA poll
+        // remains ready for the next pass through this cyclic descriptor.
+        test.expect_ok(backing.write(0, 4, 0x600c0000))
+        var epoch = test.expect_ok(powerpc_machine.construct(consume backing, rom: rom,
+            options: powermac.BoardOptions(ram_bytes: ram_bytes), ports: ports(),
+            primary: ide.empty_channel(), secondary: ide.empty_channel(), usb: ohci.controller(), engine: engine))
+        var nvram = powermac.nvram()
+        for _ in 0..<6 { progress(epoch.step(&nvram, budget: 10000)) }
+        assert(epoch.instruction_attempts() == 30)
+        let services = value(&epoch, "board_services")
+        for index in 0..<8 {
+            progress(epoch.step(&nvram, budget: 10000))
+            assert(epoch.instruction_attempts() == u64(31 + index))
+        }
+        assert(value(&epoch, "GPR", index: 3) == 4 && value(&epoch, "ready_work_slices") == 8)
+        assert(value(&epoch, "board_services") == services + 16)
+        retire(&epoch)
+    }
+}
+
+@test func due_dma_interrupt_is_published_before_the_next_guest_attempt() {
+    for engine in [execution.Engine.interp, execution.Engine.jit] {
+        var words = core.buffer<u32>(capacity: 64)
+        configure_macio(&words)
+        const pic: u32 = 0x80040000
+        // Source2 is primary DBDMA completion, independent of IDE INTRQ.
+        write_mmio(&words, pic + 0x10040, 0x00450042) // Level, priority5, vector0x42.
+        write_mmio(&words, pic + 0x10050, 1) // Destination CPU0.
+        write_mmio(&words, pic + 0x20080, 0) // CTPR0.
+        words.append(0x3cc00000) // lis/ori/mtmsr enables EE and high exception vectors.
+        words.append(0x60c68040)
+        words.append(0x7cc00124)
+        const channel: u32 = 0x80008000 + 0x16 * 128
+        write_mmio(&words, channel + 12, 0)
+        write_mmio(&words, channel, 0x80008000)
+        let setup_instructions = u64(words.count())
+        words.append(0x38630001) // Must not execute before the ready DMA's external IRQ.
+        words.append(0x4bfffffc)
+        let rom = firmware(words.span())
+        var backing = ram()
+        test.expect_ok(backing.write(0, 4, 0x60300000)) // NOP, interrupt always.
+        test.expect_ok(backing.write(16, 4, 0x70000000)) // STOP after publishing the completion.
+        var epoch = test.expect_ok(powerpc_machine.construct(consume backing, rom: rom,
+            options: powermac.BoardOptions(ram_bytes: ram_bytes), ports: ports(),
+            primary: ide.empty_channel(), secondary: ide.empty_channel(), usb: ohci.controller(), engine: engine))
+        var nvram = powermac.nvram()
+        for _ in 0..<9 { progress(epoch.step(&nvram, budget: 10000)) }
+        assert(epoch.instruction_attempts() == setup_instructions)
+        progress(epoch.step(&nvram, budget: 10000))
+        assert(epoch.counter() == setup_instructions && epoch.instruction_attempts() == setup_instructions)
+        assert(epoch.pc() == rom_base + 0x500 && value(&epoch, "GPR", index: 3) == 0)
+        assert(value(&epoch, "SRR0") == reset_vector + setup_instructions * 4)
+        retire(&epoch)
+    }
+}

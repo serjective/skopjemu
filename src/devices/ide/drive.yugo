@@ -1,0 +1,213 @@
+import core
+import devices.storage
+import devices.scsi
+import devices.dma_stream
+import devices.optical_media
+import sync
+
+enum Kind: core.Equatable { case absent; case disk; case optical }
+// Diagnostics refresh task-file state without resetting the optical mechanism.
+// Hardware reset, SRST and DEVICE RESET also close and unlock the optical tray.
+enum ResetKind: core.Equatable { case hardware; case software; case diagnostic }
+enum Phase: u8, core.Equatable {
+    case idle; case identify; case read_wait; case read_data; case write_data
+    case write_wait; case flush_wait; case packet_command; case packet_start
+    case packet_wait; case packet_data; case packet_finish
+    // Explicit equality stays within the compiler's derived-enum analysis budget.
+    public func equals(_ other: borrowing Phase) -> Bool { return self.raw_value() == other.raw_value() }
+}
+struct TaskFile {
+    var feature: u8 = 0
+    var error: u8 = 0
+    var count: u8 = 1
+    var sector: u8 = 1
+    var cylinder_low: u8 = 0
+    var cylinder_high: u8 = 0
+    var device: u8 = device_obsolete
+    var status: u8 = ready_status
+}
+public struct Drive {
+    let kind: Kind
+    var backend: Optional<Unique<any storage.Backend>>
+    var target: Optional<scsi.Target>
+    var media: Optional<optical_media.Channel> = .none
+    let sectors: u64
+    let serial: StaticString
+    var heads: u8 = default_heads
+    var sectors_per_track: u8 = default_sectors
+    var task: TaskFile = TaskFile()
+    var phase: Phase = .idle
+    var interrupt: Bool = false
+    var submitted: Bool = false
+    var lba: u64 = 0
+    var sectors_left: Int = 0
+    var packet_left: u64 = 0
+    var packet_limit: Int = 0
+    // The sector or packet being transferred. It is exchanged with the storage
+    // worker in both directions, so it is a thread-safe array: a write hands
+    // the worker this handle and a read keeps the worker's, without copying.
+    var data: sync.Array<u8>
+    var output: core.Buffer<u8>
+    var cursor: Int = 0
+    var dma_supported: Bool = false // Enabled by an adapter only when it attaches a DMA endpoint.
+    var dma_mode: Optional<u8> = .none // Selected Multiword DMA mode; no UDMA or wire timing model.
+    var dma_command: Optional<dma_stream.Direction> = .none // Retained through terminal status for residual/error delivery.
+    // Final data/empty completion or failure is delivered to the DMA engine
+    // once. Re-arming descriptors before the next ATA command must not consume
+    // the old record again. Command status/INTRQ have a separate lifetime.
+    var dma_result_delivered: Bool = false
+
+    mutating func signature() {
+        self.task.count = 1
+        self.task.sector = 1
+        self.task.device &= ~device_head_mask
+        self.task.cylinder_low = if self.kind == .optical { 0x14 } else if self.kind == .absent { 0xff } else { 0 }
+        self.task.cylinder_high = if self.kind == .optical { 0xeb } else if self.kind == .absent { 0xff } else { 0 }
+        // Cylinder signature EB14h identifies an ATAPI device; 0000h an ATA disk.
+    }
+    mutating func reset(_ kind: ResetKind) {
+        if let backend = inout self.backend { backend.pointee.pointee.reset() }
+        if let target = inout self.target {
+            if kind == .diagnostic { target.pointee.reset() }
+            else {
+                let keep_open = core.is_some(self.media) && target.pointee.tray_is_open()
+                target.pointee.reset_optical_device()
+                if keep_open { target.pointee.restore_open_tray() }
+            }
+        }
+        self.task = TaskFile()
+        self.heads = initial_heads(self.sectors)
+        self.sectors_per_track = initial_track_sectors(self.sectors)
+        self.signature()
+        self.task.error = if kind == .hardware { 0 } else { 1 } // Reset diagnostic: device passed.
+        if kind != .hardware && self.kind == .optical { self.task.status = 0 }
+        self.phase = .idle
+        self.interrupt = false
+        self.submitted = false
+        self.data = storage.empty_payload()
+        self.output = core.buffer<u8>(capacity: 0)
+        self.cursor = 0
+        self.sectors_left = 0
+        self.packet_left = 0
+        self.dma_mode = .none
+        self.dma_command = .none
+        self.dma_result_delivered = false
+    }
+    mutating func fail(_ error: u8) {
+        // A late media-write error is a new result even if DMA already accepted
+        // the final output bytes. Keep it observable without replaying success.
+        self.dma_result_delivered = false
+        self.task.error = error
+        self.task.status = status_ready | status_error
+        self.phase = .idle
+        self.interrupt = true
+        self.submitted = false
+        self.data = storage.empty_payload()
+        self.output = core.buffer<u8>(capacity: 0)
+        self.cursor = 0
+    }
+    mutating func done() {
+        self.task.error = 0
+        self.task.status = ready_status
+        self.phase = .idle
+        self.interrupt = true
+    }
+    mutating func present_data(_ data: sync.Array<u8>, phase: Phase) {
+        self.data = data
+        self.cursor = 0
+        self.phase = phase
+        self.task.status = ready_status | status_drq
+        self.interrupt = self.dma_command == .none
+    }
+    mutating func request_write_sector() {
+        self.output = core.buffer<u8>(capacity: sector_bytes)
+        self.phase = .write_data
+        self.task.status = ready_status | status_drq
+        // The initial WRITE SECTORS DRQ does not interrupt. Later sectors
+        // retain the interrupt generated by completing the preceding write.
+    }
+    func addressed_sector() -> Optional<u64> {
+        let low = u64(self.task.sector)
+        let cylinder = u64(self.task.cylinder_low) | (u64(self.task.cylinder_high) << 8)
+        let head = u64(self.task.device & device_head_mask)
+        if self.task.device & device_lba != 0 { return .some(low | (cylinder << 8) | (head << 24)) }
+        if low == 0 || low > u64(self.sectors_per_track) || head >= u64(self.heads) { return .none }
+        return .some((cylinder * u64(self.heads) + head) * u64(self.sectors_per_track) + low - 1)
+    }
+    mutating func advance_sector() {
+        self.lba += 1
+        self.sectors_left -= 1
+        self.task.count = u8(truncating: self.sectors_left)
+        if self.task.device & device_lba != 0 {
+            self.task.sector = u8(truncating: self.lba)
+            self.task.cylinder_low = u8(truncating: self.lba >> 8)
+            self.task.cylinder_high = u8(truncating: self.lba >> 16)
+            self.task.device = (self.task.device & ~device_head_mask) | u8((self.lba >> 24) & 15)
+        } else {
+            let track = self.lba / u64(self.sectors_per_track)
+            let cylinder = track / u64(self.heads)
+            self.task.sector = u8(self.lba % u64(self.sectors_per_track) + 1)
+            self.task.device = (self.task.device & ~device_head_mask) | u8(track % u64(self.heads))
+            self.task.cylinder_low = u8(truncating: cylinder)
+            self.task.cylinder_high = u8(truncating: cylinder >> 8)
+        }
+    }
+    func needs_poll() -> Bool {
+        return self.phase == .read_wait || self.phase == .write_wait || self.phase == .flush_wait ||
+            self.phase == .packet_start || self.phase == .packet_wait || self.phase == .packet_finish
+    }
+    mutating func poll() {
+        if self.phase == .read_wait || self.phase == .write_wait || self.phase == .flush_wait { poll_disk(&self) }
+        else if self.phase == .packet_start || self.phase == .packet_wait || self.phase == .packet_finish { poll_packet(&self) }
+    }
+    mutating func poll_media() {
+        guard let media = self.media else { return }
+        let idle = self.phase == .idle
+        if let target = inout self.target { optical_media.service(media, &target.pointee, idle: idle) }
+    }
+}
+func drive(_ kind: Kind, _ backend: Optional<Unique<any storage.Backend>>, _ target: Optional<scsi.Target>,
+           sectors: u64, serial: StaticString) -> Drive {
+    var result = Drive(kind: kind, backend: consume backend, target: consume target, sectors: sectors,
+        serial: serial, data: storage.empty_payload(), output: core.buffer<u8>(capacity: 0))
+    result.signature()
+    result.heads = initial_heads(sectors)
+    result.sectors_per_track = initial_track_sectors(sectors)
+    return consume result
+}
+func initial_heads(_ sectors: u64) -> u8 {
+    return if sectors >= u64(default_heads) * u64(default_sectors) { default_heads } else { 1 }
+}
+func initial_track_sectors(_ sectors: u64) -> u8 {
+    // Small fixtures still need a nonzero CHS geometry; the optical/absent
+    // geometry is unused. Real capacity remains authoritative for every access.
+    return u8(core.max(u64(1), core.min(sectors, u64(default_sectors))))
+}
+public func absent_drive() -> Drive { return drive(.absent, .none, .none, sectors: 0, serial: "") }
+public func disk(_ backend: Unique<any storage.Backend>, serial: StaticString = "SKOPJEMU-ATA-0001") -> Result<Drive, StaticString> {
+    let bytes = backend.pointee.capacity_bytes()
+    if bytes == 0 || bytes % u64(sector_bytes) != 0 || bytes / u64(sector_bytes) > maximum_lba28_sectors {
+        return .err("IDE disk requires whole 512-byte sectors and at most 128 GiB (LBA28)")
+    }
+    return .ok(drive(.disk, .some(consume backend), .none, sectors: bytes / u64(sector_bytes), serial: serial))
+}
+public func optical(_ backend: Unique<any storage.Backend>, serial: StaticString = "SKOPJEMU-ATAPI-0001") -> Result<Drive, StaticString> {
+    let bytes = backend.pointee.capacity_bytes()
+    if bytes == 0 || bytes % 2048 != 0 { return .err("ATAPI media requires whole 2048-byte optical blocks") }
+    return .ok(drive(.optical, .none, .some(scsi.target(consume backend, medium: .optical)), sectors: 0, serial: serial))
+}
+public func empty_optical_drive(serial: StaticString = "SKOPJEMU-ATAPI-0001") -> Drive {
+    return drive(.optical, .none, .some(scsi.empty_optical_target()), sectors: 0, serial: serial)
+}
+public func managed_optical_drive(_ media: optical_media.Channel, serial: StaticString) -> Result<Drive, StaticString> {
+    let snapshot = media.snapshot()
+    var result = empty_optical_drive(serial: serial)
+    if let port = snapshot.image {
+        result = optical(Unique<any storage.Backend>(core.unique(port)), serial: serial)?
+        if snapshot.status.tray_open {
+            if let target = inout result.target { target.pointee.restore_open_tray() }
+        }
+    }
+    result.media = .some(media)
+    return .ok(consume result)
+}

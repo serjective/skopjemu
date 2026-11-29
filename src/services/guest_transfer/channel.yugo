@@ -1,0 +1,160 @@
+import core
+import sync
+
+// File bytes cross this mailbox as bounded owned chunks. Neither the host I/O
+// worker nor the monitor can retain guest RAM or a QGA file handle.
+public const chunk_bytes: Int = 4096 // base64 plus JSON fits the agent's 16-KiB reply bound
+public const maximum_bytes: u64 = 64 * 1024 * 1024 // per-copy policy, not a QGA limit
+public const inactivity_timeout_ns: Int = 10000000000 // ten host seconds without progress
+public const total_timeout_ns: Int = 300000000000 // five minutes per copy, including setup
+public const cancellation_timeout_ns: Int = 5000000000 // bounded cleanup while running or paused
+public enum Direction: core.Equatable { case put; case get }
+public enum Phase: core.Equatable { case idle; case pending; case cancelling; case complete; case failed; case cancelled }
+public struct Options {
+    public let direction: Direction
+    public let host_path: sync.Array<u8>
+    public let guest_path: sync.Array<u8>
+}
+public struct Status {
+    public var generation: u64 = 0
+    public var phase: Phase = .idle
+    public var options: Optional<Options> = .none
+    public var transferred_bytes: u64 = 0
+    public var total_bytes: Optional<u64> = .none
+    public var destination_started: Bool = false
+    public var guest_close_unconfirmed: Bool = false
+    public var host_busy: Bool = false
+    public var message: StaticString = "no file transfer"
+    public var error: Optional<sync.Array<u8>> = .none
+}
+public enum HostOperation: core.Equatable { case open; case read; case write; case finish }
+public struct HostRequest {
+    public let operation: HostOperation
+    public let offset: u64 = 0
+    public let count: Int = 0
+    public let bytes: sync.Array<u8>
+}
+public struct HostReply {
+    public let bytes: sync.Array<u8>
+    public let size: Optional<u64> = .none
+}
+struct Work { let generation: u64; let options: Options; let request: HostRequest }
+struct State {
+    var status: Status
+    var deadline: Int = 0
+    var total_deadline: Int = 0
+    var stop: Bool = false
+    var busy: Bool = false
+    var cleanup: Bool = false
+    var request: Optional<Work> = .none
+    var reply: Optional<Result<HostReply, StaticString>> = .none
+}
+struct Control { let state: Mutex<State>; let changed: sync.Condvar }
+public func active(_ phase: Phase) -> Bool { return phase == .pending || phase == .cancelling }
+// A request or reply without data. Their bytes cross to the host file worker.
+public func empty() -> sync.Array<u8> { return sync.freeze(core.buffer<u8>(capacity: 0)) }
+public struct Channel {
+    let control: sync.Shared<Control>
+    public func status() -> Status {
+        let state = core.lock_mutex(self.control.pointee.state)
+        var result = state.pointee.status
+        result.host_busy = state.pointee.busy || state.pointee.cleanup
+        return result
+    }
+    public func request(_ options: Options, now: Int) -> Bool {
+        if case .err(_) = validate(options) { return false }
+        let state = core.lock_mutex(self.control.pointee.state)
+        if state.pointee.stop || state.pointee.busy || state.pointee.cleanup || active(state.pointee.status.phase) { return false }
+        state.pointee.status = Status(generation: state.pointee.status.generation + 1,
+            phase: .pending, options: .some(options), message: "checking guest file-transfer capabilities")
+        state.pointee.deadline = now + inactivity_timeout_ns
+        state.pointee.total_deadline = now + total_timeout_ns
+        state.pointee.request = .none
+        state.pointee.reply = .none
+        return true
+    }
+    public func cancel(_ now: Int) -> Bool {
+        let state = core.lock_mutex(self.control.pointee.state)
+        if state.pointee.status.phase == .cancelling { return true }
+        if state.pointee.status.phase != .pending { return false }
+        state.pointee.status.phase = .cancelling
+        state.pointee.status.message = "cancelling transfer; waiting for current operation and file close"
+        state.pointee.deadline = now + cancellation_timeout_ns
+        return true
+    }
+    public func expire(_ now: Int) {
+        let state = core.lock_mutex(self.control.pointee.state)
+        if !active(state.pointee.status.phase) { return }
+        if now >= state.pointee.deadline || now >= state.pointee.total_deadline {
+            terminal(&state.pointee, .failed, "file transfer timed out; destination may be incomplete")
+            self.control.pointee.changed.notify_one()
+        }
+    }
+    public func abort(_ reason: StaticString) {
+        let state = core.lock_mutex(self.control.pointee.state)
+        if !active(state.pointee.status.phase) { return }
+        terminal(&state.pointee, .failed, reason)
+        self.control.pointee.changed.notify_one()
+    }
+    public func finish(_ generation: u64, success: Bool, reason: StaticString) {
+        let state = core.lock_mutex(self.control.pointee.state)
+        if state.pointee.status.generation != generation || !active(state.pointee.status.phase) { return }
+        let phase: Phase = if state.pointee.status.phase == .cancelling { .cancelled }
+            else if success { .complete } else { .failed }
+        terminal(&state.pointee, phase, reason)
+        self.control.pointee.changed.notify_one()
+    }
+    public func progress(_ generation: u64, bytes: u64, total: Optional<u64>, now: Int) {
+        let state = core.lock_mutex(self.control.pointee.state)
+        if state.pointee.status.generation != generation || !active(state.pointee.status.phase) { return }
+        state.pointee.status.transferred_bytes = bytes
+        if let value = total { state.pointee.status.total_bytes = .some(value) }
+        if state.pointee.status.phase == .pending { state.pointee.deadline = now + inactivity_timeout_ns }
+    }
+    public func guest_opening(_ generation: u64) {
+        let state = core.lock_mutex(self.control.pointee.state)
+        if state.pointee.status.generation != generation { return }
+        // Until close is acknowledged, even an open response may be lost. Do
+        // not claim cleanup on port reset or replay old handles after reconnect.
+        state.pointee.status.guest_close_unconfirmed = true
+        if let options = state.pointee.status.options {
+            if options.direction == .put { state.pointee.status.destination_started = true }
+        }
+    }
+    public func guest_closed(_ generation: u64) {
+        let state = core.lock_mutex(self.control.pointee.state)
+        if state.pointee.status.generation == generation { state.pointee.status.guest_close_unconfirmed = false }
+    }
+    public func error(_ generation: u64, _ value: core.Array<u8>) {
+        let state = core.lock_mutex(self.control.pointee.state)
+        if state.pointee.status.generation == generation { state.pointee.status.error = .some(sync.share_array(value)) }
+    }
+    public func submit(_ generation: u64, _ request: HostRequest) -> Bool {
+        let state = core.lock_mutex(self.control.pointee.state)
+        if state.pointee.stop || state.pointee.busy || state.pointee.cleanup ||
+            state.pointee.status.generation != generation || !active(state.pointee.status.phase) { return false }
+        guard let options = state.pointee.status.options else { return false }
+        state.pointee.busy = true
+        state.pointee.reply = .none
+        state.pointee.request = .some(Work(generation: generation, options: options, request: request))
+        self.control.pointee.changed.notify_one()
+        return true
+    }
+    public func take(_ generation: u64) -> Optional<Result<HostReply, StaticString>> {
+        let state = core.lock_mutex(self.control.pointee.state)
+        if state.pointee.status.generation != generation { return .none }
+        let result = state.pointee.reply
+        state.pointee.reply = .none
+        return result
+    }
+}
+func terminal(_ state: inout State, _ phase: Phase, _ reason: StaticString) {
+    state.status.phase = phase
+    state.status.message = reason
+    state.request = .none
+    state.reply = .none
+    state.cleanup = true // worker closes its descriptor before another copy can start
+}
+public func channel() -> Channel {
+    return Channel(control: sync.shared(Control(state: core.mutex(State(status: Status())), changed: sync.condvar())))
+}

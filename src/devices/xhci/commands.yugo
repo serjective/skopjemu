@@ -1,0 +1,255 @@
+import core
+import base.memory
+import devices.usb
+
+// Input contexts are captured once before validation or USB side effects. The
+// same owned bytes supply output contexts; a guest rewrite cannot substitute
+// unvalidated endpoint fields between those two steps.
+func context_copy(_ captured: memory.Snapshot, _ offset: Int, _ destination: u64, _ ram: inout any memory.Dma) -> Result<(), StaticString> {
+    let bytes = captured.bytes()
+    return ram.copy(bytes[offset..<offset + Int(context_bytes)], at: destination)
+}
+func endpoint_from_context(_ captured: memory.Snapshot, _ offset: Int, _ index: Int) -> Result<Optional<Endpoint>, StaticString> {
+    let scheduling = captured.read(offset, 4)?
+    let parameters = captured.read(offset + 4, 4)?
+    let dequeue = captured.read(offset + 8, 8)?
+    let kind = u32((parameters >> 3) & 7)
+    let max_packet = parameters >> 16
+    var interval_us: u64 = 0
+    var maximum_payload: Int = 0
+    if scheduling & (31 << 10) != 0 || dequeue & 14 != 0 { return .ok(.none) } // MaxPStreams0, no SCT
+    if index == 1 {
+        if kind != control_type || (max_packet != 8 && max_packet != 16 && max_packet != 32 && max_packet != 64) { return .ok(.none) }
+    } else {
+        let incoming = index % 2 != 0
+        let valid = if incoming { kind == bulk_in_type || kind == interrupt_in_type || kind == isochronous_in_type }
+            else { kind == bulk_out_type || kind == interrupt_out_type || kind == isochronous_out_type }
+        if !valid || max_packet == 0 || max_packet > 1024 { return .ok(.none) }
+        if kind == interrupt_in_type || kind == interrupt_out_type || is_isochronous(kind) {
+            let exponent = (scheduling >> 16) & 255 // Endpoint Context.Interval, units2^n microframes
+            if exponent > 15 { return .ok(.none) }
+            interval_us = u64(125) << exponent
+        }
+        if is_isochronous(kind) {
+            // USB2 single-transaction profile: Mult, MaxBurst, MaxESIT high
+            // must be zero. A high-bandwidth context is not silently accepted.
+            if scheduling & ((3 << 8) | (255 << 24)) != 0 || parameters & (255 << 8) != 0 { return .ok(.none) }
+            let payload = captured.read(offset + 16, 4)? >> 16
+            if payload == 0 || payload > max_packet { return .ok(.none) }
+            maximum_payload = Int(payload)
+        }
+    }
+    return .ok(.some(Endpoint(state: endpoint_running, kind: kind,
+        ring: Ring(address: dequeue & ~u64(15), cycle: dequeue & 1 != 0), interval_us: interval_us, maximum_payload: maximum_payload)))
+}
+func execute_command(_ controller: inout Controller, _ command: Trb, _ ram: inout any memory.Dma) -> Result<Trb, StaticString> {
+    let kind = command.kind()
+    let slot = Int(command.control >> 24)
+    let endpoint = Int((command.control >> 16) & 31)
+    if kind == command_noop { return .ok(command_event(command, completion_success, 0)) }
+    if kind == command_enable_slot {
+        if command.control & (31 << 16) != 0 { return .ok(command_event(command, completion_parameter_error, 0)) } // only SlotType0
+        for index in 1...controller.configured_slots {
+            if controller.slots[index].state == slot_disabled {
+                controller.slots[index] = Slot(state: slot_enabled)
+                return .ok(command_event(command, completion_success, index))
+            }
+        }
+        return .ok(command_event(command, completion_no_slots, 0))
+    }
+    if slot < 1 || slot > maximum_slots || controller.slots[slot].state == slot_disabled {
+        return .ok(command_event(command, completion_slot_disabled, slot))
+    }
+    var code = completion_success
+    switch kind {
+    case command_disable_slot: controller.slots[slot] = Slot()
+    case command_address_device: code = address_device(&controller, command, slot, &ram)?
+    case command_configure_endpoint: code = configure(&controller, command, slot, &ram)?
+    case command_evaluate_context: code = evaluate(&controller, command, slot, &ram)?
+    case command_reset_device:
+        if controller.slots[slot].state < slot_default { code = completion_context_state }
+        else {
+            for index in 2..<endpoint_count {
+                controller.slots[slot].endpoints[index] = Endpoint()
+                store_endpoint(controller, slot, index, &ram)?
+            }
+            controller.slots[slot].state = slot_default
+            store_slot_state(controller, slot, &ram)?
+        }
+    case command_reset_endpoint, command_stop_endpoint, command_set_dequeue:
+        if endpoint == 0 || controller.slots[slot].endpoints[endpoint].state == endpoint_disabled { code = completion_endpoint_disabled }
+        else if kind == command_stop_endpoint {
+            if controller.slots[slot].endpoints[endpoint].state != endpoint_running { code = completion_context_state }
+            else {
+                // A stopped transfer event must precede command completion. Atomic USB replies
+                // leave a pending NAK with its full length; between TDs no residual is valid.
+                if let pending = controller.slots[slot].endpoints[endpoint].pending_transfer {
+                    controller.slots[slot].endpoints[endpoint].ring = Ring(address: pending.address, cycle: pending.control & trb_cycle != 0)
+                    controller.events.append(transfer_event(pending.address, pending.length(), completion_stopped, slot, endpoint))
+                } else {
+                    let address = controller.slots[slot].endpoints[endpoint].ring.address
+                    controller.events.append(transfer_event(address, 0, completion_stopped_length_invalid, slot, endpoint))
+                }
+                controller.slots[slot].endpoints[endpoint].state = endpoint_stopped
+                controller.slots[slot].endpoints[endpoint].iso_started = false
+                controller.slots[slot].endpoints[endpoint].scheduled = false
+                store_endpoint(controller, slot, endpoint, &ram)?
+            }
+        } else if kind == command_reset_endpoint {
+            if controller.slots[slot].endpoints[endpoint].state != endpoint_halted { code = completion_context_state }
+            else {
+                controller.slots[slot].endpoints[endpoint].state = endpoint_stopped
+                store_endpoint(controller, slot, endpoint, &ram)?
+            }
+        } else {
+            let state = controller.slots[slot].endpoints[endpoint].state
+            if state != endpoint_stopped && state != endpoint_halted { code = completion_context_state }
+            else if command.parameter & 14 != 0 || command.status >> 16 != 0 { code = completion_parameter_error }
+            else {
+                controller.slots[slot].endpoints[endpoint].ring = Ring(address: command.parameter & ~u64(15), cycle: command.parameter & 1 != 0)
+                controller.slots[slot].endpoints[endpoint].scheduled = false
+                controller.slots[slot].endpoints[endpoint].pending_transfer = .none
+                controller.slots[slot].endpoints[endpoint].iso_started = false
+                store_endpoint(controller, slot, endpoint, &ram)?
+            }
+        }
+    default: code = completion_trb_error // unsupported optional commands never report success
+    }
+    return .ok(command_event(command, code, slot))
+}
+func address_device(_ controller: inout Controller, _ command: Trb, _ slot: Int, _ ram: inout any memory.Dma) -> Result<u32, StaticString> {
+    if controller.slots[slot].state > slot_default { return .ok(completion_context_state) }
+    let source = command.parameter & ~u64(15)
+    if !ram.contains(source, input_context_bytes) || !ram.contains(controller.dcbaap, u64((maximum_slots + 1) * 8)) { return .ok(completion_parameter_error) }
+    let destination = ram.load_acquire(controller.dcbaap + u64(slot * 8), width: .doubleword)?
+    if destination % 64 != 0 || !ram.contains(destination, device_context_bytes) { return .ok(completion_parameter_error) }
+    let captured = ram.snapshot(source, count: Int(input_context_bytes))?
+    if captured.read(0, 4)? != 0 || captured.read(4, 4)? != 3 { return .ok(completion_parameter_error) }
+    let slot_flags = captured.read(Int(context_bytes), 4)?
+    let slot_ports = captured.read(Int(context_bytes) + 4, 4)?
+    let port = Int((slot_ports >> 16) & 255)
+    let unsupported_topology = slot_route_mask | slot_reserved_flag | slot_multi_tt | slot_hub
+    if port < 1 || port > controller.ports.count() || slot_flags & unsupported_topology != 0 { return .ok(completion_parameter_error) }
+    // DW1.NumberOfPorts is only meaningful for hubs; DW2's TT routing and
+    // Interrupter Target must all be zero for this direct-root, one-ring model.
+    if slot_ports >> 24 != 0 || captured.read(Int(context_bytes) + 8, 4)? != 0 { return .ok(completion_parameter_error) }
+    if controller.ports[port - 1].blocked || controller.ports[port - 1].status & port_enabled == 0 { return .ok(completion_transaction_error) }
+    let speed = (controller.ports[port - 1].status >> 10) & 15
+    if (slot_flags >> 20) & 15 != u64(speed) { return .ok(completion_parameter_error) }
+    for other in 1...maximum_slots {
+        if other != slot && controller.slots[other].state >= slot_default && controller.slots[other].port == port && controller.slot_connected(other) { return .ok(completion_context_state) }
+    }
+    if let endpoint = endpoint_from_context(captured, Int(context_bytes) * 2, 1)? {
+        let block_address = command.control & (1 << 9) != 0 // Address Device.BSR
+        if !block_address {
+            let setup = usb.Setup(request_type: 0, request: 5, value: u16(slot), index: 0, length: 0)
+            let empty: [u8; 0] = []
+            if case .ack = controller.ports[port - 1].peripheral.control(setup, empty[0..<0]) {}
+            else { return .ok(completion_transaction_error) }
+        }
+        // All input/output ranges and endpoint fields were checked before
+        // changing USB state or publishing any output context.
+        ram.clear(destination, count: device_context_bytes)?
+        context_copy(captured, Int(context_bytes), destination, &ram)?
+        context_copy(captured, Int(context_bytes) * 2, destination + context_bytes, &ram)?
+        controller.slots[slot] = Slot(state: if block_address { slot_default } else { slot_addressed }, port: port, generation: controller.ports[port - 1].generation, context: destination)
+        controller.slots[slot].endpoints[1] = endpoint
+        store_slot_state(controller, slot, &ram)?
+        store_endpoint(controller, slot, 1, &ram)?
+        return .ok(completion_success)
+    }
+    return .ok(completion_parameter_error)
+}
+func configure(_ controller: inout Controller, _ command: Trb, _ slot: Int, _ ram: inout any memory.Dma) -> Result<u32, StaticString> {
+    if controller.slots[slot].state < slot_addressed { return .ok(completion_context_state) }
+    let destination = controller.slots[slot].context
+    if !ram.contains(destination, device_context_bytes) { return .err("xHCI output context outside RAM") }
+    if command.control & (1 << 9) != 0 { // DC deconfigure
+        for index in 2..<endpoint_count {
+            controller.slots[slot].endpoints[index] = Endpoint()
+            store_endpoint(controller, slot, index, &ram)?
+        }
+        controller.slots[slot].state = slot_addressed
+        store_slot_state(controller, slot, &ram)?
+        return .ok(completion_success)
+    }
+    let source = command.parameter & ~u64(15)
+    if !ram.contains(source, input_context_bytes) { return .ok(completion_parameter_error) }
+    let captured = ram.snapshot(source, count: Int(input_context_bytes))?
+    let drop = u32(captured.read(0, 4)?)
+    let add = u32(captured.read(4, 4)?)
+    if drop & 3 != 0 || add & 3 != 1 { return .ok(completion_parameter_error) }
+    let flags = captured.read(Int(context_bytes), 4)?
+    if flags & (slot_multi_tt | slot_hub) != 0 || captured.read(Int(context_bytes) + 8, 4)? >> slot_interrupter_shift != 0 {
+        return .ok(completion_parameter_error)
+    }
+    var next = controller.slots[slot]
+    var configured = false
+    for index in 2..<endpoint_count {
+        let bit = u32(1) << u32(index)
+        if drop & bit != 0 { next.endpoints[index] = Endpoint() }
+        if add & bit != 0 {
+            if let endpoint = endpoint_from_context(captured, (index + 1) * Int(context_bytes), index)? {
+                if is_isochronous(endpoint.kind) && controller.ports[next.port - 1].peripheral.speed() != .high { return .ok(completion_parameter_error) }
+                next.endpoints[index] = endpoint
+            }
+            else { return .ok(completion_parameter_error) }
+        }
+        if next.endpoints[index].state != endpoint_disabled { configured = true }
+    }
+    // Validation is transactional: a malformed later endpoint cannot leave
+    // earlier endpoint ownership or output contexts partially configured.
+    next.state = if configured { slot_configured } else { slot_addressed }
+    controller.slots[slot] = next
+    ram.write(destination, 4, flags)? // Context Entries, route/speed stay guest described
+    for index in 2..<endpoint_count {
+        let bit = u32(1) << u32(index)
+        if add & bit != 0 { context_copy(captured, (index + 1) * Int(context_bytes), destination + u64(index) * context_bytes, &ram)? }
+        if (drop | add) & bit != 0 { store_endpoint(controller, slot, index, &ram)? }
+    }
+    store_slot_state(controller, slot, &ram)?
+    return .ok(completion_success)
+}
+func evaluate(_ controller: inout Controller, _ command: Trb, _ slot: Int, _ ram: inout any memory.Dma) -> Result<u32, StaticString> {
+    if controller.slots[slot].state < slot_default { return .ok(completion_context_state) }
+    let source = command.parameter & ~u64(15)
+    let destination = controller.slots[slot].context
+    if !ram.contains(source, input_context_bytes) || !ram.contains(destination, device_context_bytes) { return .ok(completion_parameter_error) }
+    let captured = ram.snapshot(source, count: Int(input_context_bytes))?
+    let add = captured.read(4, 4)?
+    if add & ~u64(3) != 0 || captured.read(0, 4)? != 0 { return .ok(completion_parameter_error) }
+    // Validate the interrupter target before changing latency or EP0 packet size.
+    if add & 1 != 0 && captured.read(Int(context_bytes) + 8, 4)? >> slot_interrupter_shift != 0 {
+        return .ok(completion_parameter_error)
+    }
+    if add & 2 != 0 {
+        if let _ = endpoint_from_context(captured, 2 * Int(context_bytes), 1)? {}
+        else { return .ok(completion_parameter_error) }
+    }
+    if add & 1 != 0 {
+        let latency = captured.read(Int(context_bytes) + 4, 4)? & 65535
+        let old = ram.read(destination + 4, 4)?
+        ram.write(destination + 4, 4, (old & ~u64(65535)) | latency)?
+    }
+    if add & 2 != 0 {
+        let packet = captured.read(2 * Int(context_bytes) + 4, 4)? & 0xffff0000
+        let old = ram.read(destination + context_bytes + 4, 4)?
+        ram.write(destination + context_bytes + 4, 4, (old & 65535) | packet)?
+    }
+    return .ok(completion_success)
+}
+func store_slot_state(_ controller: borrowing Controller, _ slot: Int, _ ram: inout any memory.Dma) -> Result<(), StaticString> {
+    let state = controller.slots[slot].state
+    let encoded = if state >= slot_default { state - 1 } else { 0 }
+    let address = if state >= slot_addressed { u32(slot) } else { 0 }
+    return ram.write(controller.slots[slot].context + 12, 4, u64(address | (encoded << 27)))
+}
+func store_endpoint(_ controller: borrowing Controller, _ slot: Int, _ endpoint: Int, _ ram: inout any memory.Dma) -> Result<(), StaticString> {
+    let address = controller.slots[slot].context + u64(endpoint) * context_bytes
+    let state = controller.slots[slot].endpoints[endpoint]
+    let flags = ram.read(address, 4)?
+    ram.write(address, 4, (flags & ~u64(7)) | u64(state.state))?
+    let dequeue = state.ring.address | (if state.ring.cycle { u64(1) } else { 0 })
+    ram.write(address + 8, 8, dequeue)?
+    return .ok(())
+}

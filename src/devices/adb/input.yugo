@@ -1,0 +1,125 @@
+import frontend.input
+
+// A worker consumes portable events into owned ADB state. The shared mailbox
+// is the only frontend boundary; it never exposes a mutable device or guest RAM.
+const physical_key_slots: Int = 128 // Covers current input.Key ordinals, checked by the factory.
+const events_per_service: Int = 32 // Bound worker latency, even for duplicate/rejected events.
+const minimum_signed_motion: i32 = -2147483648 // Outside the mouse's symmetric accumulation bound.
+enum InputResult { case consumed; case blocked; case rejected }
+public struct Input {
+    private let source: input.Port
+    private var generation: u64
+    private var bus_epoch: u64 = 0
+    private var pressed: [Bool; physical_key_slots] = [false; physical_key_slots]
+    private var buttons: Buttons = Buttons()
+    private var pending: Optional<input.Event> = .none
+    private var rejected: u64 = 0
+
+    public func rejected_events() -> u64 { return self.rejected }
+    public mutating func reset(_ bus: borrowing Bus) {
+        self.source.clear()
+        self.generation = self.source.generation()
+        self.bus_epoch = bus.input_epoch()
+        self.pending = .none
+        self.pressed = [false; physical_key_slots]
+        self.buttons = Buttons()
+    }
+    func event_ready(_ event: input.Event, _ bus: borrowing Bus) -> Bool {
+        switch event {
+        case .key(_, _): return bus.key_available()
+        case .button(let button, _): return button == .middle || !bus.mouse_pending()
+        case .relative(let dx, let dy):
+            return dx == minimum_signed_motion || dy == minimum_signed_motion || bus.motion_available(dx, dy)
+        default: return true // Rejected capabilities and release barriers must not stall ingress.
+        }
+    }
+    public func work_ready(_ bus: borrowing Bus) -> Bool {
+        if bus.input_epoch() != self.bus_epoch || self.source.generation() != self.generation { return true }
+        if let event = self.pending { return self.event_ready(event, bus) }
+        return self.source.pending(self.generation)
+    }
+    mutating func key(_ key: input.Key, _ down: Bool, _ bus: inout Bus) -> InputResult {
+        guard let code = key_code(key) else { return .rejected }
+        let index = Int(key.raw_value())
+        if self.pressed[index] == down { return .consumed } // Guest owns key repeat; ignore host duplicates.
+        if key == .left_meta || key == .right_meta {
+            // The ADB keyboard has one Command key. Releasing one of two host
+            // Meta positions must not release the other still-held position.
+            let other = if key == .left_meta { input.Key.right_meta } else { input.Key.left_meta }
+            if self.pressed[Int(other.raw_value())] {
+                self.pressed[index] = down
+                return .consumed
+            }
+        }
+        if !bus.key(code, down: down) { return .blocked }
+        self.pressed[index] = down
+        return .consumed
+    }
+    mutating func event(_ event: input.Event, _ bus: inout Bus) -> InputResult {
+        switch event {
+        case .key(let key, let down): return self.key(key, down, &bus)
+        case .button(let button, let down):
+            if button == .middle { return .rejected }
+            // Preserve each click edge, even though the raw mouse core permits
+            // latest-state coalescing. Drain earlier motion before its next edge.
+            if bus.mouse_pending() { return .blocked }
+            let buttons = Buttons(left: if button == .left { down } else { self.buttons.left },
+                right: if button == .right { down } else { self.buttons.right })
+            if !bus.motion(0, 0, buttons: buttons) { return .blocked }
+            self.buttons = buttons
+            return .consumed
+        case .relative(let dx, let dy):
+            if dx == minimum_signed_motion || dy == minimum_signed_motion { return .rejected }
+            return if bus.motion(dx, dy, buttons: self.buttons) { .consumed } else { .blocked }
+        case .release_all:
+            self.release(&bus)
+            return .consumed
+        case .absolute(_, _), .scroll(_, _): return .rejected // No such reports in classic mouse handlers 1/2.
+        }
+    }
+    mutating func release(_ bus: inout Bus) {
+        self.pending = .none
+        self.pressed = [false; physical_key_slots]
+        self.buttons = Buttons()
+        bus.release_all()
+    }
+    public mutating func poll(_ bus: inout Bus) {
+        // Guest bus reset invalidates queued host events and duplicate state.
+        // A frontend capture barrier instead releases already-reported input,
+        // without resetting guest addresses/handlers or a pending CUDA packet.
+        if bus.input_epoch() != self.bus_epoch { self.reset(bus) }
+        for _ in 0..<events_per_service {
+            if self.source.generation() != self.generation {
+                switch self.source.take(self.generation) {
+                case .barrier(let generation):
+                    self.generation = generation
+                    self.release(&bus)
+                default: {} // A later generation is still observed by the next loop/take.
+                }
+            }
+            if case .none = self.pending {
+                switch self.source.take(self.generation) {
+                case .empty: return
+                case .barrier(let generation):
+                    self.generation = generation
+                    self.release(&bus)
+                    continue
+                case .event(let event): self.pending = .some(event)
+                }
+            }
+            guard let event = self.pending else { return }
+            switch self.event(event, &bus) {
+            case .blocked: return // Keep this event ahead of all later mailbox input.
+            case .rejected: self.rejected &+= 1
+            case .consumed: {}
+            }
+            self.pending = .none
+        }
+    }
+}
+public func input_source(_ source: input.Port) -> Input {
+    let keys = input.Key.all_cases()
+    for key in borrow keys { assert(Int(key.pointee.raw_value()) < physical_key_slots) }
+    // Preserve queued events on first attachment, but observe any prior barrier.
+    return Input(source: source, generation: source.generation())
+}

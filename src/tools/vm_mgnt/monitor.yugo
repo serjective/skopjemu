@@ -1,0 +1,156 @@
+import core
+import net
+import sync
+import system
+
+const nanoseconds_per_second: Int = 1000 * 1000 * 1000
+const command_timeout_ns: Int = 30 * nanoseconds_per_second
+const suspend_timeout_ns: Int = 300 * nanoseconds_per_second // Writing and flushing guest memory.
+const monitor_line_limit: Int = 128 * 1024 // Same client limit as scripts/vm/monitor.py.
+const monitor_chunk_bytes: Int = 4096 // Bytes read from the Unix stream at a time.
+
+func now() -> Int { unsafe { return sync.monotonic_nanoseconds() } }
+func unix_connect(_ address: net.UnixAddress, _ timeout_ns: Int) -> Result<net.Stream, system.Error> {
+    unsafe {
+        provide net.Network = net.os_network() {
+            provide system.Clock = system.os_clock() {
+                return net.connect(.unix(address), timeout_nanoseconds: timeout_ns, allocator: core.allocator())
+            }
+        }
+    }
+}
+struct MonitorConnection {
+    var stream: net.Stream
+    var chunk: [u8; monitor_chunk_bytes] = [0; monitor_chunk_bytes]
+    var offset: Int = 0
+    var size: Int = 0
+
+    mutating func line(_ deadline: Int) -> Result<Fields, Bytes> uses system.Clock {
+        var bytes = core.buffer<u8>(capacity: 256)
+        while true {
+            let remaining = deadline - now()
+            if remaining <= 0 { return .err(literal("monitor timed out; query status before retrying")) }
+            if self.offset == self.size {
+                switch self.stream.read(inout self.chunk[0..<monitor_chunk_bytes], timeout_nanoseconds: remaining) {
+                case .err(let failure):
+                    if failure.kind == .timed_out { return .err(literal("monitor timed out; query status before retrying")) }
+                    return .err(literal("monitor read failed"))
+                case .ok(let count):
+                    if count == 0 { return .err(literal("monitor disconnected before replying")) }
+                    self.offset = 0
+                    self.size = count
+                }
+            }
+            while self.offset < self.size {
+                let byte = self.chunk[self.offset]
+                self.offset += 1
+                if byte == b'\n' { return object_fields(core.freeze(consume bytes), "monitor reply") }
+                if bytes.count() >= monitor_line_limit { return .err(literal("monitor reply exceeds 128 KiB")) }
+                bytes.append(byte)
+            }
+        }
+    }
+}
+func monitor_location(_ target: Bytes, _ working: borrowing Bytes) -> Result<Bytes, Bytes> {
+    let path = resolved_path(target, working)?
+    if let info = entry(path)? {
+        // Checking a live monitor needs only this setting, even if the boot
+        // files have since moved or an override was used for another launch.
+        if info.kind == .regular {
+            let root = read_profile(path)?
+            guard let name = root.optional_text("monitor")? else {
+                return .err(literal("profile has no monitor configured; pass the live monitor directory"))
+            }
+            return resolved_path(name, split_path(path).parent)
+        }
+    }
+    return .ok(path)
+}
+func check_greeting(_ hello: borrowing Fields, _ command: borrowing Bytes) -> Result<(), Bytes> {
+    let _ = int_value(hello.require("skopjemu")?, "monitor greeting version", 1, 1)?
+    let versions = array_values(hello.require("versions")?, "monitor versions")?
+    if versions.count() != 1 || !equal(versions[0], "2") {
+        return .err(literal("monitor protocol 2 is required"))
+    }
+    let commands = array_values(hello.require("commands")?, "monitor commands")?
+    var supported = false
+    var vm = false
+    for item in commands.span() {
+        let name = decode_string(item, "monitor command")?
+        if equal(name, "pause") { vm = true }
+        if core.bytes_equal(name.span(), command.span()) { supported = true }
+    }
+    if !vm { return .err(literal("target is not a VM monitor")) }
+    if !supported { return .err(problem(command, "command is unavailable on this VM monitor")) }
+    return .ok(())
+}
+func monitor_reply(_ connection: inout MonitorConnection, _ command: borrowing Bytes) -> Result<Bytes, Bytes> uses system.Clock {
+    let deadline = now() + (if contains(command, ["suspend", "cdrom.insert", "cdrom.replace"]) { suspend_timeout_ns } else { command_timeout_ns })
+    while true {
+        let response = connection.line(deadline)?
+        if let id = response.get("id") {
+            if !equal(id, "1") { continue }
+            if response.has("error") {
+                let failure = response.object("error")?
+                let code = failure.required_text("code")?
+                let message = failure.required_text("message")?
+                return .err(joined(code.span(), ": ", message.span()))
+            }
+            if let payload = response.get("return") { return .ok(payload) }
+            if boolean_value(response.get("accepted"), "monitor acceptance")? {
+                if equal(command, "quit") {
+                    var result = json_object()
+                    result.boolean("accepted", true)
+                    return .ok(result.finish())
+                }
+                continue
+            }
+            if let event = response.optional_text("event")? {
+                if equal(event, "completed") {
+                    let message = response.required_text("message")?
+                    if !boolean_value(response.get("success"), "monitor completion")? { return .err(message) }
+                    var result = json_object()
+                    result.boolean("completed", true)
+                    result.string("message", message)
+                    return .ok(result.finish())
+                }
+            }
+            return .err(literal("unexpected monitor reply to request"))
+        }
+    }
+}
+func monitor(_ options: borrowing Options) -> Result<(), Bytes> uses system.Clock {
+    guard let command = options.argument,
+          contains(command, ["status", "pause", "resume", "reset", "powerdown", "quit", "suspend",
+              "cdrom.status", "cdrom.insert", "cdrom.replace", "cdrom.eject", "cdrom.cancel"]) else {
+        return .err(literal("unknown VM monitor command"))
+    }
+    let working = cwd()?
+    let target = monitor_location(options.target, working)?
+    let endpoint = path_join(target, literal("control.sock"))
+    guard case .ok(let address) = net.unix_address(endpoint.span()) else {
+        return .err(problem(endpoint, "invalid Unix monitor socket path"))
+    }
+    guard case .ok(let stream) = unix_connect(address, command_timeout_ns) else {
+        return .err(problem(endpoint, "could not connect to VM monitor"))
+    }
+    var connection = MonitorConnection(stream: consume stream)
+    let hello = connection.line(now() + command_timeout_ns)?
+    check_greeting(hello, command)?
+    var request = json_object()
+    request.number("id", 1)
+    request.string("command", command)
+    if let path = options.get("prefix") {
+        request.string("path", lexical_path(absolute_path(path, working)?))
+    }
+    if let path = options.get("media-path") {
+        request.string("path", lexical_path(absolute_path(path, working)?))
+        request.string("source", options.get("source") ?? literal("image"))
+    }
+    let line = joined(request.finish().span(), "\n", core.string_bytes(""))
+    if case .err(_) = connection.stream.write_all(line.span(), timeout_nanoseconds: command_timeout_ns) {
+        return .err(literal("could not send monitor request; query status before retrying"))
+    }
+    let response = monitor_reply(&connection, command)?
+    return output_line(.output, response.span())
+}

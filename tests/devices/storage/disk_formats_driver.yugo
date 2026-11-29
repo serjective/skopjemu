@@ -1,0 +1,158 @@
+// Binary test harness for the production file worker. Python supplies independent
+// guest bytes; this program contains no container parsing or expected encodings.
+import core
+import devices.storage
+import system
+import sync
+import host.filelock as host_filelock
+import disk_fault_file
+import base.checkpoint
+
+const wire_header_bytes: Int = 13 // operation:u8, guest offset:u64le, byte count:u32le
+const timeout_ns: Int = 30 * 1000 * 1000 * 1000
+func read_exact(_ destination: WriteSpan<u8>) -> Bool {
+    var done = 0
+    while done < destination.count {
+        unsafe {
+            switch system.read(0, inout destination[done..<destination.count]) {
+            case .err(let error): if error.kind == .interrupted { continue }; return false
+            case .ok(let count): if count <= 0 { return false }; done += count
+            }
+        }
+    }
+    return true
+}
+func output(_ bytes: ReadSpan<u8>) -> Bool {
+    var done = 0
+    while done < bytes.count {
+        unsafe {
+            switch system.write(1, bytes[done..<bytes.count]) {
+            case .err(let error): if error.kind == .interrupted { continue }; return false
+            case .ok(let count): if count <= 0 { return false }; done += count
+            }
+        }
+    }
+    return true
+}
+func little(_ bytes: ReadSpan<u8>, _ offset: Int, _ count: Int) -> u64 {
+    var value: u64 = 0
+    for index in 0..<count { value |= u64(bytes[offset + index]) << u64(index * 8) }
+    return value
+}
+func run(_ args: borrowing core.Array<core.Array<u8>>) -> Result<(), StaticString> {
+    if args.count() != 4 && args.count() != 5 { return .err("disk-formats-driver IMAGE FORMAT ro|rw|temp [FAULT]") }
+    let format = storage.parse_format(args[2].span())?
+    let mode: storage.Mode = if args[3].count() == 4 { .ephemeral }
+        else if args[3].count() == 2 && args[3][1] == b'w' { .persistent } else { .read_only }
+    let owner: storage.Disk
+    var fault_state: Optional<sync.Shared<Mutex<disk_fault_file.State>>> = .none
+    if args.count() == 5 {
+        var fail_at = 0
+        let short_io = args[4][0] == b's'
+        if !short_io { for byte in args[4].span() { fail_at = fail_at * 10 + Int(byte - b'0') } }
+        let state = sync.shared(core.mutex(disk_fault_file.State(fail_at: fail_at, short_io: short_io)))
+        fault_state = .some(state)
+        let locked = host_filelock.open_identified(args[1].span(), writable: true)?
+        let host_filelock.Opened(file: file, identity: identity) = consume locked
+        let opened = storage.decode_image(disk_fault_file.wrap(consume file, state), format: format, mode: mode,
+            path: .some(args[1]), identity: .some(identity))?
+        let storage.OpenedImage(image: image, capacity: capacity, format: resolved, geometry: geometry, data_write_guid: _guid) = consume opened
+        owner = storage.start_image(consume image, capacity: capacity, writable: true, format: resolved, geometry: geometry)?
+    } else {
+        owner = storage.open(.some(storage.Options(path: sync.share_array(args[1]), mode: mode, format: format)))?
+    }
+    guard var port = owner.port() else { return .err("missing disk") }
+    print(port.capacity_bytes())
+    print(port.geometry().physical_bytes)
+    var header = core.buffer_repeating<u8>(0, count: wire_header_bytes)
+    while read_exact(header.mutable_span()) {
+        let operation: storage.Operation = if header[0] == 0 { .read } else if header[0] == 1 || header[0] == 3 { .write } else { .flush }
+        let count = Int(little(header.span(), 9, 4))
+        if count > storage.maximum_request_bytes { return .err("test request exceeds production bound") }
+        if header[0] == 5 {
+            guard let shared = fault_state else { return .err("test fault adapter is absent") }
+            {
+                let state = core.lock_mutex(shared.pointee)
+                state.pointee.mutations = 0
+                state.pointee.fail_at = count
+                state.pointee.failed = false
+            }
+            let reply: [u8; 5] = [0; 5]
+            if !output(reply[0..<5]) { return .err("test output failed") }
+            continue
+        }
+        if header[0] == 6 {
+            var archive = checkpoint.saving()
+            var reply: [u8; 5] = [0; 5]
+            if case .err(_) = port.checkpoint(&archive) { reply[0] = 1 }
+            if !output(reply[0..<5]) { return .err("test output failed") }
+            continue
+        }
+        if header[0] == 7 {
+            guard let shared = fault_state else { return .err("test counter adapter is absent") }
+            var reply: [u8; 21] = [0; 21]
+            reply[1] = 16 // two u64le counters after the normal five-byte reply
+            {
+                let state = core.lock_mutex(shared.pointee)
+                for index in 0..<8 {
+                    reply[5 + index] = u8(truncating: state.pointee.reads >> u64(index * 8))
+                    reply[13 + index] = u8(truncating: state.pointee.read_bytes >> u64(index * 8))
+                }
+                state.pointee.reads = 0
+                state.pointee.read_bytes = 0
+            }
+            if !output(reply[0..<21]) { return .err("test output failed") }
+            continue
+        }
+        if header[0] == 8 {
+            // Written bytes since opening and mutations since opening/arming.
+            // Structural performance checks need no timing thresholds.
+            guard let shared = fault_state else { return .err("test counter adapter is absent") }
+            var reply: [u8; 21] = [0; 21]
+            reply[1] = 16
+            {
+                let state = core.lock_mutex(shared.pointee)
+                for index in 0..<8 {
+                    reply[5 + index] = u8(truncating: state.pointee.write_bytes >> u64(index * 8))
+                    reply[13 + index] = u8(truncating: u64(state.pointee.mutations) >> u64(index * 8))
+                }
+            }
+            if !output(reply[0..<21]) { return .err("test output failed") }
+            continue
+        }
+        var bytes = core.buffer_repeating<u8>(0, count: if operation == .write { count } else { 0 })
+        if operation == .write && !read_exact(bytes.mutable_span()) { return .err("short test payload") }
+        let request = storage.Request(operation: operation, offset: little(header.span(), 1, 8), count: count,
+            bytes: sync.freeze(consume bytes), stable: header[0] == 3)
+        if header[0] == 4 { port.reset() }
+        if !port.submit(request) { return .err("test disk unexpectedly busy") }
+        let started: Int
+        unsafe { started = sync.monotonic_nanoseconds() }
+        while true {
+            if let completion = port.poll() {
+                var reply: [u8; 5] = [0; 5]
+                reply[0] = if completion.success { 0 } else { 1 }
+                for index in 0..<4 { reply[1 + index] = u8(truncating: u64(completion.bytes.count()) >> u64(index * 8)) }
+                if !output(reply[0..<5]) || !output(completion.bytes.span()) { return .err("test output failed") }
+                break
+            }
+            unsafe {
+                if sync.monotonic_nanoseconds() - started > timeout_ns { return .err("test disk completion timed out") }
+                let _ = system.os_clock().sleep(seconds: 0, nanoseconds: 100000)
+            }
+        }
+    }
+    return .ok(())
+}
+func main() -> Int {
+    switch system.Environment.arguments(allocator: core.allocator()) {
+    case .err(_): return 1
+    case .ok(let args):
+        switch run(args) {
+        case .ok(_): return 0
+        case .err(let reason):
+            unsafe { let _ = system.write(2, core.string_bytes(reason)) }
+            return 1
+        }
+    }
+}

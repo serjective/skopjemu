@@ -1,0 +1,125 @@
+import cpu.x86
+import raw
+import jit.ir as jit_ir
+
+func integer_rounding_increment(_ program: inout jit_ir.Program, mxcsr: Int, whole: Int, discarded: Int,
+                               right_shift: Int, too_small: Int, negative: Int) -> Int {
+    let zero = program.constant(0)
+    let one = program.constant(1)
+    let half_shift = immediate(&program, .subtract, right_shift, 1)
+    let halfway = program.emit(.shift_left, one, half_shift)
+    let above_half = program.emit(.less_unsigned, halfway, discarded)
+    let at_half = program.emit(.equal, halfway, discarded)
+    let odd = immediate(&program, .bit_and, whole, 1)
+    let odd_tie = program.emit(.bit_and, at_half, odd)
+    let round_nearest = program.emit(.bit_or, above_half, odd_tie)
+    let nearest = program.emit(.select, too_small, zero, third: round_nearest)
+    let rounding_shifted = immediate(&program, .shift_right, mxcsr, x86.mxcsr_rounding_shift)
+    let rounding = immediate(&program, .bit_and, rounding_shifted, 3)
+    let toward_nearest = immediate(&program, .equal, rounding, x86.float_round_nearest)
+    let toward_negative = immediate(&program, .equal, rounding, x86.float_round_negative)
+    let toward_positive = immediate(&program, .equal, rounding, x86.float_round_positive)
+    let positive = immediate(&program, .bit_xor, negative, 1)
+    let increase_negative = program.emit(.bit_and, toward_negative, negative)
+    let increase_positive = program.emit(.bit_and, toward_positive, positive)
+    let directed = program.emit(.bit_or, increase_negative, increase_positive)
+    let chosen = program.emit(.select, toward_nearest, nearest, third: directed)
+    let inexact = program.emit(.less_unsigned, zero, discarded)
+    return program.emit(.bit_and, chosen, inexact)
+}
+struct FloatIntegerValues { var bits: Int; var status: Int }
+func float_integer_values(_ program: inout jit_ir.Program, _ bits: Int, source_width: Int,
+                          destination_width: Int, mxcsr: Int, truncate: Bool) -> FloatIntegerValues {
+    let format = x86.float_comparison_format(source_width)
+    let fraction_bits: u64 = if source_width == 4 { 23 } else { 52 }
+    let bias: u64 = if source_width == 4 { 127 } else { 1023 }
+    let integer_bits = u64(destination_width * 8)
+    let zero = program.constant(0)
+    let one = program.constant(1)
+    let negative = flag_value(&program, bits, u64(source_width * 8 - 1))
+    let magnitude = immediate(&program, .bit_and, bits, format.sign - 1)
+    let exponent = immediate(&program, .shift_right, magnitude, fraction_bits)
+    let normal = program.emit(.less_unsigned, zero, exponent)
+    let fraction = immediate(&program, .bit_and, magnitude, format.minimum_normal - 1)
+    let leading_bit = program.constant(format.minimum_normal)
+    let leading = program.emit(.select, normal, leading_bit, third: zero)
+    let original_significand = program.emit(.bit_or, fraction, leading)
+    let daz = flag_value(&program, mxcsr, 6)
+    let subnormal_or_zero = immediate(&program, .bit_xor, normal, 1)
+    let flush = program.emit(.bit_and, daz, subnormal_or_zero)
+    let significand = program.emit(.select, flush, zero, third: original_significand)
+    let effective_exponent = program.emit(.select, normal, exponent, third: one)
+    // IR arithmetic wraps u64. Interpret the scale as signed only when
+    // selecting left/right shifts; its range is bounded by IEEE exponent bits.
+    let scale = immediate(&program, .subtract, effective_exponent, bias + fraction_bits)
+    let fractional = program.emit(.less_signed, scale, zero)
+    let negative_scale = program.emit(.subtract, zero, scale)
+    let right_shift = program.emit(.select, fractional, negative_scale, third: zero)
+    let last_bit = program.constant(63)
+    let too_small = program.emit(.less_unsigned, last_bit, right_shift)
+    // IR shifts mask their count to six bits. Explicitly select zero for a
+    // mathematical shift >=64 and keep all discarded significand bits.
+    let right_raw = program.emit(.shift_right, significand, right_shift)
+    let right_whole = program.emit(.select, too_small, zero, third: right_raw)
+    let mask_top = program.emit(.shift_left, one, right_shift)
+    let low_mask = immediate(&program, .subtract, mask_top, 1)
+    let all_bits = program.constant(~u64(0))
+    let discarded_mask = program.emit(.select, too_small, all_bits, third: low_mask)
+    let discarded = program.emit(.bit_and, significand, discarded_mask)
+    let left_whole = program.emit(.shift_left, significand, scale)
+    let whole = program.emit(.select, fractional, right_whole, third: left_whole)
+    var rounded = whole
+    if !truncate {
+        let increment = integer_rounding_increment(&program, mxcsr: mxcsr, whole: whole, discarded: discarded,
+            right_shift: right_shift, too_small: too_small, negative: negative)
+        rounded = program.emit(.add, whole, increment)
+    }
+    let indefinite_value = u64(1) << (integer_bits - 1)
+    let indefinite = program.constant(indefinite_value)
+    let positive_limit = program.constant(indefinite_value - 1)
+    let limit = program.emit(.select, negative, indefinite, third: positive_limit)
+    let out_of_range = program.emit(.less_unsigned, limit, rounded)
+    let largest_exponent = program.constant(bias + integer_bits - 1)
+    let exponent_overflow = program.emit(.less_unsigned, largest_exponent, exponent)
+    // Exponent overflow also covers every NaN and infinity. Invalid has
+    // priority over precision, even if a discarded fraction was calculated.
+    let invalid = program.emit(.bit_or, exponent_overflow, out_of_range)
+    let negated = program.emit(.subtract, zero, rounded)
+    let signed_result = program.emit(.select, negative, negated, third: rounded)
+    let value = program.emit(.select, invalid, indefinite, third: signed_result)
+    let inexact = program.emit(.less_unsigned, zero, discarded)
+    let precision = immediate(&program, .multiply, inexact, x86.mxcsr_precision)
+    let invalid_status = program.constant(x86.mxcsr_invalid)
+    let status = program.emit(.select, invalid, invalid_status, third: precision)
+    let narrowed = mask(&program, value, width: destination_width)
+    return FloatIntegerValues(bits: narrowed, status: status)
+}
+func lower_float_integer(_ program: inout jit_ir.Program, _ instruction: x86.Instruction, next: u64, prefix: Int) {
+    if x86.packed_float_integer_operation(instruction.operation) {
+        lower_packed_float_integer(&program, instruction, next: next, prefix: prefix)
+        return
+    }
+    if instruction.operation == .packed_integer_single {
+        lower_packed_integer_single(&program, instruction, next: next, prefix: prefix)
+        return
+    }
+    if instruction.operation == .packed_integer_double {
+        lower_packed_integer_double(&program, instruction, next: next, prefix: prefix)
+        return
+    }
+    if instruction.operation == .integer_convert_float {
+        lower_integer_float(&program, instruction, next: next, prefix: prefix)
+        return
+    }
+    let source = instruction.source
+    var bits: Int
+    if source.kind == .vector_register {
+        let low = program.load(vector_offset(source.register))
+        bits = mask(&program, low, width: source.width)
+    } else { bits = read(&program, source, next: next, prefix: prefix) }
+    let mxcsr = program.load(raw.offset_of<x86.Cpu>("mxcsr"))
+    let converted = float_integer_values(&program, bits, source_width: source.width,
+        destination_width: instruction.destination.width, mxcsr: mxcsr, truncate: instruction.operation == .float_truncate_integer)
+    commit_float_status(&program, mxcsr: mxcsr, status: converted.status, prefix: prefix)
+    write(&program, instruction.destination, converted.bits, next: next, prefix: prefix)
+}

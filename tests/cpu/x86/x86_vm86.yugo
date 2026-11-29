@@ -1,0 +1,279 @@
+import base.memory
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import test
+import x86_exception_fixture as fixture
+import x86_task_fixture as task
+
+const vm: u64 = 1 << 17 // EFLAGS.VM; independently encoded frame expectation.
+const iopl3: u64 = 3 << 12
+const enabled: u64 = 1 << 9 // IF.
+const resume: u64 = 1 << 16 // RF is set in a fault frame, not an external IRQ frame.
+const entry: u64 = 0x80 // Offset within paragraph CS, distinct from the monitor's EIP.
+const code: u16 = 0x400 // CS base 4000h; selector low bits need not be RPL3.
+const stack: u16 = 0x500 // SS base 5000h.
+const pointer: u64 = 0x1234a000 // Full ESP image; only SP addresses the VM stack.
+const flags: u64 = vm | iopl3 | enabled | 2
+const frame_bytes: u64 = 9 * 4 // EIP, CS, EFLAGS, ESP, SS, ES, DS, FS, GS.
+const entry_frame: u64 = fixture.stack_top - frame_bytes
+const extra: u16 = 0x600
+const data: u16 = 0x700
+const fs: u16 = 0 // Zero is a usable paragraph, not a null protected selector.
+const gs: u16 = 0x801
+func fault(_ error: x86.CpuError, vector: u64, error_code: u32 = 0) {
+    switch error {
+    case .guest(let actual): assert(actual.vector == vector && actual.error_code == .some(error_code))
+    default: assert(false)
+    }
+}
+func prepare(_ ram: inout memory.Ram, image_flags: u64 = flags) -> x86.Cpu {
+    var cpu = task.cpu(&ram, mode: .protected32)
+    test.expect_ok(x86.load_task_register(&cpu, &ram, selector: task.task_selector))
+    task.kernel_stack_pointer(&ram, mode: .protected32)
+    let fields = [entry, u64(code), image_flags, pointer, u64(stack), u64(extra), u64(data), u64(fs), u64(gs)]
+    for index in 0..<9 { test.expect_ok(ram.write(entry_frame + u64(index * 4), 4, fields[index])) }
+    cpu.gpr[4] = entry_frame
+    return cpu
+}
+func virtual_cpu(_ ram: inout memory.Ram, image_flags: u64 = flags) -> x86.Cpu {
+    var cpu = prepare(&ram, image_flags: image_flags)
+    test.expect_ok(x86.execute(&cpu, &ram, task.return_instruction(.protected32)))
+    return cpu
+}
+func instruction(_ operation: x86.Operation, width: Int = 2) -> x86.Instruction {
+    return x86.Instruction(operation: operation, source: x86.Operand(width: width), length: 1)
+}
+
+@test func iretd_installs_fixed_paragraph_segments_and_cpl3_paging() {
+    var ram = fixture.ram()
+    var cpu = virtual_cpu(&ram)
+    assert(x86.virtual_8086(cpu) && cpu.mode == .protected32 && cpu.privilege == 3)
+    assert(cpu.rip == entry && cpu.gpr[4] == pointer && cpu.flags.read() == flags)
+    let selectors = [code, stack, extra, data, fs, gs]
+    let segments = [x86.Segment.cs, .ss, .es, .ds, .fs, .gs]
+    for index in 0..<6 {
+        let cache = x86.segment_cache(cpu, segments[index])
+        assert(cache.selector == selectors[index] && cache.base == u64(selectors[index]) * 16)
+        assert(cache.limit == 65535 && !cache.default32 && cache.privilege == 3 && cache.usable && cache.writable)
+    }
+    assert(test.expect_ok(x86.segment_linear(cpu, segment: .cs, offset: entry, bytes: 1, access: .write)) == u64(code) * 16 + entry)
+    fault(test.expect_err(x86.segment_linear(cpu, segment: .ds, offset: 65535, bytes: 2, access: .read)), vector: 13)
+    fault(test.expect_err(x86.segment_linear(cpu, segment: .ss, offset: 65536, bytes: 1, access: .read)), vector: 12)
+    // MOV DS,0 accepts the paragraph without reading a deliberately bad GDT.
+    cpu.gdtr.base = fixture.ram_bytes
+    test.expect_ok(x86.load_segment(&cpu, &ram, segment: .ds, selector: 0))
+    assert(cpu.ds.base == 0 && cpu.ds.usable && cpu.ds.limit == 65535)
+    fixture.enable_paging(&cpu, &ram)
+    fixture.page(&ram, mode: .protected32, linear: 0, flags: 3) // Supervisor P+RW, U=0.
+    let bytes: [u8;3] = [0xa0, 0, 0] // MOV AL,DS:[0000].
+    let load = test.expect_ok(x86.decode(bytes[0..<3], mode: .real16))
+    fault(test.expect_err(x86.execute(&cpu, &ram, load)), vector: 14, error_code: 5)
+    assert(cpu.paging.cr2 == 0) // Address zero is a real fault address.
+}
+
+@test func late_iretd_frame_fault_preserves_all_old_segments_and_privilege() {
+    var ram = fixture.ram()
+    var cpu = prepare(&ram)
+    // Only GS spills into the next page: all earlier fields are readable.
+    const start: u64 = 0x11fe0
+    for index in 0..<9 { test.expect_ok(ram.write(start + u64(index * 4), 4, test.expect_ok(ram.read(entry_frame + u64(index * 4), 4)))) }
+    cpu.gpr[4] = start
+    cpu.nmi_blocked = true
+    fixture.enable_paging(&cpu, &ram)
+    fixture.page(&ram, mode: .protected32, linear: 0x12000, flags: 0)
+    let before = cpu
+    fault(test.expect_err(x86.execute(&cpu, &ram, task.return_instruction(.protected32))), vector: 14)
+    assert(!cpu.nmi_blocked && cpu.gpr[4] == start && cpu.rip == before.rip && cpu.privilege == 0)
+    assert(cpu.cs.selector == before.cs.selector && cpu.ss.selector == before.ss.selector && cpu.ds.base == before.ds.base)
+    assert(cpu.flags.read() == before.flags.read() && cpu.retired == 0 && cpu.paging.cr2 == 0x12000)
+    fixture.page(&ram, mode: .protected32, linear: 0x12000, flags: 3)
+    test.expect_ok(x86.execute(&cpu, &ram, task.return_instruction(.protected32)))
+    assert(cpu.gpr[4] == pointer && cpu.privilege == 3 && cpu.gs.selector == gs)
+}
+
+@test func monitor_entry_saves_nine_dwords_then_clears_data_segments_and_round_trips() {
+    for source in [x86.ExceptionSource.external, .software, .fault] {
+        for trap in [false, true] {
+            var ram = fixture.ram()
+            var cpu = virtual_cpu(&ram)
+            let is_fault = source == .fault
+            let vector: u64 = if is_fault { 13 } else { 3 }
+            fixture.gate(&ram, mode: .protected32, vector: vector, trap: trap, privilege: 3)
+            let event = x86.GuestFault(vector: vector, error_code: if is_fault { .some(0) } else { .none })
+            test.expect_ok(x86.enter_exception(&cpu, &ram, event, return_pc: entry, source: source))
+            let saved = flags | (if is_fault { resume } else { 0 })
+            let frame = task.kernel_stack - frame_bytes
+            assert(cpu.privilege == 0 && cpu.rip == fixture.handler && !x86.virtual_8086(cpu))
+            assert(cpu.gpr[4] == frame - (if is_fault { 4 } else { 0 }))
+            assert((cpu.flags.read() & enabled != 0) == trap)
+            let expected = [entry, u64(code), saved, pointer, u64(stack), u64(extra), u64(data), u64(fs), u64(gs)]
+            for index in 0..<9 { assert(test.expect_ok(ram.read(frame + u64(index * 4), 4)) == expected[index]) }
+            for segment in [x86.Segment.es, .ds, .fs, .gs] {
+                let cache = x86.segment_cache(cpu, segment)
+                assert(cache.selector == 0 && cache.base == 0 && !cache.usable)
+            }
+            cpu.gpr[4] = frame // Monitor discards the error code before IRETD.
+            test.expect_ok(x86.execute(&cpu, &ram, task.return_instruction(.protected32)))
+            assert(cpu.rip == entry && cpu.gpr[4] == pointer && cpu.flags.read() == saved && cpu.privilege == 3)
+            assert(cpu.ds.selector == data && cpu.gs.selector == gs)
+        }
+    }
+}
+
+@test func monitor_stack_fault_keeps_vm86_context_and_supervisor_access_identity() {
+    var ram = fixture.ram()
+    var cpu = virtual_cpu(&ram)
+    fixture.gate(&ram, mode: .protected32, vector: 3, privilege: 3)
+    fixture.enable_paging(&cpu, &ram)
+    // First push (GS) succeeds above the boundary, the second (FS) faults.
+    task.kernel_stack_pointer(&ram, mode: .protected32, pointer: 0x15004)
+    fixture.page(&ram, mode: .protected32, linear: 0x14000, flags: 1)
+    fault(test.expect_err(x86.enter_exception(&cpu, &ram, x86.GuestFault(vector: 3), return_pc: entry, source: .software)), vector: 14, error_code: 3)
+    assert(cpu.paging.cr2 == 0x14ffc && test.expect_ok(ram.read(0x15000, 4)) == u64(gs))
+    assert(cpu.privilege == 3 && cpu.rip == entry && cpu.gpr[4] == pointer && cpu.flags.read() == flags)
+    assert(cpu.ds.selector == data && cpu.cs.selector == code && cpu.ss.selector == stack)
+}
+
+@test func monitor_target_must_be_nonconforming_ring_zero_and_gate_dpl_still_applies() {
+    const dpl: u64 = u64(3) << 45 // Descriptor DPL bits46:45.
+    const conforming: u64 = u64(1) << 42 // Code type bit2.
+    for variant in 0..<3 {
+        var ram = fixture.ram()
+        var cpu = virtual_cpu(&ram)
+        fixture.gate(&ram, mode: .protected32, vector: 3, privilege: if variant == 0 { 0 } else { 3 })
+        let address = fixture.gdt + u64(fixture.code_selector)
+        let original = test.expect_ok(ram.read(address, 8))
+        if variant != 0 { test.expect_ok(ram.write(address, 8, original | (if variant == 1 { dpl } else { conforming }))) }
+        fault(test.expect_err(x86.enter_exception(&cpu, &ram, x86.GuestFault(vector: 3), return_pc: entry, source: .software)),
+            vector: 13, error_code: if variant == 0 { 3 * 8 + 2 } else { u32(fixture.code_selector) })
+        assert(cpu.privilege == 3 && cpu.gpr[4] == pointer && cpu.cs.selector == code && cpu.flags.read() == flags)
+    }
+}
+
+@test func paragraph_load_pop_and_far_jump_ignore_descriptors_but_keep_source_fault_order() {
+    var ram = fixture.ram()
+    var cpu = virtual_cpu(&ram)
+    cpu.gdtr.base = fixture.ram_bytes // No operation below may consult this invalid GDT.
+    // LES AX,DS:[0020h]: pointer offset followed by a paragraph selector.
+    let bytes: [u8;4] = [0xc4, 0x06, 0x20, 0]
+    let load = test.expect_ok(x86.decode(bytes[0..<4], mode: .real16))
+    let source = u64(data) * 16 + 0x20
+    test.expect_ok(ram.write(source, 2, 0xbeef))
+    test.expect_ok(ram.write(source + 2, 2, 0))
+    test.expect_ok(x86.execute(&cpu, &ram, load))
+    assert(cpu.gpr[0] == 0xbeef && cpu.es.selector == 0 && cpu.es.base == 0 && cpu.es.usable)
+    let old_pointer = cpu.gpr[4]
+    test.expect_ok(ram.write(u64(stack) * 16 + (pointer & 65535), 2, 0x901))
+    let pop = x86.Instruction(operation: .pop_segment, source: x86.Operand(width: 2), length: 1, segment_register: .ds)
+    test.expect_ok(x86.execute(&cpu, &ram, pop))
+    assert(cpu.ds.base == 0x9010 && cpu.ds.limit == 65535 && cpu.gpr[4] == old_pointer + 2)
+    let old_rip = cpu.rip
+    fault(test.expect_err(x86.jump_segment(&cpu, &ram, selector: 0, offset: 65536)), vector: 13)
+    assert(cpu.cs.selector == code && cpu.rip == old_rip)
+    assert(test.expect_ok(x86.jump_segment(&cpu, &ram, selector: 1, offset: entry)) == entry)
+    assert(cpu.cs.selector == 1 && cpu.cs.base == 16 && cpu.cs.writable && cpu.privilege == 3)
+    cpu.ds.limit = 0x22 // Selector's second byte crosses the old segment limit.
+    let before = cpu
+    fault(test.expect_err(x86.execute(&cpu, &ram, load)), vector: 13)
+    assert(cpu.gpr[0] == before.gpr[0] && cpu.es.selector == before.es.selector && cpu.retired == before.retired)
+}
+
+@test func sensitive_instructions_fault_before_bad_stack_reads_at_iopl_below_three() {
+    for iopl in 0..<3 {
+        for operation in [x86.Operation.clear_interrupt, .set_interrupt, .push_flags, .pop_flags, .interrupt_return] {
+            var ram = fixture.ram()
+            var cpu = virtual_cpu(&ram, image_flags: vm | (u64(iopl) << 12) | x86.nested_task_flag | 2)
+            cpu.ss.base = fixture.ram_bytes // A backing failure must not precede #GP(0).
+            let before = cpu
+            fault(test.expect_err(x86.execute(&cpu, &ram, instruction(operation))), vector: 13)
+            assert(cpu.rip == before.rip && cpu.gpr[4] == pointer && cpu.flags.read() == before.flags.read())
+            assert(cpu.retired == before.retired && !cpu.sti_inhibit)
+        }
+    }
+}
+
+@test func int_n_traps_to_monitor_but_int3_and_into_use_software_gate_dpl() {
+    for opcode in [u8(0xcd), 0xcc, 0xce] { // INT 3 (CD 03), INT3 (CC), INTO (CE).
+        var ram = fixture.ram()
+        var engine = x86.interpreter()
+        engine.cpu = virtual_cpu(&ram, image_flags: vm | x86.overflow_flag | 2)
+        let linear = u64(code) * 16 + entry
+        test.expect_ok(ram.write(linear, 1, u64(opcode)))
+        test.expect_ok(ram.write(linear + 1, 1, 3))
+        let event = engine.run(&ram, budget: 1)
+        assert(event.kind == .guest_trap)
+        if opcode == 0xcd {
+            assert(event.value == 13 && event.argument2 == 0 && engine.cpu.rip == entry && engine.cpu.retired == 1)
+        } else {
+            assert(event.value == (if opcode == 0xcc { 3 } else { 4 }))
+            assert(engine.cpu.rip == entry + 1 && engine.cpu.retired == 2)
+        }
+    }
+}
+
+@test func iopl3_flags_and_iret_preserve_vm_iopl_and_high_esp() {
+    for width in [2, 4] {
+        var ram = fixture.ram()
+        var cpu = virtual_cpu(&ram, image_flags: flags | x86.virtual_interrupt_flag | x86.virtual_pending_flag)
+        test.expect_ok(x86.execute(&cpu, &ram, instruction(.clear_interrupt)))
+        test.expect_ok(x86.execute(&cpu, &ram, instruction(.set_interrupt)))
+        assert(cpu.sti_inhibit)
+        test.expect_ok(x86.execute(&cpu, &ram, instruction(.push_flags, width: width)))
+        let address = u64(stack) * 16 + (pointer & 65535) - u64(width)
+        let mask: u64 = if width == 2 { 65535 } else { 0xffffffff }
+        assert(test.expect_ok(ram.read(address, width)) == (cpu.flags.read() & ~vm) & mask)
+        test.expect_ok(ram.write(address, width, x86.carry_flag | x86.nested_task_flag))
+        test.expect_ok(x86.execute(&cpu, &ram, instruction(.pop_flags, width: width)))
+        assert(cpu.gpr[4] == pointer && cpu.flags.read() & (vm | iopl3 | enabled) == vm | iopl3)
+        let target: u64 = entry + 7
+        let fields = [target, u64(0), x86.zero_flag | enabled]
+        for index in 0..<3 { test.expect_ok(ram.write(u64(stack) * 16 + (pointer & 65535) + u64(index * width), width, fields[index])) }
+        test.expect_ok(x86.execute(&cpu, &ram, instruction(.interrupt_return, width: width)))
+        assert(cpu.rip == target && cpu.cs.selector == 0 && cpu.cs.base == 0 && cpu.cs.usable)
+        assert(cpu.gpr[4] == pointer + u64(3 * width) && cpu.privilege == 3)
+        assert(cpu.flags.read() == vm | iopl3 | enabled | x86.zero_flag | x86.virtual_interrupt_flag | x86.virtual_pending_flag | 2)
+    }
+}
+
+@test func io_bitmap_is_required_even_at_iopl3_and_allows_selected_ports_at_iopl0() {
+    const port: u64 = 0x80
+    const bitmap: u64 = 0x100 // Offset in TSS, after its fixed 104-byte header.
+    for iopl in [u64(0), iopl3] {
+        var ram = fixture.ram()
+        var engine = x86.interpreter()
+        engine.cpu = virtual_cpu(&ram, image_flags: vm | iopl | 2)
+        engine.cpu.tr.limit = bitmap + port / 8 + 1 // Include both permission bytes.
+        test.expect_ok(ram.write(task.tss + 102, 2, bitmap))
+        test.expect_ok(ram.write(task.tss + bitmap + port / 8, 2, 1)) // Deny port80 only.
+        let bytes: [u8;2] = [0xe4, u8(port)] // IN AL,80h.
+        test.expect_ok(ram.copy(bytes[0..<2], at: u64(code) * 16 + entry))
+        let denied = engine.run(&ram, budget: 1)
+        assert(denied.kind == .guest_trap && denied.value == 13 && engine.cpu.rip == entry)
+        test.expect_ok(ram.write(task.tss + bitmap + port / 8, 2, 0))
+        let allowed = engine.run(&ram, budget: 1)
+        assert(allowed.kind == .port_read && allowed.address == port && allowed.width == 1)
+        test.expect_ok(engine.complete(0x5a))
+        assert(engine.cpu.gpr[0] == 0x5a && engine.cpu.rip == entry + 2)
+    }
+}
+
+@test func jit_crosses_vm86_entry_and_monitor_interrupt_with_native_work_on_both_sides() {
+    var ram = fixture.ram()
+    var engine = x86.interpreter()
+    engine.cpu = prepare(&ram)
+    engine.exception_policy = .deliver
+    test.expect_ok(ram.write(fixture.entry, 1, 0xcf)) // Kernel IRETD enters the prepared VM86 frame.
+    test.expect_ok(ram.write(u64(code) * 16 + entry, 2, 0xcc90)) // VM86 NOP; INT3 returns to the monitor.
+    test.expect_ok(ram.write(fixture.handler, 1, 0x90)) // Monitor NOP resumes native execution.
+    fixture.gate(&ram, mode: .protected32, vector: 3, privilege: 3)
+    var jit = test.expect_ok(x86_jit.create(consume engine))
+    assert(jit.run(&ram, budget: 1).kind == .timeslice)
+    assert(x86.virtual_8086(jit.machine.cpu) && !x86.native_segments(jit.machine.cpu))
+    assert(jit.run(&ram, budget: 1).kind == .timeslice)
+    assert(jit.statistics.native_instructions == 1 && jit.machine.cpu.rip == entry + 1)
+    assert(jit.run(&ram, budget: 1).kind == .timeslice)
+    assert(jit.machine.cpu.privilege == 0 && jit.machine.cpu.rip == fixture.handler)
+    assert(jit.run(&ram, budget: 1).kind == .timeslice)
+    assert(jit.machine.cpu.rip == fixture.handler + 1 && jit.statistics.native_instructions > 0)
+    assert(jit.statistics.native_instructions == 2 && jit.statistics.fallback_instructions == 0)
+}

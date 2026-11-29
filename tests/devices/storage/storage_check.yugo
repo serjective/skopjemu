@@ -1,0 +1,144 @@
+import core
+import system
+import test
+import devices.storage
+import memory_file
+import sync
+
+const cluster: u64 = 65536
+const capacity: u64 = 3 * 1024 * 1024 + 512
+
+struct Collector: storage.CheckReporter {
+    var leaks: core.Buffer<u64> // host clusters reported as leaked
+    var mismatches: core.Buffer<u64> // host clusters with too low a refcount
+    var copied_data: Int = 0
+    var truncated: Int = 0
+    var other: Int = 0
+    mutating func finding(_ finding: storage.CheckFinding) {
+        switch finding {
+        case .leaked_cluster(let host, _, _): self.leaks.append(host)
+        case .refcount_mismatch(let host, _, _): self.mismatches.append(host)
+        case .copied_data(_, _): self.copied_data += 1
+        case .vhdx_truncated(_, _, _): self.truncated += 1
+        default: self.other += 1
+        }
+    }
+}
+func collector() -> Collector { return Collector(leaks: core.buffer<u64>(capacity: 4), mismatches: core.buffer<u64>(capacity: 4)) }
+
+func big_endian(_ bytes: sync.Shared<Mutex<core.Buffer<u8>>>, _ offset: u64, _ width: Int) -> u64 {
+    let locked = core.lock_mutex(bytes.pointee)
+    var value: u64 = 0
+    for index in 0..<width { value = (value << 8) | u64(locked.pointee[Int(offset) + index]) }
+    return value
+}
+func put_big_endian(_ bytes: sync.Shared<Mutex<core.Buffer<u8>>>, _ offset: u64, _ width: Int, _ value: u64) {
+    let locked = core.lock_mutex(bytes.pointee)
+    for index in 0..<width { locked.pointee[Int(offset) + index] = u8(truncating: value >> u64((width - 1 - index) * 8)) }
+}
+
+// A QCOW2 image with two stored clusters (guest clusters 0 and 2).
+func qcow2_image() -> sync.Shared<Mutex<core.Buffer<u8>>> {
+    let bytes = memory_file.contents()
+    var file = memory_file.file(bytes)
+    var builder = test.expect_ok(storage.image_builder(.qcow2(storage.QcowCreateOptions()), virtual_bytes: capacity))
+    let data = core.buffer_repeating<u8>(0x5a, count: Int(cluster))
+    test.expect_ok(builder.pointee.store(&file, data.span(), guest_offset: 0))
+    test.expect_ok(builder.pointee.store(&file, data.span(), guest_offset: 2 * cluster))
+    test.expect_ok(builder.pointee.finish(&file))
+    return bytes
+}
+func check(_ bytes: sync.Shared<Mutex<core.Buffer<u8>>>, _ reporter: inout Collector) -> storage.CheckSummary {
+    var file = memory_file.file(bytes)
+    switch test.expect_ok(storage.check_image(&file, format: .auto, &reporter)) {
+    case .completed(let summary): return summary
+    case .unsupported_format: test.fail("format has nothing to check")
+    }
+}
+// Host offset of the refcount entry for host cluster `host`.
+func refcount_entry(_ bytes: sync.Shared<Mutex<core.Buffer<u8>>>, _ host: u64) -> u64 {
+    let table = big_endian(bytes, 48, 8)
+    let block = big_endian(bytes, table, 8)
+    return block + host * 2
+}
+// Host offset of the L2 entry for guest cluster `guest` (first L2 table).
+func l2_entry(_ bytes: sync.Shared<Mutex<core.Buffer<u8>>>, _ guest: u64) -> u64 {
+    let l1 = big_endian(bytes, 40, 8)
+    return (big_endian(bytes, l1, 8) & 0x00fffffffffffe00) + guest * 8
+}
+
+@test func clean_images_report_qemu_statistics() {
+    let bytes = qcow2_image()
+    var reporter = collector()
+    let summary = check(bytes, &reporter)
+    assert(summary.corruptions == 0 && summary.leaks == 0 && summary.check_errors == 0)
+    assert(reporter.other == 0 && reporter.leaks.count() == 0)
+    assert(summary.total_clusters == (capacity + cluster - 1) / cluster)
+    assert(summary.allocated_clusters == 2 && summary.compressed_clusters == 0)
+    // Both data clusters were appended back to back: not fragmented.
+    assert(summary.fragmented_clusters == 0)
+    let file_bytes = u64(core.lock_mutex(bytes.pointee).pointee.count())
+    assert(summary.image_end_offset == file_bytes)
+}
+
+@test func raised_refcounts_are_leaks_and_break_copied_flags() {
+    let bytes = qcow2_image()
+    let data_host = big_endian(bytes, l2_entry(bytes, 0), 8) & 0x00fffffffffffe00
+    put_big_endian(bytes, refcount_entry(bytes, data_host / cluster), 2, 2)
+    var reporter = collector()
+    let summary = check(bytes, &reporter)
+    assert(summary.leaks == 1 && reporter.leaks.count() == 1 && reporter.leaks[0] == data_host / cluster)
+    // COPIED promises refcount one, so the stale flag is corruption.
+    assert(summary.corruptions == 1 && reporter.copied_data == 1)
+}
+
+@test func lowered_refcounts_are_corruptions() {
+    let bytes = qcow2_image()
+    let data_host = big_endian(bytes, l2_entry(bytes, 2), 8) & 0x00fffffffffffe00
+    put_big_endian(bytes, refcount_entry(bytes, data_host / cluster), 2, 0)
+    var reporter = collector()
+    let summary = check(bytes, &reporter)
+    assert(reporter.mismatches.count() == 1 && reporter.mismatches[0] == data_host / cluster)
+    assert(summary.corruptions == 2 && reporter.copied_data == 1 && summary.leaks == 0)
+}
+
+@test func doubly_mapped_clusters_are_counted_twice() {
+    let bytes = qcow2_image()
+    // Guest cluster 5 now shares guest cluster 0's storage.
+    put_big_endian(bytes, l2_entry(bytes, 5), 8, big_endian(bytes, l2_entry(bytes, 0), 8))
+    var reporter = collector()
+    let summary = check(bytes, &reporter)
+    assert(reporter.mismatches.count() == 1 && summary.allocated_clusters == 3)
+    // The stored refcount is still 1, so both entries' COPIED flags agree
+    // with it; only the refcount itself is too low for two references.
+    assert(reporter.copied_data == 0 && summary.corruptions == 1)
+}
+
+@test func truncated_vhdx_payload_is_reported() {
+    let bytes = memory_file.contents()
+    var file = memory_file.file(bytes)
+    let options = storage.VhdxCreateOptions(fixed: true, block_bytes: 1024 * 1024, zero_blocks: false)
+    test.expect_ok(storage.create_image(&file, .vhdx(options), virtual_bytes: capacity))
+    {
+        let locked = core.lock_mutex(bytes.pointee)
+        let keep = locked.pointee.count() - 1024 * 1024
+        var shortened = core.buffer<u8>(capacity: keep)
+        for index in 0..<keep { shortened.append(locked.pointee[index]) }
+        locked.pointee = consume shortened
+    }
+    var reporter = collector()
+    let summary = check(bytes, &reporter)
+    assert(summary.corruptions == 1 && reporter.truncated == 1)
+}
+
+@test func raw_images_have_nothing_to_check() {
+    let bytes = memory_file.contents()
+    var file = memory_file.file(bytes)
+    test.expect_ok(storage.create_image(&file, .raw(.off), virtual_bytes: capacity))
+    var reporter = collector()
+    var reopened = memory_file.file(bytes)
+    switch test.expect_ok(storage.check_image(&reopened, format: .auto, &reporter)) {
+    case .unsupported_format: {}
+    case .completed(_): test.fail("raw image was checked")
+    }
+}

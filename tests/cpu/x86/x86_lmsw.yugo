@@ -1,0 +1,309 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import x86_mmx_fixture as state
+import x86_page_fixture as paged
+import base.memory
+import test
+
+const data_address: u64 = 0x3001 // Unaligned word, separate from instruction bytes.
+const preserved_control: u64 = x86.cr0_pe | x86.cr0_et | x86.cr0_ne | x86.cr0_wp | x86.cr0_cd
+func control(_ cpu: x86.Cpu) -> u64 {
+    guard let controls = cpu.controls else {
+        assert(false)
+        return 0
+    }
+    return controls.cr0
+}
+func fixture(_ mode: x86.Mode) -> x86.Cpu {
+    var cpu = state.fixture(mode,top: 5)
+    cpu.controls = .some(x86.ControlRegisters(cr0: preserved_control,cr4: x86.cr4_osfxsr))
+    cpu.fpu.control &= ~u64(1)
+    cpu.fpu.status |= 0x8081 // Pending unmasked x87 invalid must not gate a control instruction.
+    cpu.flags.defer_arithmetic(x86.flags_subtract,width: 4,left: 0,right: 1,result: 0xffffffff)
+    return cpu
+}
+func expected_control(_ old: u64, _ source: u64) -> u64 {
+    // Independent per-bit expectation: PE can only become one; MP, EM and
+    // TS copy source bits 1,2,3. Every other bit comes from the old CR0.
+    var value = old
+    for bit in 1..<4 {
+        let mask = u64(1)<<u64(bit)
+        if source & mask != 0 { value |= mask } else { value &= ~mask }
+    }
+    return value | (source & 1)
+}
+struct Encoding {
+    var bytes: [u8;6] = [0;6]
+    var count: Int = 0
+}
+func encoding(_ mode: x86.Mode, register: Int, prefix: Bool, rex_bits: u8) -> Encoding {
+    var result = Encoding()
+    if prefix {
+        result.bytes[result.count] = 0x66
+        result.count += 1
+    }
+    if mode == .long64 {
+        result.bytes[result.count] = 0x40 | rex_bits | (if register >= 8 { u8(1) } else { 0 })
+        result.count += 1
+    }
+    result.bytes[result.count] = 0x0f
+    result.bytes[result.count+1] = 0x01
+    result.bytes[result.count+2] = 0xf0 | u8(register%8) // Group 7 /6, mod=11, r/m names the word GPR.
+    result.count += 3
+    return result
+}
+@test func lmsw_decode_fixes_word_width_and_ignores_size_and_group_extension_bits() {
+    for mode in [x86.Mode.protected32,.long64] {
+        for register in 0..<(if mode == .long64 { 16 } else { 8 }) {
+            for prefix in [false,true] {
+                for rex_bits in [u8(0),4,8,12] { // REX.R/W never change /6 or the word source width.
+                    let code = encoding(mode,register: register,prefix: prefix,rex_bits: rex_bits)
+                    let instruction = test.expect_ok(x86.decode(code.bytes[0..<code.count],mode: mode))
+                    assert(instruction.operation == .load_machine_status && instruction.source.kind == .register)
+                    assert(instruction.source.width == 2 && instruction.source.register == register)
+                    for count in 0..<code.count { assert(test.expect_err(x86.decode(code.bytes[0..<count],mode: mode)) == .need_byte) }
+                }
+            }
+        }
+        let memory: [u8;5] = [0x67,0x64,0x0f,0x01,if mode == .long64 { 0x33 } else { 0x37 }]
+        let instruction = test.expect_ok(x86.decode(memory[0..<5],mode: mode))
+        assert(instruction.source.width == 2 && instruction.source.kind == .memory && instruction.source.address.segment == .fs)
+        assert(instruction.source.address.width == (if mode == .long64 { 4 } else { 2 }))
+        let locked: [u8;4] = [0xf0,0x0f,0x01,0xf0] // LOCK LMSW is #UD, even with a register source.
+        assert(test.expect_err(x86.decode(locked[0..<4],mode: mode)) == .invalid)
+    }
+}
+@test func lmsw_all_source_words_preserve_higher_controls_flags_and_source() {
+    let code: [u8;3] = [0x0f,0x01,0xf0] // LMSW AX.
+    for mode in [x86.Mode.protected32,.long64] {
+        var ram = state.ram()
+        test.expect_ok(ram.copy(code[0..<3],at: 0))
+        var cpu = x86.interpreter(mode: mode)
+        var jit = test.expect_ok(x86_jit.create(x86.interpreter(mode: mode),fallback: .error))
+        for source in 0..<65536 {
+            cpu.cpu = fixture(mode)
+            // Cycle all initial MP/EM/TS settings independently of low input bits.
+            let old = preserved_control | (u64((source>>4)&7)<<1)
+            cpu.cpu.controls = .some(x86.ControlRegisters(cr0: old,cr4: x86.cr4_osfxsr))
+            cpu.cpu.gpr[0] = 0xfedcba9876540000 | u64(source)
+            let wanted = cpu.cpu
+            jit.machine.cpu = cpu.cpu
+            assert(cpu.run(&ram,budget: 1).kind == .timeslice && jit.run(&ram,budget: 1).kind == .timeslice)
+            for actual in [cpu.cpu,jit.machine.cpu] {
+                state.same_state(actual,wanted)
+                assert(control(actual) == expected_control(old,u64(source)))
+                assert(actual.rip == 3 && actual.retired == 1)
+            }
+        }
+        // Each word takes one checked system helper, also in strict mode.
+        assert(jit.statistics.system_helpers == 65536 && jit.statistics.fallback_instructions == 0)
+        assert(jit.statistics.native_instructions == 0)
+    }
+}
+@test func lmsw_all_registers_and_prefixes_execute_with_unchanged_sources() {
+    for mode in [x86.Mode.protected32,.long64] {
+        var ram = state.ram()
+        var jit = test.expect_ok(x86_jit.create(x86.interpreter(mode: mode),fallback: .error))
+        for register in 0..<(if mode == .long64 { 16 } else { 8 }) {
+            for prefix in [false,true] {
+                for rex_bits in [u8(0),4,8,12] {
+                    let code = encoding(mode,register: register,prefix: prefix,rex_bits: rex_bits)
+                    test.expect_ok(ram.copy(code.bytes[0..<code.count],at: 0))
+                    var cpu = x86.interpreter(mode: mode)
+                    cpu.cpu = fixture(mode)
+                    cpu.cpu.gpr[register] = 0xfedcba987654fff0 | u64(register)
+                    let wanted = cpu.cpu
+                    jit.machine.cpu = cpu.cpu
+                    assert(cpu.run(&ram,budget: 1).kind == .timeslice && jit.run(&ram,budget: 1).kind == .timeslice)
+                    for actual in [cpu.cpu,jit.machine.cpu] {
+                        state.same_state(actual,wanted)
+                        assert(control(actual) == expected_control(preserved_control,u64(register)))
+                        assert(actual.rip == u64(code.count) && actual.retired == 1)
+                    }
+                }
+            }
+        }
+    }
+}
+@test func lmsw_memory_address_overrides_read_exactly_one_unaligned_word() {
+    for mode in [x86.Mode.protected32,.long64] {
+        for native in [false,true] {
+            var ram = state.ram()
+            let code: [u8;5] = [0x67,0x64,0x0f,0x01,if mode == .long64 { 0x33 } else { 0x37 }]
+            test.expect_ok(ram.copy(code[0..<5],at: 0))
+            test.expect_ok(ram.write(data_address,8,0x887766554433ffee))
+            var cpu = x86.interpreter(mode: mode)
+            cpu.cpu = fixture(mode)
+            cpu.cpu.fs.base = 0x1000
+            cpu.cpu.gpr[3] = data_address-0x1000 | (if mode == .long64 { u64(0x1234567800000000) } else { 0x12340000 })
+            let wanted = cpu.cpu
+            var jit = test.expect_ok(x86_jit.create(x86.interpreter(mode: mode),fallback: .error))
+            jit.machine.cpu = cpu.cpu
+            assert((if native { jit.run(&ram,budget: 1) } else { cpu.run(&ram,budget: 1) }).kind == .timeslice)
+            let actual = if native { jit.machine.cpu } else { cpu.cpu }
+            state.same_state(actual,wanted)
+            assert(control(actual) == expected_control(preserved_control,0xffee))
+            assert(test.expect_ok(ram.read(data_address,8)) == 0x887766554433ffee)
+        }
+    }
+}
+@test func lmsw_paged_source_faults_preserve_controls_and_repair_without_replay() {
+    for mode in [x86.PagingMode.legacy32,.pae32,.long64] {
+        for native in [false,true] {
+            for split in [false,true] {
+                var ram = paged.ram()
+                var cpu = paged.engine(&ram,mode)
+                let paging_cpu = cpu.cpu
+                cpu.cpu = fixture(paging_cpu.mode)
+                cpu.cpu.paging = paging_cpu.paging
+                cpu.cpu.rip = paging_cpu.rip
+                let code: [u8;3] = [0x0f,0x01,0x33] // LMSW word [RBX/EBX].
+                test.expect_ok(ram.copy(code[0..<3],at: paged.code_physical))
+                let offset = paged.page_bytes-(if split { u64(1) } else { 2 })
+                cpu.cpu.gpr[3] = paged.data_linear+offset
+                test.expect_ok(ram.write(paged.data_physical+offset,1,0x0e))
+                if !split { test.expect_ok(ram.write(paged.data_physical+offset+1,1,0xff)) }
+                let wanted = cpu.cpu
+                var jit = test.expect_ok(x86_jit.create(x86.interpreter(mode: cpu.cpu.mode),fallback: .error))
+                jit.machine.cpu = cpu.cpu
+                let event = if native { jit.run(&ram,budget: 1) } else { cpu.run(&ram,budget: 1) }
+                let stopped = if native { jit.machine.cpu } else { cpu.cpu }
+                state.same_state(stopped,wanted)
+                if split {
+                    assert(event.kind == .guest_trap && event.value == 14 && event.argument2 == 0)
+                    assert(stopped.rip == wanted.rip && stopped.retired == 0 && control(stopped) == control(wanted))
+                    assert(stopped.paging.cr2 == paged.data_linear+paged.page_bytes)
+                    paged.map(&ram,mode,linear: paged.data_linear+paged.page_bytes,physical: paged.other_data)
+                    test.expect_ok(ram.write(paged.other_data,1,0xff))
+                    assert((if native { jit.run(&ram,budget: 1) } else { cpu.run(&ram,budget: 1) }).kind == .timeslice)
+                } else { assert(event.kind == .timeslice) }
+                let actual = if native { jit.machine.cpu } else { cpu.cpu }
+                state.same_state(actual,wanted)
+                assert(control(actual) == expected_control(control(wanted),0xff0e))
+                assert(actual.rip == wanted.rip+3 && actual.retired == 1)
+                assert(actual.paging.same_context(wanted.paging))
+            }
+        }
+    }
+}
+@test func lmsw_privilege_faults_precede_unmapped_source_and_leave_cr2_unchanged() {
+    for mode in [x86.PagingMode.legacy32,.pae32,.long64] {
+        for privilege in [u8(0),1,2,3] {
+            for native in [false,true] {
+                var ram = paged.ram()
+                var cpu = paged.engine(&ram,mode)
+                cpu.cpu.controls = .some(x86.ControlRegisters(cr0: preserved_control))
+                cpu.cpu.privilege = privilege
+                cpu.cpu.paging.cr2 = 0x1234
+                cpu.cpu.gpr[3] = paged.data_linear+paged.page_bytes
+                let code: [u8;3] = [0x0f,0x01,0x33]
+                test.expect_ok(ram.copy(code[0..<3],at: paged.code_physical))
+                let old = cpu.cpu
+                var jit = test.expect_ok(x86_jit.create(x86.interpreter(mode: cpu.cpu.mode),fallback: .error))
+                jit.machine.cpu = cpu.cpu
+                let event = if native { jit.run(&ram,budget: 1) } else { cpu.run(&ram,budget: 1) }
+                let actual = if native { jit.machine.cpu } else { cpu.cpu }
+                assert(event.kind == .guest_trap && event.value == (if privilege == 0 { u64(14) } else { 13 }))
+                assert(actual.paging.cr2 == (if privilege == 0 { cpu.cpu.gpr[3] } else { 0x1234 }))
+                assert(control(actual) == control(old) && actual.retired == 0 && actual.rip == old.rip)
+                state.same_state(actual,old)
+            }
+        }
+    }
+}
+@test func lmsw_context_change_rejects_cached_simd_enable_guards_and_retries() {
+    for mode in [x86.Mode.protected32,.long64] {
+        for low_bits in [u64(4),8,12] { // EM wins #UD over TS #NM when both are set.
+            var ram = state.ram()
+            let code: [u8;7] = [0x0f,0x01,0xf0,0x66,0x0f,0xef,0xc1] // LMSW AX; PXOR XMM0,XMM1.
+            test.expect_ok(ram.copy(code[0..<7],at: 0))
+            var cpu = x86.interpreter(mode: mode)
+            cpu.cpu = fixture(mode)
+            cpu.cpu.rip = 3
+            var jit = test.expect_ok(x86_jit.create(x86.interpreter(mode: mode),fallback: .error))
+            jit.machine.cpu = cpu.cpu
+            assert(jit.run(&ram,budget: 1).kind == .timeslice) // Compile the enabled SIMD entry first.
+            cpu.cpu.gpr[0] = low_bits
+            cpu.cpu.rip = 0
+            jit.machine.cpu = cpu.cpu
+            let first = cpu.run(&ram,budget: 2)
+            let second = jit.run(&ram,budget: 2)
+            let vector: u64 = if low_bits & 4 != 0 { 6 } else { 7 }
+            assert(first.kind == .guest_trap && second.kind == .guest_trap && first.value == vector && second.value == vector)
+            state.same_state(jit.machine.cpu,cpu.cpu)
+            assert(jit.machine.cpu.retired == 1 && jit.machine.cpu.rip == 3)
+            assert(control(jit.machine.cpu) == preserved_control | low_bits)
+            // Execute LMSW with zero to clear EM/TS, then revisit the same PC.
+            cpu.cpu.rip = 0
+            cpu.cpu.gpr[0] = 0
+            jit.machine.cpu = cpu.cpu
+            assert(cpu.run(&ram,budget: 2).kind == .timeslice && jit.run(&ram,budget: 2).kind == .timeslice)
+            state.same_state(jit.machine.cpu,cpu.cpu)
+            assert(control(jit.machine.cpu) == preserved_control && jit.machine.cpu.retired == 3 && jit.machine.cpu.rip == 7)
+        }
+    }
+}
+@test func lmsw_same_value_serialization_retires_native_ram_and_fetch_permissions() {
+    let code: [u8;5] = [0x8b,0x0b,0x0f,0x01,0xf0] // MOV ECX,[EBX]; LMSW AX.
+    var ram = state.ram()
+    test.expect_ok(ram.copy(code[0..<5],at: 0))
+    test.expect_ok(ram.write(data_address,4,73))
+    var jit = test.expect_ok(x86_jit.create(x86.interpreter(mode: .protected32),fallback: .error))
+    jit.machine.cpu.gpr[3] = data_address
+    assert(jit.run(&ram,budget: 1).kind == .timeslice)
+    let exits = jit.statistics.memory_exits
+    assert(jit.run(&ram,budget: 1).kind == .timeslice) // AX=0 leaves the existing PE bit set.
+    let misses = jit.statistics.fetch_misses
+    jit.machine.cpu.rip = 0
+    assert(jit.run(&ram,budget: 1).kind == .timeslice && jit.machine.cpu.gpr[1] == 73)
+    assert(jit.statistics.memory_exits == exits+1 && jit.statistics.fetch_misses == misses+1)
+}
+@test func lmsw_segment_and_noncanonical_faults_precede_control_commit() {
+    for mode in [x86.Mode.protected32,.long64] {
+        for stack_segment in [false,true] {
+            for native in [false,true] {
+                var ram = state.ram()
+                // Long mode ignores SS/DS override prefixes. Use BP-based
+                // addressing for the stack case so its default segment is SS.
+                let base = if stack_segment { 5 } else { 3 }
+                let code: [u8;5] = [if stack_segment { 0x36 } else { 0x3e },0x0f,0x01,0x70 | u8(base),0]
+                test.expect_ok(ram.copy(code[0..<5],at: 0))
+                var cpu = x86.interpreter(mode: mode)
+                cpu.cpu = fixture(mode)
+                if mode == .long64 {
+                    cpu.cpu.gpr[base] = 0x00007fffffffffff // First byte canonical; the word's second byte is not.
+                } else {
+                    cpu.cpu.gpr[base] = data_address
+                    if stack_segment { cpu.cpu.ss.limit = data_address }
+                    else { cpu.cpu.ds.limit = data_address }
+                }
+                cpu.cpu.paging.cr2 = 0x1234
+                let old = cpu.cpu
+                // Nonflat legacy segments retain their existing fallback boundary;
+                // CS64 noncanonical accesses still exercise strict helper recovery.
+                var jit = test.expect_ok(x86_jit.create(x86.interpreter(mode: mode),
+                    fallback: if mode == .long64 { .error } else { .allow }))
+                jit.machine.cpu = cpu.cpu
+                let event = if native { jit.run(&ram,budget: 1) } else { cpu.run(&ram,budget: 1) }
+                let actual = if native { jit.machine.cpu } else { cpu.cpu }
+                assert(event.kind == .guest_trap && event.value == (if stack_segment { u64(12) } else { 13 }))
+                assert(control(actual) == control(old) && actual.paging.cr2 == old.paging.cr2)
+                assert(actual.retired == 0 && actual.rip == 0)
+                state.same_state(actual,old)
+            }
+        }
+    }
+}
+@test func lmsw_raw_long_fixture_requires_architectural_controls() {
+    let code: [u8;3] = [0x0f,0x01,0xf0]
+    for native in [false,true] {
+        var ram = state.ram()
+        test.expect_ok(ram.copy(code[0..<3],at: 0))
+        var cpu = x86.interpreter()
+        var jit = test.expect_ok(x86_jit.create(x86.interpreter(),fallback: .error))
+        let event = if native { jit.run(&ram,budget: 1) } else { cpu.run(&ram,budget: 1) }
+        let actual = if native { jit.machine.cpu } else { cpu.cpu }
+        if let _ = actual.controls { assert(false) }
+        assert(event.kind == .fault && actual.retired == 0 && actual.rip == 0)
+    }
+}

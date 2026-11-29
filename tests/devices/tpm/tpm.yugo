@@ -1,0 +1,147 @@
+import core
+import test
+import devices.tpm
+import devices.tpm_crb
+import sync
+
+// Independent PTP register map: keep fixture offsets separate from production
+// constants so a mistaken production offset cannot also change the expectation.
+const locality_state: u64 = 0x00 // register-valid and active-locality status
+const locality_control: u64 = 0x08 // requestAccess[0], relinquish[1]
+const locality_status: u64 = 0x0c // granted[0]
+const interface_identity: u64 = 0x30 // type/version/capabilities and selection lock
+const control_request: u64 = 0x40 // cmdReady[0], goIdle[1]
+const control_status: u64 = 0x44 // idle[1]
+const control_cancel: u64 = 0x48 // cancel[0]
+const control_start: u64 = 0x4c // start[0], cleared after complete response
+const command_size: u64 = 0x58
+const command_address_low: u64 = 0x5c // unaligned 64-bit address as two dwords
+const command_address_high: u64 = 0x60
+const response_size: u64 = 0x64
+const response_address: u64 = 0x68
+const data_buffer: u64 = 0x80 // device-memory command/response buffer
+const packet_size_low_byte: u64 = data_buffer + 5 // big-endian header size[7:0]
+const packet_result_low_half: u64 = data_buffer + 8 // responseCode[15:0]
+const locality_page_bytes: u64 = 4096
+const high_physical_base: u64 = 1 << 32 // exercise addresses above 4 GiB
+const high_buffer_address: u64 = high_physical_base + data_buffer
+
+struct EngineState {
+    var submitted: Int = 0
+    var cancels: Int = 0
+    var ready: Bool = false
+    var malformed: Bool = false
+    var command: Optional<core.Array<u8>>
+}
+struct Engine: tpm.Backend {
+    let state: sync.Shared<Mutex<EngineState>>
+    func established() -> Bool { return false }
+    mutating func submit(_ command: core.Array<u8>) -> Result<(), StaticString> {
+        let state = core.lock_mutex(self.state.pointee)
+        state.pointee.submitted += 1
+        state.pointee.command = .some(command)
+        return .ok(())
+    }
+    mutating func poll() -> Result<Optional<core.Array<u8>>, StaticString> {
+        let state = core.lock_mutex(self.state.pointee)
+        if !state.pointee.ready { return .ok(.none) }
+        // TPM2_Startup success / TPM_RC_CANCELLED=0x909, independent wire data.
+        var response: [u8; 10] = [0x80, 1, 0, 0, 0, 10, 0, 0, 0, 0]
+        if state.pointee.cancels > 0 { response[8] = 9; response[9] = 9 }
+        if state.pointee.malformed { response[5] = 11 }
+        state.pointee.ready = false
+        return .ok(.some(core.array_from(response)))
+    }
+    mutating func cancel() -> Result<(), StaticString> {
+        core.lock_mutex(self.state.pointee).pointee.cancels += 1
+        return .ok(())
+    }
+}
+func make(_ state: sync.Shared<Mutex<EngineState>>, _ base: u64 = high_physical_base) -> tpm_crb.Crb {
+    return tpm_crb.crb(base, Unique<any tpm.Backend>(core.unique(Engine(state: state))))
+}
+func read(_ device: inout tpm_crb.Crb, _ offset: u64, _ width: Int = 4) -> u64 {
+    switch device.access(offset, width, false, 0) { case .ok(let value): return value; case .err(let message): test.fail(message) }
+}
+func write(_ device: inout tpm_crb.Crb, _ offset: u64, _ value: u64, _ width: Int = 4) {
+    if case .err(let message) = device.access(offset, width, true, value) { test.fail(message) }
+}
+func poll(_ device: inout tpm_crb.Crb) { if case .err(let message) = device.poll() { test.fail(message) } }
+func startup(_ device: inout tpm_crb.Crb) {
+    // TPM_ST_NO_SESSIONS, commandSize12, TPM_CC_Startup0x144, TPM_SU_CLEAR0.
+    let bytes: [u8; 12] = [0x80, 1, 0, 0, 0, 12, 0, 0, 1, 0x44, 0, 0]
+    for index in 0..<12 { write(&device, data_buffer + u64(index), u64(bytes[index]), 1) }
+}
+@test func crb_locality_buffers_and_owned_async_completion() {
+    let state = sync.shared(core.mutex(EngineState(command: .none)))
+    var device = make(state)
+    assert(read(&device, locality_state) == 0x81) // valid, locality unassigned, establishment not set
+    assert(read(&device, control_status) == 2) // Idle at power-up
+    let identity = read(&device, interface_identity)
+    assert(identity & 15 == 1 && (identity >> 4) & 15 == 1)
+    assert(identity & (1 << 14) != 0 && identity & (1 << 13) == 0) // CRB, no FIFO
+    assert(read(&device, command_size) == 3968 && read(&device, response_size) == 3968)
+    assert(read(&device, command_address_low) == data_buffer && read(&device, command_address_high) == 1)
+    assert(read(&device, response_address, 8) == high_buffer_address)
+    write(&device, response_address, 0, 8) // fixed device buffer cannot become a DMA destination
+    assert(read(&device, response_address, 8) == high_buffer_address)
+    write(&device, control_start, 1) // unowned/idle Start cannot submit
+    assert(core.lock_mutex(state.pointee).pointee.submitted == 0)
+    write(&device, locality_control, 1) // requestAccess
+    assert(read(&device, locality_state) == 0x83 && read(&device, locality_status) == 1)
+    write(&device, control_request, 1) // cmdReady
+    assert(read(&device, control_status) == 0)
+    startup(&device)
+    write(&device, control_start, 1)
+    assert(read(&device, control_start) == 1)
+    write(&device, control_start, 1) // Start while busy must not duplicate execution
+    write(&device, data_buffer, 0, 8) // cannot mutate the command owned by the engine
+    write(&device, locality_control, 2) // locality remains granted until completion
+    poll(&device)
+    assert(read(&device, control_start) == 1 && read(&device, locality_status) == 1)
+    {
+        let state = core.lock_mutex(state.pointee)
+        assert(state.pointee.submitted == 1)
+        guard let command = state.pointee.command else { test.fail("missing command") }
+        assert(command.count() == 12 && command[0] == 0x80 && command[9] == 0x44)
+        state.pointee.ready = true
+    }
+    poll(&device)
+    assert(read(&device, control_start) == 0 && read(&device, data_buffer, 2) == 0x180)
+    assert(read(&device, packet_size_low_byte, 1) == 10 && read(&device, packet_result_low_half, 2) == 0)
+    write(&device, control_request, 2) // goIdle
+    write(&device, locality_control, 2)
+    assert(read(&device, locality_status) == 0 && read(&device, control_status) == 2)
+    write(&device, interface_identity, identity | (1 << 19))
+    write(&device, interface_identity, 0)
+    assert(read(&device, interface_identity) & (1 << 19) != 0) // selection lock sticky until reset
+}
+@test func crb_cancel_bad_command_and_backend_framing() {
+    let state = sync.shared(core.mutex(EngineState(command: .none)))
+    var device = make(state, 0) // physical address0 is valid
+    assert(read(&device, response_address, 8) == data_buffer)
+    write(&device, locality_control, 1)
+    write(&device, control_request, 1)
+    write(&device, control_start, 1) // zero-size command is malformed, never handed to engine
+    assert(read(&device, control_start) == 0 && read(&device, packet_result_low_half, 2) == 0x4201)
+    assert(core.lock_mutex(state.pointee).pointee.submitted == 0)
+    startup(&device)
+    write(&device, control_start, 1)
+    write(&device, control_cancel, 1)
+    write(&device, control_cancel, 1)
+    assert(core.lock_mutex(state.pointee).pointee.cancels == 1)
+    assert(read(&device, control_start) == 1) // cancellation completes with the backend response
+    core.lock_mutex(state.pointee).pointee.ready = true
+    poll(&device)
+    assert(read(&device, packet_result_low_half, 2) == 0x909)
+    write(&device, control_cancel, 0)
+    assert(read(&device, control_cancel) == 0)
+    startup(&device)
+    write(&device, control_start, 1)
+    core.lock_mutex(state.pointee).pointee.ready = true
+    core.lock_mutex(state.pointee).pointee.malformed = true
+    if case .ok(()) = device.poll() { test.fail("invalid backend response accepted") }
+    assert(read(&device, control_start) == 1 && read(&device, packet_size_low_byte, 1) == 12) // no partial response commit
+    if case .ok(_) = device.access(locality_page_bytes, 1, false, 0) { test.fail("out-of-range access accepted") }
+    if case .ok(_) = device.access(data_buffer + 1, 8, true, 0) { test.fail("unaligned access accepted") }
+}

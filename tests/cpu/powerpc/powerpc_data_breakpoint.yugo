@@ -1,0 +1,293 @@
+import base.mapped_memory
+import base.memory
+import cpu.powerpc
+import system
+import test
+
+const entry: u32 = 0x1000 // Test code outside exception vectors and operand RAM.
+const operand: u32 = 0x2000
+const watched_read: u32 = 1 // DABR[31], DR.
+const watched_write: u32 = 2 // DABR[30], DW.
+const watched_translated: u32 = 4 // DABR[29], BT matches MSR[DR].
+const breakpoint_status: u32 = 0x00400000
+const store_status: u32 = 0x02000000 // DSISR[6].
+const original_fpr: u64 = 0x0123456789abcdef
+func ram_fixture() -> memory.Ram {
+    let ranges = [memory.Range(base: 0, bytes: 1024 * 1024)]
+    return test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+}
+func put(_ ram: inout memory.Ram, _ address: u32, _ word: u32) {
+    test.expect_ok(powerpc.write_big(&ram, physical: address, width: 4, value: u64(word)))
+}
+
+@test func dabr_spr_roundtrips_all_bits_and_preserves_decode_privilege_order() {
+    const write_dabr: u32 = 0x7c75fba6 // mtspr DABR,r3, SPR1013, XO467.
+    const read_dabr: u32 = 0x7c95faa6 // mfspr r4,DABR, SPR1013, XO339.
+    var cpu = powerpc.Cpu(pc: entry, cr: 0x12345678, xer: 0xa0000000, msr: 0)
+    for bit in 0..<33 {
+        let value = if bit == 32 { u32(0xffffffff) } else { u32(1) << u32(bit) }
+        cpu.gpr[3] = value
+        let before = cpu.pc
+        assert(powerpc.execute_system(&cpu, write_dabr) == .completed)
+        assert(powerpc.execute_system(&cpu, read_dabr) == .completed)
+        assert(cpu.dabr == value && cpu.gpr[4] == value && cpu.pc == before + 8)
+        assert(cpu.cr == 0x12345678 && cpu.xer == 0xa0000000)
+    }
+    for instruction in [write_dabr, read_dabr] {
+        for mode in [u32(0), powerpc.msr_pr] {
+            cpu.pc = entry
+            cpu.msr = mode
+            cpu.dabr = operand | watched_read
+            cpu.gpr[3] = 0
+            cpu.gpr[4] = 0xaabbccdd
+            assert(powerpc.execute_system(&cpu, instruction | 1) == .invalid) // XFX reserved Rc.
+            assert(cpu.pc == entry && cpu.dabr == (operand | watched_read))
+            if mode != 0 {
+                assert(powerpc.execute_system(&cpu, instruction) == .exception)
+                assert(cpu.pc == 0x700 && cpu.srr0 == entry && cpu.srr1 == 0x44000)
+                assert(cpu.dabr == (operand | watched_read) && cpu.gpr[4] == 0xaabbccdd)
+            }
+        }
+    }
+}
+
+@test func scalar_matching_uses_any_accessed_byte_and_faults_before_operand_effects() {
+    var ram = ram_fixture()
+    // load/store words and starting EA: byte, unaligned halfword/word, and
+    // word-aligned doubleword. All access the watched doubleword's first byte.
+    let cases: [[u32; 3]; 4] = [[0x88640000, 0x98640000, operand + 8],
+        [0xa0640000, 0xb0640000, operand + 7], [0x80640000, 0x90640000, operand + 7],
+        [0xc8640000, 0xd8640000, operand + 4]]
+    for row in cases {
+        for store in [false, true] {
+            var machine = powerpc.interpreter(entry: entry)
+            machine.cpu.msr = powerpc.msr_se | powerpc.msr_fp
+            machine.cpu.dabr = (operand + 8) | watched_read | watched_write
+            machine.cpu.gpr[3] = 0xaabbccdd
+            machine.cpu.gpr[4] = row[2]
+            machine.cpu.fpr[3] = original_fpr
+            put(&ram, operand + 4, 0x11223344)
+            put(&ram, operand + 8, 0x55667788)
+            put(&ram, entry, row[if store { 1 } else { 0 }])
+            assert(machine.run(&ram, budget: 8).kind == .progress)
+            assert(machine.pc() == 0x300 && machine.cpu.srr0 == entry && machine.cpu.srr1 == 0x2400)
+            assert(machine.cpu.dar == operand + 8)
+            assert(machine.cpu.dsisr == (breakpoint_status | (if store { store_status } else { u32(0) })))
+            assert(machine.cpu.gpr[3] == 0xaabbccdd && machine.cpu.gpr[4] == row[2])
+            assert(machine.cpu.fpr[3] == original_fpr && machine.instruction_attempts() == 1)
+            assert(test.expect_ok(powerpc.read_big(ram, physical: operand + 4, width: 4)) == 0x11223344)
+            assert(test.expect_ok(powerpc.read_big(ram, physical: operand + 8, width: 4)) == 0x55667788)
+            test.expect_err(machine.complete(0))
+        }
+    }
+}
+
+@test func direction_translation_and_effective_address_select_the_watched_access() {
+    var ram = ram_fixture()
+    for translated in [false, true] {
+        for store in [false, true] {
+            for controls in 0..<8 { // Every DR/DW/BT combination, independent of production masks.
+                var machine = powerpc.interpreter(entry: entry)
+                machine.cpu.msr = if translated { powerpc.msr_dr } else { 0 }
+                // Minimum 128-KiB BAT maps effective 0x20000000 onto physical zero.
+                machine.cpu.dbat[0] = powerpc.Bat(upper: 0x20000002, lower: 2)
+                let effective = operand + (if translated { u32(0x20000000) } else { u32(0) })
+                machine.cpu.dabr = effective | u32(controls)
+                machine.cpu.gpr[4] = effective
+                machine.cpu.gpr[3] = 0xaabbccdd
+                put(&ram, operand, 0x12345678)
+                put(&ram, entry, if store { 0x90640000 } else { 0x80640000 }) // stw/lwz r3,0(r4).
+                let enabled = controls & (if store { 2 } else { 1 }) != 0
+                let matches = enabled && ((controls & 4 != 0) == translated)
+                assert(machine.run(&ram, budget: 1).kind == (if matches { .progress } else { .timeslice }))
+                assert(machine.pc() == (if matches { u64(0x300) } else { u64(entry + 4) }))
+                if matches {
+                    assert(machine.cpu.dar == effective && machine.cpu.gpr[3] == 0xaabbccdd)
+                    assert(machine.cpu.dsisr == (breakpoint_status | (if store { store_status } else { u32(0) })))
+                } else if !store { assert(machine.cpu.gpr[3] == 0x12345678) }
+                let expected: u64 = if store && !matches { 0xaabbccdd } else { 0x12345678 }
+                assert(test.expect_ok(powerpc.read_big(ram, physical: operand, width: 4)) == expected)
+            }
+        }
+    }
+    var machine = powerpc.interpreter(entry: entry)
+    machine.cpu.msr = powerpc.msr_dr
+    machine.cpu.dbat[0] = powerpc.Bat(upper: 0x20000002, lower: 2)
+    machine.cpu.gpr[4] = 0x20002000
+    machine.cpu.dabr = operand | watched_translated | watched_read // Same physical word, different EA.
+    put(&ram, entry, 0x80640000)
+    assert(machine.run(&ram, budget: 1).kind == .timeslice && machine.pc() == u64(entry + 4))
+}
+
+@test func zero_address_is_watchable_and_instruction_fetch_never_matches() {
+    var ram = ram_fixture()
+    var machine = powerpc.interpreter(entry: entry)
+    machine.cpu.msr = 0
+    machine.cpu.dabr = watched_read
+    put(&ram, entry, 0x80600000) // lwz r3,0(0), RA=0 is effective address zero.
+    assert(machine.run(&ram, budget: 1).kind == .progress)
+    assert(machine.pc() == 0x300 && machine.cpu.dar == 0 && machine.cpu.dsisr == breakpoint_status)
+    machine.cpu.pc = entry
+    machine.cpu.gpr[4] = 0xfffffffe // Unaligned word wraps through effective address zero.
+    put(&ram, entry, 0x80640000) // lwz r3,0(r4); later bytes match before backing-store validation.
+    assert(machine.run(&ram, budget: 1).kind == .progress)
+    assert(machine.pc() == 0x300 && machine.cpu.dar == 0 && machine.cpu.dsisr == breakpoint_status)
+    machine.cpu.pc = entry
+    machine.cpu.dabr = entry | watched_read | watched_write
+    put(&ram, entry, 0x3860002a) // li r3,42; watched instruction storage is not a data access.
+    assert(machine.run(&ram, budget: 1).kind == .timeslice && machine.cpu.gpr[3] == 42)
+    for lane in 0..<9 {
+        machine.cpu.pc = entry
+        machine.cpu.dabr = operand | watched_read
+        machine.cpu.gpr[4] = operand + u32(lane)
+        put(&ram, entry, 0x88640000) // lbz r3,0(r4), all eight watched lanes then the adjacent doubleword.
+        assert(machine.run(&ram, budget: 1).kind == (if lane < 8 { .progress } else { .timeslice }))
+        if lane < 8 { assert(machine.cpu.dar == operand + u32(lane)) }
+    }
+}
+
+@test func whole_operand_translation_and_protection_precede_data_breakpoints() {
+    var ram = ram_fixture()
+    // First page maps PA 0x20000, second PA 0x40000; independent hash-group
+    // encodings VSID0, API0, V=1, PP=RW. All R/C history bits initially clear.
+    const table: u32 = 0x10000
+    put(&ram, table, 0x80000000)
+    put(&ram, table + 4, 0x20002)
+    put(&ram, entry, 0xdc640004) // stfdu f3,4(r4), EA0xffc crosses into page1.
+    for stage in 0..<3 {
+        var machine = powerpc.interpreter(entry: entry)
+        machine.cpu.msr = powerpc.msr_dr | powerpc.msr_fp | powerpc.msr_se
+        machine.cpu.sdr1 = table
+        machine.cpu.dabr = 0xff8 | watched_translated | watched_write
+        machine.cpu.gpr[4] = 0xff8
+        machine.cpu.fpr[3] = original_fpr
+        if stage != 0 {
+            put(&ram, table + 64, 0x80000000)
+            put(&ram, table + 68, if stage == 1 { 0x40003 } else { 0x40002 }) // RO then RW.
+        }
+        assert(machine.run(&ram, budget: 8).kind == .progress)
+        assert(machine.pc() == 0x300 && machine.cpu.srr0 == entry && machine.cpu.srr1 == 0x2410)
+        let cause: u32 = if stage == 0 { 0x40000000 } else if stage == 1 { 0x08000000 } else { breakpoint_status }
+        assert(machine.cpu.dsisr == (cause | store_status))
+        assert(machine.cpu.dar == (if stage == 2 { u32(0xffc) } else { u32(0x1000) }))
+        assert(machine.cpu.gpr[4] == 0xff8 && machine.cpu.fpr[3] == original_fpr)
+        assert(test.expect_ok(powerpc.read_big(ram, physical: table + 4, width: 4)) == 0x20002)
+        if stage != 0 {
+            assert(test.expect_ok(powerpc.read_big(ram, physical: table + 68, width: 4)) == (if stage == 1 { u64(0x40003) } else { u64(0x40002) }))
+        }
+    }
+}
+
+@test func decode_fp_and_alignment_exceptions_outrank_a_matching_dabr() {
+    var ram = ram_fixture()
+    // invalid lfdu RA=0; lfd unavailable; lfd available but unaligned.
+    let cases: [[u32; 4]; 3] = [[0xcc600001, 0, 0x700, 0x80000],
+        [0xc8640000, 0, 0x800, 0], [0xc8640000, 0x2000, 0x600, 0]]
+    for row in cases {
+        var machine = powerpc.interpreter(entry: entry)
+        machine.cpu.msr = row[1] | powerpc.msr_se
+        machine.cpu.dabr = operand | watched_read
+        machine.cpu.gpr[4] = operand + 1
+        put(&ram, entry, row[0])
+        assert(machine.run(&ram, budget: 8).kind == .progress)
+        assert(machine.pc() == u64(row[2]) && machine.cpu.srr0 == entry)
+        assert(machine.cpu.srr1 == (row[1] | powerpc.msr_se | row[3]))
+        assert(machine.cpu.dsisr & breakpoint_status == 0 && machine.cpu.fpr[3] == 0)
+    }
+}
+
+@test func multiple_and_string_breakpoints_do_not_partially_commit_earlier_words() {
+    var ram = ram_fixture()
+    // lmw/stmw r30,0(r4); lswi/stswi r30,r4,8. Second word matches.
+    let words: [u32; 4] = [0xbbc40000, 0xbfc40000, 0x7fc444aa, 0x7fc445aa]
+    for instruction in words {
+        var machine = powerpc.interpreter(entry: entry)
+        machine.cpu.msr = 0
+        machine.cpu.dabr = (operand + 8) | watched_read | watched_write
+        machine.cpu.gpr[4] = operand + 4
+        machine.cpu.gpr[30] = 0xaabbccdd
+        machine.cpu.gpr[31] = 0x11223344
+        put(&ram, entry, instruction)
+        put(&ram, operand + 4, 0x55667788)
+        put(&ram, operand + 8, 0x99aabbcc)
+        assert(machine.run(&ram, budget: 8).kind == .progress)
+        assert(machine.pc() == 0x300 && machine.cpu.dar == operand + 8 && machine.cpu.srr0 == entry)
+        assert(machine.cpu.gpr[30] == 0xaabbccdd && machine.cpu.gpr[31] == 0x11223344)
+        assert(test.expect_ok(powerpc.read_big(ram, physical: operand + 4, width: 4)) == 0x55667788)
+        assert(test.expect_ok(powerpc.read_big(ram, physical: operand + 8, width: 4)) == 0x99aabbcc)
+    }
+    for instruction in [u32(0x7fc42c2a), u32(0x7fc42d2a)] { // lswx/stswx r30,r4,r5 with XER count0.
+        var machine = powerpc.interpreter(entry: entry)
+        machine.cpu.msr = 0
+        machine.cpu.dabr = operand | watched_read | watched_write
+        machine.cpu.gpr[4] = operand
+        machine.cpu.gpr[30] = 0xaabbccdd
+        put(&ram, entry, instruction)
+        assert(machine.run(&ram, budget: 1).kind == .timeslice)
+        assert(machine.pc() == u64(entry + 4) && machine.cpu.gpr[30] == 0xaabbccdd && machine.cpu.srr0 == 0)
+    }
+}
+
+@test func mmio_and_immutable_rom_breakpoints_trap_before_publishing_accesses() {
+    var ram = ram_fixture()
+    // Updating integer word and FP doubleword accesses; the FP operand would
+    // require paired board completion if allowed to reach the bus.
+    for instruction in [u32(0x84640004), u32(0x94640004), u32(0xcc640004), u32(0xdc640004)] {
+        var machine = powerpc.interpreter(entry: entry)
+        machine.cpu.msr = powerpc.msr_fp | powerpc.msr_se
+        machine.cpu.gpr[4] = 0x80000000
+        machine.cpu.dabr = 0x80000000 | watched_read | watched_write
+        put(&ram, entry, instruction)
+        let event = machine.run(&ram, budget: 8)
+        assert(event.kind == .progress && machine.pc() == 0x300 && machine.cpu.srr0 == entry)
+        assert(machine.cpu.dar == 0x80000004 && machine.cpu.gpr[4] == 0x80000000)
+        test.expect_none(event.second)
+        test.expect_err(machine.complete(0))
+        test.expect_err(machine.complete_pair(0, 0))
+    }
+    const rom_base: u32 = 0xfff00000
+    let rom = test.expect_ok(mapped_memory.allocate_region(u64(rom_base), system.page_size()))
+    for instruction in [u32(0x80640000), u32(0x90640000)] { // lwz/stw r3,0(r4), ROM permission boundary follows DABR.
+        var machine = powerpc.interpreter(entry: entry)
+        machine.cpu.msr = powerpc.msr_ip
+        machine.cpu.gpr[4] = rom_base
+        machine.cpu.dabr = rom_base | watched_read | watched_write
+        test.expect_ok(machine.map_readonly(rom, executable: true))
+        put(&ram, entry, instruction)
+        assert(machine.run(&ram, budget: 1).kind == .progress)
+        assert(machine.pc() == u64(rom_base + 0x300) && machine.cpu.dar == rom_base)
+        assert(machine.cpu.srr1 == powerpc.msr_ip)
+    }
+}
+
+@test func conditional_store_policy_matches_without_reservation_and_cache_operations_are_exempt() {
+    var ram = ram_fixture()
+    for reserved in [false, true] {
+        var machine = powerpc.interpreter(entry: entry)
+        machine.cpu.msr = 0
+        machine.cpu.cr = 0x12345678
+        machine.cpu.gpr[4] = operand
+        machine.cpu.dabr = operand | watched_write
+        machine.cpu.reservation = if reserved { .some(operand) } else { .none }
+        put(&ram, entry, 0x7c60212d) // stwcx. r3,0,r4; matching with failed reservation is an allowed choice.
+        put(&ram, operand, 0xaabbccdd)
+        assert(machine.run(&ram, budget: 1).kind == .progress)
+        assert(machine.pc() == 0x300 && machine.cpu.dsisr == (breakpoint_status | store_status))
+        assert(machine.cpu.cr == 0x12345678 && machine.cpu.reservation == .none)
+        assert(test.expect_ok(powerpc.read_big(ram, physical: operand, width: 4)) == 0xaabbccdd)
+    }
+    // dcbf/dcbi cannot match. dcbz may match or not; the profile chooses not to.
+    for instruction in [u32(0x7c0020ac), u32(0x7c0023ac), u32(0x7c0027ec)] {
+        var machine = powerpc.interpreter(entry: entry)
+        machine.cpu.msr = 0
+        machine.cpu.hid0 = powerpc.hid0_data_enable
+        machine.cpu.gpr[4] = operand
+        machine.cpu.dabr = operand | watched_read | watched_write
+        put(&ram, entry, instruction)
+        put(&ram, operand, 0xaabbccdd)
+        assert(machine.run(&ram, budget: 1).kind == .timeslice)
+        assert(machine.pc() == u64(entry + 4) && machine.cpu.srr0 == 0)
+        let expected: u64 = if instruction == 0x7c0027ec { 0 } else { 0xaabbccdd }
+        assert(test.expect_ok(powerpc.read_big(ram, physical: operand, width: 4)) == expected)
+    }
+}

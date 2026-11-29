@@ -1,0 +1,198 @@
+import core
+import machines.powermac
+import devices.storage
+import system
+import test
+import sync
+
+// Independent PowerMac geometry and CHRP wire fixtures, deliberately not derived
+// from the implementation constants/header builder.
+const base: u64 = 0xffe00000
+const capacity: Int = 8192
+const window: u64 = 16384
+
+func read(_ device: inout powermac.Nvram, _ offset: u64, _ width: Int = 1) -> u64 {
+    return test.expect_ok(device.access(base + offset, width: width, write: false))
+}
+func write(_ device: inout powermac.Nvram, _ offset: u64, _ width: Int, _ value: u64) {
+    test.expect_ok(device.access(base + offset, width: width, write: true, value: value))
+}
+func equal(_ actual: ReadSpan<u8>, _ expected: ReadSpan<u8>) {
+    assert(actual.count == expected.count)
+    for index in 0..<actual.count { assert(actual[index] == expected[index]) }
+}
+
+@test func nvram_initial_chrp_headers_and_apple_backup_checksum() {
+    let bytes = powermac.initial_nvram()
+    assert(bytes.count() == capacity)
+    // signature, end-around checksum, BE length/16, twelve-byte name.
+    let system: [u8; 16] = [0x70, 0xd9, 0, 0xc1, b's', b'y', b's', b't', b'e', b'm', 0, 0, 0, 0, 0, 0]
+    let free: [u8; 16] = [0x7f, 0x62, 0, 0x3f, b'f', b'r', b'e', b'e', 0, 0, 0, 0, 0, 0, 0, 0]
+    // Adler32(init=0) of generation=2 plus 4072 zero bytes is 0x1fd20002.
+    let backup: [u8; 24] = [0x5a, 0x7d, 1, 0, b'w', b'w', b'w', b'w', b'w', b'w', b'w', b'w', b'w', b'w', b'w', 0,
+        0x1f, 0xd2, 0, 2, 0, 0, 0, 2]
+    let image = bytes.span()
+    equal(image[0..<16], system[0..<16])
+    equal(image[0xc10..<0xc20], free[0..<16])
+    equal(image[4096..<4120], backup[0..<24])
+    assert(image[16] == 0 && image[capacity - 1] == 0) // Empty OF environment and bank padding.
+}
+
+@test func nvram_stride_aliases_and_wire_order() {
+    var device = powermac.nvram()
+    assert(device.contains(base) && device.contains(base + window - 1))
+    assert(!device.contains(base - 1) && !device.contains(base + window))
+    assert(read(&device, 0, 4) == 0xd9d97070) // Each storage byte appears in two wire lanes.
+    write(&device, 0, 4, 0x44332211)
+    assert(read(&device, 0, 4) == 0x44442222) // Last lane of each pair wins.
+    write(&device, 1, 4, 0x88776655) // Odd address spans three storage cells.
+    assert(read(&device, 0, 4) == 0x77775555)
+    assert(read(&device, 4, 2) == 0x8888)
+    write(&device, window - 1, 1, 0xa5)
+    assert(read(&device, window - 2, 2) == 0xa5a5)
+    write(&device, 2, 2, 0x1234)
+    assert(read(&device, 2, 2) == 0x1212)
+}
+
+@test func nvram_invalid_access_is_atomic_and_reset_preserves_cells() {
+    var device = powermac.nvram()
+    write(&device, window - 2, 1, 0x9a)
+    let before = test.expect_ok(device.snapshot())
+    test.expect_err(device.access(base + window - 1, width: 2, write: true, value: 0))
+    test.expect_err(device.access(base + window - 3, width: 4, write: true, value: 0))
+    test.expect_err(device.access(base - 1, width: 2, write: true, value: 0))
+    test.expect_err(device.access(0xffffffffffffffff, width: 4, write: true, value: 0))
+    for width in [-1, 0, 3, 8] { test.expect_err(device.access(base, width: width, write: true)) }
+    test.expect_ok(device.reset())
+    let after = test.expect_ok(device.snapshot())
+    equal(before.span(), after.span())
+    assert(read(&device, window - 1) == 0x9a)
+}
+
+@test func nvram_import_is_exact_and_never_repairs_guest_bytes() {
+    let image = core.buffer_repeating<u8>(0xa7, count: capacity)
+    var device = test.expect_ok(powermac.nvram_from_bytes(image.span()))
+    assert(read(&device, 0, 4) == 0xa7a7a7a7) // Deliberately invalid partition header, preserved.
+    let captured = test.expect_ok(device.snapshot())
+    write(&device, 0, 1, 0)
+    assert(captured[0] == 0xa7) // Captured bytes cannot alias mutable device state.
+    var reopened = test.expect_ok(powermac.nvram_from_bytes(captured.span()))
+    assert(read(&reopened, 0) == 0xa7)
+    let short = image.span()
+    test.expect_err(powermac.nvram_from_bytes(short[0..<(capacity - 1)]))
+    let oversized = core.buffer_repeating<u8>(0, count: capacity + 1)
+    test.expect_err(powermac.nvram_from_bytes(oversized.span()))
+}
+
+struct ImageState {
+    var bytes: core.Buffer<u8>
+    var interrupt_read: Bool = false
+    var interrupt_write: Bool = false
+    var fail_after_first_write: Bool = false
+    var fail_sync: Bool = false
+    var zero_read: Bool = false
+    var zero_write: Bool = false
+    var oversized_read: Bool = false
+    var oversized_write: Bool = false
+    var writes: Int = 0
+    var syncs: Int = 0
+}
+struct NvramImage: storage.Image {
+    let state: sync.Shared<Mutex<ImageState>>
+    mutating func read_at(_ destination: WriteSpan<u8>, offset: Int) -> Result<Int, system.Error> {
+        let state = core.lock_mutex(self.state.pointee)
+        if state.pointee.interrupt_read {
+            state.pointee.interrupt_read = false
+            return .err(system.Error(kind: .interrupted, native_code: 0))
+        }
+        if state.pointee.zero_read { return .ok(0) }
+        if state.pointee.oversized_read { return .ok(destination.count + 1) }
+        let count = if destination.count > 31 { 31 } else { destination.count }
+        for index in 0..<count { destination[index] = state.pointee.bytes[offset + index] }
+        return .ok(count)
+    }
+    mutating func write_at(_ source: ReadSpan<u8>, offset: Int) -> Result<Int, system.Error> {
+        let state = core.lock_mutex(self.state.pointee)
+        if state.pointee.interrupt_write {
+            state.pointee.interrupt_write = false
+            return .err(system.Error(kind: .interrupted, native_code: 0))
+        }
+        if state.pointee.fail_after_first_write && state.pointee.writes > 0 {
+            return .err(system.Error(kind: .other, native_code: 0))
+        }
+        if state.pointee.zero_write { return .ok(0) }
+        if state.pointee.oversized_write { return .ok(source.count + 1) }
+        state.pointee.bytes[offset] = source[0] // Deliberately short, one-byte writes.
+        state.pointee.writes += 1
+        return .ok(1)
+    }
+    mutating func sync() -> Result<(), system.Error> {
+        let state = core.lock_mutex(self.state.pointee)
+        state.pointee.syncs += 1
+        if state.pointee.fail_sync { return .err(system.Error(kind: .other, native_code: 0)) }
+        return .ok(())
+    }
+}
+func image_state() -> sync.Shared<Mutex<ImageState>> {
+    return sync.shared(core.mutex(ImageState(bytes: core.buffer_repeating<u8>(0, count: capacity))))
+}
+func open(_ state: sync.Shared<Mutex<ImageState>>) -> Result<powermac.Nvram, StaticString> {
+    let image = Unique<any storage.Image & Send>(core.unique(NvramImage(state: state)))
+    return powermac.backed_nvram(consume image)
+}
+
+@test func nvram_durable_short_io_interruptions_and_reopen() {
+    let state = image_state()
+    core.lock_mutex(state.pointee).pointee.interrupt_read = true
+    var device = test.expect_ok(open(state))
+    core.lock_mutex(state.pointee).pointee.interrupt_write = true
+    write(&device, 1, 4, 0x44332211)
+    assert(read(&device, 0, 4) == 0x33331111)
+    assert(read(&device, 4, 2) == 0x4444)
+    test.expect_ok(device.reset())
+    let reopened = test.expect_ok(open(state))
+    let before = test.expect_ok(device.snapshot())
+    let after = test.expect_ok(reopened.snapshot())
+    equal(before.span(), after.span())
+    assert(core.lock_mutex(state.pointee).pointee.writes == 3)
+    assert(core.lock_mutex(state.pointee).pointee.syncs == 1)
+    test.expect_err(device.access(base + window - 1, width: 2, write: true, value: 0))
+    assert(core.lock_mutex(state.pointee).pointee.writes == 3) // Preflight precedes all host effects.
+}
+
+@test func nvram_partial_write_and_sync_failures_require_reopen() {
+    for fail_sync in [false, true] {
+        let state = image_state()
+        var device = test.expect_ok(open(state))
+        core.lock_mutex(state.pointee).pointee.fail_after_first_write = !fail_sync
+        core.lock_mutex(state.pointee).pointee.fail_sync = fail_sync
+        test.expect_err(device.access(base + 1, width: 4, write: true, value: 0x44332211))
+        test.expect_err(device.reset())
+        test.expect_err(device.snapshot())
+        test.expect_err(device.access(base, width: 1, write: false))
+        test.expect_err(device.access(base, width: 1, write: true))
+        assert(core.lock_mutex(state.pointee).pointee.bytes[0] == 0x11)
+        assert(core.lock_mutex(state.pointee).pointee.bytes[1] == (if fail_sync { u8(0x33) } else { u8(0) }))
+        // Reopen exposes what actually reached the backing, never a fabricated
+        // rollback of a partial write or a successful response after failed sync.
+        var reopened = test.expect_ok(open(state))
+        assert(read(&reopened, 0) == 0x11)
+    }
+}
+
+@test func nvram_zero_and_oversized_host_transfers_fail() {
+    for oversized in [false, true] {
+        let state = image_state()
+        core.lock_mutex(state.pointee).pointee.zero_read = !oversized
+        core.lock_mutex(state.pointee).pointee.oversized_read = oversized
+        test.expect_err(open(state))
+        core.lock_mutex(state.pointee).pointee.zero_read = false
+        core.lock_mutex(state.pointee).pointee.oversized_read = false
+        var device = test.expect_ok(open(state))
+        core.lock_mutex(state.pointee).pointee.zero_write = !oversized
+        core.lock_mutex(state.pointee).pointee.oversized_write = oversized
+        test.expect_err(device.access(base, width: 1, write: true, value: 0x99))
+        test.expect_err(device.reset())
+        assert(core.lock_mutex(state.pointee).pointee.syncs == 0)
+    }
+}

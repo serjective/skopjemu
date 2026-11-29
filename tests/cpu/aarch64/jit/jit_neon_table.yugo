@@ -1,0 +1,355 @@
+import cpu.aarch64
+import cpu.aarch64.jit as aarch64_jit
+import core
+import jit.host as host_jit
+import jit.aarch64 as jit_aarch64
+import jit.dispatch as jit_dispatch
+import jit.ir as jit_ir
+import jit.ir.optimize as jit_ir_optimize
+import jit.vector.table as jit_vector_table
+import base.memory
+import neon_table_fixture
+import raw
+import test
+import machines.user_mode
+
+const fp_enabled: u64 = 3 << 20 // CPACR_EL1.FPEN permits EL0/EL1 SIMD.
+const seeded_status: u64 = (1 << 27) | (1 << 7) | 31 // FPSR.QC, IDC and all arithmetic flags.
+const seeded_nzcv: u64 = 10 << 28 // Integer N|C must survive table lookup.
+func load_vector(_ program: inout jit_ir.Program, _ slot: Int) -> Int {
+    let low = program.load(slot * 8)
+    let high = program.load((slot + 1) * 8)
+    return program.emit(.vector_pack, low, high)
+}
+func store_vector(_ program: inout jit_ir.Program, _ slot: Int, _ vector: Int) {
+    let low = program.emit(.vector_low, vector)
+    let high = program.emit(.vector_high, vector)
+    program.store(slot * 8, low)
+    program.store((slot + 1) * 8, high)
+}
+struct Environment { let control: u64; let status: u64 }
+unsafe func environment() -> Environment {
+    let values = asm("mrs {control}, fpcr\nmrs {status}, fpsr", control: out u64, status: out u64)
+    return Environment(control: values.0, status: values.1)
+}
+unsafe func install(_ value: Environment) {
+    asm("msr fpcr, {control}\nmsr fpsr, {status}", control: in value.control, status: in value.status)
+}
+
+// Context qwords 0/1 are PC/FPSR. All other offsets are local to each test.
+func execute(_ program: borrowing jit_ir.Program, _ state: inout core.Buffer<u64>, promote: Bool, vectors: u64) {
+    let optimized = test.expect_ok(jit_ir_optimize.optimize(program, state_bytes: state.count() * 8, cache_state: promote))
+    let words = test.expect_ok(jit_aarch64.emit(optimized, state_bytes: state.count() * 8,
+        link: .some(jit_dispatch.Block(instructions: 1, key_offset: 0))))
+    var code = test.expect_ok(host_jit.allocate())
+    let entry = test.expect_ok(code.publish(words.span()))
+    var links = core.buffer_repeating<jit_dispatch.Entry>(jit_dispatch.Entry(host_entry: nil), count: jit_dispatch.slots)
+    unsafe {
+        let entries = links.mutable_span()
+        let values = state.mutable_span()
+        var frame = jit_dispatch.Frame(entries: raw.as_const(&entries[0]), ram: nil, store_guards: nil,
+            epoch: 1, remaining: 1, fp_allowed: 1, fp_control: 15 << 22, fp_status: seeded_status, fp_status_offset: 8)
+        let saved = environment()
+        let sentinel = Environment(control: 1 << 22, status: 2) // Host +infinity rounding and DZC.
+        install(sentinel)
+        code.execute_linked(entry, state: raw.erase(&values[0]), frame: &frame)
+        let restored = environment()
+        install(saved)
+        assert(restored.control == sentinel.control && restored.status == sentinel.status)
+        assert(frame.executed == 1 && frame.native_vector == vectors && frame.fp_active == 0)
+    }
+    assert(state[0] == 4 && state[1] == seeded_status)
+}
+
+func table_matches(_ budget: Int) {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    test.expect_ok(ram.write(memory.ram_base + 4, 4, 0x14000000)) // B .
+    // Include every slice boundary, high-bit values and the maximum byte index.
+    let indices: [u64; 16] = [0,15,16,31,32,47,48,63,64,127,128,255,1,14,49,62]
+    for form in 0..<16 {
+        let word = neon_table_fixture.words[form]
+        let tables = form % 4 + 1
+        let lanes = if (form / 4) % 2 == 0 { 8 } else { 16 }
+        let extend = form >= 8
+        for base in [0,1,28,29,30,31] {
+            let last = (base + tables - 1) % 32
+            for source in [5,base,last] {
+                for destination in [6,source,base,last] {
+                    // Change only Rd[4:0], Rn[9:5] and Rm[20:16] in LLVM words.
+                    let instruction = (word & ~u32(31 | (31 << 5) | (31 << 16))) |
+                        u32(destination) | (u32(base) << 5) | (u32(source) << 16)
+                    test.expect_ok(ram.write(memory.ram_base, 4, u64(instruction)))
+                    for sample in 0..<2 {
+                        var reference = aarch64.interpreter(entry: memory.ram_base, stack: 0, dtb: 0)
+                        reference.cpu.cpacr = fp_enabled
+                        reference.cpu.fpcr = u64(sample * 15) << 22
+                        reference.cpu.fpsr = if sample == 0 { 0 } else { seeded_status }
+                        reference.cpu.pstate |= seeded_nzcv
+                        // Odd register/lane strides distinguish payloads; the
+                        // 129-byte sample offset changes both sign and low bits.
+                        for register in 0..<32 {
+                            for lane in 0..<16 {
+                                reference.cpu.v[register].put(lane, bits: 8, u64((register * 37 + lane * 19 + sample * 129) & 255))
+                            }
+                        }
+                        // This write may also change a table member or old destination.
+                        for lane in 0..<16 { reference.cpu.v[source].put(lane, bits: 8, indices[(lane + sample * 8) % 16]) }
+                        var result = aarch64.Vector()
+                        for lane in 0..<lanes {
+                            let index = Int(reference.cpu.v[source].lane(lane, bits: 8))
+                            var value: u64 = 0
+                            if index < tables * 16 { value = reference.cpu.v[(base + index / 16) % 32].lane(index % 16, bits: 8) }
+                            else if extend { value = reference.cpu.v[destination].lane(lane, bits: 8) }
+                            result.put(lane, bits: 8, value)
+                        }
+                        var compiled = test.expect_ok(aarch64_jit.create(reference, policy: .error))
+                        let expected = reference.run(&ram, budget: budget)
+                        let actual = compiled.run(&ram, budget: budget)
+                        assert(user_mode.same_exit(actual, expected) && user_mode.same_cpu(compiled.machine.cpu, reference.cpu))
+                        assert(compiled.machine.cpu.v[destination].low == result.low && compiled.machine.cpu.v[destination].high == result.high)
+                        assert(compiled.statistics.helpers == 0 && compiled.statistics.fallback == 0)
+                    }
+                }
+            }
+        }
+    }
+}
+@test func table_lengths_widths_wrap_and_aliases_match_in_single_step() { table_matches(1) }
+@test func table_lengths_widths_wrap_and_aliases_match_in_native_blocks() { table_matches(2) }
+
+@test func every_unsigned_byte_index_selects_only_its_own_table_slice() {
+    for lanes in [8,16] {
+        for slice in 0..<4 {
+            for extend in [false,true] {
+                let descriptor = test.expect_some(jit_vector_table.descriptor(jit_vector_table.Shape(lanes: lanes, slice: slice)))
+                var program = jit_ir.program()
+                let table = load_vector(&program, 0)
+                let indices = load_vector(&program, 2)
+                let previous = load_vector(&program, 4)
+                let result = if extend { program.emit(.vector_lookup_extend, table, indices, third: previous, value: descriptor) }
+                    else { program.emit(.vector_lookup, table, indices, value: descriptor) }
+                store_vector(&program, 6, result)
+                let words = test.expect_ok(jit_aarch64.emit(program, state_bytes: 64))
+                var code = test.expect_ok(host_jit.allocate())
+                let entry = test.expect_ok(code.publish(words.span()))
+                for start in 0..<32 {
+                    var index_vector = aarch64.Vector()
+                    var expected = aarch64.Vector()
+                    let table_vector = aarch64.Vector(low: 0x8786858483828180, high: 0x8f8e8d8c8b8a8988)
+                    let previous_vector = aarch64.Vector(low: 0x1716151413121110, high: 0x1f1e1d1c1b1a1918)
+                    for lane in 0..<16 { index_vector.put(lane, bits: 8, u64((start * 8 + lane) & 255)) }
+                    for lane in 0..<lanes {
+                        let index = Int(index_vector.lane(lane, bits: 8))
+                        var byte: u64 = if extend { previous_vector.lane(lane, bits: 8) } else { 0 }
+                        if index >= slice * 16 && index < (slice + 1) * 16 { byte = table_vector.lane(index - slice * 16, bits: 8) }
+                        expected.put(lane, bits: 8, byte)
+                    }
+                    var state: [u64; 8] = [table_vector.low,table_vector.high,index_vector.low,index_vector.high,
+                        previous_vector.low,previous_vector.high,0,0]
+                    unsafe { code.execute(entry, state: raw.erase(&state)) }
+                    assert(state[6] == expected.low && state[7] == expected.high)
+                    assert(state[0] == table_vector.low && state[1] == table_vector.high)
+                    assert(state[2] == index_vector.low && state[3] == index_vector.high)
+                    assert(state[4] == previous_vector.low && state[5] == previous_vector.high)
+                }
+            }
+        }
+    }
+}
+
+@test func table_spill_reload_order_preserves_inputs_indices_and_fallbacks() {
+    for promote in [false,true] {
+        for lanes in [8,16] {
+            var program = jit_ir.program()
+            let _ = program.emit(.fp_guard)
+            var inputs: [Int; 30] = [0; 30]
+            var results: [Int; 30] = [0; 30]
+            // Thirty live inputs and thirty retained results exceed the shared
+            // 21-register pool. V2's index-offset temporary precedes fallback reload.
+            for index in 0..<30 { inputs[index] = load_vector(&program, 2 + index * 2) }
+            for index in 0..<30 {
+                let descriptor = test.expect_some(jit_vector_table.descriptor(jit_vector_table.Shape(lanes: lanes, slice: index % 4)))
+                results[index] = program.emit(.vector_lookup_extend, inputs[index], inputs[(index + 7) % 30],
+                    third: inputs[(index + 19) % 30], value: descriptor)
+            }
+            for index in 0..<30 {
+                store_vector(&program, 62 + index * 2, results[index])
+                store_vector(&program, 122 + index * 2, inputs[index])
+            }
+            let pc = program.constant(4)
+            program.store(0, pc)
+            var state = core.buffer_repeating<u64>(0, count: 182)
+            state[1] = seeded_status
+            var vectors: [aarch64.Vector; 30] = [aarch64.Vector(); 30]
+            for index in 0..<30 {
+                for lane in 0..<16 { vectors[index].put(lane, bits: 8, u64((index * 11 + lane * 7) & 255)) }
+                state[2 + index * 2] = vectors[index].low
+                state[3 + index * 2] = vectors[index].high
+            }
+            execute(program, &state, promote: promote, vectors: 30)
+            for index in 0..<30 {
+                var expected = aarch64.Vector()
+                for lane in 0..<lanes {
+                    let selected = Int(vectors[(index + 7) % 30].lane(lane, bits: 8))
+                    let offset = (index % 4) * 16
+                    let value = if selected >= offset && selected < offset + 16 {
+                        vectors[index].lane(selected - offset, bits: 8)
+                    } else { vectors[(index + 19) % 30].lane(lane, bits: 8) }
+                    expected.put(lane, bits: 8, value)
+                }
+                assert(state[62 + index * 2] == expected.low && state[63 + index * 2] == expected.high)
+                assert(state[122 + index * 2] == vectors[index].low && state[123 + index * 2] == vectors[index].high)
+            }
+        }
+    }
+}
+
+@test func table_descriptors_and_operand_classes_are_validated() {
+    for lanes in [0,1,4,15,32] { test.expect_none(jit_vector_table.descriptor(jit_vector_table.Shape(lanes: lanes, slice: 0))) }
+    for slice in [-1,4,16] { test.expect_none(jit_vector_table.descriptor(jit_vector_table.Shape(lanes: 16, slice: slice))) }
+    for invalid in [u64(8),u64(1) << 63,~u64(0)] {
+        test.expect_none(jit_vector_table.decode(invalid))
+        var program = jit_ir.program()
+        let vector = load_vector(&program, 0)
+        let _ = program.emit(.vector_lookup, vector, vector, value: invalid)
+        test.expect_err(jit_ir.validate(program, state_bytes: 16))
+    }
+    for position in 0..<3 {
+        var program = jit_ir.program()
+        let integer = program.constant(0)
+        let vector = program.emit(.vector_pack, integer, integer)
+        let _ = program.emit(.vector_lookup_extend, if position == 0 { integer } else { vector },
+            if position == 1 { integer } else { vector }, third: if position == 2 { integer } else { vector })
+        test.expect_err(jit_ir.validate(program, state_bytes: 16))
+    }
+}
+
+@test func extension_survives_reusing_dying_table_or_index_registers() {
+    for keep_table in [false,true] {
+        var program = jit_ir.program()
+        let _ = program.emit(.fp_guard)
+        let table = load_vector(&program, 2)
+        let indices = load_vector(&program, 4)
+        let previous = load_vector(&program, 6)
+        let descriptor = test.expect_some(jit_vector_table.descriptor(jit_vector_table.Shape(lanes: 16, slice: 0)))
+        let result = program.emit(.vector_lookup_extend, table, indices, third: previous, value: descriptor)
+        store_vector(&program, 8, result)
+        store_vector(&program, 10, if keep_table { table } else { indices })
+        store_vector(&program, 12, previous)
+        let pc = program.constant(4)
+        program.store(0, pc)
+        var state = core.buffer_repeating<u64>(0, count: 14)
+        state[1] = seeded_status
+        state[2] = 0x8786858483828180
+        state[3] = 0x8f8e8d8c8b8a8988
+        state[4] = 0xff100f0807060100 // Valid and invalid indices in the same qword.
+        state[5] = 0x0f0e0d0c0b0a0908
+        state[6] = 0x1716151413121110
+        state[7] = 0x1f1e1d1c1b1a1918
+        execute(program, &state, promote: false, vectors: 1)
+        assert(state[8] == 0x17168f8887868180 && state[9] == state[3])
+        assert(state[10] == state[if keep_table { 2 } else { 4 }] && state[11] == state[if keep_table { 3 } else { 5 }])
+        assert(state[12] == state[6] && state[13] == state[7])
+    }
+}
+
+@test func pure_table_cse_includes_fallback_and_dead_results_keep_access_checks() {
+    var program = jit_ir.program()
+    let _ = program.emit(.fp_guard)
+    let table = load_vector(&program, 2)
+    let indices = load_vector(&program, 4)
+    let first = program.emit(.vector_lookup_extend, table, indices, third: table)
+    let same = program.emit(.vector_lookup_extend, table, indices, third: table)
+    let other = program.emit(.vector_lookup_extend, table, indices, third: indices)
+    let _ = program.emit(.vector_lookup, table, indices) // Dead, pure zeroing lookup.
+    store_vector(&program, 6, first)
+    store_vector(&program, 8, same)
+    store_vector(&program, 10, other)
+    let pc = program.constant(4)
+    program.store(0, pc)
+    let optimized = test.expect_ok(jit_ir_optimize.optimize(program, state_bytes: 96, cache_state: false))
+    var tables = 0
+    var guards = 0
+    for node in optimized.nodes.span() {
+        if node.operation == .vector_lookup_extend { tables += 1 }
+        if node.operation == .fp_guard { guards += 1 }
+        assert(node.operation != .vector_lookup)
+    }
+    assert(tables == 2 && guards == 1)
+    var state = core.buffer_repeating<u64>(0, count: 12)
+    state[1] = seeded_status
+    state[2] = 0x8786858483828180
+    state[3] = ~u64(0)
+    state[4] = 0xffffffffffffffff // Every lane falls outside the table.
+    state[5] = ~u64(0)
+    execute(program, &state, promote: false, vectors: 2)
+    assert(state[6] == state[2] && state[7] == 0 && state[8] == state[2] && state[9] == 0)
+    assert(state[10] == state[4] && state[11] == 0) // Different fallback is not a CSE match.
+}
+
+@test func table_access_traps_and_later_memory_faults_preserve_the_exact_prefix() {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    // LLVM: ADD X4,X4,#1; TBX V0.16B,{V31.16B,V0.16B},V5.16B;
+    // LDR Q0,[X3],#16; B . The table reads the old destination before commit.
+    let words: [u32; 4] = [0x91000484,0x4e0533e0,0x3cc10460,0x14000000]
+    for index in 0..<4 { test.expect_ok(ram.write(memory.ram_base + u64(index * 4), 4, u64(words[index]))) }
+    test.expect_ok(ram.protect(memory.Range(base: memory.ram_base, bytes: 4096), permissions: 5)) // RX code.
+    for allowed in [false,true] {
+        var reference = aarch64.interpreter(entry: memory.ram_base, stack: 0, dtb: 0)
+        reference.cpu.user_environment = true
+        reference.cpu.pstate = seeded_nzcv
+        reference.cpu.cpacr = if allowed { fp_enabled } else { 0 }
+        reference.cpu.fpsr = seeded_status
+        reference.cpu.x[3] = memory.ram_base + 0x8000 // Backed, inaccessible user page.
+        reference.cpu.v[0] = aarch64.Vector(low: 0x1716151413121110, high: 0x1f1e1d1c1b1a1918)
+        reference.cpu.v[31] = aarch64.Vector(low: 0x0706050403020100, high: 0x0f0e0d0c0b0a0908)
+        reference.cpu.v[5] = aarch64.Vector(low: 0x0706050403020100, high: 0xff807f203f1f1000)
+        var compiled = test.expect_ok(aarch64_jit.create(reference, policy: .error))
+        let expected = reference.run(&ram, budget: 16)
+        let actual = compiled.run(&ram, budget: 16)
+        assert(user_mode.same_exit(actual, expected) && user_mode.same_cpu(compiled.machine.cpu, reference.cpu))
+        assert(actual.kind == .guest_trap && compiled.machine.cpu.x[4] == 1)
+        assert(compiled.machine.cpu.x[3] == memory.ram_base + 0x8000 && compiled.machine.cpu.fpsr == seeded_status)
+        if allowed {
+            assert(actual.pc == memory.ram_base + 8 && compiled.machine.cpu.v[0].low == 0x0706050403020100)
+            assert(compiled.machine.cpu.v[0].high == 0x1f1e1d1c1b1f1000)
+            assert(compiled.statistics.block_vector == 2 && compiled.statistics.memory_exits == 1)
+        } else {
+            assert(actual.pc == memory.ram_base + 4 && actual.value >> 26 == 7) // FP/Advanced SIMD trap.
+            assert(compiled.machine.cpu.v[0].low == 0x1716151413121110 && compiled.statistics.fp_exits == 1)
+            assert(compiled.statistics.block_vector == 0)
+        }
+    }
+}
+
+@test func linked_table_and_q_memory_loops_obey_exact_budgets() {
+    var reference_ram = test.expect_ok(memory.allocate(1024 * 1024))
+    var actual_ram = test.expect_ok(memory.allocate(1024 * 1024))
+    // LLVM: TBL V0.16B,{V1..V4},V5.16B; TBX V0.8B,{V31,V0},V6.8B;
+    // STR Q0,[X10]; ADD V5.16B,V5.16B,V7.16B; SUBS X9,X9,#1; B.NE loop; B .
+    let words: [u32; 7] = [0x4e056020,0x0e0633e0,0x3d800140,0x4e2784a5,0xf1000529,0x54ffff61,0x14000000]
+    for index in 0..<7 {
+        test.expect_ok(reference_ram.write(memory.ram_base + u64(index * 4), 4, u64(words[index])))
+        test.expect_ok(actual_ram.write(memory.ram_base + u64(index * 4), 4, u64(words[index])))
+    }
+    var reference = aarch64.interpreter(entry: memory.ram_base, stack: 0, dtb: 0)
+    reference.cpu.cpacr = fp_enabled
+    reference.cpu.fpcr = 15 << 22
+    reference.cpu.fpsr = seeded_status
+    reference.cpu.x[9] = 79
+    reference.cpu.x[10] = memory.ram_base + 0x8000
+    for register in 0..<32 {
+        for lane in 0..<16 { reference.cpu.v[register].put(lane, bits: 8, u64((register * 13 + lane) & 255)) }
+    }
+    reference.cpu.v[7] = aarch64.Vector(low: 0x0101010101010101, high: 0x0101010101010101)
+    var compiled = test.expect_ok(aarch64_jit.create(reference, policy: .error))
+    for budget in [1,2,3,7,17,64,129,256,1024,2048] {
+        let expected = reference.run(&reference_ram, budget: budget)
+        let actual = compiled.run(&actual_ram, budget: budget)
+        assert(user_mode.same_exit(actual, expected) && user_mode.same_cpu(compiled.machine.cpu, reference.cpu))
+        assert(user_mode.same_memory(actual_ram, reference_ram))
+    }
+    assert(compiled.machine.cpu.x[9] == 0 && compiled.machine.cpu.fpsr == seeded_status)
+    assert(compiled.statistics.block_vector > 400 && compiled.statistics.native_memory > 100 && compiled.statistics.linked_blocks > 0)
+    assert(compiled.statistics.fallback == 0 && compiled.statistics.fp_exits == 0)
+}

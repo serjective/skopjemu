@@ -1,0 +1,355 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import base.memory
+import test
+
+const top_mask: u64 = 7 << 11
+const c1: u64 = 1 << 9
+const condition_codes: u64 = 0x4700 // C0/C1/C2/C3 set to witness defined C1 clearing.
+const values: [x86.FpuRegister; 8] = [
+    x86.FpuRegister(significand: 0x8000000000000001,sign_exponent: 0x3fff), // Precision beyond binary64.
+    x86.FpuRegister(significand: 0,sign_exponent: 0x8000), // Negative zero.
+    x86.FpuRegister(significand: 1,sign_exponent: 0), // Smallest extended denormal.
+    x86.FpuRegister(significand: 0x8000000000000042,sign_exponent: 0x7fff), // Signaling NaN, retain payload/signaling bit.
+    x86.FpuRegister(significand: 1,sign_exponent: 0x3fff), // Unsupported unnormal, copied exactly.
+    x86.FpuRegister(significand: 0x8000000000000000,sign_exponent: 0), // Pseudo-denormal.
+    x86.FpuRegister(significand: 0xc000000000000035,sign_exponent: 0xffff), // Negative quiet NaN.
+    x86.FpuRegister(significand: 0x8000000000000000,sign_exponent: 0x7fff)] // Infinity.
+const value_tags: [u64; 8] = [0,1,2,2,2,2,2,2]
+func ram() -> memory.Ram {
+    let ranges = [memory.Range(base: 0,bytes: 16384)]
+    return test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+}
+func fixture(_ mode: x86.Mode, top: Int) -> x86.Cpu {
+    var cpu = x86.Cpu(mode: mode)
+    cpu.fpu.registers = values
+    cpu.fpu.tags = 0
+    for index in 0..<8 { cpu.fpu.tags |= value_tags[index] << u64(index*2) }
+    cpu.fpu.status = (u64(top)<<11) | condition_codes | 0x3e // Old masked exceptions, no invalid.
+    cpu.fpu.opcode = 0x765
+    cpu.fpu.instruction_pointer = 0x12345678
+    cpu.fpu.instruction_selector = 0x1234
+    cpu.fpu.data_pointer = 0x23456789
+    cpu.fpu.data_selector = 0x5678
+    cpu.mxcsr = 0x9fff
+    for index in 0..<16 {
+        cpu.gpr[index] = 0x123456789abcdef0 ^ u64(index)
+        cpu.xmm[index] = x86.Xmm(low: u64(index),high: ~u64(index))
+    }
+    cpu.flags.defer_arithmetic(x86.flags_subtract,width: 4,left: 0,right: 1,result: 0xffffffff)
+    return cpu
+}
+func same_register(_ actual: x86.FpuRegister, _ expected: x86.FpuRegister) {
+    assert(actual.significand == expected.significand && actual.sign_exponent == expected.sign_exponent)
+}
+func same_fpu(_ actual: x86.FpuState, _ expected: x86.FpuState) {
+    for index in 0..<8 { same_register(actual.registers[index],expected.registers[index]) }
+    assert(actual.control == expected.control && actual.status == expected.status && actual.tags == expected.tags)
+    assert(actual.opcode == expected.opcode && actual.instruction_pointer == expected.instruction_pointer)
+    assert(actual.instruction_selector == expected.instruction_selector && actual.data_pointer == expected.data_pointer && actual.data_selector == expected.data_selector)
+}
+func unchanged_other(_ actual: x86.Cpu, _ old: x86.Cpu) {
+    assert(actual.mxcsr == old.mxcsr)
+    for index in 0..<16 {
+        assert(actual.gpr[index] == old.gpr[index])
+        assert(actual.xmm[index].low == old.xmm[index].low && actual.xmm[index].high == old.xmm[index].high)
+    }
+    assert(actual.flags.stored == old.flags.stored && actual.flags.operation == old.flags.operation && actual.flags.width == old.flags.width)
+    assert(actual.flags.left == old.flags.left && actual.flags.right == old.flags.right && actual.flags.result == old.flags.result)
+    assert(actual.flags.carry == old.flags.carry && actual.flags.changed == old.flags.changed)
+}
+func run_one(_ old: x86.Cpu, _ bytes: [u8; 2], native: Bool, recovery: Bool = false) -> x86.Cpu {
+    var memory = ram()
+    test.expect_ok(memory.copy(bytes[0..<2],at: 0))
+    var cpu = x86.interpreter(mode: old.mode)
+    cpu.cpu = old
+    var jit = test.expect_ok(x86_jit.create(x86.interpreter(mode: old.mode),fallback: .error))
+    jit.machine.cpu = old
+    let event = if native { jit.run(&memory,budget: 1) } else { cpu.run(&memory,budget: 1) }
+    let actual = if native { jit.machine.cpu } else { cpu.cpu }
+    assert(event.kind == .timeslice && actual.retired == 1 && actual.rip == 2)
+    unchanged_other(actual,old)
+    assert(actual.fpu.instruction_pointer == 0 && actual.fpu.instruction_selector == u64(old.cs.selector))
+    let unmasked_fault = recovery && old.fpu.control & 1 == 0
+    assert(actual.fpu.opcode == (if unmasked_fault { (u64(bytes[0]&7)<<8) | u64(bytes[1]) } else { old.fpu.opcode }))
+    assert(actual.fpu.data_pointer == old.fpu.data_pointer && actual.fpu.data_selector == old.fpu.data_selector)
+    if native {
+        assert(jit.statistics.fallback_instructions == 0 && jit.statistics.memory_helpers == 0 && jit.statistics.native_float == 0)
+        assert(jit.statistics.predicate_helpers == (if recovery { 1 } else { 0 }))
+        if !recovery { assert(jit.statistics.native_instructions == 1) }
+    }
+    return actual
+}
+@test func fpu_stack_decode_ignores_rex_and_size_for_logical_registers() {
+    let groups: [[u8;2];5] = [[0xd9,0xc0],[0xd9,0xc8],[0xdd,0xc0],[0xdd,0xd0],[0xdd,0xd8]]
+    let operations = [x86.Operation.push_fpu,.exchange_fpu,.free_fpu,.store_fpu,.pop_fpu]
+    for group in 0..<5 {
+        for index in 0..<8 {
+            for rex in 0x40..<0x50 {
+                let code: [u8;5] = [0x64,0x66,u8(rex),groups[group][0],groups[group][1] | u8(index)]
+                let decoded = test.expect_ok(x86.decode(code[0..<5]))
+                assert(decoded.operation == operations[group] && decoded.fpu_register == index && decoded.length == 5)
+                assert(decoded.fpu_opcode == ((u64(groups[group][0]&7)<<8) | u64(code[4])))
+                for count in 0..<5 { assert(test.expect_err(x86.decode(code[0..<count])) == .need_byte) }
+            }
+            let locked: [u8;3] = [0xf0,groups[group][0],groups[group][1] | u8(index)]
+            assert(test.expect_err(x86.decode(locked[0..<3])) == .invalid)
+        }
+    }
+    // Undocumented FSTP1/FFREEP aliases, and the undocumented FXCH4 alias
+    // DD C8 that directly follows FFREE ST(7) above.
+    let unsupported: [[u8;2];3] = [[0xd9,0xd8],[0xdf,0xc0],[0xdd,0xc8]]
+    for code in unsupported { assert(test.expect_err(x86.decode(code[0..<2])) == .unsupported) }
+}
+@test func fld_register_captures_old_top_and_copies_every_extended_class_without_exceptions() {
+    for mode in [x86.Mode.protected32,.long64] {
+        for top in 0..<8 {
+            for index in 0..<7 { // ST(7) is the empty push slot; that case is underflow below.
+                for native in [false,true] {
+                    var old = fixture(mode,top: top)
+                    let destination = (top+7)%8
+                    old.fpu.tags |= u64(3) << u64(destination*2)
+                    let actual = run_one(old,[0xd9,0xc0 | u8(index)],native: native)
+                    let source = (top+index)%8
+                    for physical in 0..<8 { same_register(actual.fpu.registers[physical],values[if physical == destination { source } else { physical }]) }
+                    assert(actual.fpu.status == ((old.fpu.status & ~(top_mask|c1)) | (u64(destination)<<11)))
+                    assert(actual.fpu.tags == ((old.fpu.tags & ~(u64(3)<<u64(destination*2))) | (value_tags[source]<<u64(destination*2))))
+                }
+            }
+        }
+    }
+}
+@test func fst_and_fstp_use_old_top_for_destinations_and_pop_aliases_after_the_write() {
+    for top in 0..<8 {
+        for index in 0..<8 {
+            for pop in [false,true] {
+                for native in [false,true] {
+                    let old = fixture(.long64,top: top)
+                    let destination = (top+index)%8
+                    let actual = run_one(old,[0xdd,(if pop { 0xd8 } else { 0xd0 }) | u8(index)],native: native)
+                    for physical in 0..<8 { same_register(actual.fpu.registers[physical],values[if physical == destination { top } else { physical }]) }
+                    var tags = (old.fpu.tags & ~(u64(3)<<u64(destination*2))) | (value_tags[top]<<u64(destination*2))
+                    if pop { tags |= u64(3)<<u64(top*2) }
+                    assert(actual.fpu.tags == tags)
+                    let following = if pop { (top+1)%8 } else { top }
+                    assert(actual.fpu.status == ((old.fpu.status & ~(top_mask|c1)) | (u64(following)<<11)))
+                }
+            }
+        }
+    }
+}
+@test func fxch_and_sign_operations_preserve_raw_nan_and_unsupported_bits() {
+    for top in 0..<8 {
+        for index in 0..<8 {
+            for native in [false,true] {
+                let old = fixture(.long64,top: top)
+                let other = (top+index)%8
+                let actual = run_one(old,[0xd9,0xc8 | u8(index)],native: native)
+                for physical in 0..<8 {
+                    let source = if physical == top { other } else { if physical == other { top } else { physical } }
+                    same_register(actual.fpu.registers[physical],values[source])
+                    assert((actual.fpu.tags >> u64(physical*2)) & 3 == value_tags[source])
+                }
+                assert(actual.fpu.status == (old.fpu.status & ~c1))
+            }
+        }
+        for absolute in [false,true] {
+            for native in [false,true] {
+                let old = fixture(.long64,top: top)
+                let actual = run_one(old,[0xd9,if absolute { 0xe1 } else { 0xe0 }],native: native)
+                for physical in 0..<8 {
+                    var expected = values[physical]
+                    if physical == top { expected.sign_exponent = if absolute { expected.sign_exponent & 0x7fff } else { expected.sign_exponent ^ 0x8000 } }
+                    same_register(actual.fpu.registers[physical],expected)
+                }
+                assert(actual.fpu.tags == old.fpu.tags && actual.fpu.status == (old.fpu.status & ~c1))
+            }
+        }
+    }
+}
+@test func free_top_rotation_and_nop_never_read_empty_registers_or_alter_data() {
+    let forms: [[u8;2];4] = [[0xdd,0xc3],[0xd9,0xf6],[0xd9,0xf7],[0xd9,0xd0]]
+    for top in 0..<8 {
+        for form in 0..<4 {
+            for empty in [false,true] {
+                for native in [false,true] {
+                    var old = fixture(.long64,top: top)
+                    if empty { old.fpu.tags = 0xffff }
+                    let actual = run_one(old,forms[form],native: native)
+                    for physical in 0..<8 { same_register(actual.fpu.registers[physical],values[physical]) }
+                    let selected = (top+3)%8
+                    assert(actual.fpu.tags == (if form == 0 { old.fpu.tags | (u64(3)<<u64(selected*2)) } else { old.fpu.tags }))
+                    let following = if form == 1 { (top+7)%8 } else { if form == 2 { (top+1)%8 } else { top } }
+                    let status = if form == 3 { old.fpu.status } else { (old.fpu.status & ~(top_mask|c1)) | (u64(following)<<11) }
+                    assert(actual.fpu.status == status)
+                }
+            }
+        }
+    }
+}
+@test func stack_overflow_and_underflow_preserve_unmasked_results_and_push_masked_indefinite() {
+    for top in 0..<8 {
+        for masked in [false,true] {
+            for underflow in [false,true] {
+                for both in [false,true] {
+                    if !underflow && both { continue }
+                    for native in [false,true] {
+                        var old = fixture(.long64,top: top)
+                        let destination = (top+7)%8
+                        if underflow {
+                            old.fpu.tags |= u64(3)<<u64(top*2)
+                            if !both { old.fpu.tags |= u64(3)<<u64(destination*2) }
+                        }
+                        if !masked { old.fpu.control &= ~u64(1) }
+                        let actual = run_one(old,[0xd9,0xc0],native: native,recovery: true)
+                        let stack_bits: u64 = if underflow { 0x41 } else { 0x241 } // IE+SF, plus C1 for overflow only.
+                        let status = (old.fpu.status & ~c1) | stack_bits | (if masked { 0 } else { 0x8080 })
+                        assert(actual.fpu.status == (if masked { (status & ~top_mask) | (u64(destination)<<11) } else { status }))
+                        for physical in 0..<8 {
+                            let expected = if masked && physical == destination { x86.FpuRegister(significand: 0xc000000000000000,sign_exponent: 0xffff) } else { values[physical] }
+                            same_register(actual.fpu.registers[physical],expected)
+                        }
+                        let tags = (old.fpu.tags & ~(u64(3)<<u64(destination*2))) | (u64(2)<<u64(destination*2))
+                        assert(actual.fpu.tags == (if masked { tags } else { old.fpu.tags }))
+                    }
+                }
+            }
+        }
+    }
+}
+@test func masked_empty_fxch_substitutes_each_missing_source_independently() {
+    for top in 0..<8 {
+        for missing in 1..<4 {
+            for masked in [false,true] {
+                for native in [false,true] {
+                    var old = fixture(.long64,top: top)
+                    let other = (top+3)%8
+                    if missing & 1 != 0 { old.fpu.tags |= u64(3)<<u64(top*2) }
+                    if missing & 2 != 0 { old.fpu.tags |= u64(3)<<u64(other*2) }
+                    if !masked { old.fpu.control &= ~u64(1) }
+                    let actual = run_one(old,[0xd9,0xcb],native: native,recovery: true)
+                    assert(actual.fpu.status == ((old.fpu.status & ~c1) | 0x41 | (if masked { 0 } else { 0x8080 })))
+                    for physical in 0..<8 {
+                        var expected = values[physical]
+                        var tag = (old.fpu.tags >> u64(physical*2)) & 3
+                        if masked && (physical == top || physical == other) {
+                            let absent = if physical == top { missing & 2 != 0 } else { missing & 1 != 0 }
+                            let source = if physical == top { other } else { top }
+                            expected = if absent { x86.FpuRegister(significand: 0xc000000000000000,sign_exponent: 0xffff) } else { values[source] }
+                            tag = if absent { 2 } else { value_tags[source] }
+                        }
+                        same_register(actual.fpu.registers[physical],expected)
+                        assert((actual.fpu.tags >> u64(physical*2)) & 3 == tag)
+                    }
+                }
+            }
+        }
+    }
+}
+@test func empty_stores_and_sign_changes_write_indefinite_only_when_masked() {
+    let forms: [[u8;2];5] = [[0xdd,0xd3],[0xdd,0xdb],[0xdd,0xd8],[0xd9,0xe0],[0xd9,0xe1]]
+    for top in 0..<8 {
+        for form in 0..<5 {
+            for masked in [false,true] {
+                for native in [false,true] {
+                    var old = fixture(.long64,top: top)
+                    old.fpu.tags |= u64(3)<<u64(top*2)
+                    if !masked { old.fpu.control &= ~u64(1) }
+                    let actual = run_one(old,forms[form],native: native,recovery: true)
+                    let pop = form == 1 || form == 2
+                    let destination = if form < 2 { (top+3)%8 } else { top }
+                    let following = if masked && pop { (top+1)%8 } else { top }
+                    assert(actual.fpu.status == ((old.fpu.status & ~(top_mask|c1)) | (u64(following)<<11) | 0x41 | (if masked { 0 } else { 0x8080 })))
+                    var expected_tags = old.fpu.tags
+                    if masked {
+                        expected_tags = (expected_tags & ~(u64(3)<<u64(destination*2))) | (u64(2)<<u64(destination*2))
+                        if pop { expected_tags |= u64(3)<<u64(top*2) }
+                    }
+                    assert(actual.fpu.tags == expected_tags)
+                    for physical in 0..<8 {
+                        same_register(actual.fpu.registers[physical],if masked && physical == destination { x86.FpuRegister(significand: 0xc000000000000000,sign_exponent: 0xffff) } else { values[physical] })
+                    }
+                }
+            }
+        }
+    }
+}
+@test func stack_ops_check_nm_and_old_pending_errors_before_changing_saved_instruction() {
+    let forms: [[u8;2];10] = [[0xd9,0xc0],[0xdd,0xd0],[0xdd,0xd8],[0xd9,0xc8],[0xdd,0xc0],
+        [0xd9,0xf6],[0xd9,0xf7],[0xd9,0xe0],[0xd9,0xe1],[0xd9,0xd0]]
+    for code in forms {
+        for disabled in 0..<4 {
+            for native in [false,true] {
+                var memory = ram()
+                test.expect_ok(memory.copy(code[0..<2],at: 0))
+                var cpu = x86.interpreter()
+                cpu.cpu = fixture(.long64,top: 7)
+                cpu.cpu.controls = .some(x86.ControlRegisters(cr0: x86.cr0_pe | x86.cr0_et | x86.cr0_ne |
+                    (if disabled & 1 != 0 { x86.cr0_em } else { 0 }) | (if disabled & 2 != 0 { x86.cr0_ts } else { 0 })))
+                cpu.cpu.fpu.status |= 0x8081 // Both disable and pending present: #NM takes precedence.
+                let old = cpu.cpu
+                var jit = test.expect_ok(x86_jit.create(x86.interpreter(),fallback: .error))
+                jit.machine.cpu = old
+                let event = if native { jit.run(&memory,budget: 1) } else { cpu.run(&memory,budget: 1) }
+                let actual = if native { jit.machine.cpu } else { cpu.cpu }
+                assert(event.kind == .guest_trap && event.value == (if disabled == 0 { 16 } else { 7 }))
+                assert(actual.retired == 0 && actual.rip == 0)
+                same_fpu(actual.fpu,old.fpu)
+                unchanged_other(actual,old)
+                if native { assert(jit.statistics.fallback_instructions == 0) }
+            }
+        }
+    }
+}
+@test func unmasked_stack_fault_retires_then_next_wait_traps_without_replaying_integer_prefix() {
+    for native in [false,true] {
+        var memory = ram()
+        // INC [RBX]; FCHS on empty ST(0); FNSTSW AX; WAIT; FNOP.
+        let code: [u8;9] = [0xff,0x03,0xd9,0xe0,0xdf,0xe0,0x9b,0xd9,0xd0]
+        test.expect_ok(memory.copy(code[0..<9],at: 0))
+        var cpu = x86.interpreter()
+        cpu.cpu = fixture(.long64,top: 4)
+        cpu.cpu.gpr[3] = 0x3000
+        cpu.cpu.fpu.tags = 0xffff
+        cpu.cpu.fpu.control = 0x037e
+        let old = cpu.cpu
+        var jit = test.expect_ok(x86_jit.create(x86.interpreter(),fallback: .error))
+        jit.machine.cpu = old
+        let event = if native { jit.run(&memory,budget: 5) } else { cpu.run(&memory,budget: 5) }
+        let actual = if native { jit.machine.cpu } else { cpu.cpu }
+        assert(event.kind == .guest_trap && event.value == 16 && actual.retired == 3 && actual.rip == 6)
+        assert(actual.fpu.status == ((old.fpu.status & ~c1) | 0x80c1) && actual.fpu.tags == 0xffff)
+        assert(actual.gpr[0] & 0xffff == actual.fpu.status && actual.fpu.instruction_pointer == 2 && actual.fpu.opcode == 0x1e0)
+        for physical in 0..<8 { same_register(actual.fpu.registers[physical],old.fpu.registers[physical]) }
+        assert(test.expect_ok(memory.read(0x3000,4)) == 1)
+        if native {
+            jit.machine.cpu.fpu.status &= ~u64(0x80ff)
+            assert(jit.run(&memory,budget: 2).kind == .timeslice && jit.machine.cpu.rip == 9 && jit.machine.cpu.retired == 5)
+            assert(jit.statistics.predicate_helpers == 2 && jit.statistics.fallback_instructions == 0)
+        } else {
+            cpu.cpu.fpu.status &= ~u64(0x80ff)
+            assert(cpu.run(&memory,budget: 2).kind == .timeslice && cpu.cpu.rip == 9 && cpu.cpu.retired == 5)
+        }
+        assert(test.expect_ok(memory.read(0x3000,4)) == 1)
+    }
+}
+@test func dense_native_stack_blocks_reuse_live_top_and_tags_without_helper_calls() {
+    var memory = ram()
+    // Every group swaps twice, changes sign twice and rotates TOP both ways.
+    // Repetition forces node-budget block splits and native links.
+    let group: [u8;12] = [0xd9,0xcb,0xd9,0xcb,0xd9,0xe0,0xd9,0xe0,0xd9,0xf6,0xd9,0xf7]
+    for index in 0..<24 { test.expect_ok(memory.copy(group[0..<12],at: u64(index*12))) }
+    var jit = test.expect_ok(x86_jit.create(x86.interpreter(),fallback: .error))
+    for top in 0..<8 {
+        jit.machine.cpu = fixture(.long64,top: top)
+        let old = jit.machine.cpu
+        let before = jit.statistics.native_instructions
+        assert(jit.run(&memory,budget: 144).kind == .timeslice && jit.machine.cpu.retired == 144 && jit.machine.cpu.rip == 288)
+        assert(jit.statistics.native_instructions-before == 144)
+        assert(jit.machine.cpu.fpu.status == (old.fpu.status & ~c1) && jit.machine.cpu.fpu.tags == old.fpu.tags)
+        for physical in 0..<8 { same_register(jit.machine.cpu.fpu.registers[physical],old.fpu.registers[physical]) }
+        unchanged_other(jit.machine.cpu,old)
+    }
+    assert(jit.statistics.cache_hits > 0 && jit.statistics.linked_blocks > 0)
+    assert(jit.statistics.fallback_instructions == 0 && jit.statistics.memory_helpers == 0 && jit.statistics.predicate_helpers == 0 && jit.statistics.native_float == 0)
+}

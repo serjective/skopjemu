@@ -1,0 +1,191 @@
+import base.checkpoint
+import core
+import base.memory
+
+const descriptor_bytes: u64 = 16 // addr:u64, len:u32, flags:u16, next:u16
+const descriptor_next: u64 = 1 << 0
+const descriptor_write: u64 = 1 << 1 // writable by DEVICE, not by driver
+const available_no_interrupt: u64 = 1 << 0
+const ring_header_bytes: u64 = 4 // flags:u16, monotonically wrapping idx:u16
+const used_element_bytes: u64 = 8 // id:u32, written length:u32
+const used_no_notify: u64 = 1 << 0
+public struct Segment: checkpoint.Record {
+    public let physical: u64
+    public let length: u64
+    public let writable: Bool
+}
+public struct Chain: checkpoint.Record {
+    public func valid_checkpoint() -> Bool {
+        if self.head >= queue_limit || self.segments.count() > Int(queue_limit) { return false }
+        var readable: u64 = 0
+        var writable: u64 = 0
+        for segment in self.segments.span() {
+            if segment.length > 0xffffffff || segment.physical > 0xffffffffffffffff - segment.length { return false }
+            if segment.writable { writable += segment.length }
+            else {
+                if writable != 0 { return false }
+                readable += segment.length
+            }
+        }
+        return readable == self.readable && writable == self.writable && readable + writable <= 0xffffffff
+    }
+    public let head: u32
+    public let segments: core.Array<Segment>
+    public let readable: u64
+    public let writable: u64
+    public func capture(_ ram: borrowing any memory.Dma, _ offset: u64, _ count: Int) -> Result<memory.Snapshot, StaticString> {
+        return .ok(memory.captured_bytes(self.gather(ram, offset, count)?))
+    }
+    // Headers and payloads may cross descriptor boundaries.
+    public func read(_ ram: borrowing any memory.Dma, _ offset: u64, _ width: Int) -> Result<u64, StaticString> {
+        if width != 1 && width != 2 && width != 4 && width != 8 { return .err("invalid virtio stream scalar width") }
+        let captured = self.capture(ram, offset, width)?
+        return captured.read(0, width)
+    }
+
+    public func gather(_ ram: borrowing any memory.Dma, _ offset: u64, _ count: Int) -> Result<core.Array<u8>, StaticString> {
+        if count < 0 || count > memory.concurrent_copy_limit_bytes { return .err("virtio gather exceeds copy budget") }
+        if offset > self.readable || u64(count) > self.readable - offset { return .err("virtio readable stream overrun") }
+        var bytes = core.buffer<u8>(capacity: count)
+        var skip = offset
+        for segment in self.segments.span() {
+            if segment.writable || bytes.count() == count { break }
+            if skip >= segment.length { skip -= segment.length; continue }
+            let remaining = u64(count - bytes.count())
+            let amount = if segment.length - skip < remaining { segment.length - skip } else { remaining }
+            ram.append_bytes(segment.physical + skip, count: Int(amount), to: &bytes)?
+            skip = 0
+        }
+        return .ok(core.freeze(consume bytes))
+    }
+    public func scatter(_ ram: inout any memory.Dma, _ offset: u64, _ bytes: ReadSpan<u8>) -> Result<(), StaticString> {
+        if bytes.count > memory.concurrent_copy_limit_bytes { return .err("virtio scatter exceeds copy budget") }
+        if offset > self.writable || u64(bytes.count) > self.writable - offset { return .err("virtio writable stream overrun") }
+        var skip = offset
+        var done = 0
+        for segment in self.segments.span() {
+            if !segment.writable { continue }
+            if done == bytes.count { break }
+            if skip >= segment.length { skip -= segment.length; continue }
+            let remaining = u64(bytes.count - done)
+            let amount = Int(if segment.length - skip < remaining { segment.length - skip } else { remaining })
+            ram.copy(bytes[done..<done + amount], at: segment.physical + skip)?
+            done += amount
+            skip = 0
+        }
+        return .ok(())
+    }
+}
+public struct Queue: checkpoint.Record {
+    public func valid_checkpoint() -> Bool {
+        if self.ready && !queue_size_valid(self.size) { return false }
+        if self.last_available > 65535 || self.next_used > 65535 { return false }
+        if let chain = self.pending { return self.ready && chain.head < self.size }
+        return true
+    }
+    public var size: u32 = 0
+    public var ready: Bool = false
+    public var descriptors: u64 = 0
+    public var available: u64 = 0
+    public var used: u64 = 0
+    public var pending: Optional<Chain>
+    public var last_available: u32 = 0
+    public var next_used: u32 = 0
+    public func overlaps_ring(_ address: u64, _ count: u64) -> Bool {
+        return overlap(address, count, self.descriptors, descriptor_bytes * u64(self.size)) ||
+            overlap(address, count, self.available, ring_header_bytes + 2 * u64(self.size)) ||
+            overlap(address, count, self.used, ring_header_bytes + used_element_bytes * u64(self.size))
+    }
+    public func metadata_overlaps(_ other: Queue) -> Bool {
+        return self.overlaps_ring(other.descriptors, descriptor_bytes * u64(other.size)) ||
+            self.overlaps_ring(other.available, ring_header_bytes + 2 * u64(other.size)) ||
+            self.overlaps_ring(other.used, ring_header_bytes + used_element_bytes * u64(other.size))
+    }
+    public func validate(_ ram: borrowing any memory.Dma) -> Result<(), StaticString> {
+        if !queue_size_valid(self.size) { return .err("invalid virtqueue size") }
+        let descriptors_size = descriptor_bytes * u64(self.size)
+        let available_size = ring_header_bytes + 2 * u64(self.size)
+        let used_size = ring_header_bytes + used_element_bytes * u64(self.size)
+        if self.descriptors % 16 != 0 || self.available % 2 != 0 || self.used % 4 != 0 { return .err("misaligned virtqueue") }
+        if !ram.contains(self.descriptors, descriptors_size) || !ram.contains(self.available, available_size) || !ram.contains(self.used, used_size) { return .err("virtqueue outside RAM") }
+        if overlap(self.descriptors, descriptors_size, self.available, available_size) ||
+           overlap(self.descriptors, descriptors_size, self.used, used_size) ||
+           overlap(self.available, available_size, self.used, used_size) { return .err("overlapping virtqueue areas") }
+        return .ok(())
+    }
+    public func chain(_ ram: borrowing any memory.Dma, _ head: u32) -> Result<Chain, StaticString> {
+        // This public entry point can be called before queue activation. Check
+        // size before allocation or indexing the fixed descriptor visited set.
+        if !queue_size_valid(self.size) { return .err("invalid virtqueue size") }
+        var segments = core.buffer<Segment>(capacity: Int(self.size))
+        var seen: [Bool; 128] = [false; 128]
+        var index = head
+        var extent = ChainExtent()
+        while true {
+            if index >= self.size || !claim_descriptor(core.write_span<Bool, 128>(&seen), index) { return .err("virtqueue descriptor index or cycle") }
+            let entry = self.descriptors + u64(index) * descriptor_bytes
+            // Decode one owned descriptor. A malicious driver can tear the
+            // capture, but cannot change a value after we validate and retain it.
+            let captured = ram.snapshot(entry, count: Int(descriptor_bytes))?
+            let address = captured.read(0, 8)?
+            let length = captured.read(8, 4)?
+            let flags = captured.read(12, 2)?
+            let next = captured.read(14, 2)?
+            switch extend_chain(&extent, u32(length), u16(flags)) {
+            case .flags: return .err("unnegotiated virtqueue descriptor flags")
+            case .direction: return .err("readable descriptor follows writable descriptor")
+            case .length: return .err("virtqueue chain exceeds 2^32 bytes")
+            case .accepted: {}
+            }
+            let write = (flags & descriptor_write) != 0
+            if !ram.contains(address, length) { return .err("virtqueue buffer outside RAM") }
+            if self.overlaps_ring(address, length) { return .err("virtqueue buffer aliases ring") }
+            // Linux repeats ZERO_PAGE in read-only scatter/gather streams. Allow these
+            // aliases, but reject writable aliases that could overwrite input or output.
+            for previous in segments.span() {
+                if (write || previous.writable) && overlap(address, length, previous.physical, previous.length) {
+                    return .err("overlapping writable virtqueue buffer")
+                }
+            }
+            segments.append(Segment(physical: address, length: length, writable: write))
+            if (flags & descriptor_next) == 0 { break }
+            index = u32(next)
+        }
+        return .ok(Chain(head: head, segments: core.freeze(consume segments), readable: extent.readable, writable: extent.writable))
+    }
+    public mutating func take(_ ram: borrowing any memory.Dma) -> Result<(), StaticString> {
+        if !self.ready { return .ok(()) }
+        if let _ = self.pending { return .ok(()) }
+        self.validate(ram)?
+        // Acquire descriptors published before avail.idx.
+        let available = u32(ram.load_acquire(self.available + 2, width: .halfword)?)
+        let count = available_distance(available, self.last_available)
+        if count > self.size { return .err("virtqueue available index exceeds queue size") }
+        if count == 0 { return .ok(()) }
+        let slot = u64(self.last_available % self.size)
+        let head = u32(ram.read(self.available + ring_header_bytes + 2 * slot, 2)?)
+        self.pending = .some(self.chain(ram, head)?)
+        return .ok(())
+    }
+    // Advise the driver not to notify when it adds buffers: used.flags is the
+    // device-written first halfword of the used ring.
+    public func advise_no_notify(_ ram: inout any memory.Dma) -> Result<(), StaticString> {
+        return ram.write(self.used, 2, used_no_notify)
+    }
+    public mutating func complete(_ ram: inout any memory.Dma, _ head: u32, _ written: u32) -> Result<Bool, StaticString> {
+        let entry = self.used + ring_header_bytes + used_element_bytes * u64(self.next_used % self.size)
+        ram.write(entry, 4, u64(head))?
+        ram.write(entry + 4, 4, u64(written))?
+        self.next_used = next_ring_index(self.next_used)
+        // Publish payload and used entries before idx, then order the store before
+        // reading flags so interrupt reenabling cannot lose a notification.
+        ram.store_release(self.used + 2, width: .halfword, value: u64(self.next_used))?
+        ram.publication_barrier()
+        self.last_available = next_ring_index(self.last_available)
+        self.pending = .none
+        return .ok((ram.load_acquire(self.available, width: .halfword)? & available_no_interrupt) == 0)
+    }
+}
+
+// Runtime-owned Optional storage requires a factory default.
+public func queue() -> Queue { return Queue(pending: .none) }

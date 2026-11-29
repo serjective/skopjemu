@@ -1,0 +1,148 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import x86_page_fixture as paged
+import base.memory
+import test
+
+const data_address: u64 = 0x3001 // Deliberately unaligned m16: PINSRW has no packed alignment requirement.
+const flags: u64 = 0xad7 // Arithmetic flags, IF and reserved bit 1.
+func fixture() -> memory.Ram {
+    let ranges = [memory.Range(base: 0, bytes: 16384)]
+    return test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+}
+func same(_ actual: x86.Xmm, _ expected: x86.Xmm) { assert(actual.low == expected.low && actual.high == expected.high) }
+func inserted(_ old: x86.Xmm, selector: Int, word: u64) -> x86.Xmm {
+    // Independent per-word construction keeps all seven unselected words.
+    var result = x86.Xmm()
+    for index in 0..<8 {
+        let half = if index < 4 { old.low } else { old.high }
+        let shift = u64((index % 4) * 16)
+        let value = if index == selector % 8 { word } else { (half >> shift) & 65535 }
+        if index < 4 { result.low |= value << shift }
+        else { result.high |= value << shift }
+    }
+    return result
+}
+@test func insert_and_extract_every_immediate_preserve_words_and_zero_extend_gprs() {
+    let initial = x86.Xmm(low: 0x80017fff0001ffff, high: 0xfedcba9876543210)
+    for mode in [x86.Mode.protected32, .long64] {
+        for form in 0..<3 { // PINSRW register, PINSRW m16, PEXTRW register.
+            var ram = fixture()
+            test.expect_ok(ram.write(data_address, 2, 0xabcd))
+            var cpu = x86.interpreter(mode: mode)
+            if let saved = cpu.cpu.controls {
+                var controls = saved
+                controls.cr4 |= x86.cr4_osfxsr // Protected entry must explicitly enable XMM instructions.
+                cpu.cpu.controls = .some(controls)
+            }
+            var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+            for selector in 0..<256 {
+                // ModRM C1: XMM0,ECX for insert; EAX,XMM1 for extract.
+                let code: [u8; 5] = [0x66, 0x0f, if form == 2 { 0xc5 } else { 0xc4 }, if form == 1 { 0x03 } else { 0xc1 }, u8(selector)]
+                test.expect_ok(ram.copy(code[0..<5], at: 0))
+                cpu.cpu.rip = 0
+                cpu.cpu.gpr[0] = ~u64(0)
+                cpu.cpu.gpr[1] = 0xfedcba987654abcd // Only low word is inserted.
+                cpu.cpu.gpr[3] = data_address
+                cpu.cpu.xmm[0] = initial
+                cpu.cpu.xmm[1] = initial
+                cpu.cpu.flags.set(flags)
+                jit.machine.cpu = cpu.cpu
+                assert(cpu.run(&ram, budget: 1).kind == .timeslice)
+                assert(jit.run(&ram, budget: 1).kind == .timeslice)
+                if form == 2 {
+                    let half = if selector % 8 < 4 { initial.low } else { initial.high }
+                    let want = (half >> u64((selector % 4) * 16)) & 65535
+                    assert(cpu.cpu.gpr[0] == want && jit.machine.cpu.gpr[0] == want)
+                    same(jit.machine.cpu.xmm[0], initial)
+                } else {
+                    let want = inserted(initial, selector: selector, word: 0xabcd)
+                    same(cpu.cpu.xmm[0], want)
+                    same(jit.machine.cpu.xmm[0], want)
+                    assert(jit.machine.cpu.gpr[0] == ~u64(0) && jit.machine.cpu.gpr[1] == 0xfedcba987654abcd)
+                }
+                same(jit.machine.cpu.xmm[1], initial)
+                assert(cpu.cpu.flags.read() == flags && jit.machine.cpu.flags.read() == flags)
+            }
+            assert(jit.statistics.native_instructions == 256 && jit.statistics.fallback_instructions == 0)
+        }
+    }
+}
+@test func word_transfers_extend_the_correct_register_class_and_ignore_rex_w() {
+    // PINSRW XMM8,R15D,6; PEXTRW R8D,XMM8,6. Both REX.W bits are ignored.
+    let code: [u8; 12] = [0x66, 0x4d, 0x0f, 0xc4, 0xc7, 0xfe, 0x66, 0x4d, 0x0f, 0xc5, 0xc0, 0xfe]
+    for native in [false, true] {
+        var ram = fixture()
+        test.expect_ok(ram.copy(code[0..<12], at: 0))
+        var cpu = x86.interpreter()
+        cpu.cpu.gpr[15] = 0xfedcba9876548001
+        cpu.cpu.gpr[8] = ~u64(0)
+        cpu.cpu.xmm[8] = x86.Xmm(low: 73, high: 99)
+        cpu.cpu.flags.set(flags)
+        var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+        jit.machine.cpu = cpu.cpu
+        let event = if native { jit.run(&ram, budget: 2) } else { cpu.run(&ram, budget: 2) }
+        let actual = if native { jit.machine.cpu } else { cpu.cpu }
+        assert(event.kind == .timeslice && actual.gpr[8] == 0x8001 && actual.gpr[15] == 0xfedcba9876548001)
+        same(actual.xmm[8], x86.Xmm(low: 73, high: 0x0000800100000063))
+        assert(actual.retired == 2 && actual.flags.read() == flags)
+        if native { assert(jit.statistics.native_instructions == 2 && jit.statistics.fallback_instructions == 0) }
+    }
+}
+@test func insert_reads_exactly_two_bytes_and_preserves_prefix_on_page_fault() {
+    // SUB EAX,1; PINSRW XMM8,[RBX],6. A source ending at the present
+    // page boundary succeeds; starting one byte later faults before XMM commit.
+    let code: [u8; 9] = [0x83, 0xe8, 1, 0x66, 0x44, 0x0f, 0xc4, 0x03, 6]
+    for crossing in [false, true] {
+        for native in [false, true] {
+            var ram = paged.ram()
+            var cpu = paged.engine(&ram, .long64)
+            test.expect_ok(ram.copy(code[0..<9], at: paged.code_physical))
+            test.expect_ok(ram.write(paged.data_physical + paged.page_bytes - 2, 2, 0xabcd))
+            cpu.cpu.gpr[0] = 0
+            cpu.cpu.gpr[3] = paged.data_linear + paged.page_bytes - (if crossing { 1 } else { 2 })
+            cpu.cpu.xmm[8] = x86.Xmm(low: 73, high: 99)
+            var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+            jit.machine.cpu = cpu.cpu
+            let event = if native { jit.run(&ram, budget: 2) } else { cpu.run(&ram, budget: 2) }
+            let actual = if native { jit.machine.cpu } else { cpu.cpu }
+            if crossing {
+                assert(event.kind == .guest_trap && event.value == 14 && actual.retired == 1 && actual.rip == paged.code_linear + 3)
+                assert(actual.paging.cr2 == paged.data_linear + paged.page_bytes)
+                same(actual.xmm[8], x86.Xmm(low: 73, high: 99))
+            } else {
+                assert(event.kind == .timeslice && actual.retired == 2 && actual.rip == paged.code_linear + 9)
+                same(actual.xmm[8], x86.Xmm(low: 73, high: 0x0000abcd00000063))
+            }
+            assert(actual.flags.read() & 0x8d5 == 0x95)
+            if native { assert(jit.statistics.fallback_instructions == 0) }
+        }
+    }
+}
+@test func word_decode_rejects_invalid_forms_and_counts_rip_relative_immediate() {
+    let invalid_memory: [u8; 4] = [0x66, 0x0f, 0xc5, 0x04] // PEXTRW mod=00: reject without apparent SIB/imm8.
+    let mmx: [u8; 4] = [0x0f, 0xc4, 0xc1, 0]
+    let conflict: [u8; 6] = [0xf3, 0x66, 0x0f, 0xc4, 0xc1, 0]
+    let locked: [u8; 6] = [0xf0, 0x66, 0x0f, 0xc4, 0x03, 0]
+    assert(test.expect_err(x86.decode(invalid_memory[0..<4])) == .invalid)
+    assert(test.expect_ok(x86.decode(mmx[0..<4])).operation == .mmx_insert_word)
+    assert(test.expect_err(x86.decode(conflict[0..<6])) == .unsupported)
+    assert(test.expect_err(x86.decode(locked[0..<6])) == .invalid)
+    // PINSRW XMM8,[RIP+disp32],7: next RIP includes the final selector byte.
+    let displacement = data_address - 10
+    let code: [u8; 10] = [0x66, 0x44, 0x0f, 0xc4, 0x05, u8(displacement & 255), u8(displacement >> 8), 0, 0, 7]
+    for native in [false, true] {
+        var ram = fixture()
+        test.expect_ok(ram.copy(code[0..<10], at: 0))
+        test.expect_ok(ram.write(data_address, 2, 0x9876))
+        var cpu = x86.interpreter()
+        cpu.cpu.xmm[8] = x86.Xmm(low: 73, high: 99)
+        var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+        jit.machine.cpu = cpu.cpu
+        let event = if native { jit.run(&ram, budget: 1) } else { cpu.run(&ram, budget: 1) }
+        let actual = if native { jit.machine.cpu } else { cpu.cpu }
+        assert(event.kind == .timeslice && actual.rip == 10)
+        same(actual.xmm[8], x86.Xmm(low: 73, high: 0x9876000000000063))
+        if native { assert(jit.statistics.native_instructions == 1 && jit.statistics.fallback_instructions == 0) }
+    }
+}

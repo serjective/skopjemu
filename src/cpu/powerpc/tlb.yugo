@@ -1,0 +1,164 @@
+import core
+import base.memory
+
+// Separate read/write/execute banks prevent a hit from granting different permissions; entries contain guest values only.
+const translation_sets: Int = 64
+const translation_banks: Int = 3
+const translation_entries: Int = translation_sets * translation_banks
+const translation_page_shift: u32 = 12
+const translation_context_msr: u32 = msr_pr | msr_ir | msr_dr | msr_le
+
+struct TranslationEntry {
+    var generation: u64 = 0 // Zero is invalid, never an effective-address sentinel.
+    let effective_page: u32 = 0
+    let msr: u32 = 0
+    let sdr1: u32 = 0
+    let segment: u32 = 0
+    let bats: [Bat; 4] = [Bat(); 4]
+    let mapping: Translation = Translation(physical_address: 0)
+
+    func matches(_ cpu: borrowing Cpu, generation: u64, page: u32, access: AccessKind) -> Bool {
+        if self.generation != generation || self.effective_page != page ||
+            self.msr != cpu.msr & translation_context_msr || self.sdr1 != cpu.sdr1 ||
+            self.segment != cpu.segment[Int(page >> 28)] { return false }
+        // Check exact controls, including all BATs because any earlier BAT can
+        // supersede this mapping. This also covers direct CPU edits by a paused
+        // debugger/test, not just guest mtspr/mtsr/mtmsr/rfi instructions.
+        for index in 0..<4 {
+            let current = if access == .fetch { cpu.ibat[index] } else { cpu.dbat[index] }
+            if self.bats[index].upper != current.upper || self.bats[index].lower != current.lower { return false }
+        }
+        return true
+    }
+}
+func translation_set(_ effective: u32) -> Int {
+    return Int((effective >> translation_page_shift) & u32(translation_sets - 1))
+}
+func translation_bank(_ access: AccessKind) -> Int {
+    switch access { case .fetch: return 0; case .read: return 1; case .write: return 2 }
+}
+
+// Clear at RAM-owner and board/DMA boundaries. Within a run, raw PTE writes do not snoop the TLB; guests need tlbie.
+public struct TranslationCache {
+    private let enabled: Bool = true
+    private var entries: [TranslationEntry; translation_entries] = [TranslationEntry(); translation_entries]
+    private var generation: u64 = 1 // Each run window gets a nonzero generation.
+    private var hit_count: u64 = 0
+    private var miss_count: u64 = 0
+    private var invalidation_count: u64 = 0
+
+    public func hits() -> u64 { return self.hit_count }
+    public func misses() -> u64 { return self.miss_count }
+    public func invalidations() -> u64 { return self.invalidation_count }
+
+    // A live walk certifies native retention without replacing a stale architectural TLB entry.
+    // Keep this metadata outside the inline TLB to avoid large copies.
+    public mutating func protect_native(_ cpu: borrowing Cpu, _ ram: inout memory.Ram,
+        effective: u32, access: AccessKind, dependencies: TranslationDependencies) -> NativeDependencyProtection {
+        if case .none = dependencies.primary { return .current }
+        let index = translation_bank(access) * translation_sets + translation_set(effective)
+        var fresh = false
+        if self.enabled && self.entries[index].matches(cpu, generation: self.generation,
+            page: effective & physical_page_mask, access: access) {
+            let cached = translation_at_offset(self.entries[index].mapping, effective: effective)
+            if case .ok(let current) = translate(cpu, ram, effective: effective, access: access) {
+                let expected = translation_dependencies(cpu, current, effective: effective)
+                fresh = same_translation(cached, current) && expected.primary == dependencies.primary &&
+                    expected.secondary == dependencies.secondary
+            }
+        }
+        // Guard stale entries too: their live R/C requirements must remain
+        // satisfied during this run, although the mapping cannot be retained.
+        for page in [dependencies.primary, dependencies.secondary] {
+            if let physical = page {
+                guard let _ = ram.watch_page(u64(physical) * memory.tracking_page_bytes,
+                    bytes: Int(memory.tracking_page_bytes)) else { return .untracked }
+            }
+        }
+        return if fresh { .current } else { .stale }
+    }
+
+    public mutating func clear() {
+        // Constant-time window retirement matters even to real-mode loops,
+        // which never populate the TLB. On wrap, retire every old stamp before
+        // reusing generation one; zero remains permanently invalid.
+        if self.generation == ~u64(0) {
+            for index in 0..<translation_entries { self.entries[index].generation = 0 }
+            self.generation = 1
+        } else { self.generation += 1 }
+    }
+    public mutating func invalidate(_ effective: u32) {
+        // The 750 invalidates an index in both TLBs, not just an exact EA or
+        // current VSID. Clear all access banks even with MSR[IR/DR] disabled.
+        let set = translation_set(effective)
+        for bank in 0..<translation_banks { self.entries[bank * translation_sets + set].generation = 0 }
+        // Native context witnesses fail closed at saturation, so maintenance
+        // can never wrap back to an apparently unchanged cached context.
+        if self.invalidation_count != ~u64(0) { self.invalidation_count += 1 }
+    }
+    // One preflight has stable CPU controls and read-only page tables. Every
+    // supported BAT/hash mapping has at least 4-KiB granularity, so bytes in
+    // that page share permissions/attributes/history. Resolve each touched
+    // page once, retaining a translation for every byte for later RAM/ROM/MMIO
+    // checks. The first byte of a new page still supplies the precise fault EA.
+    public mutating func resolve_span(_ cpu: borrowing Cpu, _ ram: borrowing memory.Ram,
+                                      effective: u32, access: AccessKind,
+                                      into bytes: WriteSpan<Translation>) -> Result<(), TranslationError> {
+        var mapping = Translation(physical_address: 0)
+        for index in 0..<bytes.count {
+            let address = effective &+ u32(index)
+            if index == 0 || address & page_offset_mask == 0 {
+                mapping = self.resolve(cpu, ram, effective: address, access: access)?
+            }
+            bytes[index] = translation_at_offset(mapping, effective: address)
+        }
+        return .ok(())
+    }
+    public mutating func resolve(_ cpu: borrowing Cpu, _ ram: borrowing memory.Ram,
+                                 effective: u32, access: AccessKind) -> Result<Translation, TranslationError> {
+        // Real-mode translation is already cheaper than a cache lookup. Keep
+        // the reference walker's explicit rejection of little-endian execution.
+        let relocation = if access == .fetch { msr_ir } else { msr_dr }
+        if cpu.msr & msr_le != 0 {
+            return translate(cpu, ram, effective: effective, access: access)
+        }
+        // Identity mapping needs no walker call or cache state. Keeping this
+        // fast path here avoids an extra call per physical-mode instruction.
+        if cpu.msr & relocation == 0 { return .ok(Translation(physical_address: effective)) }
+        if !self.enabled { return translate(cpu, ram, effective: effective, access: access) }
+        let page = effective & physical_page_mask
+        let index = translation_bank(access) * translation_sets + translation_set(effective)
+        if self.entries[index].matches(cpu, generation: self.generation, page: page, access: access) {
+            self.hit_count &+= 1
+            let mapping = self.entries[index].mapping
+            return .ok(translation_at_offset(mapping, effective: effective))
+        }
+        self.miss_count &+= 1
+        let mapping = translate(cpu, ram, effective: effective, access: access)?
+        self.entries[index] = TranslationEntry(generation: self.generation, effective_page: page,
+            msr: cpu.msr & translation_context_msr, sdr1: cpu.sdr1,
+            segment: cpu.segment[Int(effective >> 28)],
+            bats: if access == .fetch { cpu.ibat } else { cpu.dbat }, mapping: mapping)
+        // Faults are never cached. Filling does not commit R/C or any data;
+        // callers still preflight the whole instruction before commit_history.
+        return .ok(mapping)
+    }
+    // Caller has already certified this fetch's permissions, completed history
+    // and exact execution context. Preserve ordinary within-run ITLB residency:
+    // omitting the fill would expose a subsequent PTE write before tlbie.
+    // This is neither a new walk nor a resolve hit; the JIT counts fetch reuse.
+    mutating func reuse_fetch(_ cpu: borrowing Cpu, effective: u32, mapping: Translation) {
+        if !self.enabled || cpu.msr & msr_ir == 0 { return }
+        let page = effective & physical_page_mask
+        let index = translation_set(effective) // Fetch occupies the first bank.
+        if self.entries[index].matches(cpu, generation: self.generation, page: page, access: .fetch) { return }
+        self.entries[index] = TranslationEntry(generation: self.generation, effective_page: page,
+            msr: cpu.msr & translation_context_msr, sdr1: cpu.sdr1,
+            segment: cpu.segment[Int(effective >> 28)], bats: cpu.ibat, mapping: mapping)
+    }
+}
+func uncached_translations() -> TranslationCache { return TranslationCache(enabled: false) }
+
+public func translation_cache() -> TranslationCache { return TranslationCache() }
+
+public enum NativeDependencyProtection { case current; case stale; case untracked }

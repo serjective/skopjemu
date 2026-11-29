@@ -1,0 +1,150 @@
+import core
+import system
+
+// The caller supplies an unpublished, exclusively locked temporary file.
+// Write the header last and sync before publication; intermediate states
+// need not be crash consistent while the file is unreachable.
+
+public enum Preallocation: core.Equatable {
+    case off // only metadata is written; host space stays sparse
+    case metadata // QCOW2: every guest cluster is mapped, host space stays sparse
+    case full // every byte is written, so the host allocates the whole file
+}
+public struct QcowCreateOptions {
+    public let compat: QcowCompat = .v1_1
+    public let cluster_bytes: u64 = 65536
+    public let preallocation: Preallocation = .off
+    public let compression: CompressionType = .zlib
+    public let lazy_refcounts: Bool = false
+    public let backing: Optional<BackingReference> = .none
+}
+public struct VhdxCreateOptions {
+    public let fixed: Bool = false // subformat=fixed: payload space is reserved up front
+    public let block_bytes: u64 = 0 // 0 chooses a block size based on the virtual capacity.
+    public let log_bytes: u64 = 1024 * 1024
+    // With block_state_zero, unwritten blocks use PAYLOAD_BLOCK_ZERO in place of
+    // NOT_PRESENT. A fixed image still reserves the payload space, but the
+    // zero blocks do not map it.
+    public let zero_blocks: Bool = true
+}
+public enum CreateSpec {
+    case raw(Preallocation)
+    case qcow2(QcowCreateOptions)
+    case vhdx(VhdxCreateOptions)
+}
+public struct Measurement {
+    public let required_bytes: u64 // file size for the given contents
+    public let fully_allocated_bytes: u64 // file size if every guest byte were allocated
+}
+
+const sector_bytes: u64 = 512 // guest sector; every created capacity is a whole number of these
+const maximum_signed_offset: u64 = 0x7fffffffffffffff // largest size a host file offset can express
+
+func check_capacity(_ capacity: u64) -> Result<(), StaticString> {
+    // The runtime refuses empty and partial-sector images of every format, so
+    // creating one would only produce a file Skopjemu cannot attach.
+    if capacity == 0 || capacity % sector_bytes != 0 {
+        return .err("Skopjemu requires a nonzero image size in whole 512-byte sectors")
+    }
+    if capacity > maximum_signed_offset { return .err("The image size is too large") }
+    return .ok(())
+}
+
+// Streaming writer for a new image (skopjemu-img create, convert and dd).
+// Guest data arrives through store() in strictly increasing, non-overlapping
+// guest order; bytes never stored read as zeros. finish() completes the
+// metadata, writes the header last and syncs the file exactly once. Until
+// then the file is an unpublished temporary (host_filelock.Replacement), so
+// no intermediate state needs to be crash consistent.
+public protocol ImageBuilder {
+    mutating func store(_ file: inout system.File, _ data: ReadSpan<u8>, guest_offset: u64) -> Result<(), StaticString>
+    // Bytes that must read as zeros even over a backing file (convert -B).
+    // Images without a backing file read unstored bytes as zeros already, so
+    // only a builder with one (QcowBuilder) has anything to store.
+    mutating func store_zero(_ file: inout system.File, guest_offset: u64, bytes: u64) -> Result<(), StaticString> {
+        return .ok(())
+    }
+    mutating func finish(_ file: inout system.File) -> Result<(), StaticString>
+}
+
+public func image_builder(_ spec: borrowing CreateSpec, virtual_bytes: u64) -> Result<Unique<any ImageBuilder & Send>, StaticString> {
+    switch spec {
+    case .raw(let preallocation):
+        check_capacity(virtual_bytes)?
+        if preallocation == .metadata { return .err("Unsupported preallocation mode: metadata") }
+        let builder = RawBuilder(capacity: virtual_bytes, preallocation: preallocation)
+        return .ok(Unique<any ImageBuilder & Send>(core.unique(builder)))
+    case .qcow2(let options): return .ok(Unique<any ImageBuilder & Send>(core.unique(qcow_builder(options, virtual_bytes)?)))
+    case .vhdx(let options): return .ok(Unique<any ImageBuilder & Send>(core.unique(vhdx_builder(options, virtual_bytes)?)))
+    }
+}
+
+// Writes a new, empty image into `file`, which must be empty: a builder
+// that stores no data.
+public func create_image(_ file: inout system.File, _ spec: borrowing CreateSpec, virtual_bytes: u64) -> Result<(), StaticString> {
+    var builder = image_builder(spec, virtual_bytes: virtual_bytes)?
+    return builder.pointee.finish(&file)
+}
+
+// Raw output: guest bytes at their own offsets. Unstored ranges are left to
+// the regular file's zero-filled extension (sparse); full preallocation
+// writes those zeros so the host allocates them.
+struct RawBuilder: ImageBuilder {
+    let capacity: u64
+    let preallocation: Preallocation
+    var stored_end: u64 = 0
+    mutating func store(_ file: inout system.File, _ data: ReadSpan<u8>, guest_offset: u64) -> Result<(), StaticString> {
+        if guest_offset < self.stored_end || !image_range(guest_offset, u64(data.count), self.capacity) {
+            return .err("image data was stored out of order or beyond the image size")
+        }
+        if self.preallocation == .full && guest_offset > self.stored_end {
+            guard case .ok(_) = image_zero(&file, self.stored_end, guest_offset - self.stored_end) else { return .err("Could not preallocate raw image") }
+        }
+        guard case .ok(_) = image_write(&file, data, guest_offset) else { return .err("Could not write raw image data") }
+        self.stored_end = guest_offset + u64(data.count)
+        return .ok(())
+    }
+    mutating func finish(_ file: inout system.File) -> Result<(), StaticString> {
+        if self.preallocation == .full && self.stored_end < self.capacity {
+            guard case .ok(_) = image_zero(&file, self.stored_end, self.capacity - self.stored_end) else { return .err("Could not preallocate raw image") }
+        }
+        guard case .ok(let info) = file.info() else { return .err("Could not inspect new image") }
+        if u64(info.size) < self.capacity {
+            guard case .ok(_) = image_resize(&file, self.capacity) else { return .err("Could not resize raw image") }
+        }
+        guard case .ok(_) = image_sync(file) else { return .err("Could not sync new image") }
+        return .ok(())
+    }
+}
+
+// Size estimates for converting existing contents to this layout.
+// data_bytes is the cluster-rounded amount of allocated, nonzero source data.
+public func measure_converted_image(_ spec: borrowing CreateSpec, virtual_bytes: u64, data_bytes: u64) -> Result<Measurement, StaticString> {
+    switch spec {
+    case .raw(_):
+        // block/raw-format.c raw_measure: the source's length, unrounded.
+        return .ok(Measurement(required_bytes: virtual_bytes, fully_allocated_bytes: virtual_bytes))
+    case .qcow2(let options):
+        qcow_cluster_bits(options.cluster_bytes)?
+        let empty = qcow_measure(options, virtual_bytes)?
+        let aligned = round_up_to(virtual_bytes, options.cluster_bytes)
+        let data = if options.preallocation == .full { aligned } else { data_bytes }
+        return .ok(Measurement(required_bytes: empty.fully_allocated_bytes - aligned + data,
+            fully_allocated_bytes: empty.fully_allocated_bytes))
+    case .vhdx(_): return .err("Block driver 'vhdx' does not support size measurement")
+    }
+}
+
+// Size estimates for a new image of the given capacity with no source data.
+public func measure_new_image(_ spec: borrowing CreateSpec, virtual_bytes: u64) -> Result<Measurement, StaticString> {
+    switch spec {
+    case .raw(_):
+        // block/raw-format.c raw_measure: the length rounded up to sectors.
+        let bytes = (virtual_bytes + sector_bytes - 1) / sector_bytes * sector_bytes
+        return .ok(Measurement(required_bytes: bytes, fully_allocated_bytes: bytes))
+    case .qcow2(let options):
+        qcow_cluster_bits(options.cluster_bytes)?
+        return qcow_measure(options, virtual_bytes)
+    case .vhdx(_): return .err("Block driver 'vhdx' does not support size measurement")
+    }
+}

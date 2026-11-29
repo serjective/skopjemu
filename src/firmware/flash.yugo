@@ -1,0 +1,208 @@
+import core
+import base.checkpoint
+import host.digest as host_digest
+import base.mapped_memory
+import system
+import host.filelock as host_filelock
+import devices.storage
+
+// Intel P30 command set, two x16 chips on a 32-bit bus, as used by EDK II
+// OvmfPkg/VirtNorFlashDxe. The board supplies bank geometry and location.
+const read_array: u16 = 0xff
+const read_status: u16 = 0x70
+const clear_status: u16 = 0x50
+const read_id: u16 = 0x90
+const program_word: u16 = 0x40
+const program_word_alternate: u16 = 0x10
+const program_buffer: u16 = 0xe8
+const erase_setup: u16 = 0x20
+const lock_setup: u16 = 0x60
+const confirm: u16 = 0xd0
+const status_ready: u16 = 1 << 7 // write state machine complete
+const status_program_error: u16 = 1 << 4
+const status_erase_error: u16 = 1 << 5
+const status_locked: u16 = 1 << 1
+const flash_word_bytes: Int = 4 // two x16 devices in parallel
+const buffer_bytes: Int = 128 // 32 words, per EDK II's P30 buffer programming
+public enum FlashMode: core.Equatable { case array; case status; case identity; case word; case count; case data; case confirm_buffer; case erase; case lock }
+public struct Flash {
+    public mutating func checkpoint(_ archive: inout checkpoint.Archive) -> Result<(), StaticString> {
+        if self.persistence_failed { return .err("cannot save failed UEFI variables") }
+        archive.expect(self.region.base)?
+        archive.expect(self.region.size)?
+        archive.expect(self.block_bytes)?
+        // Writes are persisted before guest completion. Require the same bytes
+        // on reopening instead of rolling back an independently used NV image.
+        let bytes = self.region.snapshot()
+        archive.expect(host_digest.sha256(bytes.span())?)?
+        archive.field(&self.locks)?
+        archive.field(&self.mode)?
+        archive.field(&self.status)?
+        archive.field(&self.target)?
+        archive.field(&self.remaining)?
+        archive.field(&self.staging)?
+        if self.locks.count() != Int(self.region.size) / self.block_bytes || self.target < 0 ||
+            self.target >= Int(self.region.size) || self.remaining < 0 || self.remaining > buffer_bytes / flash_word_bytes ||
+            self.staging.count() > buffer_bytes { return .err("invalid saved flash state") }
+        return .ok(())
+    }
+    public var region: mapped_memory.Region
+    private var image: Unique<any storage.Image & Send>
+    private let block_bytes: Int
+    private var locks: core.Buffer<Bool>
+    private var mode: FlashMode = .array
+    // A partial host write cannot be rolled back. Refuse further execution or
+    // reset until a new session reopens the durable image.
+    private var persistence_failed: Bool = false
+    private var status: u16 = status_ready
+    private var target: Int = 0 // byte offset of the current program/erase/lock command
+    private var remaining: Int = 0 // 32-bit words still expected in a buffer program
+    private var staging: core.Buffer<u8>
+    public func array_mode() -> Bool { return self.mode == .array }
+    public mutating func reset() -> Result<(), StaticString> {
+        if self.persistence_failed { return .err("UEFI variables require reopening after a persistence failure") }
+        self.mode = .array
+        self.status = status_ready
+        self.staging.clear()
+        return .ok(())
+    }
+    mutating func persist(_ offset: Int, _ bytes: ReadSpan<u8>) -> Result<(), StaticString> {
+        self.persistence_failed = true
+        var done = 0
+        while done < bytes.count {
+            switch self.image.pointee.write_at(bytes[done..<bytes.count], offset: offset + done) {
+            case .err(let error): if error.kind != .interrupted { return .err("UEFI variables write failed") }
+            case .ok(let count):
+                if count <= 0 || count > bytes.count - done { return .err("UEFI variables short write") }
+                done += count
+            }
+        }
+        switch self.image.pointee.sync() { case .err(_): return .err("UEFI variables sync failed"); case .ok(_): {} }
+        // Guest observes completion only after host persistence. A host failure
+        // stops execution; never return a successful flash status for lost data.
+        self.region.write(offset, bytes)
+        self.persistence_failed = false
+        return .ok(())
+    }
+    mutating func program(_ offset: Int, _ bytes: ReadSpan<u8>) -> Result<(), StaticString> {
+        self.mode = .status
+        if self.locks[offset / self.block_bytes] { self.status |= status_locked | status_program_error; return .ok(()) }
+        for i in 0..<bytes.count {
+            let old = u8(self.region.read(offset + i, 1))
+            if bytes[i] & ~old != 0 { self.status |= status_program_error; return .ok(()) }
+        }
+        self.persist(offset, bytes)?
+        return .ok(())
+    }
+    public mutating func access(_ offset: u64, _ width: Int, _ write: Bool, _ value: u64) -> Result<u64, StaticString> {
+        if self.persistence_failed { return .err("UEFI variables require reopening after a persistence failure") }
+        if width != 1 && width != 2 && width != 4 && width != 8 { return .err("invalid flash access width") }
+        if offset >= self.region.size || u64(width) > self.region.size - offset { return .err("flash access outside bank") }
+        let index = Int(offset)
+        if !write {
+            if self.mode == .array { return .ok(self.region.read(index, width)) }
+            if width != flash_word_bytes || index % flash_word_bytes != 0 { return .err("flash status requires aligned 32-bit access") }
+            if self.mode == .identity {
+                let register = (index % self.block_bytes) / flash_word_bytes
+                // Read-ID word 2 is block lock configuration. Bit 0 means
+                // locked on each x16 chip: bits 0 and 16 on the combined bus.
+                if register == 2 { return .ok(if self.locks[index / self.block_bytes] { 0x00010001 } else { 0 }) }
+                return .err("unsupported flash identity register")
+            }
+            return .ok(u64(self.status) | (u64(self.status) << 16))
+        }
+        if width != flash_word_bytes || index % flash_word_bytes != 0 { return .err("flash commands require aligned 32-bit access") }
+        if self.mode == .word {
+            var bytes = core.buffer<u8>(capacity: flash_word_bytes)
+            little(&bytes, value, flash_word_bytes)
+            self.program(index, bytes.span())?
+            return .ok(0)
+        }
+        if self.mode == .data {
+            if index != self.target + self.staging.count() { return .err("nonsequential flash buffer write") }
+            little(&self.staging, value, flash_word_bytes)
+            self.remaining -= 1
+            if self.remaining == 0 { self.mode = .confirm_buffer }
+            return .ok(0)
+        }
+        let command = u16(truncating: value)
+        if command != u16(truncating: value >> 16) { return .err("flash chips received different commands") }
+        if self.mode == .count {
+            // P30 buffer count is words-minus-one, replicated on both chips.
+            let count = (Int(command) + 1) * flash_word_bytes
+            if count > buffer_bytes || self.target % buffer_bytes + count > buffer_bytes { return .err("flash buffer exceeds programming window") }
+            self.remaining = Int(command) + 1
+            self.staging.clear()
+            self.mode = .data
+        } else if self.mode == .confirm_buffer {
+            if command != confirm { return .err("missing flash buffer confirmation") }
+            // A separate owned copy keeps the commit borrow disjoint from state.
+            var bytes = core.buffer<u8>(capacity: self.staging.count())
+            for byte in self.staging.span() { bytes.append(byte) }
+            self.staging.clear()
+            self.program(self.target, bytes.span())?
+        } else if self.mode == .erase {
+            if command != confirm || index / self.block_bytes != self.target / self.block_bytes { return .err("invalid flash erase confirmation") }
+            self.mode = .status
+            let block = index / self.block_bytes
+            if self.locks[block] { self.status |= status_locked | status_erase_error }
+            else {
+                // Erase restores every cell bit to one; programming only clears.
+
+                let erased = core.buffer_repeating<u8>(255, count: self.block_bytes)
+                self.persist(block * self.block_bytes, erased.span())?
+            }
+        } else if self.mode == .lock {
+            // Lock setup is followed by 01h (lock) or D0h (unlock), in the
+            // same erase block. These locks survive a software VM reset.
+            if index / self.block_bytes != self.target / self.block_bytes || (command != 1 && command != confirm) { return .err("unsupported flash lock operation") }
+            self.locks[index / self.block_bytes] = command == 1
+            self.mode = .status
+        } else {
+            switch command {
+            case read_array: self.mode = .array
+            case read_status: self.mode = .status
+            case clear_status: self.status = status_ready; self.mode = .status
+            case read_id: self.mode = .identity
+            case program_word, program_word_alternate: self.mode = .word
+            case program_buffer: self.mode = .count; self.target = index
+            case erase_setup: self.mode = .erase; self.target = index
+            case lock_setup: self.mode = .lock; self.target = index
+            default: return .err("unsupported flash command")
+            }
+        }
+        return .ok(0)
+    }
+}
+public func open_flash(_ path: ReadSpan<u8>, base: u64, size: Int, block_bytes: Int) -> Result<Flash, StaticString> {
+    let file = host_filelock.open(path, writable: true)?
+    switch file.info() {
+    case .err(_): return .err("could not stat UEFI variables")
+    case .ok(let info): if info.kind != .regular || info.size != size { return .err("UEFI variables must be a regular file matching the flash bank size") }
+    }
+    return flash(storage.raw_image(consume file), base: base, size: size, block_bytes: block_bytes)
+}
+public func flash(_ backing: Unique<any storage.Image & Send>, base: u64, size: Int, block_bytes: Int) -> Result<Flash, StaticString> {
+    if block_bytes <= 0 || block_bytes % buffer_bytes != 0 || size <= 0 || size % block_bytes != 0 {
+        return .err("invalid flash geometry")
+    }
+    var image = consume backing
+    var region = mapped_memory.allocate_region(base, size)?
+    let chunk_bytes = 64 * 1024 // bounded host scratch, unrelated to erase geometry
+    var scratch = core.buffer_repeating<u8>(0, count: chunk_bytes)
+    var offset = 0
+    while offset < size {
+        let count = if size - offset < chunk_bytes { size - offset } else { chunk_bytes }
+        let destination = scratch.mutable_span()
+        switch image.pointee.read_at(inout destination[0..<count], offset: offset) {
+        case .err(let error): if error.kind != .interrupted { return .err("could not read UEFI variables") }
+        case .ok(let read):
+            if read <= 0 || read > count { return .err("truncated UEFI variables") }
+            let bytes = scratch.span()
+            region.write(offset, bytes[0..<read])
+            offset += read
+        }
+    }
+    return .ok(Flash(region: consume region, image: consume image, block_bytes: block_bytes,
+        locks: core.buffer_repeating<Bool>(false, count: size / block_bytes), staging: core.buffer<u8>(capacity: buffer_bytes)))
+}

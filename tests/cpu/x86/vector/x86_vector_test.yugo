@@ -1,0 +1,237 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import x86_page_fixture as paged
+import base.memory
+import test
+
+const data_address: u64 = 0x3000 // Aligned m128 data separate from code.
+const pending_mxcsr: u64 = 0x8041 // Unmasked IE plus FZ/DAZ: integer tests leave all bits intact.
+const preserved_flags: u64 = x86.reserved_flag | x86.direction_flag | x86.interrupt_flag
+func ram() -> memory.Ram {
+    let ranges = [memory.Range(base: 0, bytes: 16384)]
+    return test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+}
+func enable(_ cpu: inout x86.Cpu) {
+    if let old = cpu.controls {
+        var controls = old
+        controls.cr4 |= x86.cr4_osfxsr
+        cpu.controls = .some(controls)
+    }
+}
+func pending_flags(_ cpu: inout x86.Cpu) {
+    cpu.flags.set(preserved_flags | x86.arithmetic_flags)
+    cpu.flags.defer_arithmetic(x86.flags_add, width: 1, left: 127, right: 1, result: 128)
+}
+func same(_ actual: x86.Xmm, _ want: x86.Xmm) { assert(actual.low == want.low && actual.high == want.high) }
+func truth_flags(_ kind: Int) -> u64 {
+    // Empty SRC: both predicates. Subset: CF. Disjoint: ZF. Mixed: neither.
+    let outcomes: [u64; 4] = [x86.carry_flag | x86.zero_flag, x86.carry_flag, x86.zero_flag, 0]
+    return outcomes[kind]
+}
+@test func ptest_decode_requires_66_and_full_aligned_m128() {
+    for memory_source in [false,true] {
+        for rex in [u8(0x45),u8(0x4d)] {
+            // PTEST XMM8,XMM9/[R11]; REX.W does not change the 128-bit extent.
+            let code: [u8; 6] = [0x66,rex,0x0f,0x38,0x17,if memory_source { 0x03 } else { 0xc1 }]
+            let decoded = test.expect_ok(x86.decode(code[0..<6]))
+            assert(decoded.operation == .vector_test && decoded.destination.register == 8)
+            assert(decoded.destination.width == 16 && decoded.source.width == 16 && decoded.memory_alignment == 16)
+            if memory_source { assert(decoded.source.kind == .memory && decoded.source.address.base == 11) }
+            else { assert(decoded.source.kind == .vector_register && decoded.source.register == 9) }
+            for size in 0..<6 { assert(test.expect_err(x86.decode(code[0..<size])) == .need_byte) }
+        }
+    }
+    let protected: [u8; 5] = [0x66,0x0f,0x38,0x17,0xc1]
+    assert(test.expect_ok(x86.decode(protected[0..<5], mode: .protected32)).operation == .vector_test)
+    let no_prefix: [u8; 4] = [0x0f,0x38,0x17,0xc1]
+    let conflict: [u8; 6] = [0x66,0xf3,0x0f,0x38,0x17,0xc1]
+    let locked: [u8; 6] = [0xf0,0x66,0x0f,0x38,0x17,0x03]
+    assert(test.expect_err(x86.decode(no_prefix[0..<4])) == .unsupported)
+    assert(test.expect_err(x86.decode(conflict[0..<6])) == .unsupported)
+    assert(test.expect_err(x86.decode(locked[0..<6])) == .invalid)
+}
+@test func ptest_reduces_every_bit_and_preserves_both_operands() {
+    for form in 0..<3 {
+        let source = if form == 1 { 8 } else { 9 }
+        var memory = ram()
+        let code: [u8; 6] = [0x66,0x45,0x0f,0x38,0x17,if form == 2 { 0x03 } else { u8(0xc0 | (source & 7)) }]
+        test.expect_ok(memory.copy(code[0..<6], at: 0))
+        var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+        for bit in 0..<128 {
+            let one = u64(1) << u64(bit % 64)
+            let destination = x86.Xmm(low: if bit < 64 { one } else { 0 }, high: if bit >= 64 { one } else { 0 })
+            for kind in 0..<4 {
+                var input = if kind == 1 || kind == 3 { destination } else { x86.Xmm() }
+                if kind >= 2 {
+                    // The disjoint bit is in the opposite qword: a reduction
+                    // that accidentally ignores either half changes CF or ZF.
+                    if bit < 64 { input.high = one } else { input.low = one }
+                }
+                var cpu = x86.interpreter()
+                cpu.cpu.xmm[8] = destination
+                cpu.cpu.xmm[source] = input
+                cpu.cpu.gpr[11] = data_address
+                cpu.cpu.mxcsr = pending_mxcsr
+                pending_flags(&cpu.cpu)
+                test.expect_ok(memory.write(data_address, 8, input.low))
+                test.expect_ok(memory.write(data_address + 8, 8, input.high))
+                let old = cpu.cpu
+                jit.machine.cpu = old
+                assert(cpu.run(&memory, budget: 1).kind == .timeslice && jit.run(&memory, budget: 1).kind == .timeslice)
+                let want = if form == 1 { x86.carry_flag | (if kind == 0 { x86.zero_flag } else { 0 }) } else { truth_flags(kind) }
+                for actual in [cpu.cpu,jit.machine.cpu] {
+                    assert(actual.flags.read() == preserved_flags | want && actual.flags.operation == x86.flags_materialized)
+                    for register in 0..<16 {
+                        same(actual.xmm[register], old.xmm[register])
+                        assert(actual.gpr[register] == old.gpr[register])
+                    }
+                    assert(actual.mxcsr == pending_mxcsr && actual.retired == 1)
+                }
+            }
+        }
+        assert(jit.statistics.native_instructions == 512 && jit.statistics.compilations == 1 && jit.statistics.fallback_instructions == 0)
+    }
+}
+@test func ptest_flags_feed_conditions_and_carry_inside_and_between_native_blocks() {
+    // PTEST; SETC AL; SETZ CL; SETO DL; SETP BL; JZ over MOV EBP,1; ADC EDI,0.
+    // SETcc and the branch preserve flags, so ADC must consume PTEST's CF.
+    let code: [u8; 27] = [0x66,0x0f,0x38,0x17,0xc1,0x0f,0x92,0xc0,0x0f,0x94,0xc1,
+        0x0f,0x90,0xc2,0x0f,0x9a,0xc3,0x74,0x05,0xbd,1,0,0,0,0x83,0xd7,0]
+    for kind in 0..<4 {
+        for split in [false,true] {
+            var memory = ram()
+            test.expect_ok(memory.copy(code[0..<27], at: 0))
+            var cpu = x86.interpreter()
+            cpu.cpu.xmm[0] = x86.Xmm(low: 1)
+            cpu.cpu.xmm[1] = x86.Xmm(low: if kind == 1 || kind == 3 { 1 } else { 0 }, high: if kind >= 2 { 1 } else { 0 })
+            cpu.cpu.gpr[7] = 20
+            pending_flags(&cpu.cpu)
+            var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+            jit.machine.cpu = cpu.cpu
+            let want = truth_flags(kind)
+            let count = if want & x86.zero_flag != 0 { 7 } else { 8 }
+            if split {
+                assert(cpu.run(&memory, budget: 1).kind == .timeslice && jit.run(&memory, budget: 1).kind == .timeslice)
+            }
+            let remaining = count - (if split { 1 } else { 0 })
+            assert(cpu.run(&memory, budget: remaining).kind == .timeslice && jit.run(&memory, budget: remaining).kind == .timeslice)
+            for actual in [cpu.cpu,jit.machine.cpu] {
+                assert(actual.gpr[0] == (want & x86.carry_flag))
+                assert(actual.gpr[1] == (if want & x86.zero_flag != 0 { 1 } else { 0 }))
+                assert(actual.gpr[2] == 0 && actual.gpr[3] == 0)
+                assert(actual.gpr[5] == (if want & x86.zero_flag != 0 { 0 } else { 1 }))
+                assert(actual.gpr[7] == 20 + (want & x86.carry_flag) && actual.rip == 27)
+            }
+            assert(jit.statistics.native_instructions == u64(count) && jit.statistics.fallback_instructions == 0)
+        }
+    }
+}
+@test func ptest_memory_faults_preserve_deferred_flags_before_full_source_access() {
+    for paging in [x86.PagingMode.legacy32,.pae32,.long64] {
+        for native in [false,true] {
+            var memory = paged.ram()
+            var cpu = paged.engine(&memory, paging)
+            enable(&cpu.cpu)
+            let code: [u8; 5] = [0x66,0x0f,0x38,0x17,0x03] // PTEST XMM0,[RBX].
+            test.expect_ok(memory.copy(code[0..<5], at: paged.code_physical))
+            let last = paged.data_linear + paged.page_bytes - 16
+            cpu.cpu.gpr[3] = last + 8
+            cpu.cpu.xmm[0] = x86.Xmm(low: 99, high: 73)
+            cpu.cpu.mxcsr = pending_mxcsr
+            pending_flags(&cpu.cpu)
+            let old_flags = cpu.cpu.flags
+            var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+            jit.machine.cpu = cpu.cpu
+            for stage in 0..<2 {
+                let old_cr2 = if native { jit.machine.cpu.paging.cr2 } else { cpu.cpu.paging.cr2 }
+                let fault = if native { jit.run(&memory, budget: 1) } else { cpu.run(&memory, budget: 1) }
+                var stopped = if native { jit.machine.cpu } else { cpu.cpu }
+                assert(fault.kind == .guest_trap && fault.value == (if stage == 0 { 13 } else { 14 }))
+                assert(stopped.paging.cr2 == (if stage == 0 { old_cr2 } else { last + 16 }))
+                assert(stopped.flags.operation == old_flags.operation && stopped.flags.read() == old_flags.read())
+                assert(stopped.flags.left == old_flags.left && stopped.flags.right == old_flags.right && stopped.flags.result == old_flags.result)
+                assert(stopped.xmm[0].low == 99 && stopped.xmm[0].high == 73 && stopped.retired == 0 && stopped.mxcsr == pending_mxcsr)
+                stopped.gpr[3] = if stage == 0 { last + 16 } else { last }
+                if native { jit.machine.cpu = stopped } else { cpu.cpu = stopped }
+            }
+            assert((if native { jit.run(&memory, budget: 1) } else { cpu.run(&memory, budget: 1) }).kind == .timeslice)
+            let actual = if native { jit.machine.cpu } else { cpu.cpu }
+            assert(actual.flags.read() == preserved_flags | x86.carry_flag | x86.zero_flag && actual.retired == 1)
+            if native { assert(jit.statistics.fallback_instructions == 0) }
+        }
+    }
+}
+@test func cached_ptest_enable_faults_precede_operand_and_flags() {
+    var memory = ram()
+    let code: [u8; 5] = [0x66,0x0f,0x38,0x17,0x03]
+    test.expect_ok(memory.copy(code[0..<5], at: 0))
+    var cpu = x86.interpreter(mode: .protected32)
+    enable(&cpu.cpu)
+    cpu.cpu.gpr[3] = data_address
+    var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+    assert(jit.run(&memory, budget: 1).kind == .timeslice)
+    for stage in 0..<3 {
+        jit.machine.cpu.rip = 0
+        jit.machine.cpu.gpr[3] = 0x5001 // Unaligned/unbacked: control checks must take priority.
+        pending_flags(&jit.machine.cpu)
+        let old_flags = jit.machine.cpu.flags
+        var controls = test.expect_some(jit.machine.cpu.controls)
+        controls.cr0 |= x86.cr0_ts
+        if stage == 0 { controls.cr0 |= x86.cr0_em } else { controls.cr0 &= ~x86.cr0_em }
+        if stage == 1 { controls.cr4 &= ~x86.cr4_osfxsr } else { controls.cr4 |= x86.cr4_osfxsr }
+        jit.machine.cpu.controls = .some(controls)
+        let fault = jit.run(&memory, budget: 1)
+        assert(fault.kind == .guest_trap && fault.value == (if stage < 2 { 6 } else { 7 }))
+        assert(jit.machine.cpu.flags.operation == old_flags.operation && jit.machine.cpu.flags.read() == old_flags.read())
+        assert(jit.machine.cpu.retired == 1)
+    }
+    assert(jit.statistics.fallback_instructions == 0)
+}
+@test func dense_ptest_legacy_addresses_fit_native_ir_reservations() {
+    var memory = ram()
+    let instructions = 128
+    for index in 0..<instructions {
+        // PTEST XMM0,FS:[EBX+ECX*8+disp32] includes the full legacy address guards.
+        let code: [u8; 11] = [0x64,0x66,0x0f,0x38,0x17,0x84,0xcb,0,0,0,0]
+        test.expect_ok(memory.copy(code[0..<11], at: u64(index * 11)))
+    }
+    var cpu = x86.interpreter(mode: .protected32)
+    enable(&cpu.cpu)
+    cpu.cpu.fs.base = 0x1000
+    cpu.cpu.gpr[3] = data_address - cpu.cpu.fs.base - 8
+    cpu.cpu.gpr[1] = 1
+    cpu.cpu.mxcsr = pending_mxcsr
+    pending_flags(&cpu.cpu)
+    var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+    assert(jit.run(&memory, budget: instructions).kind == .timeslice)
+    assert(jit.machine.cpu.flags.read() == preserved_flags | x86.carry_flag | x86.zero_flag)
+    assert(jit.machine.cpu.mxcsr == pending_mxcsr && jit.machine.cpu.retired == u64(instructions))
+    assert(jit.statistics.native_instructions == u64(instructions) && jit.statistics.compilations > 1)
+    assert(jit.statistics.fallback_instructions == 0 && jit.statistics.predicate_helpers == 0)
+}
+@test func completed_ptest_flags_survive_later_fault_without_replay() {
+    var memory = paged.ram()
+    var cpu = paged.engine(&memory, .long64)
+    enable(&cpu.cpu)
+    // PTEST; MOVUPS [RBX],XMM0 across an absent tail page.
+    let code: [u8; 8] = [0x66,0x0f,0x38,0x17,0xc1,0x0f,0x11,0x03]
+    test.expect_ok(memory.copy(code[0..<8], at: paged.code_physical))
+    cpu.cpu.gpr[3] = paged.data_linear + paged.page_bytes - 8
+    cpu.cpu.xmm[0] = x86.Xmm(low: 1)
+    cpu.cpu.xmm[1] = x86.Xmm(low: 1)
+    cpu.cpu.mxcsr = pending_mxcsr
+    pending_flags(&cpu.cpu)
+    test.expect_ok(memory.write(paged.data_physical + paged.page_bytes - 8, 8, 99))
+    var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+    let fault = jit.run(&memory, budget: 2)
+    assert(fault.kind == .guest_trap && fault.value == 14 && jit.machine.cpu.retired == 1)
+    assert(jit.machine.cpu.rip == paged.code_linear + 5 && jit.machine.cpu.flags.read() == preserved_flags | x86.carry_flag)
+    assert(test.expect_ok(memory.read(paged.data_physical + paged.page_bytes - 8, 8)) == 99)
+    jit.machine.cpu.xmm[1] = x86.Xmm() // Replaying PTEST would now incorrectly set ZF.
+    jit.machine.cpu.gpr[3] -= 8
+    assert(jit.run(&memory, budget: 1).kind == .timeslice && jit.machine.cpu.retired == 2)
+    assert(jit.machine.cpu.flags.read() == preserved_flags | x86.carry_flag)
+    assert(test.expect_ok(memory.read(paged.data_physical + paged.page_bytes - 16, 8)) == 1)
+    assert(test.expect_ok(memory.read(paged.data_physical + paged.page_bytes - 8, 8)) == 0)
+    assert(jit.machine.cpu.mxcsr == pending_mxcsr && jit.statistics.fallback_instructions == 0)
+}

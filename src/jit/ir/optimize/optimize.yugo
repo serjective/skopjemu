@@ -1,0 +1,416 @@
+import core
+import jit.ir as jit_ir
+import jit.ir.simplify as jit_ir_simplify
+
+// At most maximum_nodes distinct expressions enter a value pass. Twice that
+// power-of-two capacity keeps open addressing at <=50% occupancy and bounds
+// lookup storage independently of guest data. Collisions always compare the
+// complete node; this index does not alter expression equivalence or ordering.
+const expression_slots: Int = jit_ir.maximum_nodes * 2
+
+// Heap scratch avoids large worker-stack temporaries; no reference may escape into returned IR.
+struct Scratch {
+    var mapping: core.Buffer<Int>
+    var constants: core.Buffer<Bool>
+    var values: core.Buffer<u64>
+    var zero_bits: core.Buffer<u64>
+    var expressions: core.Buffer<Int>
+    var expression_entries: core.Buffer<Int>
+    var expression_count: Int = 0
+    var live: core.Buffer<Bool>
+    var context_offsets: core.Buffer<u64>
+    var context_widths: core.Buffer<Int>
+    var context_values: core.Buffer<Int>
+    var context_dirty: core.Buffer<Bool>
+    mutating func clear_expressions() {
+        let buckets = self.expressions.mutable_span()
+        let entries = self.expression_entries.span()
+        for index in 0..<self.expression_count { buckets[entries[index]] = -1 }
+        self.expression_count = 0
+    }
+}
+func scratch() -> Scratch {
+    return Scratch(mapping: core.buffer_repeating<Int>(0, count: jit_ir.maximum_nodes),
+        constants: core.buffer_repeating<Bool>(false, count: jit_ir.maximum_nodes),
+        values: core.buffer_repeating<u64>(0, count: jit_ir.maximum_nodes),
+        zero_bits: core.buffer_repeating<u64>(0, count: jit_ir.maximum_nodes),
+        expressions: core.buffer_repeating<Int>(-1, count: expression_slots),
+        expression_entries: core.buffer_repeating<Int>(0, count: jit_ir.maximum_nodes),
+        live: core.buffer_repeating<Bool>(false, count: jit_ir.maximum_nodes),
+        context_offsets: core.buffer_repeating<u64>(0, count: jit_ir.maximum_nodes),
+        context_widths: core.buffer_repeating<Int>(0, count: jit_ir.maximum_nodes),
+        context_values: core.buffer_repeating<Int>(0, count: jit_ir.maximum_nodes),
+        context_dirty: core.buffer_repeating<Bool>(false, count: jit_ir.maximum_nodes))
+}
+public struct Workspace {
+    private var storage: Optional<Scratch> = .none
+    public mutating func optimize_validated(_ input: borrowing jit_ir.Program, state_bytes: Int,
+                                           cache_state: Bool = false, recover_state: Bool = true) -> Result<jit_ir.ValidatedProgram, StaticString> {
+        if case .none = borrow self.storage { self.storage = .some(scratch()) }
+        guard let storage = inout self.storage else { return .err("missing JIT optimizer workspace") }
+        // Already promoted IR retains its recovery contract under repeated value
+        // optimization. Do not independently promote its cold-exit state again.
+        if !cache_state || input.recovery.count() != 0 {
+            return optimize_values(input, &storage.pointee, state_bytes: state_bytes, source: .frontend)
+        }
+        let cached = cache_context(input, &storage.pointee, state_bytes: state_bytes, recover_state: recover_state)?
+        return optimize_values(cached, &storage.pointee, state_bytes: state_bytes, source: .promotion)
+    }
+}
+// Lazy construction leaves interpreter-only backends without optimizer storage.
+public func workspace() -> Workspace { return Workspace() }
+
+func shifted_source(_ program: borrowing jit_ir.Program, _ zeros: ReadSpan<u64>,
+                    source: Int, count: u64) -> Int {
+    let shift = count & 63 // Preserve the IR's modulo-64 shift rule.
+    if shift == 0 { return source }
+    let retained_bits = ~u64(0) << shift
+    var current = source
+    while true {
+        let node = program.nodes[current]
+        if node.operation != .bit_or && node.operation != .bit_xor { return current }
+        // OR/XOR cannot carry discarded low bits into the retained field.
+        // ADD cannot use this rule. Each step follows an earlier SSA input.
+        if zeros[node.right] & retained_bits == retained_bits { current = node.left }
+        else if zeros[node.left] & retained_bits == retained_bits { current = node.right }
+        else { return current }
+    }
+}
+func expression_slot(_ program: borrowing jit_ir.Program, _ buckets: ReadSpan<Int>,
+                     _ node: jit_ir.Node) -> Int {
+    // Word-wise mixing of operand identities and the immediate. The operation
+    // stays in the exact comparison below, avoiding dependence on enum layout.
+    // High immediate bits must influence the low bucket bits as well.
+    const word_prime: u64 = 1099511628211 // FNV's odd 64-bit mixing multiplier.
+    var hash = node.value
+    for operand in [node.left,node.right,node.third] { hash = (hash ^ u64(operand)) &* word_prime }
+    // Vigna's public-domain SplitMix64 finalizer (prng.di.unimi.it/splitmix.c):
+    // diffusion only, not a cryptographic hash or an
+    // architectural value. Exact equality, rather than the hash, proves reuse.
+    hash = (hash ^ (hash >> 30)) &* 0xbf58476d1ce4e5b9
+    hash = (hash ^ (hash >> 27)) &* 0x94d049bb133111eb
+    hash ^= hash >> 31
+    var slot = Int(hash & u64(expression_slots-1))
+    while buckets[slot] >= 0 {
+        let existing = program.nodes[buckets[slot]]
+        if node.operation == existing.operation && node.left == existing.left && node.right == existing.right &&
+           node.third == existing.third && node.value == existing.value { return slot }
+        slot = (slot+1) & (expression_slots-1)
+    }
+    return slot
+}
+
+// Local, deterministic optimizations only. The value pass preserves state-store
+// order. Context promotion snapshots dirty state at recoverable guards, committing at
+// other observation boundaries. Arbitrary helpers remain outside this IR.
+func fold(_ node: jit_ir.Node, _ left: u64, _ right: u64, _ third: u64) -> Optional<u64> {
+    let shift = right & 63
+    switch node.operation {
+    case .add: return .some(left &+ right)
+    case .subtract: return .some(left &- right)
+    case .multiply: return .some(left &* right)
+    case .divide_unsigned: return .some(if right == 0 { 0 } else { left / right })
+    case .divide_signed:
+        // Match total IR division without asking the host language to divide by
+        // zero or overflow its signed range on MIN/-1.
+        if right == 0 { return .some(0) }
+        let minimum: u64 = 1 << 63
+        if left == minimum && right == ~u64(0) { return .some(minimum) }
+        return .some(u64(truncating: i64(truncating: left) / i64(truncating: right)))
+    case .bit_and: return .some(left & right)
+    case .bit_or: return .some(left | right)
+    case .bit_xor: return .some(left ^ right)
+    case .shift_left: return .some(left << shift)
+    case .shift_right: return .some(left >> shift)
+    case .shift_signed: return .some(u64(truncating: i64(truncating: left) >> Int(shift)))
+    case .rotate_right: return .some(if shift == 0 { left } else { (left >> shift) | (left << (64 - shift)) })
+    case .equal: return .some(if left == right { 1 } else { 0 })
+    case .less_unsigned: return .some(if left < right { 1 } else { 0 })
+    case .less_signed: return .some(if i64(truncating: left) < i64(truncating: right) { 1 } else { 0 })
+    case .select: return .some(if left != 0 { right } else { third })
+    default: return .none
+    }
+}
+// Frontend IR needs full validation before indexing scratch. Locally promoted IR
+// needs size checks here; final output is fully validated before emission.
+enum ValueInput {
+    case frontend
+    case promotion
+}
+func optimize_values(_ input: borrowing jit_ir.Program, _ scratch: inout Scratch, state_bytes: Int,
+                     source: ValueInput) -> Result<jit_ir.ValidatedProgram, StaticString> {
+    switch source {
+    case .frontend: jit_ir.validate(input, state_bytes: state_bytes)?
+    case .promotion:
+        if input.nodes.count() == 0 || input.nodes.count() > jit_ir.maximum_nodes { return .err("invalid JIT IR block size") }
+        if input.recovery.count() > jit_ir.maximum_recovery_values { return .err("JIT recovery table exceeds budget") }
+    }
+    var rewritten = jit_ir.program(node_capacity: input.nodes.count(), recovery_capacity: input.recovery.count())
+    scratch.clear_expressions()
+    let mapping = scratch.mapping.mutable_span()
+    let constants = scratch.constants.mutable_span()
+    let values = scratch.values.mutable_span()
+    let zero_bits = scratch.zero_bits.mutable_span()
+    let expressions = scratch.expressions.mutable_span()
+    let expression_entries = scratch.expression_entries.mutable_span()
+    let live = scratch.live.mutable_span()
+    // Validated SSA assigns each used mapping before reading it. Node facts and
+    // liveness are reset when appending a node; unused tails need no clearing.
+    // Helpers also receive index zero for absent operands before the first node.
+    zero_bits[0] = 0
+    assert(expression_slots & (expression_slots-1) == 0)
+    var recovery_index = 0
+    var rounding_value = -1
+    var expression_count = 0
+    for index in 0..<input.nodes.count() {
+        let original = input.nodes[index]
+        let count = jit_ir.operands(original.operation)
+        var left = if count > 0 { mapping[original.left] } else { 0 }
+        let right = if count > 1 { mapping[original.right] } else { 0 }
+        let third = if count > 2 { mapping[original.third] } else { 0 }
+        if original.operation == .shift_right && constants[right] {
+            left = shifted_source(rewritten,zero_bits[0..<zero_bits.count],source: left,count: values[right])
+        }
+        var node = jit_ir.Node(operation: original.operation, left: left, right: right, third: third, value: original.value)
+        if node.operation == .fp_guard { rounding_value = -1 }
+        if node.operation == .fp_begin_operation {
+            // Only guard/begin replace the FP environment in this IR. Guest
+            // status merges below the rounding field can share a value after
+            // the shift rewrite above; control changes still produce a new
+            // SSA value and therefore retain the complete begin operation.
+            if rounding_value == left { node = jit_ir.Node(operation: .fp_reset_status) }
+            else { rounding_value = left }
+        }
+        if node.operation == .fp_from_bits || node.operation == .fp_to_bits {
+            let source = rewritten.nodes[left]
+            if (node.operation == .fp_from_bits && source.operation == .fp_to_bits) ||
+               (node.operation == .fp_to_bits && source.operation == .fp_from_bits) {
+                // Exact bit bridges are inverses. Forwarding keeps a scalar
+                // value in its FP register between adjacent guest operations.
+                mapping[index] = source.left
+                continue
+            }
+        }
+        if node.operation == .vector_low || node.operation == .vector_high {
+            let source = rewritten.nodes[left]
+            if source.operation == .vector_pack {
+                mapping[index] = if node.operation == .vector_low { source.left } else { source.right }
+                continue
+            }
+        }
+        if node.operation == .vector_pack {
+            let low = rewritten.nodes[left]
+            let high = rewritten.nodes[right]
+            // Context promotion forwards both qwords independently. Rejoin
+            // matching projections so a full vector stays in its host register.
+            if low.operation == .vector_low && high.operation == .vector_high && low.left == high.left {
+                mapping[index] = low.left
+                continue
+            }
+        }
+        if node.operation == .select && constants[left] {
+            mapping[index] = if values[left] != 0 { right } else { third }
+            continue
+        }
+        if count > 1 && constants[left] && constants[right] && (count < 3 || constants[third]) {
+            if let value = fold(node, values[left], values[right], values[third]) { node = jit_ir.Node(operation: .constant, value: value) }
+        }
+        let left_constant: Optional<u64> = if count > 0 && constants[left] { .some(values[left]) } else { .none }
+        let right_constant: Optional<u64> = if count > 1 && constants[right] { .some(values[right]) } else { .none }
+        // The whitelist in simplify includes only integer value operations.
+        // Guarded RAM reads and FP arithmetic remain observable even when an
+        // absorbing zero makes their computed value unnecessary.
+        switch jit_ir_simplify.simplify(node, left: left_constant, right: right_constant,
+                                       left_zero_bits: zero_bits[left], right_zero_bits: zero_bits[right]) {
+        case .unchanged: {}
+        case .value(let source):
+            mapping[index] = source
+            continue
+        case .constant(let value): node = jit_ir.Node(operation: .constant, value: value)
+        }
+        // Constants and pure expressions can be reused. Loads are deliberately
+        // excluded: an earlier state store may have changed their value.
+        var bucket = -1
+        if !jit_ir.observable(node.operation) && !jit_ir.context_load(node.operation) {
+            bucket = expression_slot(rewritten,expressions[0..<expressions.count],node)
+            let previous = expressions[bucket]
+            if previous >= 0 { mapping[index] = previous; continue }
+        }
+        let next = rewritten.nodes.count()
+        if bucket >= 0 {
+            expressions[bucket] = next
+            expression_entries[expression_count] = bucket
+            expression_count += 1
+        }
+        // Guards are observable, so cannot fold or CSE away. Their snapshots
+        // follow the same SSA substitutions as ordinary instruction operands.
+        while recovery_index < input.recovery.count() && input.recovery[recovery_index].guard_node == index {
+            let entry = input.recovery[recovery_index]
+            rewritten.recovery.append(jit_ir.RecoveryValue(guard_node: next, offset: entry.offset,
+                bytes: entry.bytes, source: mapping[entry.source]))
+            recovery_index += 1
+        }
+        rewritten.nodes.append(node)
+        mapping[index] = next
+        live[next] = false
+        constants[next] = node.operation == .constant
+        values[next] = if constants[next] { node.value } else { 0 }
+        zero_bits[next] = jit_ir_simplify.known_zero_bits(node, left: zero_bits[left], right: zero_bits[right],
+            third: zero_bits[third], count: right_constant)
+    }
+    // Commit occupied buckets before final validation can fail. The next call
+    // clears them even when this result is rejected (for example, empty IR).
+    scratch.expression_count = expression_count
+    // Stores are the observable roots. Walk uses backwards so chains feeding
+    // dead expressions disappear, while all context updates remain ordered.
+    for entry in rewritten.recovery.span() { live[entry.source] = true }
+    var live_nodes = 0
+    for step in 0..<rewritten.nodes.count() {
+        let index = rewritten.nodes.count() - step - 1
+        let node = rewritten.nodes[index]
+        if jit_ir.observable(node.operation) { live[index] = true }
+        let count = jit_ir.operands(node.operation)
+        if !live[index] { continue }
+        live_nodes += 1
+        if count == 0 { continue }
+        live[node.left] = true
+        if count > 1 { live[node.right] = true }
+        if count > 2 { live[node.third] = true }
+    }
+    var result = jit_ir.program(node_capacity: live_nodes, recovery_capacity: rewritten.recovery.count())
+    for index in 0..<rewritten.nodes.count() {
+        if !live[index] { continue }
+        let node = rewritten.nodes[index]
+        let count = jit_ir.operands(node.operation)
+        mapping[index] = result.emit(node.operation, if count > 0 { mapping[node.left] } else { 0 },
+            if count > 1 { mapping[node.right] } else { 0 }, third: if count > 2 { mapping[node.third] } else { 0 }, value: node.value)
+    }
+    for entry in rewritten.recovery.span() {
+        result.recovery.append(jit_ir.RecoveryValue(guard_node: mapping[entry.guard_node], offset: entry.offset,
+            bytes: entry.bytes, source: mapping[entry.source]))
+    }
+    // A translated guest instruction always writes PC, so an empty result
+    // indicates a broken frontend contract rather than an executable no-op.
+    return jit_ir.validate_owned(consume result, state_bytes: state_bytes)
+}
+
+// Context slots cannot alias guarded guest RAM. Forward the latest SSA value,
+// retaining dirty slots through recoverable guards and flushing at the block exit.
+// Helpers remain outside this IR; their arbitrary effects cannot be forwarded.
+func cache_context(_ input: borrowing jit_ir.Program, _ scratch: inout Scratch,
+                   state_bytes: Int, recover_state: Bool) -> Result<jit_ir.Program, StaticString> {
+    jit_ir.validate(input, state_bytes: state_bytes)?
+    // Promotion may expand this reservation. The following value pass still
+    // validates its complete output before using bounded scratch indices.
+    var result = jit_ir.program(node_capacity: input.nodes.count())
+    let mapping = scratch.mapping.mutable_span()
+    let offsets = scratch.context_offsets.mutable_span()
+    let widths = scratch.context_widths.mutable_span()
+    let values = scratch.context_values.mutable_span()
+    let dirty = scratch.context_dirty.mutable_span()
+    var slots = 0
+    var guarded_fp = false
+    for index in 0..<input.nodes.count() {
+        let node = input.nodes[index]
+        if node.operation == .fp_guard {
+            // Access controls cannot change inside a block. Only the first
+            // guard saves host state; explicit per-operation environments may
+            // subsequently change rounding and reset numerical status.
+            if guarded_fp { continue }
+            guarded_fp = true
+        }
+        let width = jit_ir.context_width(node.operation)
+        if width != 0 {
+            // Mixed-width aliases cannot forward independent values. Commit
+            // all cached state before changing the view, then reload normally.
+            var overlap = false
+            for slot in 0..<slots {
+                let intersects = node.value < offsets[slot] + u64(widths[slot]) && offsets[slot] < node.value + u64(width)
+                if intersects && (offsets[slot] != node.value || widths[slot] != width) { overlap = true }
+            }
+            if overlap {
+                for slot in 0..<slots {
+                    if dirty[slot] {
+                        let operation = if widths[slot] == 4 { jit_ir.Operation.store32 } else { jit_ir.Operation.store }
+                        let _ = result.emit(operation, values[slot], value: offsets[slot])
+                        dirty[slot] = false
+                    }
+                }
+                slots = 0
+            }
+            var slot = 0
+            while slot < slots && offsets[slot] != node.value { slot += 1 }
+            if slot == slots {
+                offsets[slot] = node.value
+                widths[slot] = width
+                // A new slot may reuse storage from a previous block or from
+                // before an overlapping-access flush in this same pass.
+                values[slot] = 0
+                dirty[slot] = false
+                slots += 1
+                if jit_ir.context_load(node.operation) { values[slot] = result.emit(node.operation, value: node.value) }
+            }
+            if jit_ir.context_store(node.operation) {
+                values[slot] = mapping[node.left]
+                if width == 4 {
+                    // A subsequent load32 observes the truncated stored word,
+                    // even when the original SSA value contains upper bits.
+                    let word_mask = result.constant(0xffffffff)
+                    values[slot] = result.emit(.bit_and, values[slot], word_mask)
+                }
+                dirty[slot] = true
+            } else { mapping[index] = values[slot] }
+            continue
+        }
+        if jit_ir.guard_exit(node.operation) {
+            var dirty_count = 0
+            for slot in 0..<slots { if dirty[slot] { dirty_count += 1 } }
+            let snapshot = recover_state && jit_ir.recoverable_guard(node.operation) &&
+                result.recovery.count() + dirty_count <= jit_ir.maximum_recovery_values
+            // Only the failure path observes this pre-instruction state. Keep
+            // slots dirty on success: a later snapshot must include all fields
+            // which still differ from the canonical CPU, not just new writes.
+            // FP permission guards and exhausted metadata budgets commit eagerly.
+            for slot in 0..<slots {
+                if dirty[slot] {
+                    if snapshot {
+                        result.recovery.append(jit_ir.RecoveryValue(guard_node: result.nodes.count(),
+                            offset: Int(offsets[slot]), bytes: widths[slot], source: values[slot]))
+                    } else {
+                        let operation = if widths[slot] == 4 { jit_ir.Operation.store32 } else { jit_ir.Operation.store }
+                        let _ = result.emit(operation, values[slot], value: offsets[slot])
+                        dirty[slot] = false
+                    }
+                }
+            }
+        }
+        let operands = jit_ir.operands(node.operation)
+        mapping[index] = result.emit(node.operation,
+            if operands > 0 { mapping[node.left] } else { 0 },
+            if operands > 1 { mapping[node.right] } else { 0 },
+            third: if operands > 2 { mapping[node.third] } else { 0 }, value: node.value)
+    }
+    for slot in 0..<slots {
+        if dirty[slot] {
+            let operation = if widths[slot] == 4 { jit_ir.Operation.store32 } else { jit_ir.Operation.store }
+            let _ = result.emit(operation, values[slot], value: offsets[slot])
+        }
+    }
+    return .ok(consume result)
+}
+public func optimize(_ input: borrowing jit_ir.Program, state_bytes: Int, cache_state: Bool = false,
+                     recover_state: Bool = true) -> Result<jit_ir.Program, StaticString> {
+    let validated = optimize_validated(input, state_bytes: state_bytes, cache_state: cache_state,
+        recover_state: recover_state)?
+    return .ok(jit_ir.into_program(consume validated))
+}
+// Preserve the final validation through emission. The input and the result of
+// context promotion are still checked before their indices feed another pass.
+public func optimize_validated(_ input: borrowing jit_ir.Program, state_bytes: Int, cache_state: Bool = false,
+                               recover_state: Bool = true) -> Result<jit_ir.ValidatedProgram, StaticString> {
+    // Convenience API for one-off callers. CPU engines retain a Workspace and
+    // call its method so allocation is paid only on their first compilation.
+    var workspace = workspace()
+    return workspace.optimize_validated(input, state_bytes: state_bytes,
+        cache_state: cache_state, recover_state: recover_state)
+}

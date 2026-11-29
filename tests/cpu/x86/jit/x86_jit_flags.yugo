@@ -1,0 +1,132 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import base.memory
+import test
+
+func fixture() -> memory.Ram {
+    let ranges = [memory.Range(base: 0, bytes: 16384)] // One macOS arm64 allocation page.
+    return test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+}
+func branch_expected(_ selector: Int, flags: u64) -> Bool {
+    // Jcc's sixteen architectural conditions, using independently supplied
+    // expected EFLAGS rather than either engine's deferred-flag calculation.
+    let carry = flags & 1 != 0
+    let parity = flags & 4 != 0
+    let zero = flags & 64 != 0
+    let sign = flags & 128 != 0
+    let overflow = flags & 2048 != 0
+    let conditions = [overflow, !overflow, carry, !carry, zero, !zero,
+        carry || zero, !carry && !zero, sign, !sign, parity, !parity,
+        sign != overflow, sign == overflow, zero || sign != overflow, !zero && sign == overflow]
+    return conditions[selector]
+}
+@test func native_branch_entry_reads_deferred_add_subtract_and_carry_at_every_width() {
+    var ram = fixture()
+    var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+    for width in [1, 2, 4, 8] {
+        let mask = if width == 8 { ~u64(0) } else { (u64(1) << u64(width * 8)) - 1 }
+        let sign = u64(1) << u64(width * 8 - 1)
+        for scenario in 0..<8 {
+            var operation = x86.flags_add
+            var left = mask
+            var right: u64 = 1
+            var result: u64 = 0
+            var carry: u64 = 0
+            var expected: u64 = 0x57 // Max + 1: CF,PF,AF,ZF and reserved bit 1.
+            if scenario == 1 {
+                operation = x86.flags_subtract
+                left = 0
+                result = mask
+                expected = 0x97 // 0 - 1: CF,PF,AF,SF.
+            } else if scenario == 2 {
+                left = sign - 1
+                result = sign
+                expected = if width == 1 { 0x892 } else { 0x896 } // Signed overflow; low-byte parity differs at width8.
+            } else if scenario == 3 {
+                operation = x86.flags_subtract
+                left = sign
+                result = sign - 1
+                expected = if width == 1 { 0x812 } else { 0x816 }
+            } else if scenario == 4 {
+                right = 0
+                carry = 1 // Max + 0 + carry wraps to zero.
+            } else if scenario == 5 {
+                operation = x86.flags_subtract
+                left = 0
+                right = mask
+                carry = 1 // 0 - max - borrow wraps to zero with CF and AF set.
+            } else if scenario == 6 {
+                left = 0
+                right = mask
+                carry = 1 // Result equals left; carry-in alone distinguishes the unsigned overflow.
+            } else if scenario == 7 {
+                operation = x86.flags_subtract
+                left = 0
+                right = 0
+                carry = 1 // Equal operands with borrow still set CF.
+                result = mask
+                expected = 0x97
+            }
+            for selector in 0..<16 {
+                let bytes: [u8; 2] = [0x70 | u8(selector), 2] // Jcc +2: target offset 4 or fallthrough 2.
+                test.expect_ok(ram.copy(bytes[0..<2], at: 0))
+                jit.machine.cpu = x86.Cpu()
+                jit.machine.cpu.flags.defer_arithmetic(operation, width: width, left: left, right: right,
+                                                       result: result, carry: carry)
+                assert(jit.machine.cpu.flags.read() == expected)
+                assert(jit.run(&ram, budget: 1).kind == .timeslice)
+                assert(jit.pc() == (if branch_expected(selector, flags: expected) { 4 } else { 2 }))
+                assert(jit.machine.cpu.flags.read() == expected)
+            }
+        }
+    }
+    assert(jit.statistics.fallback_instructions == 0)
+}
+@test func native_links_preserve_partial_carry_and_auxiliary_flags_without_runtime_materialization() {
+    // ADD AL,1; JMP 0x1000. A distinct page forces a separate native block.
+    let first: [u8; 7] = [0x04, 1, 0xe9, 0xf9, 0x0f, 0, 0]
+    // INC ECX preserves the byte ADD's CF; ADC EAX,0 consumes it.
+    let second: [u8; 6] = [0xff, 0xc1, 0x83, 0xd0, 0, 0xf4] // HLT bounds native lookahead, outside the run's budget.
+    var ram = fixture()
+    test.expect_ok(ram.copy(first[0..<7], at: 0))
+    test.expect_ok(ram.copy(second[0..<6], at: 0x1000))
+    var engine = x86.interpreter()
+    engine.cpu.gpr[0] = 255
+    var jit = test.expect_ok(x86_jit.create(consume engine, fallback: .error))
+    assert(jit.run(&ram, budget: 4).kind == .timeslice)
+    assert(jit.machine.cpu.gpr[0] == 1 && jit.machine.cpu.gpr[1] == 1 && jit.machine.cpu.flags.read() == 2)
+    assert(jit.machine.cpu.flags.operation == x86.flags_add && jit.machine.cpu.flags.width == 4)
+    // The second run can use the published link directly, without a runtime
+    // entry between these two pages and their differently sized flag tuples.
+    jit.machine.cpu = x86.Cpu()
+    jit.machine.cpu.gpr[0] = 255
+    let entries = jit.statistics.native_entries
+    assert(jit.run(&ram, budget: 4).kind == .timeslice)
+    assert(jit.statistics.native_entries == entries + 1 && jit.machine.cpu.gpr[0] == 1)
+
+    let logic: [u8; 2] = [0x30, 0xc0] // XOR AL,AL retains this profile's undefined AF.
+    test.expect_ok(ram.copy(logic[0..<2], at: 0x1000))
+    jit.machine.cpu = x86.Cpu()
+    jit.machine.cpu.gpr[0] = 15 // ADD 15+1 crosses the low-nibble boundary: AF=1.
+    assert(jit.run(&ram, budget: 3).kind == .timeslice)
+    assert(jit.machine.cpu.flags.read() == 0x56) // PF,AF,ZF and reserved bit 1; CF/OF clear.
+}
+@test func native_shift_materialization_and_fault_recovery_keep_deferred_flags_exact() {
+    // ADD AL,1; MOV RCX,[RBX]; SHR EAX,0. The first run faults on the
+    // middle load; retry with backed RAM must preserve the same flags through
+    // the masked-zero shift's materialized representation.
+    let bytes: [u8; 8] = [0x04, 1, 0x48, 0x8b, 0x0b, 0xc1, 0xe8, 0]
+    var ram = fixture()
+    test.expect_ok(ram.copy(bytes[0..<8], at: 0))
+    var engine = x86.interpreter()
+    engine.cpu.gpr[0] = 127
+    engine.cpu.gpr[3] = 16380 // Qword crosses the physical backing limit.
+    var jit = test.expect_ok(x86_jit.create(consume engine, fallback: .error))
+    assert(jit.run(&ram, budget: 3).kind == .fault)
+    assert(jit.machine.cpu.flags.read() == 0x892 && jit.machine.cpu.retired == 1 && jit.pc() == 2)
+    assert(jit.machine.cpu.flags.operation == x86.flags_add)
+    jit.machine.cpu.gpr[3] = 0x2000
+    assert(jit.run(&ram, budget: 2).kind == .timeslice)
+    assert(jit.machine.cpu.flags.read() == 0x892 && jit.machine.cpu.retired == 3 && jit.pc() == 8)
+    assert(jit.machine.cpu.flags.operation == x86.flags_materialized)
+}

@@ -1,0 +1,176 @@
+import base.checkpoint
+import core
+import devices.audio
+import base.diagnostics
+import base.lifecycle
+
+const audio_control_interface: u16 = 0
+const audio_stream_interface: u16 = 1
+const audio_clock_id: u16 = 4
+const audio_feature_id: u16 = 2
+const audio_out: u8 = 1
+// Feedback must pair with the same endpoint number in the opposite direction;
+// a different number can enumerate but leave the guest ignoring feedback.
+const audio_feedback_in: u8 = audio_out | direction_in
+const audio_packet_bytes: Int = 49 * audio.frame_bytes // nominal 48 frames/ms, plus one feedback frame
+const audio_current: u8 = 1 // UAC2 CUR, direction in bmRequestType
+const audio_range: u8 = 2 // UAC2 RANGE
+const audio_frequency: u16 = 1
+const audio_clock_valid: u16 = 2
+const audio_mute: u16 = 1
+const audio_volume: u16 = 2
+const volume_units_per_db: i32 = 256 // signed 8.8 dB on the USB wire
+const minimum_volume: i32 = -60 * volume_units_per_db
+
+// Windows usbaudio2 uses frames per service interval at our 1-ms cadence
+// instead of frames per microframe; keep that workaround opt-in.
+public enum AudioCompatibility: core.Equatable { case standard; case windows }
+
+public struct Audio: Device {
+    public mutating func checkpoint(_ archive: inout checkpoint.Archive) -> Result<(), StaticString> {
+        archive.tag("usb-audio")?
+        archive.expect(self.compatibility)?
+        archive.field(&self.selected)?
+        archive.field(&self.muted)?
+        archive.field(&self.volume)?
+        if self.selected > 1 || self.volume < minimum_volume || self.volume > 0 { return .err("invalid saved USB audio state") }
+        // Pause flushes host playback and feedback history. Reopen the selected
+        // stream while paused; board resume releases the host playback gate.
+        if archive.restoring() { self.backend.pointee.stream(self.selected == 1); self.feedback.reset() }
+        return .ok(())
+    }
+
+    private var backend: Unique<any audio.Backend>
+    private let compatibility: AudioCompatibility
+    private var selected: u8 = 0
+    private var muted: Bool = false
+    private var volume: i32 = 0
+    private var feedback: audio.Feedback
+    public func speed() -> Speed { return .high }
+    public func descriptor(_ kind: u8, _ index: u8) -> Optional<core.Array<u8>> {
+        if index == 0 && (kind == descriptor_configuration || kind == 7) {
+            return .some(audio_configuration(other_speed: kind == 7))
+        }
+        // IAD's miscellaneous/common/IAD identity groups AC and AS into one
+        // Windows composite function (USB IAD ECN). No proprietary driver ID.
+        if kind == descriptor_device && index == 0 {
+            return .some(device_descriptor(5, true, true, class_code: 0xef, subclass: 2, protocol_code: 1))
+        }
+        if kind == 6 && index == 0 {
+            let qualifier: [u8; 10] = [10, 6, 0, 2, 0xef, 2, 1, 64, 1, 0]
+            return .some(audio_bytes(qualifier[0..<10]))
+        }
+        return common_descriptor(kind, index, 5, "Skopjemu USB Audio", high_speed: true, serial: "audio-1")
+    }
+    public func alternate(_ interface: u16) -> Optional<u8> {
+        if interface == audio_control_interface { return .some(0) }
+        if interface == audio_stream_interface { return .some(self.selected) }
+        return .none
+    }
+    public mutating func select_alternate(_ interface: u16, _ alternate: u16) -> Bool {
+        if interface == audio_control_interface { return alternate == 0 }
+        if interface != audio_stream_interface || alternate > 1 { return false }
+        self.selected = u8(alternate)
+        self.feedback.reset()
+        self.backend.pointee.stream(alternate == 1)
+        return true
+    }
+    public func endpoint(_ address: u8) -> Bool {
+        return self.selected == 1 && self.isochronous_endpoint(address)
+    }
+    public func isochronous_endpoint(_ address: u8) -> Bool { return address == audio_out || address == audio_feedback_in }
+    public mutating func transfer(_ address: u8, _ output: ReadSpan<u8>, maximum: Int) -> Transfer { return .stall }
+    public mutating func isochronous(_ address: u8, _ output: ReadSpan<u8>, maximum: Int, microseconds: u64) -> Isochronous {
+        if !self.endpoint(address) { return .error }
+        if address == audio_feedback_in {
+            if maximum < 4 || output.count != 0 { return .error }
+            let rate = self.feedback.sample(self.backend.pointee.status(), microseconds: microseconds)
+            // Only the wire units change. The controller and host queue always
+            // measure feedback in standard 16.16 frames per 125-us microframe.
+            let wire_rate = if self.compatibility == .windows { u64(rate) * audio_service_microframes } else { u64(rate) }
+            var bytes = core.buffer<u8>(capacity: 4)
+            little(&bytes, wire_rate, 4)
+            return .data(core.freeze(consume bytes))
+        }
+        if output.count > audio_packet_bytes || output.count % audio.frame_bytes != 0 { return .error }
+        let pcm = audio.apply_gain(output, attenuation_db: Int(-self.volume / volume_units_per_db), muted: self.muted)
+        self.backend.pointee.submit(pcm)
+        return .accepted
+    }
+    public mutating func control(_ setup: Setup, _ output: ReadSpan<u8>) -> Transfer {
+        // Class/interface requests address an entity in wIndex's high byte;
+        // low byte is the AC interface. Only master channel zero is advertised.
+        if (setup.request_type != 0xa1 && setup.request_type != 0x21) || setup.index & 255 != audio_control_interface || setup.value & 255 != 0 { return .stall }
+        let entity = setup.index >> 8
+        let selector = setup.value >> 8
+        if entity == audio_clock_id {
+            if !setup.input() { return .stall } // read-only fixed clock
+            if selector == audio_frequency && setup.request == audio_current { return audio_reply(u64(audio.sample_rate), 4, setup.length) }
+            if selector == audio_clock_valid && setup.request == audio_current { return audio_reply(1, 1, setup.length) }
+            if selector == audio_frequency && setup.request == audio_range {
+                var bytes = core.buffer<u8>(capacity: 14)
+                little(&bytes, 1, 2) // one discrete frequency subrange
+                little(&bytes, u64(audio.sample_rate), 4)
+                little(&bytes, u64(audio.sample_rate), 4)
+                little(&bytes, 0, 4) // RES=0 for a discrete frequency
+                return data_prefix(bytes.span(), Int(setup.length))
+            }
+            return .stall
+        }
+        if entity != audio_feature_id { return .stall }
+        if selector == audio_mute && setup.request == audio_current {
+            if setup.input() { return audio_reply(if self.muted { 1 } else { 0 }, 1, setup.length) }
+            if output.count != 1 || output[0] > 1 { return .stall }
+            self.muted = output[0] != 0
+            return .ack
+        }
+        if selector != audio_volume { return .stall }
+        if setup.request == audio_range && setup.input() {
+            var bytes = core.buffer<u8>(capacity: 8)
+            little(&bytes, 1, 2)
+            little(&bytes, u64(65536 + minimum_volume), 2)
+            little(&bytes, 0, 2)
+            little(&bytes, u64(volume_units_per_db), 2)
+            return data_prefix(bytes.span(), Int(setup.length))
+        }
+        if setup.request != audio_current { return .stall }
+        if setup.input() { return audio_reply(u64(if self.volume < 0 { self.volume + 65536 } else { self.volume }), 2, setup.length) }
+        if output.count != 2 { return .stall }
+        let bits = i32(output[0]) | (i32(output[1]) << 8)
+        let volume = if bits >= 32768 { bits - 65536 } else { bits }
+        if volume < minimum_volume || volume > 0 || volume % volume_units_per_db != 0 { return .stall }
+        self.volume = volume
+        return .ack
+    }
+    public mutating func reset() {
+        self.selected = 0
+        self.muted = false
+        self.volume = 0
+        self.feedback.reset()
+        self.backend.pointee.stream(false)
+    }
+    public mutating func poll(_ milliseconds: u64) {}
+    public mutating func pause(_ paused: Bool) { self.backend.pointee.pause(paused); self.feedback.reset() }
+    public mutating func begin_retirement() { self.backend.pointee.begin_retirement() }
+    public mutating func poll_retirement() -> Result<lifecycle.Retirement, StaticString> { return self.backend.pointee.poll_retirement() }
+    public func capture_state(_ report: inout diagnostics.Report) {
+        audio.capture(self.backend.pointee.status(), &report)
+        report.value("alternate", u64(self.selected))
+        report.flag("windows_feedback", self.compatibility == .windows)
+        report.flag("muted", self.muted)
+        report.value("attenuation_db", u64(-self.volume / volume_units_per_db))
+    }
+}
+public func audio_device(_ backend: Unique<any audio.Backend>, compatibility: AudioCompatibility = .standard) -> Audio {
+    return Audio(backend: consume backend, compatibility: compatibility, feedback: audio.feedback())
+}
+func audio_reply(_ value: u64, _ bytes: Int, _ requested: u16) -> Transfer {
+    var result = core.buffer<u8>(capacity: bytes)
+    little(&result, value, bytes)
+    return data_prefix(result.span(), Int(requested))
+}
+func audio_bytes(_ bytes: ReadSpan<u8>) -> core.Array<u8> {
+    var result = core.buffer<u8>(capacity: bytes.count)
+    for byte in bytes { result.append(byte) }
+    return core.freeze(consume result)
+}

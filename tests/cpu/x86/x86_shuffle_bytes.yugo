@@ -1,0 +1,193 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import x86_page_fixture as paged
+import base.memory
+import test
+
+const data_address: u64 = 0x3000 // Aligned m128 control mask, separate from code.
+const pending_mxcsr: u64 = 0x8041 // FZ/DAZ and old unmasked IE: pure byte routing must preserve it.
+func ram() -> memory.Ram {
+    let ranges = [memory.Range(base: 0, bytes: 16384)]
+    return test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+}
+func enable(_ cpu: inout x86.Cpu) {
+    if let old = cpu.controls {
+        var controls = old
+        controls.cr4 |= x86.cr4_osfxsr
+        cpu.controls = .some(controls)
+    }
+}
+func packed(_ bytes: [u8; 16]) -> x86.Xmm {
+    var result = x86.Xmm()
+    for index in 0..<16 {
+        if index < 8 { result.low |= u64(bytes[index]) << u64(index * 8) }
+        else { result.high |= u64(bytes[index]) << u64((index - 8) * 8) }
+    }
+    return result
+}
+func pattern() -> [u8; 16] {
+    // Distinct nonzero byte values expose all cross-qword selections.
+    return [0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x18,0x19,0x1a,0x1b,0x1c,0x1d,0x1e,0x1f]
+}
+@test func three_byte_shuffle_decode_checks_prefixes_rex_and_truncation() {
+    for memory_source in [false,true] {
+        for rex in [u8(0x45),u8(0x4d)] {
+            // 66 0F38 00 /r PSHUFB XMM8,XMM9 or [R11]; REX.W ignored.
+            let bytes: [u8; 6] = [0x66,rex,0x0f,0x38,0x00,if memory_source { 0x03 } else { 0xc1 }]
+            let decoded = test.expect_ok(x86.decode(bytes[0..<6]))
+            assert(decoded.operation == .vector_shuffle_bytes && decoded.destination.register == 8)
+            assert(decoded.destination.width == 16 && decoded.source.width == 16 && decoded.memory_alignment == 16)
+            if memory_source { assert(decoded.source.kind == .memory && decoded.source.address.base == 11) }
+            else { assert(decoded.source.kind == .vector_register && decoded.source.register == 9) }
+            for count in 0..<6 { assert(test.expect_err(x86.decode(bytes[0..<count])) == .need_byte) }
+        }
+    }
+    let protected: [u8; 5] = [0x66,0x0f,0x38,0x00,0xc1]
+    assert(test.expect_ok(x86.decode(protected[0..<5], mode: .protected32)).operation == .vector_shuffle_bytes)
+    let mmx: [u8; 4] = [0x0f,0x38,0x00,0xc1]
+    let conflict: [u8; 6] = [0x66,0xf3,0x0f,0x38,0x00,0xc1]
+    let locked: [u8; 6] = [0xf0,0x66,0x0f,0x38,0x00,0x03]
+    let neighbor: [u8; 5] = [0x66,0x0f,0x38,0xdb,0xc1] // AESIMC XMM0,XMM1: a separate 0F 38 map entry.
+    let other: [u8; 5] = [0x66,0x0f,0x38,0xcf,0xc1] // GF2P8MULB XMM0,XMM1: GFNI is outside the profile.
+    assert(test.expect_ok(x86.decode(mmx[0..<4])).operation == .mmx_shuffle_bytes)
+    assert(test.expect_err(x86.decode(conflict[0..<6])) == .unsupported)
+    assert(test.expect_err(x86.decode(locked[0..<6])) == .invalid)
+    assert(test.expect_ok(x86.decode(neighbor[0..<5])).operation == .vector_aes_inverse_mix)
+    assert(test.expect_err(x86.decode(other[0..<5])) == .unsupported)
+}
+@test func every_control_byte_in_every_position_routes_original_bytes_or_zero() {
+    let data = pattern()
+    for form in 0..<3 {
+        let source = if form == 1 { 8 } else { 9 }
+        let memory_source = form == 2
+        var memory = ram()
+        let bytes: [u8; 6] = [0x66,0x4d,0x0f,0x38,0x00,if memory_source { 0x03 } else { u8(0xc0 | (source & 7)) }]
+        test.expect_ok(memory.copy(bytes[0..<6], at: 0))
+        var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+        for selector in 0..<256 {
+            var control: [u8; 16] = [0; 16]
+            for lane in 0..<16 { control[lane] = u8((selector + lane * 17) % 256) }
+            let input = if form == 1 { control } else { data }
+            var expected: [u8; 16] = [0; 16]
+            // Independent array lookup: each position sees every possible
+            // mask byte, including all ignored bits [6:4] and zero bit 7.
+            for lane in 0..<16 {
+                let mask = Int(control[lane])
+                expected[lane] = if mask >= 128 { 0 } else { input[mask % 16] }
+            }
+            var cpu = x86.interpreter()
+            cpu.cpu.xmm[8] = packed(data)
+            cpu.cpu.xmm[source] = packed(control)
+            cpu.cpu.gpr[11] = data_address
+            cpu.cpu.mxcsr = pending_mxcsr
+            cpu.cpu.flags.defer_arithmetic(x86.flags_add, width: 1, left: 127, right: 1, result: 128)
+            test.expect_ok(memory.write(data_address, 8, cpu.cpu.xmm[source].low))
+            test.expect_ok(memory.write(data_address + 8, 8, cpu.cpu.xmm[source].high))
+            let old = cpu.cpu
+            jit.machine.cpu = old
+            assert(cpu.run(&memory, budget: 1).kind == .timeslice && jit.run(&memory, budget: 1).kind == .timeslice)
+            let want = packed(expected)
+            for actual in [cpu.cpu,jit.machine.cpu] {
+                assert(actual.xmm[8].low == want.low && actual.xmm[8].high == want.high)
+                assert(actual.mxcsr == pending_mxcsr && actual.retired == 1 && actual.rip == 6)
+                assert(actual.flags.read() == old.flags.read() && actual.flags.operation == x86.flags_add)
+                if source != 8 { assert(actual.xmm[source].low == old.xmm[source].low && actual.xmm[source].high == old.xmm[source].high) }
+                for register in 0..<16 { assert(actual.gpr[register] == old.gpr[register]) }
+            }
+        }
+        assert(jit.statistics.native_instructions == 256 && jit.statistics.compilations == 1 && jit.statistics.fallback_instructions == 0)
+    }
+}
+@test func byte_shuffle_alignment_and_page_faults_precede_destination_update() {
+    for paging in [x86.PagingMode.legacy32,.pae32,.long64] {
+        for native in [false,true] {
+            var memory = paged.ram()
+            var cpu = paged.engine(&memory, paging)
+            enable(&cpu.cpu)
+            let bytes: [u8; 5] = [0x66,0x0f,0x38,0x00,0x03]
+            test.expect_ok(memory.copy(bytes[0..<5], at: paged.code_physical))
+            let last = paged.data_linear + paged.page_bytes - 16
+            test.expect_ok(memory.write(paged.data_physical + paged.page_bytes - 16, 8, 0x08090a0b0c0d0e0f))
+            test.expect_ok(memory.write(paged.data_physical + paged.page_bytes - 8, 8, 0x0001020304050607))
+            cpu.cpu.xmm[0] = packed(pattern())
+            cpu.cpu.gpr[3] = last + 8
+            cpu.cpu.mxcsr = pending_mxcsr
+            let original = cpu.cpu.xmm[0]
+            var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+            jit.machine.cpu = cpu.cpu
+            for stage in 0..<2 {
+                let old_cr2 = if native { jit.machine.cpu.paging.cr2 } else { cpu.cpu.paging.cr2 }
+                let fault = if native { jit.run(&memory, budget: 1) } else { cpu.run(&memory, budget: 1) }
+                var stopped = if native { jit.machine.cpu } else { cpu.cpu }
+                assert(fault.kind == .guest_trap && fault.value == (if stage == 0 { 13 } else { 14 }))
+                assert(stopped.paging.cr2 == (if stage == 0 { old_cr2 } else { last + 16 }))
+                assert(stopped.xmm[0].low == original.low && stopped.xmm[0].high == original.high && stopped.retired == 0)
+                assert(stopped.mxcsr == pending_mxcsr)
+                stopped.gpr[3] = if stage == 0 { last + 16 } else { last }
+                if native { jit.machine.cpu = stopped } else { cpu.cpu = stopped }
+            }
+            assert((if native { jit.run(&memory, budget: 1) } else { cpu.run(&memory, budget: 1) }).kind == .timeslice)
+            let actual = if native { jit.machine.cpu } else { cpu.cpu }
+            assert(actual.xmm[0].low == 0x18191a1b1c1d1e1f && actual.xmm[0].high == 0x1011121314151617)
+            if native { assert(jit.statistics.fallback_instructions == 0) }
+        }
+    }
+}
+@test func three_byte_rip_relative_shuffle_uses_complete_instruction_length() {
+    var memory = ram()
+    // Nine-byte PSHUFB XMM0,[RIP+7], with the aligned mask at guest address 16.
+    let bytes: [u8; 9] = [0x66,0x0f,0x38,0x00,0x05,7,0,0,0]
+    test.expect_ok(memory.copy(bytes[0..<9], at: 0))
+    test.expect_ok(memory.write(16, 8, 0x08090a0b0c0d0e0f))
+    test.expect_ok(memory.write(24, 8, 0x0001020304050607))
+    var cpu = x86.interpreter()
+    cpu.cpu.xmm[0] = packed(pattern())
+    var jit = test.expect_ok(x86_jit.create(x86.interpreter(), fallback: .error))
+    jit.machine.cpu = cpu.cpu
+    assert(cpu.run(&memory, budget: 1).kind == .timeslice && jit.run(&memory, budget: 1).kind == .timeslice)
+    for actual in [cpu.cpu,jit.machine.cpu] {
+        assert(actual.rip == 9 && actual.xmm[0].low == 0x18191a1b1c1d1e1f && actual.xmm[0].high == 0x1011121314151617)
+    }
+}
+@test func dense_dynamic_byte_shuffles_are_bounded_and_native() {
+    var memory = ram()
+    let instructions = 31 // Odd reversals leave the destination reversed across block boundaries.
+    let bytes: [u8; 5] = [0x66,0x0f,0x38,0x00,0xc1]
+    for index in 0..<instructions { test.expect_ok(memory.copy(bytes[0..<5], at: u64(index * 5))) }
+    var cpu = x86.interpreter()
+    cpu.cpu.xmm[0] = packed(pattern())
+    cpu.cpu.xmm[1] = x86.Xmm(low: 0x08090a0b0c0d0e0f, high: 0x0001020304050607)
+    cpu.cpu.mxcsr = pending_mxcsr
+    var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+    assert(jit.run(&memory, budget: instructions).kind == .timeslice)
+    assert(jit.machine.cpu.xmm[0].low == 0x18191a1b1c1d1e1f && jit.machine.cpu.xmm[0].high == 0x1011121314151617)
+    assert(jit.machine.cpu.mxcsr == pending_mxcsr && jit.machine.cpu.retired == u64(instructions))
+    assert(jit.statistics.native_instructions == u64(instructions) && jit.statistics.compilations > 1)
+    assert(jit.statistics.fallback_instructions == 0 && jit.statistics.predicate_helpers == 0)
+}
+@test func completed_shuffle_and_flags_survive_a_later_split_store_fault() {
+    var memory = paged.ram()
+    var cpu = paged.engine(&memory, .long64)
+    enable(&cpu.cpu)
+    // ADD CL,1; PSHUFB XMM0,XMM1; MOVUPS [RBX],XMM0.
+    let bytes: [u8; 11] = [0x80,0xc1,1,0x66,0x0f,0x38,0x00,0xc1,0x0f,0x11,0x03]
+    test.expect_ok(memory.copy(bytes[0..<11], at: paged.code_physical))
+    cpu.cpu.gpr[1] = 127
+    cpu.cpu.gpr[3] = paged.data_linear + paged.page_bytes - 8
+    cpu.cpu.xmm[0] = packed(pattern())
+    cpu.cpu.xmm[1] = x86.Xmm(low: 0x08090a0b0c0d0e0f, high: 0x0001020304050607)
+    test.expect_ok(memory.write(paged.data_physical + paged.page_bytes - 8, 8, 99))
+    var jit = test.expect_ok(x86_jit.create(consume cpu, fallback: .error))
+    let fault = jit.run(&memory, budget: 3)
+    assert(fault.kind == .guest_trap && fault.value == 14 && jit.machine.cpu.retired == 2)
+    assert(jit.machine.cpu.rip == paged.code_linear + 8)
+    assert(jit.machine.cpu.xmm[0].low == 0x18191a1b1c1d1e1f && jit.machine.cpu.xmm[0].high == 0x1011121314151617)
+    assert(jit.machine.cpu.flags.operation == x86.flags_add && jit.machine.cpu.flags.read() & x86.arithmetic_flags == 0x890)
+    assert(test.expect_ok(memory.read(paged.data_physical + paged.page_bytes - 8, 8)) == 99)
+    jit.machine.cpu.gpr[3] -= 8
+    assert(jit.run(&memory, budget: 1).kind == .timeslice && jit.machine.cpu.retired == 3)
+    // Replaying the shuffle would reverse the data a second time.
+    assert(test.expect_ok(memory.read(paged.data_physical + paged.page_bytes - 16, 8)) == 0x18191a1b1c1d1e1f)
+    assert(test.expect_ok(memory.read(paged.data_physical + paged.page_bytes - 8, 8)) == 0x1011121314151617)
+    assert(jit.statistics.fallback_instructions == 0)
+}

@@ -1,0 +1,262 @@
+import base.checkpoint
+import base.lifecycle
+import core
+import base.diagnostics
+import base.memory
+
+public enum QueueArea { case descriptors; case available; case used }
+public struct Notifications: checkpoint.Record {
+    // One bit per queue, bounded to 64 by the factory. Preserve queue identity
+    // for PCI MSI-X, even though MMIO coalesces every used-ring notification.
+    public var queues: u64 = 0
+    public var config: Bool = false
+}
+public struct Core {
+    public func capture_state(_ report: inout diagnostics.Report, requester: u64) {
+        report.group("virtio", requester)
+        report.value("device_id", u64(self.identity()))
+        report.value("status", u64(self.status))
+        report.value("negotiated_features", self.negotiated)
+        self.device.pointee.capture_state(&report)
+    }
+    public mutating func checkpoint(_ archive: inout checkpoint.Archive) -> Result<(), StaticString> {
+        if self.error != "" { return .err("reset the failed virtio device before suspending") }
+        let count = self.queues.count()
+        archive.expect(self.identity())?
+        archive.expect(self.device.pointee.features())?
+        archive.expect(count)?
+        archive.field(&self.queues)?
+        if self.queues.count() != count { return .err("invalid checkpoint virtqueue count") }
+        archive.field(&self.negotiated)?
+        archive.field(&self.status)?
+        archive.field(&self.observed_generation)?
+        archive.field(&self.events)?
+        // Accept only a status and feature set that status and feature writes
+        // reach (status.yugo proves that they keep this invariant).
+        if !negotiation_valid(self.status, self.negotiated, self.device.pointee.features() | version_1) {
+            return .err("invalid checkpoint virtio negotiation state")
+        }
+        return self.device.pointee.checkpoint(&archive)
+    }
+    private var device: Unique<any Device>
+    private var queues: core.Buffer<Queue>
+    private var negotiated: u64 = 0
+    private var status: u32 = 0
+    private var observed_generation: u32 = 0
+    private var events: Notifications = Notifications()
+    // Queues whose used ring already carries VIRTQ_USED_F_NO_NOTIFY. Not
+    // saved: guest RAM holds the flag, and a restored core writes it again.
+    private var advised: u64 = 0
+    public var error: StaticString = ""
+    public func identity() -> u32 { return self.device.pointee.device_id() }
+    public func queue_count() -> Int { return self.queues.count() }
+    public func config_size() -> u64 { return self.device.pointee.config_size() }
+    public func generation() -> u32 { return self.device.pointee.config_generation() }
+    public func device_status() -> u32 { return self.status }
+    public func feature_page(_ page: u32) -> u32 {
+        if page > 1 { return 0 }
+        return u32(truncating: (self.device.pointee.features() | version_1) >> (u64(page) * 32))
+    }
+    public func driver_page(_ page: u32) -> u32 {
+        if page > 1 { return 0 }
+        return u32(truncating: self.negotiated >> (u64(page) * 32))
+    }
+    public func queue_info(_ index: u32) -> Queue {
+        if Int(index) >= self.queues.count() { return queue() }
+        return self.queues[Int(index)]
+    }
+    public func config_read(_ offset: u64, _ width: Int) -> Result<u64, StaticString> {
+        return self.device.pointee.config_read(offset, width)
+    }
+    public mutating func config_write(_ offset: u64, _ width: Int, _ value: u64) -> Result<(), StaticString> {
+        return self.device.pointee.config_write(offset, width, value)
+    }
+    public mutating func take_notifications() -> Notifications {
+        let result = self.events
+        self.events = Notifications()
+        return result
+    }
+    public mutating func reset() {
+        self.device.pointee.reset()
+        for i in 0..<self.queues.count() {
+            self.queues[i] = queue()
+            self.queues[i].size = queue_limit
+        }
+        self.negotiated = 0
+        self.status = 0
+        self.advised = 0
+        self.events = Notifications()
+        self.observed_generation = self.generation()
+        self.error = ""
+    }
+    public mutating func broken(_ reason: StaticString) {
+        self.error = reason
+        self.status |= needs_reset
+        if self.status & driver_ok != 0 { self.events.config = true }
+        self.device.pointee.reset()
+    }
+    func running() -> Bool {
+        return status_running(self.status)
+    }
+    public mutating func set_status(_ value: u32) {
+        let offered = self.device.pointee.features() | version_1
+        switch status_write(self.status, value, self.negotiated, offered) {
+        case .reset: self.reset()
+        case .accepted(let status): self.status = status
+        case .broken(let reason):
+            switch reason {
+            case .transition: self.broken("invalid virtio status transition")
+            case .missing_acknowledge: self.broken("virtio DRIVER without ACKNOWLEDGE")
+            case .early_driver_ok: self.broken("virtio DRIVER_OK before FEATURES_OK")
+            }
+        }
+    }
+    public mutating func set_features(_ page: u32, _ value: u32) {
+        switch feature_write(self.status, self.negotiated, page, value) {
+        case .accepted(let negotiated): self.negotiated = negotiated
+        case .after_negotiation: self.broken("virtio features changed after negotiation")
+        case .unsupported_page: self.broken("unsupported virtio feature page")
+        case .ignored: {}
+        }
+    }
+    public mutating func notify(_ index: u32) {
+        // A notification is a hint; bounded polling also discovers new work.
+        if Int(index) >= self.queues.count() { self.broken("invalid virtio queue notification") }
+    }
+    mutating func configurable(_ index: u32) -> Bool {
+        if Int(index) >= self.queues.count() {
+            self.broken("configuration of absent virtqueue")
+            return false
+        }
+        if self.queues[Int(index)].ready {
+            self.broken("live virtqueue configuration changed")
+            return false
+        }
+        return true
+    }
+    public mutating func set_queue_size(_ index: u32, _ size: u32) {
+        if self.configurable(index) { self.queues[Int(index)].size = size }
+    }
+    public mutating func set_queue_address(_ index: u32, _ area: QueueArea, _ address: u64) {
+        if !self.configurable(index) { return }
+        switch area {
+        case .descriptors: self.queues[Int(index)].descriptors = address
+        case .available: self.queues[Int(index)].available = address
+        case .used: self.queues[Int(index)].used = address
+        }
+    }
+    public mutating func enable_queue(_ index: u32, _ ram: borrowing any memory.Dma) {
+        if Int(index) >= self.queues.count() { self.broken("configuration of absent virtqueue"); return }
+        if self.queues[Int(index)].ready { return }
+        for other in 0..<self.queues.count() {
+            if other == Int(index) || !self.queues[other].ready { continue }
+            if self.queues[other].metadata_overlaps(self.queues[Int(index)]) {
+                self.broken("overlapping virtqueue metadata")
+                return
+            }
+        }
+        switch self.queues[Int(index)].validate(ram) {
+        case .err(let reason): self.broken(reason)
+        case .ok(_): self.queues[Int(index)].ready = true
+        }
+    }
+    public mutating func stop_queue(_ index: u32) {
+        if Int(index) >= self.queues.count() { self.broken("configuration of absent virtqueue"); return }
+        // MMIO QueueReady=0 permits stopping a queue without RING_RESET. PCI
+        // does not expose this operation unless that separate feature exists.
+        self.device.pointee.stop_queue(Int(index))
+        self.advised &= ~(u64(1) << u64(index))
+        self.queues[Int(index)].pending = .none
+        self.queues[Int(index)].ready = false
+    }
+    // Whether a chain completed; false when the queue is empty or the device
+    // is still waiting for host work on its pending chain.
+    mutating func poll_queue(_ index: Int, _ ram: inout any memory.Dma) -> Result<Bool, StaticString> {
+        if !self.queues[index].ready { return .ok(false) }
+        let bit = u64(1) << u64(index)
+        if self.advised & bit == 0 && !self.device.pointee.notifications_needed(index) {
+            self.queues[index].advise_no_notify(&ram)?
+            self.advised |= bit
+        }
+        self.queues[index].take(ram)?
+        if let chain = self.queues[index].pending {
+            for queue in self.queues.span() {
+                if !queue.ready { continue }
+                for segment in chain.segments.span() {
+                    if queue.overlaps_ring(segment.physical, segment.length) { return .err("virtio buffer aliases queue metadata") }
+                }
+            }
+            if let written = self.device.pointee.process(index, chain, &ram, self.negotiated)? {
+                if u64(written) > chain.writable { return .err("virtio device returned excessive used length") }
+                if self.queues[index].complete(&ram, chain.head, written)? { self.events.queues |= u64(1) << u64(index) }
+                return .ok(true)
+            }
+        }
+        return .ok(false)
+    }
+    public mutating func begin_retirement() {
+        for i in 0..<self.queues.count() { self.stop_queue(u32(i)) }
+        self.device.pointee.begin_retirement()
+    }
+    public mutating func poll_retirement() -> Result<lifecycle.Retirement, StaticString> {
+        return self.device.pointee.poll_retirement()
+    }
+    // Host controls (for example a network cable or forwarding edit) take no
+    // DMA interface, so a PCI transport also runs them while bus mastering is
+    // off, before any driver has started (pci.Device.poll_background).
+    public mutating func poll_controls() { self.device.pointee.poll_controls() }
+    public mutating func pause(_ paused: Bool) { self.device.pointee.pause(paused) }
+    // A descriptor for the idle worker, only while the driver runs and a
+    // posted chain waits for host work (Device.idle_descriptor).
+    public mutating func idle_descriptor() -> Optional<i32> {
+        if !self.running() || self.error != "" { return .none }
+        var pending: u64 = 0
+        for index in 0..<self.queues.count() {
+            if let _ = self.queues[index].pending { pending |= u64(1) << u64(index) }
+        }
+        if pending == 0 { return .none }
+        return self.device.pointee.idle_descriptor(pending_queues: pending)
+    }
+    public mutating func poll(_ ram: inout any memory.Dma) {
+        switch self.poll_retirement() {
+        case .err(let reason): self.broken(reason); return
+        case .ok(_): {}
+        }
+        self.device.pointee.poll_controls()
+        if !self.running() { return }
+        switch self.device.pointee.poll() {
+        case .err(let reason): self.broken(reason); return
+        case .ok(_): {}
+        }
+        let generation = self.generation()
+        if generation != self.observed_generation {
+            self.observed_generation = generation
+            self.events.config = true
+        }
+        // A bounded number of chains per queue per checkpoint (one unless the
+        // device asks for a batch) prevents an unbounded guest loop. A batch
+        // still raises at most one notification per queue: events coalesce.
+        for i in 0..<self.queues.count() {
+            let budget = core.min(self.device.pointee.chains_per_poll(i), Int(self.queues[i].size))
+            var completed = 0
+            var progressing = true
+            while progressing && completed < budget {
+                switch self.poll_queue(i, &ram) {
+                case .err(let reason): self.broken(reason); return
+                case .ok(let progressed): progressing = progressed
+                }
+                completed += 1
+            }
+        }
+    }
+}
+public func device_core(_ device: Unique<any Device>) -> Core {
+    assert(device.pointee.queue_count() > 0 && device.pointee.queue_count() <= 64)
+    var queues = core.buffer<Queue>(capacity: device.pointee.queue_count())
+    for _ in 0..<device.pointee.queue_count() {
+        var state = queue()
+        state.size = queue_limit
+        queues.append(state)
+    }
+    return Core(device: consume device, queues: consume queues)
+}

@@ -1,0 +1,156 @@
+import core
+import base.diagnostics
+import base.lifecycle
+import base.memory
+import devices.pci
+import machines.powermac
+import test
+import sync
+
+const nvram_base: u64 = 0xffe00000 // Independent PowerMac byte-strided NVRAM window.
+const select_base: u64 = 0xf2800000
+const data_base: u64 = 0xf2c00000
+func empty_bus() -> powermac.BoardBus {
+    return powermac.board_bus(powermac.firmware_config(ram_bytes: 256 * 1024 * 1024), bridge: powermac.uninorth())
+}
+func access(_ bus: inout powermac.BoardBus, _ nvram: inout powermac.Nvram,
+            _ ram: borrowing memory.Ram, _ address: u64, _ width: Int,
+            write: Bool = false, value: u64 = 0) -> Optional<u64> {
+    return test.expect_ok(bus.access(&nvram, physical: address, width: width, write: write,
+        value: value, ram: memory.dma(ram).pointee))
+}
+
+@test func bus_routes_firmware_nvram_controller_and_all_three_configuration_pairs() {
+    let ram = test.expect_ok(memory.allocate(1024 * 1024))
+    var bus = empty_bus()
+    var nvram = powermac.nvram()
+    assert(access(&bus, &nvram, ram, 0xf0000510, 2, write: true) == .some(0)) // fw_cfg signature selector0.
+    for byte in core.static_bytes(b"QEMU") {
+        assert(access(&bus, &nvram, ram, 0xf0000512, 1) == .some(u64(byte)))
+    }
+    assert(access(&bus, &nvram, ram, nvram_base, 4) == .some(0xd9d97070)) // CHRP header, aliased byte lanes.
+    assert(access(&bus, &nvram, ram, 0xf8000000, 4) == .some(0x07000000)) // Revision7 on BE controller wires.
+    let selectors: [u64; 3] = [select_base, 0xf0800000, 0xf4800000]
+    let data: [u64; 3] = [data_base, 0xf0c00000, 0xf4c00000]
+    let slots: [u64; 3] = [0x80005800, 0x80005800, 0x80007000] // Main/AGP device11, internal device14.
+    let identities: [u64; 3] = [0x001f106b, 0x0020106b, 0x001e106b]
+    for index in 0..<3 {
+        assert(access(&bus, &nvram, ram, selectors[index], 4, write: true, value: slots[index]) == .some(0))
+        assert(access(&bus, &nvram, ram, data[index], 4) == .some(identities[index]))
+    }
+    assert(access(&bus, &nvram, ram, 0xff004000, 1) == .some(0)) // Approved high unassigned interval only.
+    for address in [u64(0), u64(0xfff00000), u64(0xfe000000), u64(0x100000000)] {
+        assert(access(&bus, &nvram, ram, address, 1) == .none) // RAM/ROM/unassigned ownership stays outside.
+    }
+}
+
+@test func malformed_known_regions_do_not_fall_through_or_consume_firmware_bytes() {
+    let ram = test.expect_ok(memory.allocate(1024 * 1024))
+    var bus = empty_bus()
+    var nvram = powermac.nvram()
+    let bad_addresses: [u64; 5] = [0xf0000512, nvram_base, select_base, 0xf8000000, 0xffdfffff]
+    let widths = [2, 8, 1, 1, 4]
+    for index in 0..<5 {
+        test.expect_err(bus.access(&nvram, physical: bad_addresses[index], width: widths[index],
+            write: false, ram: memory.dma(ram).pointee))
+    }
+    // Select signature and prove a rejected data width does not advance it.
+    let _ = access(&bus, &nvram, ram, 0xf0000510, 2, write: true)
+    test.expect_err(bus.access(&nvram, physical: 0xf0000512, width: 4, write: false, ram: memory.dma(ram).pointee))
+    assert(access(&bus, &nvram, ram, 0xf0000512, 1) == .some(u64(b'Q')))
+}
+
+@test func replacing_volatile_bus_preserves_nvram_and_resets_configuration_selection() {
+    let ram = test.expect_ok(memory.allocate(1024 * 1024))
+    var bus = empty_bus()
+    var nvram = powermac.nvram()
+    let _ = access(&bus, &nvram, ram, nvram_base + 32, 1, write: true, value: 0xa5)
+    let _ = access(&bus, &nvram, ram, select_base, 4, write: true, value: 0x80005800)
+    bus.begin_retirement()
+    assert(test.expect_ok(bus.poll_retirement()) == .retired)
+    test.expect_ok(nvram.reset()) // Failed backing must veto reset; its existing tests cover I/O failures.
+    bus = empty_bus()
+    assert(access(&bus, &nvram, ram, nvram_base + 33, 1) == .some(0xa5))
+    assert(access(&bus, &nvram, ram, select_base, 4) == .some(0))
+    assert(access(&bus, &nvram, ram, data_base, 4) == .some(0xffffffff))
+}
+
+struct ServiceState {
+    var polls: Int = 0
+    var ticks: Int = 0
+    var cancellations: Int = 0
+    var retirement_polls: Int = 0
+    var pending: Bool = true
+    var failure: Bool = false
+    var request: Optional<lifecycle.MachineRequest> = .some(.reset)
+}
+struct ServiceDevice: pci.Device {
+    let state: sync.Shared<Mutex<ServiceState>>
+    func identity() -> pci.Identity { return pci.Identity(vendor: 0x1234, device: 0x5678, class_code: 0xff0000) }
+    func bar(_ index: Int) -> pci.BarDefinition { return pci.BarDefinition() }
+    func capabilities() -> core.Array<u8> { return core.freeze(core.buffer<u8>(capacity: 0)) }
+    func irq() -> Bool { return false }
+    mutating func reset() {}
+    mutating func poll(_ ram: inout any memory.Dma) {} // Integrated work is independent of PCI BME.
+    mutating func poll_integrated_dma(_ ram: inout any memory.Dma) -> Result<(), StaticString> {
+        core.lock_mutex(self.state.pointee).pointee.polls += 1
+        return .ok(())
+    }
+    mutating func tick(_ microseconds: u64) { core.lock_mutex(self.state.pointee).pointee.ticks += 1 }
+    func next_tick_microseconds() -> Optional<u64> { return .some(100) } // Fixed test deadline, microseconds.
+    mutating func take_machine_request() -> Optional<lifecycle.MachineRequest> {
+        let state = core.lock_mutex(self.state.pointee)
+        let request = state.pointee.request
+        state.pointee.request = .none
+        return request
+    }
+    mutating func begin_retirement() { core.lock_mutex(self.state.pointee).pointee.cancellations += 1 }
+    mutating func poll_retirement() -> Result<lifecycle.Retirement, StaticString> {
+        let state = core.lock_mutex(self.state.pointee)
+        state.pointee.retirement_polls += 1
+        if state.pointee.failure { return .err("injected host retirement failure") }
+        return .ok(if state.pointee.pending { .pending } else { .retired })
+    }
+    mutating func access(_ bar: Int, _ offset: u64, _ width: Int, _ write: Bool,
+                         _ value: u64, _ ram: borrowing any memory.Dma) -> Result<u64, StaticString> {
+        return .err("test service has no BAR")
+    }
+}
+
+@test func retirement_closes_cpu_dma_clock_and_request_paths_before_polling_host_work() {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    let state = sync.shared(core.mutex(ServiceState()))
+    var host = powermac.uninorth()
+    host.bus.attach(pci.endpoint(0x68, pin: 1, Unique<any pci.Device>(core.unique(ServiceDevice(state: state))))) // Slot13.
+    var bus = powermac.board_bus(powermac.firmware_config(ram_bytes: 256 * 1024 * 1024), bridge: consume host)
+    var nvram = powermac.nvram()
+    test.expect_err(bus.poll_retirement())
+    assert(bus.take_machine_request() == .some(.reset) && bus.take_machine_request() == .none)
+    bus.tick(50)
+    test.expect_ok(bus.poll(&memory.dma_mut(&ram).pointee))
+    assert(bus.next_poll_microseconds() == .some(100))
+    bus.begin_retirement()
+    bus.begin_retirement() // Idempotent cancellation, including while pending.
+    assert(test.expect_ok(bus.poll_retirement()) == .pending)
+    core.lock_mutex(state.pointee).pointee.failure = true
+    test.expect_err(bus.poll_retirement()) // A host failure is not successful retirement.
+    core.lock_mutex(state.pointee).pointee.request = .some(.power_off)
+    assert(bus.take_machine_request() == .none && bus.next_poll_microseconds() == .none)
+    test.expect_err(bus.access(&nvram, physical: nvram_base, width: 1, write: true, value: 0,
+        ram: memory.dma(ram).pointee))
+    test.expect_err(bus.poll(&memory.dma_mut(&ram).pointee))
+    bus.tick(1000)
+    var report = diagnostics.report()
+    bus.capture_state(&report) // Read-only diagnostics remain available after cancellation.
+    {
+        let observed = core.lock_mutex(state.pointee)
+        assert(observed.pointee.polls == 1 && observed.pointee.ticks == 1 && observed.pointee.cancellations == 1)
+        assert(observed.pointee.request == .some(.power_off))
+        observed.pointee.pending = false
+        observed.pointee.failure = false
+    }
+    assert(test.expect_ok(bus.poll_retirement()) == .retired)
+    assert(core.lock_mutex(state.pointee).pointee.retirement_polls == 3)
+    test.expect_err(bus.poll(&memory.dma_mut(&ram).pointee)) // Retired cannot silently become active again.
+    assert(test.expect_ok(nvram.access(nvram_base, width: 1, write: false)) == 0x70) // Retired write did not mutate persistent cells.
+}

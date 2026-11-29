@@ -1,0 +1,345 @@
+import base.diagnostics
+import core
+import test
+import base.memory
+import devices.pci
+import devices.virtio
+import sync
+
+// Independent PCI/VIRTIO wire fixtures. The test aperture is deliberately not
+// the Arm machine's aperture: reusable PCI code must not depend on that wiring.
+const aperture: u64 = 0x20000000
+const device_config: u64 = 1 << 15 // bus 0, device 1, function 0 in ECAM
+const ram_base: u64 = 0x40000000
+const descriptors: u64 = ram_base + 0x1000
+const available: u64 = ram_base + 0x2000
+const used: u64 = ram_base + 0x3000
+const payload: u64 = ram_base + 0x4000
+struct State { var polls: Int = 0; var requests: Int = 0; var generation: u32 = 0; var controls: Int = 0 }
+struct Probe: virtio.Device {
+    let state: sync.Shared<Mutex<State>>
+    func device_id() -> u32 { return 4 } // entropy ID; deterministic test-only source
+    func queue_count() -> Int { return 1 }
+    func features() -> u64 { return 0 }
+    func config_size() -> u64 { return 4 } // test-only configuration register
+    func config_generation() -> u32 { return core.lock_mutex(self.state.pointee).pointee.generation }
+    func config_read(_ offset: u64, _ width: Int) -> Result<u64, StaticString> { return .ok(0) }
+    mutating func config_write(_ offset: u64, _ width: Int, _ value: u64) -> Result<(), StaticString> { return .err("read only") }
+    mutating func reset() {}
+    mutating func stop_queue(_ index: Int) {}
+    mutating func poll() -> Result<(), StaticString> {
+        core.lock_mutex(self.state.pointee).pointee.polls += 1
+        return .ok(())
+    }
+    mutating func poll_controls() { core.lock_mutex(self.state.pointee).pointee.controls += 1 }
+    mutating func process(_ index: Int, _ chain: borrowing virtio.Chain, _ ram: inout any memory.Dma, _ features: u64) -> Result<Optional<u32>, StaticString> {
+        core.lock_mutex(self.state.pointee).pointee.requests += 1
+        let bytes: [u8; 1] = [0x5a] // observable fixture byte, ASCII Z
+        chain.scatter(&ram, 0, bytes[0..<1])?
+        return .ok(.some(1))
+    }
+}
+func attach(_ bus: inout pci.Bus, _ state: sync.Shared<Mutex<State>>, _ bdf: u16 = 8, _ pin: Int = 0, msix: Bool = false) {
+    let transport = virtio.pci_transport(Unique<any virtio.Device>(core.unique(Probe(state: state))), msix: msix)
+    bus.attach(pci.endpoint(bdf, pin: pin, Unique<any pci.Device>(core.unique(consume transport))))
+}
+@test func msix_masks_pending_and_validation() {
+    var vectors = pci.msix(2)
+    // Independent PCI wire values: vector 0 address may be zero; vector 1
+    // exercises all 64 address bits. Each 16-byte entry ends in Mask[0].
+    let destination: u64 = 0x123456789abc0000
+    let _ = test.expect_ok(vectors.table(16, 8, true, destination))
+    let _ = test.expect_ok(vectors.table(24, 4, true, 37))
+    vectors.signal(1)
+    vectors.signal(1) // a masked vector coalesces into a single pending bit
+    assert(test.expect_ok(vectors.pending(0, 8)) == 2)
+    test.expect_none(vectors.next_message()) // disabled capability
+    vectors.set_control(0x8000) // MessageControl.Enable[15]
+    test.expect_none(vectors.next_message()) // per-vector reset mask still set
+    test.expect_err(vectors.table(31, 4, true, 0)) // unaligned, no partial unmask
+    assert(test.expect_ok(vectors.table(28, 4, false, 0)) == 1)
+    let _ = test.expect_ok(vectors.table(28, 4, true, 0xfffffffe)) // reserved bits are ignored
+    vectors.set_control(0xc000) // global FunctionMask[14] retains pending
+    test.expect_none(vectors.next_message())
+    vectors.set_control(0x8000)
+    let message = test.expect_some(vectors.next_message())
+    assert(message.address == destination && message.data == 37)
+    assert(test.expect_ok(vectors.pending(0, 8)) == 0)
+    test.expect_none(vectors.next_message())
+    let _ = test.expect_ok(vectors.table(12, 4, true, 0))
+    vectors.signal(0)
+    assert(test.expect_some(vectors.next_message()).address == 0)
+    vectors.set_control(0xffff)
+    assert(vectors.control() == 0xc001) // size is read-only, two entries minus one
+    test.expect_err(vectors.pending(8, 8))
+    test.expect_err(vectors.table(32, 8, true, 0))
+}
+@test func virtio_msix_queue_configuration_and_bus_master_gate() {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    let state = sync.shared(core.mutex(State()))
+    var bus = pci.bus(pci.Window(base: aperture, bytes: 1024 * 1024))
+    attach(&bus, state, msix: true)
+    assert(cfg(&bus, ram, 0x85, 1) == 0x98) // last vendor capability links MSI-X
+    assert(cfg(&bus, ram, 0x98) == 0x00010011) // capability ID and two vectors
+    assert(cfg(&bus, ram, 0x9c) == 0x4000 && cfg(&bus, ram, 0xa0) == 0x5000)
+    map(&bus, ram)
+    negotiate(&bus, ram)
+    // Table entry 0 is configuration, entry 1 the queue. Use a deliberately
+    // non-Arm destination to prove the PCI layer only produces memory messages.
+    let address: u64 = 0x1234000056780000
+    write(&bus, ram, 0x4010, 8, address)
+    write(&bus, ram, 0x4018, 4, 55)
+    write(&bus, ram, 0x401c, 4, 0)
+    write(&bus, ram, 0x4000, 8, address)
+    write(&bus, ram, 0x4008, 4, 56)
+    write(&bus, ram, 0x400c, 4, 0)
+    setcfg(&bus, ram, 0x9a, 0x8000, 2)
+    write(&bus, ram, 26, 2, 2) // nonexistent vector reports NO_VECTOR
+    assert(read(&bus, ram, 26, 2) == 0xffff)
+    write(&bus, ram, 26, 2, 1)
+    write(&bus, ram, 16, 2, 0)
+    request(&ram)
+    setcfg(&bus, ram, 4, 6, 2)
+    bus.poll(&memory.dma_mut(&ram).pointee)
+    assert(!bus.irq(0)) // MSI-X suppresses INTx independently of Command.INTxDisable
+    setcfg(&bus, ram, 4, 2, 2) // BME off retains the already-pending memory write
+    test.expect_none(bus.next_message())
+    assert(read(&bus, ram, 0x5000, 8) == 2)
+    setcfg(&bus, ram, 4, 6 | (1 << 10), 2)
+    let queue = test.expect_some(bus.next_message())
+    assert(queue.requester == 8 && queue.message.address == address && queue.message.data == 55)
+    core.lock_mutex(state.pointee).pointee.generation += 1
+    bus.poll(&memory.dma_mut(&ram).pointee)
+    assert(test.expect_some(bus.next_message()).message.data == 56)
+    // Status=0 unmaps virtio events and clears causes without resetting PCI.
+    write(&bus, ram, 20, 1, 0)
+    assert(read(&bus, ram, 16, 2) == 0xffff && read(&bus, ram, 26, 2) == 0xffff)
+    assert(cfg(&bus, ram, 0x9a, 2) == 0x8001)
+    assert(read(&bus, ram, 0x4010, 8) == address)
+    test.expect_none(bus.next_message())
+}
+func bus(_ state: sync.Shared<Mutex<State>>) -> pci.Bus {
+    var result = pci.bus(pci.Window(base: aperture, bytes: 1024 * 1024))
+    attach(&result, state)
+    return consume result
+}
+func cfg(_ bus: inout pci.Bus, _ ram: borrowing memory.Ram, _ offset: u64, _ width: Int = 4) -> u64 {
+    return test.expect_ok(bus.config(device_config + offset, width, false, 0, memory.dma(ram).pointee))
+}
+func setcfg(_ bus: inout pci.Bus, _ ram: borrowing memory.Ram, _ offset: u64, _ value: u64, _ width: Int = 4) {
+    let _ = test.expect_ok(bus.config(device_config + offset, width, true, value, memory.dma(ram).pointee))
+}
+func read(_ bus: inout pci.Bus, _ ram: borrowing memory.Ram, _ offset: u64, _ width: Int) -> u64 {
+    return test.expect_ok(bus.access(aperture + offset, width, false, 0, memory.dma(ram).pointee))
+}
+func write(_ bus: inout pci.Bus, _ ram: borrowing memory.Ram, _ offset: u64, _ width: Int, _ value: u64) {
+    let _ = test.expect_ok(bus.access(aperture + offset, width, true, value, memory.dma(ram).pointee))
+}
+func put(_ ram: inout memory.Ram, _ address: u64, _ width: Int, _ value: u64) { test.expect_ok(ram.write(address, width, value)) }
+func map(_ bus: inout pci.Bus, _ ram: borrowing memory.Ram) {
+    setcfg(&bus, ram, 0x10, aperture)
+    setcfg(&bus, ram, 0x14, 0)
+    setcfg(&bus, ram, 4, 2, 2) // Memory Space Enable, bus mastering initially off
+}
+@test func enumeration_capabilities_and_bar_relocation() {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    let state = sync.shared(core.mutex(State()))
+    var bus = bus(state)
+    assert(cfg(&bus, ram, 0) == 0x10441af4) // modern RNG device/vendor
+    assert(cfg(&bus, ram, 0x2e, 2) == 0x44) // non-transitional subsystem ID
+    assert(cfg(&bus, ram, 6, 2) == 0x10) // status.CapabilitiesList
+    assert(cfg(&bus, ram, 0x34, 1) == 0x40)
+    let offsets: [u64; 5] = [0x40, 0x50, 0x64, 0x74, 0x84]
+    for i in 0..<5 {
+        assert(cfg(&bus, ram, offsets[i], 1) == 9) // vendor-specific capability
+        assert(cfg(&bus, ram, offsets[i] + 3, 1) == u64(i + 1))
+        assert(cfg(&bus, ram, offsets[i] + 1, 1) == (if i == 4 { 0 } else { offsets[i + 1] }))
+    }
+    assert(test.expect_ok(bus.config(0, 4, false, 0, memory.dma(ram).pointee)) == 0xffffffff)
+    test.expect_err(bus.config(device_config + 4095, 2, false, 0, memory.dma(ram).pointee))
+    setcfg(&bus, ram, 0, 0) // vendor/device are read-only
+    assert(cfg(&bus, ram, 0) == 0x10441af4)
+    setcfg(&bus, ram, 0x10, 0xffffffff)
+    setcfg(&bus, ram, 0x14, 0xffffffff)
+    assert(cfg(&bus, ram, 0x10) == 0xffffc004) // 16 KiB, 64-bit memory BAR
+    assert(cfg(&bus, ram, 0x14) == 0xffffffff)
+    map(&bus, ram)
+    assert(read(&bus, ram, 18, 2) == 1) // one virtqueue
+    setcfg(&bus, ram, 0x10, aperture + 0x4000)
+    assert(read(&bus, ram, 18, 2) == 0xffff) // old BAR no longer decoded
+    assert(read(&bus, ram, 0x4000 + 18, 2) == 1)
+    setcfg(&bus, ram, 4, 0, 2)
+    assert(read(&bus, ram, 0x4000 + 18, 2) == 0xffff)
+    // A high address that lies outside the aperture never aliases low memory.
+    setcfg(&bus, ram, 0x14, 1)
+    setcfg(&bus, ram, 4, 2, 2)
+    assert(read(&bus, ram, 0x4000 + 18, 2) == 0xffff)
+}
+func negotiate(_ bus: inout pci.Bus, _ ram: borrowing memory.Ram) {
+    write(&bus, ram, 20, 1, 0)
+    write(&bus, ram, 20, 1, 1)
+    write(&bus, ram, 20, 1, 3)
+    write(&bus, ram, 0, 4, 1) // feature page 1
+    assert(read(&bus, ram, 4, 4) == 1) // VERSION_1 at bit 32
+    write(&bus, ram, 8, 4, 1)
+    write(&bus, ram, 12, 4, 1)
+    write(&bus, ram, 20, 1, 11)
+    assert(read(&bus, ram, 20, 1) == 11)
+    write(&bus, ram, 22, 2, 0)
+    write(&bus, ram, 24, 2, 8)
+    write(&bus, ram, 32, 4, descriptors)
+    write(&bus, ram, 40, 4, available)
+    write(&bus, ram, 48, 4, used)
+    write(&bus, ram, 28, 2, 1)
+    write(&bus, ram, 20, 1, 15)
+}
+func request(_ ram: inout memory.Ram) {
+    put(&ram, descriptors, 8, payload)
+    put(&ram, descriptors + 8, 4, 1)
+    put(&ram, descriptors + 12, 2, 2) // device-writable descriptor
+    put(&ram, available + 4, 2, 0)
+    put(&ram, available + 2, 2, 1)
+}
+@test func bus_master_gate_and_pci_interrupt_acknowledgement() {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    let state = sync.shared(core.mutex(State()))
+    var bus = bus(state)
+    map(&bus, ram)
+    negotiate(&bus, ram)
+    request(&ram)
+    bus.poll(&memory.dma_mut(&ram).pointee)
+    assert(core.lock_mutex(state.pointee).pointee.polls == 0)
+    assert(test.expect_ok(ram.read(payload, 1)) == 0)
+    setcfg(&bus, ram, 4, 6, 2) // now enable bus mastering
+    bus.poll(&memory.dma_mut(&ram).pointee)
+    assert(test.expect_ok(ram.read(payload, 1)) == 0x5a)
+    assert(test.expect_ok(ram.read(used + 2, 2)) == 1)
+    assert(bus.irq(0) && bus.irq_routes() == 1) // The one function is on route 0.
+    setcfg(&bus, ram, 4, 6 | (1 << 10), 2) // INTx disable retains cause
+    assert(!bus.irq(0) && cfg(&bus, ram, 6, 2) == 0x18)
+    assert(bus.irq_routes() == 0) // The one-pass query applies the same INTx gate.
+    setcfg(&bus, ram, 4, 6, 2)
+    assert(bus.irq(0))
+    assert(read(&bus, ram, 0x2000, 1) == 1)
+    assert(!bus.irq(0) && read(&bus, ram, 0x2000, 1) == 0)
+    core.lock_mutex(state.pointee).pointee.generation += 1
+    bus.poll(&memory.dma_mut(&ram).pointee)
+    assert(read(&bus, ram, 0x2000, 1) == 2)
+    write(&bus, ram, 28, 2, 0) // PCI queue_enable cannot stop a live queue
+    assert(read(&bus, ram, 28, 2) == 1)
+    write(&bus, ram, 20, 1, 0)
+    assert(read(&bus, ram, 28, 2) == 0 && !bus.irq(0))
+}
+@test func configuration_access_window_works_without_memory_enable() {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    var bus = bus(sync.shared(core.mutex(State())))
+    // VIRTIO_PCI_CAP_PCI_CFG at 0x84. Its length/offset/bar are writable.
+    setcfg(&bus, ram, 0x8c, 18) // common.num_queues
+    setcfg(&bus, ram, 0x90, 2)
+    assert(cfg(&bus, ram, 0x94, 2) == 1)
+    setcfg(&bus, ram, 0x8c, 20) // common.device_status
+    setcfg(&bus, ram, 0x90, 1)
+    setcfg(&bus, ram, 0x94, 1, 1)
+    assert(cfg(&bus, ram, 0x94, 1) == 1)
+    setcfg(&bus, ram, 0x88, 2, 1) // absent BAR2 must not become a host access
+    test.expect_err(bus.config(device_config + 0x94, 1, false, 0, memory.dma(ram).pointee))
+}
+@test func unprogrammed_configuration_window_allows_passive_inventory() {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    let state = sync.shared(core.mutex(State()))
+    var bus = bus(state)
+    map(&bus, ram)
+    negotiate(&bus, ram)
+    setcfg(&bus, ram, 4, 6, 2) // Enable memory decoding and bus mastering for polling.
+    // Preserve a pending configuration interrupt while generic PCI tools read
+    // the unprogrammed PCI_CFG data DWORD, word and individual bytes.
+    core.lock_mutex(state.pointee).pointee.generation += 1
+    bus.poll(&memory.dma_mut(&ram).pointee)
+    assert(bus.irq(0))
+    assert(cfg(&bus, ram, 0x94, 4) == 0)
+    assert(cfg(&bus, ram, 0x96, 2) == 0)
+    for byte in 0..<4 { assert(cfg(&bus, ram, 0x94 + u64(byte), 1) == 0) }
+    assert(bus.irq(0))
+    test.expect_err(bus.config(device_config + 0x94, 4, true, 0, memory.dma(ram).pointee))
+    setcfg(&bus, ram, 0x90, 3) // Length 3 is not one of the permitted 1/2/4 bytes.
+    test.expect_err(bus.config(device_config + 0x94, 4, false, 0, memory.dma(ram).pointee))
+    setcfg(&bus, ram, 0x90, 1)
+    setcfg(&bus, ram, 0x8c, 0x2000) // A valid ISR window still acknowledges it.
+    assert(cfg(&bus, ram, 0x94, 1) == 2)
+    assert(!bus.irq(0))
+}
+@test func overlapping_bar_decode_is_rejected() {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    let state = sync.shared(core.mutex(State()))
+    var bus = bus(state)
+    attach(&bus, state, 16, 1) // bus 0, device 2
+    map(&bus, ram)
+    let other: u64 = 2 << 15
+    let _ = test.expect_ok(bus.config(other + 0x10, 4, true, aperture, memory.dma(ram).pointee))
+    let _ = test.expect_ok(bus.config(other + 4, 2, true, 2, memory.dma(ram).pointee))
+    test.expect_err(bus.access(aperture + 18, 2, false, 0, memory.dma(ram).pointee))
+}
+
+@test func diagnostic_capture_does_not_deliver_or_clear_msix() {
+    var vectors = pci.msix(1)
+    // MSI-X Table: address at byte0, data at byte8, VectorControl at byte12.
+    // Enable[15] leaves FunctionMask[14] clear. This independent message is
+    // deliberately address zero: zero is not an absent destination sentinel.
+    test.expect_ok(vectors.table(0, 8, true, 0))
+    test.expect_ok(vectors.table(8, 4, true, 7))
+    test.expect_ok(vectors.table(12, 4, true, 0))
+    vectors.set_control(1 << 15)
+    vectors.signal(0)
+    var report = diagnostics.report()
+    vectors.capture_state(&report, 8) // requester bus0/device1/function0
+    var seen = false
+    for value in report.span() {
+        if value.section == "pci.msix" && value.name == "pending" {
+            assert(value.instance == 8 && value.index == 0 && value.value == 1)
+            seen = true
+        }
+    }
+    assert(seen)
+    assert(test.expect_ok(vectors.pending(0, 8)) == 1)
+    guard let message = vectors.next_message() else { assert(false); return }
+    assert(message.address == 0 && message.data == 7)
+    assert(test.expect_ok(vectors.pending(0, 8)) == 0)
+}
+@test func header_type_reports_a_read_only_multi_function_bit() {
+    let ram = test.expect_ok(memory.allocate(1024 * 1024))
+    let state = sync.shared(core.mutex(State()))
+    // ECAM offset = device << 15 | function << 12. Device 2's functions 0 and 1
+    // form one multi-function device; device 1 stays a single function.
+    let device_2: u64 = 2 << 15
+    let function_1: u64 = 1 << 12
+    let header_type: u64 = 0x0e
+    var bus = pci.bus(pci.Window(base: aperture, bytes: 1024 * 1024))
+    attach(&bus, state, 8) // 00:01.0
+    for function in 0..<2 {
+        let transport = virtio.pci_transport(Unique<any virtio.Device>(core.unique(Probe(state: state))), msix: false)
+        bus.attach(pci.endpoint(pci.bdf(device: 2, function: function), pin: 0,
+            Unique<any pci.Device>(core.unique(consume transport)), multi_function: true))
+    }
+    assert(pci.bdf(device: 2, function: 1) == 0x11)
+    assert(test.expect_ok(bus.config(device_config + header_type, 1, false, 0, memory.dma(ram).pointee)) == 0)
+    assert(test.expect_ok(bus.config(device_2 + header_type, 1, false, 0, memory.dma(ram).pointee)) == 0x80)
+    assert(test.expect_ok(bus.config(device_2 + function_1 + header_type, 1, false, 0, memory.dma(ram).pointee)) == 0x80)
+    // Both functions answer with the virtio entropy identity; function 2 is absent.
+    assert(test.expect_ok(bus.config(device_2 + function_1, 4, false, 0, memory.dma(ram).pointee)) == 0x10441af4)
+    assert(test.expect_ok(bus.config(device_2 + 2 * function_1, 4, false, 0, memory.dma(ram).pointee)) == 0xffffffff)
+    // Header Type is read-only.
+    let _ = test.expect_ok(bus.config(device_2 + header_type, 1, true, 0, memory.dma(ram).pointee))
+    assert(test.expect_ok(bus.config(device_2 + header_type, 1, false, 0, memory.dma(ram).pointee)) == 0x80)
+}
+@test func host_controls_run_without_bus_mastering() {
+    var ram = test.expect_ok(memory.allocate(1024 * 1024))
+    let state = sync.shared(core.mutex(State()))
+    var bus = bus(state)
+    // Command register is zero: no memory decode and no bus mastering, so
+    // ordinary polling never reaches the device.
+    bus.poll(&memory.dma_mut(&ram).pointee)
+    assert(core.lock_mutex(state.pointee).pointee.controls == 0)
+    test.expect_ok(bus.poll_background())
+    let observed = core.lock_mutex(state.pointee).pointee
+    assert(observed.controls == 1 && observed.polls == 0 && observed.requests == 0)
+}

@@ -1,0 +1,305 @@
+import core
+
+public const base_address: u64 = 0xfee00000
+public const hardware_enable: u64 = 1 << 11 // IA32_APIC_BASE.EN.
+public const bootstrap_processor: u64 = 1 << 8 // IA32_APIC_BASE.BSP, read-only.
+const software_enable: u32 = 1 << 8 // SVR.APIC software enable.
+const lvt_mask: u32 = 1 << 16
+const timer_periodic: u32 = 1 << 17
+const timer_mode_mask: u32 = 3 << 17
+const trigger_level: u32 = 1 << 15
+const apic_tick_nanoseconds: u64 = 10 // v1 APIC input clock: 100 MHz, before divide configuration.
+const illegal_vector: u32 = 1 << 6 // ESR receive-illegal-vector.
+const illegal_address: u32 = 1 << 7 // ESR illegal register address.
+const vector_words: Int = 8 // Each IRR/ISR/TMR bank spans eight registers.
+const vectors_per_word: Int = 32 // One vector bit per bit in a bank's 32-bit register.
+
+struct Vectors {
+    var words: [u32; vector_words] = [0; vector_words]
+    func contains(_ vector: u8) -> Bool { return self.words[Int(vector >> 5)] & (u32(1) << u32(vector & 31)) != 0 }
+    mutating func set(_ vector: u8, _ present: Bool) {
+        let index = Int(vector >> 5)
+        let mask = u32(1) << u32(vector & 31)
+        if present { self.words[index] |= mask } else { self.words[index] &= ~mask }
+    }
+    func highest() -> Optional<u8> {
+        // IRR/ISR/TMR expose eight 32-bit words in ascending vector order.
+        // Skip empty words, then locate the highest vector within the first
+        // nonempty word. Idle admission must not test all 256 vector bits.
+        for index in 0..<vector_words {
+            let word_index = vector_words - 1 - index
+            let bits = self.words[word_index]
+            if bits != 0 {
+                let highest_bit = vectors_per_word - 1 - core.leading_zeros(bits)
+                return .some(u8(word_index * vectors_per_word + highest_bit))
+            }
+        }
+        return .none
+    }
+}
+public struct Message {
+    public var vector: u8
+    public var destination: u8 = 0
+    public var logical: Bool = false
+    public var delivery: u8 = 0 // APIC delivery mode: fixed=0, lowest priority=1, NMI=4, ExtINT=7.
+    public var level: Bool = false
+}
+public struct LocalApic {
+    private var enabled: Bool = true
+    private var id: u8 = 0
+    private var tpr: u8 = 0
+    private var logical_id: u8 = 0
+    private var destination_format: u32 = 0xffffffff // Flat logical destination model.
+    private var spurious: u32 = 0xff // Software disabled; vector is initially FFh.
+    private var irr: Vectors = Vectors()
+    private var isr: Vectors = Vectors()
+    private var tmr: Vectors = Vectors()
+    private var error_status: u32 = 0
+    private var errors: u32 = 0
+    private var command: u32 = 0
+    private var command_destination: u32 = 0
+    private var timer_lvt: u32 = lvt_mask
+    private var thermal_lvt: u32 = lvt_mask
+    private var performance_lvt: u32 = lvt_mask
+    private var lint0: u32 = lvt_mask
+    private var lint1: u32 = lvt_mask
+    private var error_lvt: u32 = lvt_mask
+    private var initial_count: u32 = 0
+    private var current_count: u32 = 0
+    private var divide: u32 = 0 // Encoding 0000 means divide by 2.
+    private var timer_sample: u64 = 0
+    private var now: u64 = 0
+    private var eoi: Optional<u8> = .none
+    private var nmi: Bool = false
+    public func base_msr() -> u64 {
+        return base_address | bootstrap_processor | (if self.enabled { hardware_enable } else { 0 })
+    }
+    public mutating func set_base_msr(_ value: u64) -> Result<(), StaticString> {
+        // This board has a fixed address map. Relocation and x2APIC require a
+        // different transport; reject them without changing controller state.
+        if value & ~(base_address | bootstrap_processor | hardware_enable) != 0 ||
+           value & ~u64(0xfff) != base_address {
+            return .err("pc-x86-v1 requires the fixed xAPIC base and does not implement x2APIC")
+        }
+        self.enabled = value & hardware_enable != 0
+        return .ok(())
+    }
+    public func hardware_enabled() -> Bool { return self.enabled }
+    public func nmi_pending() -> Bool { return self.nmi }
+    public mutating func acknowledge_nmi() { self.nmi = false }
+    public func task_priority() -> u8 { return self.tpr }
+    public mutating func set_task_priority(_ value: u8) { self.tpr = value }
+    public func processor_priority() -> u8 {
+        let serving = if let vector = self.isr.highest() { vector & 0xf0 } else { u8(0) }
+        return if self.tpr & 0xf0 >= serving { self.tpr } else { serving }
+    }
+    public func accepts_extint() -> Bool {
+        // An ExtINT LINT route bypasses normal IRR/ISR priority arbitration.
+        return !self.enabled || (self.lint0 & lvt_mask == 0 && (self.lint0 >> 8) & 7 == 7)
+    }
+    public func pending() -> Bool {
+        if !self.enabled || self.spurious & software_enable == 0 { return false }
+        guard let vector = self.irr.highest() else { return false }
+        return vector & 0xf0 > self.processor_priority() & 0xf0
+    }
+    public func matches(_ message: Message) -> Bool {
+        if message.destination == 0xff { return true }
+        if !message.logical { return message.destination == self.id }
+        if self.destination_format >> 28 == 0xf { return message.destination & self.logical_id != 0 }
+        // Cluster model: high nibble selects cluster, low nibble is a CPU mask.
+        return message.destination & 0xf0 == self.logical_id & 0xf0 &&
+            message.destination & self.logical_id & 0x0f != 0
+    }
+    public mutating func receive(_ message: Message) -> Result<(), StaticString> {
+        if !self.enabled || !self.matches(message) { return .ok(()) }
+        // NMI delivery bypasses the software-enable bit and IRR/ISR priority.
+        // The CPU, not the APIC, owns blocking until an IRET instruction.
+        if message.delivery == 4 {
+            self.nmi = true
+            return .ok(())
+        }
+        if message.delivery != 0 && message.delivery != 1 {
+            return .err("APIC startup/SMI/ExtINT message delivery is not implemented")
+        }
+        if self.spurious & software_enable == 0 { return .ok(()) }
+        if message.vector < 16 {
+            self.errors |= illegal_vector
+            return .ok(())
+        }
+        self.irr.set(message.vector, true)
+        self.tmr.set(message.vector, message.level)
+        return .ok(())
+    }
+    public mutating func acknowledge() -> u8 {
+        // Priority may change after admission; a withdrawn request returns the
+        // SVR vector without setting ISR. This matches spurious delivery rules.
+        if !self.pending() { return u8(truncating: self.spurious) }
+        let vector = self.irr.highest() ?? u8(255)
+        self.irr.set(vector, false)
+        self.isr.set(vector, true)
+        return vector
+    }
+    public mutating func take_eoi() -> Optional<u8> {
+        let result = self.eoi
+        self.eoi = .none
+        return result
+    }
+    func timer_period() -> u64 {
+        // TDCR encodes divide 2,4,8,16,32,64,128,1 in bits 3,1,0.
+        let encoding = (self.divide & 3) | ((self.divide >> 1) & 4)
+        let shift = (encoding + 1) & 7
+        return apic_tick_nanoseconds << u64(shift)
+    }
+    public mutating func tick(_ nanoseconds: u64) -> Result<(), StaticString> {
+        if nanoseconds < self.now { return .err("local APIC clock moved backwards") }
+        self.now = nanoseconds
+        if self.current_count == 0 {
+            self.timer_sample = nanoseconds
+            return .ok(())
+        }
+        let period = self.timer_period()
+        let elapsed = (nanoseconds - self.timer_sample) / period
+        if elapsed == 0 { return .ok(()) }
+        self.timer_sample += elapsed * period
+        if elapsed < u64(self.current_count) {
+            self.current_count -= u32(elapsed)
+            return .ok(())
+        }
+        let after_expiry = elapsed - u64(self.current_count)
+        if self.timer_lvt & timer_periodic != 0 && self.initial_count != 0 {
+            self.current_count = self.initial_count - u32(after_expiry % u64(self.initial_count))
+        } else { self.current_count = 0 }
+        // IRR coalesces multiple expirations for the same vector. Computing the
+        // remainder avoids an unbounded loop after a delayed host sample.
+        if self.timer_lvt & lvt_mask == 0 {
+            self.receive(Message(vector: u8(truncating: self.timer_lvt), destination: self.id))?
+        }
+        return .ok(())
+    }
+    public func deadline() -> Optional<u64> {
+        if self.current_count == 0 || self.timer_lvt & lvt_mask != 0 { return .none }
+        let duration = u64(self.current_count) * self.timer_period()
+        if duration > ~u64(0) - self.timer_sample { return .none }
+        return .some(self.timer_sample + duration)
+    }
+    mutating func send_command(_ value: u32) -> Result<(), StaticString> {
+        let shorthand = (value >> 18) & 3
+        let destination = u8(truncating: self.command_destination >> 24)
+        var message = Message(vector: u8(truncating: value), destination: destination,
+            logical: value & (1 << 11) != 0, delivery: u8((value >> 8) & 7))
+        if shorthand == 3 { // All excluding self: no other CPU exists.
+            self.command = value & ~u32(1 << 12)
+            return .ok(())
+        }
+        if shorthand == 1 || shorthand == 2 {
+            message.destination = self.id
+            message.logical = false
+        }
+        if !self.matches(message) {
+            self.command = value & ~u32(1 << 12)
+            return .ok(())
+        }
+        if value & trigger_level != 0 && value & (1 << 14) == 0 && message.delivery == 5 {
+            // INIT level deassert has no arbitration effect on a one-CPU bus.
+            self.command = value & ~u32(1 << 12)
+            return .ok(())
+        }
+        self.receive(message)?
+        self.command = value & ~u32(1 << 12) // Synchronous delivery leaves delivery-status clear.
+        return .ok(())
+    }
+    public mutating func access(_ offset: u64, width: Int, write: Bool, value: u64 = 0) -> Result<u64, StaticString> {
+        if !self.enabled { return .err("access to hardware-disabled local APIC") }
+        if width != 4 || offset >= 4096 || offset & 15 != 0 { return .err("xAPIC requires aligned dword register accesses") }
+        let written = u32(truncating: value)
+        if write {
+            switch offset {
+            case 0x80: self.tpr = u8(truncating: written)
+            case 0xb0:
+                if let vector = self.isr.highest() {
+                    if self.tmr.contains(vector) {
+                        if let _ = self.eoi { return .err("local APIC EOI broadcast was not consumed") }
+                        self.eoi = .some(vector)
+                    }
+                    self.isr.set(vector, false)
+                }
+            case 0xd0: self.logical_id = u8(truncating: written >> 24)
+            case 0xe0: self.destination_format = written | 0x0fffffff
+            case 0xf0:
+                if written & (1 << 12) != 0 { return .err("APIC directed EOI suppression is not implemented") }
+                self.spurious = written & 0x3ff // Focus checking is retained; one CPU needs no arbitration.
+                if written & software_enable == 0 {
+                    self.timer_lvt |= lvt_mask
+                    self.thermal_lvt |= lvt_mask
+                    self.performance_lvt |= lvt_mask
+                    self.lint0 |= lvt_mask
+                    self.lint1 |= lvt_mask
+                    self.error_lvt |= lvt_mask
+                }
+            case 0x280:
+                self.error_status = self.errors
+                self.errors = 0
+            case 0x300: self.send_command(written)?
+            case 0x310: self.command_destination = written & 0xff000000
+            case 0x320:
+                if written & timer_mode_mask > timer_periodic { return .err("APIC TSC-deadline timer is not implemented") }
+                self.timer_lvt = written & (lvt_mask | timer_periodic | 255)
+                if self.spurious & software_enable == 0 { self.timer_lvt |= lvt_mask }
+            case 0x330: self.thermal_lvt = self.lvt_value(written, mask: 0x107ff)
+            case 0x340: self.performance_lvt = self.lvt_value(written, mask: 0x107ff)
+            case 0x350: self.lint0 = self.lvt_value(written, mask: 0x1a7ff)
+            case 0x360: self.lint1 = self.lvt_value(written, mask: 0x1a7ff)
+            case 0x370: self.error_lvt = self.lvt_value(written, mask: 0x100ff)
+            case 0x380:
+                self.initial_count = written
+                self.current_count = written
+                self.timer_sample = self.now
+            case 0x3e0:
+                self.divide = written & 0x0b
+                self.timer_sample = self.now // Preserve remaining count, restart fractional divider phase.
+            case 0x20, 0x30, 0x90, 0xa0, 0x390: {} // Read-only registers ignore writes.
+            default: self.errors |= illegal_address
+            }
+            return .ok(0)
+        }
+        if offset >= 0x100 && offset < 0x180 { return .ok(u64(self.isr.words[Int((offset - 0x100) >> 4)])) }
+        if offset >= 0x180 && offset < 0x200 { return .ok(u64(self.tmr.words[Int((offset - 0x180) >> 4)])) }
+        if offset >= 0x200 && offset < 0x280 { return .ok(u64(self.irr.words[Int((offset - 0x200) >> 4)])) }
+        switch offset {
+        case 0x20: return .ok(u64(self.id) << 24)
+        case 0x30: return .ok(0x00050014) // Version14h, six LVT entries, no EOI suppression capability.
+        case 0x80: return .ok(u64(self.tpr))
+        case 0x90: return .ok(0) // Arbitration priority is irrelevant on the single-CPU serial APIC bus.
+        case 0xa0: return .ok(u64(self.processor_priority()))
+        case 0xd0: return .ok(u64(self.logical_id) << 24)
+        case 0xe0: return .ok(u64(self.destination_format))
+        case 0xf0: return .ok(u64(self.spurious))
+        case 0x280: return .ok(u64(self.error_status))
+        case 0x300: return .ok(u64(self.command))
+        case 0x310: return .ok(u64(self.command_destination))
+        case 0x320: return .ok(u64(self.timer_lvt))
+        case 0x330: return .ok(u64(self.thermal_lvt))
+        case 0x340: return .ok(u64(self.performance_lvt))
+        case 0x350: return .ok(u64(self.lint0))
+        case 0x360: return .ok(u64(self.lint1))
+        case 0x370: return .ok(u64(self.error_lvt))
+        case 0x380: return .ok(u64(self.initial_count))
+        case 0x390: return .ok(u64(self.current_count))
+        case 0x3e0: return .ok(u64(self.divide))
+        default: return .ok(0) // Reserved slots have no attached state.
+        }
+    }
+    func lvt_value(_ value: u32, mask: u32) -> u32 {
+        return (value & mask) | (if self.spurious & software_enable == 0 { lvt_mask } else { 0 })
+    }
+}
+public func local(virtual_wire: Bool = false) -> LocalApic {
+    var result = LocalApic()
+    if virtual_wire {
+        // Direct Linux entry replaces firmware setup: BSP LINT0 carries the
+        // cascaded PIC until the guest switches to IOAPIC routing.
+        let _ = result.access(0xf0, width: 4, write: true, value: u64(software_enable) | 0xff)
+        let _ = result.access(0x350, width: 4, write: true, value: 7 << 8)
+    }
+    return result
+}

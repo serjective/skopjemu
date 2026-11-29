@@ -1,0 +1,164 @@
+import base.checkpoint
+import base.diagnostics
+import core
+import base.performance
+
+public enum Profile: core.Equatable { case architectural; case elapsed_cycles }
+public func state(_ profile: Profile = .architectural) -> State { return State(profile: profile) }
+
+public enum Access {
+    case value(u64)
+    case trapped // PMUSERENR denial: EL1 system-access exception with original ISS
+    case undefined // unallocated/privileged operation, not a host failure
+    case unsupported(StaticString) // requested behavior has no provider
+}
+
+// Owned by one vCPU. The register bank has no clocks, host handles, RAM, or GIC
+// references. Backends submit observations; the board wires irq() as a level PPI.
+// Deterministic zero reset values are permitted for architecturally UNKNOWN state.
+public struct State: checkpoint.Record {
+    private let profile: Profile
+    private var control: u64 = 0
+    private var enabled: u64 = 0
+    private var interrupts: u64 = 0
+    private var overflow: u64 = 0
+    private var selected: u64 = 0
+    private var users: u64 = 0
+    private var cycles: u64 = 0
+    private var cycle_filter: u64 = 0
+    private var counts: [u64; event_count] = [0; event_count]
+    private var types: [u64; event_count] = [0; event_count]
+
+    public func capture_state(_ report: inout diagnostics.Report, _ cpu: u64) {
+        report.group("aarch64.pmu", cpu)
+        report.value("PMCR", self.control)
+        report.value("PMCNTEN", self.enabled)
+        report.value("PMINTEN", self.interrupts)
+        report.value("PMOVS", self.overflow)
+        report.value("PMCCNTR", self.cycles)
+        report.value("PMCCFILTR", self.cycle_filter)
+        for index in 0..<event_count {
+            report.value("PMEVCNTR", self.counts[index], index: u64(index))
+            report.value("PMEVTYPER", self.types[index], index: u64(index))
+        }
+    }
+
+    public mutating func reset() { self = State(profile: self.profile) }
+    func counters() -> Int { return if self.profile == .architectural { event_count } else { 0 } }
+    func counter_mask() -> u64 { return if self.profile == .architectural { implemented_counters } else { cycle_bit } }
+    // Overflow status survives counter/global disable and PMCR.P/C. Only a
+    // status clear or whole-vCPU reset withdraws an enabled overflow request.
+    public func irq() -> Bool { return self.overflow & self.interrupts != 0 }
+
+    public mutating func observe(_ sample: performance.Sample) {
+        if self.control & control_enable == 0 { return }
+        if self.enabled & cycle_bit != 0 && permits(self.cycle_filter, sample.privilege) {
+            if sample.cycles > all_cycle_bits - self.cycles { self.overflow |= cycle_bit }
+            self.cycles &+= sample.cycles
+        }
+        for index in 0..<self.counters() {
+            if !self.counts_at(index, sample.privilege) { continue }
+            let event = self.types[index] & event_number_mask
+            if event == event_cycles { self.increment(index, sample.cycles) }
+            else if event == event_retired { self.increment(index, sample.retired) }
+            // Other event numbers are not advertised in PMCEID. The baseline
+            // PMEVTYPER rules permit retaining an unsupported number and counting
+            // nothing; neither host cache behavior nor instruction guesses leak in.
+        }
+    }
+    func counts_at(_ index: Int, _ privilege: performance.Privilege) -> Bool {
+        return self.enabled & (u64(1) << u64(index)) != 0 && permits(self.types[index], privilege)
+    }
+    mutating func increment(_ index: Int, _ amount: u64) {
+        if amount > event_value_mask - self.counts[index] { self.overflow |= u64(1) << u64(index) }
+        self.counts[index] = (self.counts[index] &+ amount) & event_value_mask
+    }
+    mutating func software_increment(_ bits: u64, _ privilege: performance.Privilege) {
+        if self.control & control_enable == 0 { return }
+        for index in 0..<self.counters() {
+            if bits & (u64(1) << u64(index)) != 0 && self.counts_at(index, privilege) &&
+                self.types[index] & event_number_mask == event_software {
+                self.increment(index, 1)
+            }
+        }
+    }
+    func user_permitted(_ reg: u64, _ read: Bool) -> Bool {
+        if reg == pmuserenr { return read }
+        if self.users & user_enable != 0 { return true }
+        if reg == pmswinc { return read || self.users & user_software != 0 }
+        if reg == pmccntr && read { return self.users & user_cycles != 0 }
+        let event_read = read && (reg == pmxevcntr || (reg >= pmevcntr0 && reg < pmevcntr0 + architectural_event_slots))
+        if reg == pmselr || event_read { return self.users & user_events != 0 }
+        return false
+    }
+    public mutating func access(_ reg: u64, read: Bool, value: u64 = 0, privilege: performance.Privilege = .kernel) -> Access {
+        if !handles(reg) { return .undefined }
+        // Invalid direction or unavailable direct counter encodings cannot
+        // mutate state. PMUSERENR is always readable but EL1-only for writes.
+        if !read && (reg == pmceid0 || reg == pmceid1) { return .undefined }
+        if reg >= pmevcntr0 && reg < pmevcntr0 + architectural_event_slots && reg - pmevcntr0 >= u64(self.counters()) { return .undefined }
+        if reg >= pmevtyper0 && reg < pmccfiltr && reg - pmevtyper0 >= u64(self.counters()) { return .undefined }
+        if privilege == .user {
+            if reg == pmintenset || reg == pmintenclr || (reg == pmuserenr && !read) { return .undefined }
+            if !self.user_permitted(reg, read) { return .trapped }
+        }
+        let writes_cycle_filter = !read && (reg == pmccfiltr || (reg == pmxevtyper && self.selected == selector_mask))
+        if self.profile == .elapsed_cycles && writes_cycle_filter && value & filter_mask != 0 {
+            // HVF cannot observe EL transitions during an uninterrupted run.
+            // Check permissions first, then reject unavailable filtering before
+            // changing state. Bits for absent EL2/EL3 remain RES0 as before.
+            return .unsupported("elapsed cycle counter does not support EL0/EL1 filtering")
+        }
+        if read { return .value(self.read_register(reg)) }
+        self.write_register(reg, value, privilege)
+        return .value(0)
+    }
+    func read_register(_ reg: u64) -> u64 {
+        if reg == pmcr { return (u64(self.counters()) << 11) | long_cycles | self.control }
+        if reg == pmcntenset || reg == pmcntenclr { return self.enabled }
+        if reg == pmintenset || reg == pmintenclr { return self.interrupts }
+        if reg == pmovsset || reg == pmovsclr { return self.overflow }
+        if reg == pmselr { return self.selected }
+        if reg == pmceid0 { return if self.profile == .architectural { supported_events } else { 0 } }
+        if reg == pmceid1 || reg == pmswinc { return 0 }
+        if reg == pmccntr { return self.cycles }
+        if reg == pmuserenr { return self.users }
+        if reg == pmccfiltr || (reg == pmxevtyper && self.selected == selector_mask) { return self.cycle_filter }
+        if reg == pmxevtyper || reg == pmxevcntr {
+            // Choose RAZ/WI for inaccessible counters, including PMXEVCNTR with SEL=31.
+            if self.selected >= u64(self.counters()) { return 0 }
+            let index = Int(self.selected)
+            return if reg == pmxevtyper { self.types[index] } else { self.counts[index] }
+        }
+        if reg >= pmevcntr0 && reg < pmevcntr0 + u64(event_count) { return self.counts[Int(reg - pmevcntr0)] }
+        return self.types[Int(reg - pmevtyper0)]
+    }
+    mutating func write_register(_ reg: u64, _ value: u64, _ privilege: performance.Privilege) {
+        if reg == pmcr {
+            if value & reset_events != 0 { self.counts = [0; event_count] }
+            if value & reset_cycles != 0 { self.cycles = 0 }
+            self.control = value & stored_control
+        } else if reg == pmcntenset { self.enabled |= value & self.counter_mask() }
+        else if reg == pmcntenclr { self.enabled &= ~value }
+        else if reg == pmintenset { self.interrupts |= value & self.counter_mask() }
+        else if reg == pmintenclr { self.interrupts &= ~value }
+        else if reg == pmovsset { self.overflow |= value & self.counter_mask() }
+        else if reg == pmovsclr { self.overflow &= ~value }
+        else if reg == pmselr { self.selected = value & selector_mask }
+        else if reg == pmswinc { self.software_increment(value, privilege) }
+        else if reg == pmccntr { self.cycles = value }
+        else if reg == pmuserenr { self.users = value & user_mask }
+        else if reg == pmccfiltr || (reg == pmxevtyper && self.selected == selector_mask) { self.cycle_filter = value & filter_mask }
+        else if reg == pmxevtyper || reg == pmxevcntr {
+            if self.selected >= u64(self.counters()) { return }
+            let index = Int(self.selected)
+            if reg == pmxevtyper { self.types[index] = value & (filter_mask | event_number_mask) }
+            else { self.counts[index] = value & event_value_mask }
+        } else if reg >= pmevcntr0 && reg < pmevcntr0 + u64(event_count) {
+            self.counts[Int(reg - pmevcntr0)] = value & event_value_mask
+        } else { self.types[Int(reg - pmevtyper0)] = value & (filter_mask | event_number_mask) }
+    }
+}
+func permits(_ filter: u64, _ privilege: performance.Privilege) -> Bool {
+    return filter & (if privilege == .user { exclude_user } else { exclude_kernel }) == 0
+}

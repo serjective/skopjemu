@@ -1,0 +1,231 @@
+import core
+import test
+import base.memory
+import firmware
+import devices.storage
+import system
+import sync
+
+const ram_bytes: Int = 1024 * 1024
+const dma_descriptor: u64 = memory.ram_base + 4096
+const dma_target: u64 = memory.ram_base + 8192
+// Independent fw_cfg wire expectations: selector is BE, payload is a stream.
+@test func fw_cfg_selection_stream_widths_eof_and_reset() {
+    var cfg = firmware.fw_cfg()
+    var ram = memory.into_concurrent(test.expect_ok(memory.allocate(ram_bytes))).device_port()
+    assert(test.expect_ok(cfg.access(0, 4, false, 0, &memory.dma_mut(&ram).pointee)) == 0x554d4551) // fw_cfg signature in little-endian order.
+    assert(test.expect_ok(cfg.access(0, 8, false, 0, &memory.dma_mut(&ram).pointee)) == 0)
+    test.expect_ok(cfg.access(8, 2, true, 0x0100, &memory.dma_mut(&ram).pointee)) // selector 1, big endian
+    assert(test.expect_ok(cfg.access(0, 1, false, 0, &memory.dma_mut(&ram).pointee)) == 3) // traditional + DMA
+    assert(test.expect_ok(cfg.access(0, 8, false, 0, &memory.dma_mut(&ram).pointee)) == 0)
+    test.expect_ok(cfg.access(0, 4, true, 0xffffffff, &memory.dma_mut(&ram).pointee)) // specified ignored PIO write
+    cfg.reset()
+    assert(cfg.read(2) == 0x4551 && cfg.read(2) == 0x554d)
+    cfg.select(0x4000) // legacy write selector is a distinct absent item
+    assert(cfg.read(8) == 0)
+    assert(test.expect_ok(cfg.access(16, 1, false, 0, &memory.dma_mut(&ram).pointee)) == 0x51) // Q
+    assert(test.expect_ok(cfg.access(18, 2, false, 0, &memory.dma_mut(&ram).pointee)) == 0x554d) // MU
+    assert(test.expect_ok(cfg.access(20, 4, false, 0, &memory.dma_mut(&ram).pointee)) == 0x47464320) // space CFG
+    test.expect_err(cfg.access(8, 4, true, 0, &memory.dma_mut(&ram).pointee))
+    test.expect_err(cfg.access(1, 1, false, 0, &memory.dma_mut(&ram).pointee))
+}
+func big_endian(_ ram: inout memory.DevicePort, _ address: u64, _ width: Int, _ value: u64) {
+    for i in 0..<width { test.expect_ok(ram.write(address + u64(i), 1, (value >> u64((width - i - 1) * 8)) & 255)) }
+}
+func descriptor(_ ram: inout memory.DevicePort, _ control: u64, _ count: u64, _ address: u64) {
+    big_endian(&ram, dma_descriptor, 4, control)
+    big_endian(&ram, dma_descriptor + 4, 4, count)
+    big_endian(&ram, dma_descriptor + 8, 8, address)
+}
+func submit(_ cfg: inout firmware.FwCfg, _ ram: inout memory.DevicePort) {
+    // Descriptor lives below 4 GiB; split register write, high word first.
+    test.expect_ok(cfg.access(16, 4, true, 0, &memory.dma_mut(&ram).pointee))
+    test.expect_ok(cfg.access(20, 4, true, 0x00100040, &memory.dma_mut(&ram).pointee)) // BE 0x40001000
+}
+@test func fw_cfg_dma_checks_bounds_and_completes_after_payload() {
+    var cfg = firmware.fw_cfg()
+    var ram = memory.into_concurrent(test.expect_ok(memory.allocate(ram_bytes))).device_port()
+    descriptor(&ram, 10, 8, dma_target) // SELECT key 0 | READ
+    test.expect_ok(ram.write(dma_target, 8, 0xffffffffffffffff))
+    submit(&cfg, &ram)
+    assert(test.expect_ok(ram.read(dma_descriptor, 4)) == 0)
+    assert(test.expect_ok(ram.read(dma_target, 8)) == 0x554d4551)
+    descriptor(&ram, 10, 8, memory.ram_base + u64(ram_bytes) - 4)
+    submit(&cfg, &ram)
+    assert(test.expect_ok(ram.read(dma_descriptor, 4)) == 0x01000000) // BE ERROR
+    descriptor(&ram, 16, 4, dma_target) // writes to immutable fw_cfg rejected
+    submit(&cfg, &ram)
+    assert(test.expect_ok(ram.read(dma_descriptor, 4)) == 0x01000000)
+    assert(test.expect_ok(ram.read(dma_target, 4)) == 0x554d4551)
+    descriptor(&ram, 12, 2, 0) // SELECT + SKIP: advance past QE in signature
+    submit(&cfg, &ram)
+    assert(cfg.read(2) == 0x554d)
+    descriptor(&ram, 10, 0, 0) // zero-length DMA does not dereference its target
+    submit(&cfg, &ram)
+    assert(test.expect_ok(ram.read(dma_descriptor, 4)) == 0)
+    test.expect_err(cfg.access(16, 8, true, 0, &memory.dma_mut(&ram).pointee)) // descriptor GPA 0 is not RAM
+}
+
+const flash_bytes: Int = 16384 // one macOS host page, four test erase blocks
+const erase_bytes: Int = 4096
+struct FlashState {
+    var bytes: core.Buffer<u8>
+    var fail_write: Bool = false
+    var fail_sync: Bool = false
+    var short_io: Bool = false
+    var syncs: Int = 0
+}
+struct FlashImage: storage.Image {
+    let state: sync.Shared<Mutex<FlashState>>
+    mutating func read_at(_ destination: WriteSpan<u8>, offset: Int) -> Result<Int, system.Error> {
+        let state = core.lock_mutex(self.state.pointee)
+        let count = if state.pointee.short_io && destination.count > 31 { 31 } else { destination.count }
+        for i in 0..<count { destination[i] = state.pointee.bytes[offset + i] }
+        return .ok(count)
+    }
+    mutating func write_at(_ source: ReadSpan<u8>, offset: Int) -> Result<Int, system.Error> {
+        let state = core.lock_mutex(self.state.pointee)
+        if state.pointee.fail_write { return .err(system.Error(kind: .other, native_code: 0)) }
+        let count = if state.pointee.short_io && source.count > 3 { 3 } else { source.count }
+        for i in 0..<count { state.pointee.bytes[offset + i] = source[i] }
+        return .ok(count)
+    }
+    mutating func sync() -> Result<(), system.Error> {
+        let state = core.lock_mutex(self.state.pointee)
+        state.pointee.syncs += 1
+        if state.pointee.fail_sync { return .err(system.Error(kind: .other, native_code: 0)) }
+        return .ok(())
+    }
+}
+func flash_state() -> sync.Shared<Mutex<FlashState>> {
+    return sync.shared(core.mutex(FlashState(bytes: core.buffer_repeating<u8>(255, count: flash_bytes))))
+}
+func flash(_ state: sync.Shared<Mutex<FlashState>>) -> firmware.Flash {
+    let image = Unique<any storage.Image & Send>(core.unique(FlashImage(state: state)))
+    return test.expect_ok(firmware.flash(consume image, base: 0, size: flash_bytes, block_bytes: erase_bytes))
+}
+func command(_ flash: inout firmware.Flash, _ offset: u64, _ code: u64) {
+    test.expect_ok(flash.access(offset, 4, true, code | (code << 16)))
+}
+@test func flash_program_erase_locks_and_reopen() {
+    let state = flash_state()
+    core.lock_mutex(state.pointee).pointee.short_io = true
+    var device = flash(state)
+    command(&device, 0, 0x40) // word program setup
+    test.expect_ok(device.access(0, 4, true, 0x12345678))
+    assert(!device.array_mode())
+    assert(test.expect_ok(device.access(0, 4, false, 0)) == 0x00800080) // both ready
+    command(&device, 0, 0xff) // read array
+    assert(test.expect_ok(device.access(0, 4, false, 0)) == 0x12345678)
+    command(&device, 0, 0x40)
+    test.expect_ok(device.access(0, 4, true, 0xffffffff)) // forbidden 0->1 without erase
+    assert(test.expect_ok(device.access(0, 4, false, 0)) == 0x00900090) // program error
+    command(&device, 0, 0x50) // clear status
+    command(&device, 0, 0x60)
+    command(&device, 0, 1) // lock block
+    command(&device, 8, 0x90) // read block lock configuration
+    assert(test.expect_ok(device.access(8, 4, false, 0)) == 0x00010001)
+    command(&device, 0, 0x20)
+    command(&device, 0, 0xd0)
+    assert(test.expect_ok(device.access(0, 4, false, 0)) == 0x00a200a2) // erase/locked
+    command(&device, 0, 0x50)
+    command(&device, 0, 0x60)
+    command(&device, 0, 0xd0) // unlock
+    command(&device, 0, 0x20)
+    command(&device, 0, 0xd0) // erase confirmed
+    command(&device, 0, 0xff)
+    assert(test.expect_ok(device.access(0, 8, false, 0)) == 0xffffffffffffffff)
+    command(&device, 128, 0xe8) // buffered program
+    command(&device, 128, 1) // count minus one: two words
+    test.expect_ok(device.access(128, 4, true, 0))
+    test.expect_ok(device.access(132, 4, true, 0xabcdef01))
+    command(&device, 0, 0xd0)
+    test.expect_ok(device.reset())
+    assert(test.expect_ok(device.access(132, 4, false, 0)) == 0xabcdef01)
+    var reopened = flash(state)
+    assert(test.expect_ok(reopened.access(128, 8, false, 0)) == 0xabcdef0100000000)
+    assert(core.lock_mutex(state.pointee).pointee.syncs == 3)
+}
+@test func flash_failure_does_not_report_success_and_bad_commands_are_rejected() {
+    let state = flash_state()
+    var device = flash(state)
+    test.expect_err(device.access(u64(flash_bytes) - 2, 4, true, 0))
+    test.expect_err(device.access(0, 2, true, 0xff))
+    test.expect_err(device.access(0, 4, true, 0x00ff0070)) // conflicting chip commands
+    test.expect_err(device.access(0, 4, true, 0x00980098)) // unsupported CFI query
+    command(&device, 124, 0xe8)
+    test.expect_err(device.access(124, 4, true, 0x00010001)) // buffer crosses 128-byte line
+    test.expect_ok(device.reset())
+    core.lock_mutex(state.pointee).pointee.fail_write = true
+    command(&device, 0, 0x40)
+    test.expect_err(device.access(0, 4, true, 0))
+    test.expect_err(device.reset())
+    test.expect_err(device.access(0, 4, false, 0))
+    assert(device.region.read(0, 4) == 0xffffffff) // failed persistence never publishes new RAM bytes
+    core.lock_mutex(state.pointee).pointee.fail_write = false
+    device = flash(state)
+    core.lock_mutex(state.pointee).pointee.fail_sync = true
+    command(&device, 0, 0x40)
+    test.expect_err(device.access(0, 4, true, 0))
+}
+
+
+@test func fw_cfg_directory_and_saturated_dma_cursor() {
+    var cfg = firmware.fw_cfg()
+    var item = core.buffer<u8>(capacity: 3)
+    item.append(7); item.append(8); item.append(9)
+    cfg.add_file("example", sync.freeze(consume item))
+    cfg.finish()
+    cfg.select(0x19) // file directory, BE count followed by 64-byte records
+    assert(cfg.read(4) == 0x01000000)
+    assert(cfg.read(4) == 0x03000000) // byte length
+    assert(cfg.read(2) == 0x2000) // BE selector 0x20
+    assert(cfg.read(2) == 0) // reserved
+    assert(cfg.read(8) == 0x00656c706d617865) // "example\0"
+    for _ in 0..<6 { assert(cfg.read(8) == 0) } // remaining 48 name bytes
+    cfg.select(0x20)
+    assert(cfg.read(4) == 0x090807)
+    var ram = memory.into_concurrent(test.expect_ok(memory.allocate(ram_bytes))).device_port()
+    descriptor(&ram, 12, 0xffffffff, 0) // SELECT+SKIP, just below the 32-bit end
+    submit(&cfg, &ram)
+    descriptor(&ram, 4, 0xffffffff, 0) // SKIP again; cursor must stay beyond EOF
+    submit(&cfg, &ram)
+    assert(cfg.read(8) == 0)
+    descriptor(&ram, 2, 8, dma_target) // zero-fill a DMA read beyond EOF
+    submit(&cfg, &ram)
+    assert(test.expect_ok(ram.read(dma_target, 8)) == 0)
+    test.expect_err(cfg.access(16, -1, false, 0, &memory.dma_mut(&ram).pointee))
+    test.expect_err(cfg.access(17, 4, false, 0, &memory.dma_mut(&ram).pointee))
+}
+
+@test func fw_cfg_large_read_is_bounded_captured_and_cancelled_by_reset() {
+    var cfg = firmware.fw_cfg()
+    var ram = memory.into_concurrent(test.expect_ok(memory.allocate(ram_bytes))).device_port()
+    let chunk: u64 = 64 * 1024 // independent expected work bound per poll
+    let tail = dma_target + chunk
+    let poison: u64 = 0x8877665544332211 // distinguishes untouched bytes from EOF zero-fill
+    descriptor(&ram, 10, chunk + 8, dma_target) // SELECT signature + READ
+    test.expect_ok(ram.write(tail, 8, poison))
+    submit(&cfg, &ram)
+    assert(test.expect_ok(ram.read(dma_descriptor, 4)) != 0)
+    assert(test.expect_ok(ram.read(dma_target, 4)) == 0x554d4551)
+    assert(test.expect_ok(ram.read(tail, 8)) == poison)
+    // Descriptor changes after acceptance cannot redirect the remaining DMA.
+    big_endian(&ram, dma_descriptor + 8, 8, 0xffffffffffffffff)
+    test.expect_ok(cfg.poll(&memory.dma_mut(&ram).pointee, microseconds: 0))
+    assert(test.expect_ok(ram.read(tail, 8)) == 0)
+    assert(test.expect_ok(ram.load_acquire(dma_descriptor, width: .word)) == 0)
+
+    descriptor(&ram, 10, chunk + 8, dma_target)
+    test.expect_ok(ram.write(tail, 8, poison))
+    submit(&cfg, &ram)
+    cfg.reset()
+    test.expect_ok(cfg.poll(&memory.dma_mut(&ram).pointee, microseconds: 0))
+    assert(test.expect_ok(ram.read(tail, 8)) == poison)
+    assert(test.expect_ok(ram.read(dma_descriptor, 4)) != 0) // no stale completion after reset
+
+    descriptor(&ram, 10, 16, dma_descriptor) // payload must not erase its completion word
+    submit(&cfg, &ram)
+    assert(test.expect_ok(ram.read(dma_descriptor, 4)) == 0x01000000) // BE ERROR
+    test.expect_err(cfg.access(20, 4, true, 0x01100040, &memory.dma_mut(&ram).pointee)) // BE descriptor GPA +1, unaligned
+}

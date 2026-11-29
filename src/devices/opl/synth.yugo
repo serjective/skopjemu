@@ -1,0 +1,250 @@
+import core
+
+const channels: Int = 18
+const operators: Int = channels * 2
+const channels_per_bank: Int = 9
+const rhythm_enable: u8 = 1 << 5
+const deep_tremolo: u8 = 1 << 7
+const deep_vibrato: u8 = 1 << 6
+const key_on: u8 = 1 << 5
+const note_select_high: u8 = 1 << 6
+const vibrato_pattern: [Int; 8] = [0, 1, 2, 1, 0, -1, -2, -1]
+const vibrato_step_samples: u64 = 1024 // Eight steps: ~6.07 Hz at the PC crystal.
+const tremolo_period_samples: u64 = 13440 // ~3.70 Hz, triangle with 210 64-sample steps.
+public struct Frame {
+    public var a: i64 = 0
+    public var b: i64 = 0
+    public var c: i64 = 0
+    public var d: i64 = 0
+    mutating func mix(_ sample: i64, outputs: u8) {
+        if outputs & 1 != 0 { self.a += sample }
+        if outputs & 2 != 0 { self.b += sample }
+        if outputs & 4 != 0 { self.c += sample }
+        if outputs & 8 != 0 { self.d += sample }
+    }
+    func clipped() -> Frame {
+        return Frame(a: clip(self.a), b: clip(self.b), c: clip(self.c), d: clip(self.d))
+    }
+}
+func clip(_ value: i64) -> i64 { return core.max(i64(-32768), core.min(i64(32767), value)) }
+func channel_address(_ channel: Int, _ group: Int) -> Int {
+    return channel / channels_per_bank * 256 + group + channel % channels_per_bank
+}
+func operator_address(_ channel: Int, _ carrier: Bool, _ group: Int) -> Int {
+    // YMF262 p7: register offsets0,1,2/3,4,5;8,9,10/11,12,13;16,17,18/19,20,21.
+    let local = channel % channels_per_bank
+    let slot = local / 3 * 8 + local % 3 + (if carrier { 3 } else { 0 })
+    return channel / channels_per_bank * 256 + group + slot
+}
+func interpolate(_ first: i64, _ second: i64, numerator: u64, denominator: u64) -> i64 {
+    return first + (second - first) * i64(numerator) / i64(denominator)
+}
+public struct Synth {
+    private var control: Controller
+    private var slots: core.Buffer<Operator>
+    private var native_samples: u64 = 0
+    private var noise: u32 = 1 // Nonzero 23-bit LFSR state, independent of host randomness.
+    private var resample_phase: u64 = 0
+    private var resample_ready: Bool = false
+    private var previous: Frame = Frame()
+    private var following: Frame = Frame()
+    public func status() -> u8 { return self.control.status() }
+    public func read(bank: Int, data: Bool) -> u8 { return self.control.read(bank: bank, data: data) }
+    public func extended() -> Bool { return self.control.extended() }
+    public func samples_generated() -> u64 { return self.native_samples }
+    public func deadline() -> Optional<u64> { return self.control.deadline() }
+    public mutating func tick(_ nanoseconds: u64) -> Result<(), StaticString> { return self.control.tick(nanoseconds) }
+    public mutating func write_port(bank: Int, data: Bool, value: u8) -> Result<(), StaticString> {
+        if !data {
+            self.control.select(bank: bank, value)
+            return .ok(())
+        }
+        if let written = self.control.write(value)? {
+            if written.address != timer_one && written.address != timer_two && written.address != timer_control {
+                self.refresh()
+            }
+        }
+        return .ok(())
+    }
+    func paired_first(_ channel: Int) -> Bool {
+        if !self.control.extended() { return false }
+        let local = channel % channels_per_bank
+        if local >= 3 { return false }
+        let bit = channel / channels_per_bank * 3 + local
+        return self.control.value(four_operator) & (u8(1) << u8(bit)) != 0
+    }
+    func paired_second(_ channel: Int) -> Bool {
+        let local = channel % channels_per_bank
+        return local >= 3 && local < 6 && self.paired_first(channel - 3)
+    }
+    mutating func refresh() {
+        let extended = self.control.extended()
+        let drums = self.control.value(rhythm)
+        let nts = self.control.value(note_select) & note_select_high != 0
+        for channel in 0..<channels {
+            // Four-operator pairs share the first channel's FNUM/BLOCK/KON;
+            // the second C0 register still selects its algorithm/output routes.
+            let owner = if self.paired_second(channel) { channel - 3 } else { channel }
+            let key = self.control.value(channel_address(owner, channel_key))
+            let frequency = Int(self.control.value(channel_address(owner, channel_frequency))) | (Int(key & 3) << 8)
+            let octave = Int((key >> 2) & 7)
+            let note = octave * 2 + ((frequency >> (if nts { 9 } else { 8 })) & 1)
+            for carrier in 0..<2 {
+                let index = channel * 2 + carrier
+                let is_carrier = carrier != 0
+                let character = self.control.value(operator_address(channel, is_carrier, operator_character))
+                let levels = self.control.value(operator_address(channel, is_carrier, operator_level))
+                let rates = self.control.value(operator_address(channel, is_carrier, operator_attack))
+                let release = self.control.value(operator_address(channel, is_carrier, operator_release))
+                let wave = self.control.value(operator_address(channel, is_carrier, operator_waveform)) & (if extended { u8(7) } else { 3 })
+                var scaling = core.max(0, key_scale_top[frequency >> 6] - (7 - octave) * 48)
+                switch levels >> 6 {
+                case 0: scaling = 0
+                case 2: scaling /= 2
+                case 3: scaling *= 2
+                default: {}
+                }
+                let sustain_db = if release >> 4 == 15 { 93 } else { Int(release >> 4) * 3 }
+                self.slots[index].character = character
+                self.slots[index].waveform = wave
+                self.slots[index].frequency = frequency
+                self.slots[index].octave = octave
+                self.slots[index].level = Int(levels & 63) * 12 + scaling
+                self.slots[index].sustain = i64(sustain_db) << envelope_fraction_bits
+                self.slots[index].attack = effective_rate(rates >> 4, note: note, character: character)
+                self.slots[index].decay = effective_rate(rates & 15, note: note, character: character)
+                self.slots[index].release = effective_rate(release & 15, note: note, character: character)
+                var enabled = key & key_on != 0 && (extended || channel < channels_per_bank)
+                if channel >= 6 && channel <= 8 && drums & rhythm_enable != 0 {
+                    // BD uses both channel6 slots; HH/SD and TOM/CYM use one each.
+                    let bit: u8 = if channel == 6 { 4 } else {
+                        if channel == 7 { if is_carrier { 3 } else { 0 } } else { if is_carrier { 1 } else { 2 } }
+                    }
+                    enabled = drums & (u8(1) << bit) != 0
+                }
+                self.slots[index].gate(enabled)
+            }
+        }
+    }
+    func connection(_ channel: Int) -> u8 { return self.control.value(channel_address(channel, channel_connection)) }
+    func outputs(_ channel: Int) -> u8 { return if self.control.extended() { self.connection(channel) >> 4 } else { 3 } }
+    mutating func two_operator(_ channel: Int, tremolo: Int) -> i64 {
+        let connection = self.connection(channel)
+        let first = channel * 2
+        let modulator = self.slots[first].output(0, feedback: Int((connection >> 1) & 7), tremolo: tremolo)
+        let additive = connection & 1 != 0
+        let carrier = self.slots[first + 1].output(if additive { 0 } else { modulator }, feedback: 0, tremolo: tremolo)
+        return carrier + (if additive { modulator } else { 0 })
+    }
+    mutating func four_operator_sample(_ channel: Int, tremolo: Int) -> i64 {
+        let first_connection = self.connection(channel)
+        let second_connection = self.connection(channel + 3)
+        let first = channel * 2
+        let second = (channel + 3) * 2
+        let first_additive = first_connection & 1 != 0
+        let second_additive = second_connection & 1 != 0
+        let one = self.slots[first].output(0, feedback: Int((first_connection >> 1) & 7), tremolo: tremolo)
+        let two = self.slots[first + 1].output(if first_additive { 0 } else { one }, feedback: 0, tremolo: tremolo)
+        if !first_additive && !second_additive {
+            let three = self.slots[second].output(two, feedback: 0, tremolo: tremolo)
+            return self.slots[second + 1].output(three, feedback: 0, tremolo: tremolo)
+        }
+        if !first_additive && second_additive {
+            let three = self.slots[second].output(0, feedback: 0, tremolo: tremolo)
+            return two + self.slots[second + 1].output(three, feedback: 0, tremolo: tremolo)
+        }
+        let three = self.slots[second].output(two, feedback: 0, tremolo: tremolo)
+        if !second_additive { return one + self.slots[second + 1].output(three, feedback: 0, tremolo: tremolo) }
+        return one + three + self.slots[second + 1].output(0, feedback: 0, tremolo: tremolo)
+    }
+    mutating func percussion(_ channel: Int, tremolo: Int) -> i64 {
+        // Original functional rhythm approximation. The data sheet specifies
+        // slot ownership, but not the silicon's noise/phase gates. Ring-modulate
+        // HH/CYM phase harmonics and a deterministic LFSR for metallic/noisy
+        // components; this is deliberately not advertised as chip-exact rhythm.
+        let hi_hat_phase = self.slots[14].phase
+        let cymbal_phase = self.slots[17].phase
+        let metallic = ((hi_hat_phase >> 29) ^ (cymbal_phase >> 28)) & 1 != 0
+        let random = self.noise & 1 != 0
+        if channel == 7 {
+            let hat = self.slots[14].output(0, feedback: 0, tremolo: tremolo,
+                forced: .some(if metallic != random { operator_peak } else { -operator_peak }))
+            let snare = self.slots[15].output(0, feedback: 0, tremolo: tremolo,
+                forced: .some(if random != (hi_hat_phase >> 31 != 0) { operator_peak } else { -operator_peak }))
+            return hat + snare
+        }
+        let tom = self.slots[16].output(0, feedback: 0, tremolo: tremolo)
+        let cymbal = self.slots[17].output(0, feedback: 0, tremolo: tremolo,
+            forced: .some(if metallic { operator_peak } else { -operator_peak }))
+        return tom + cymbal
+    }
+    public mutating func next_native() -> Frame {
+        let drums = self.control.value(rhythm)
+        let vibrato = vibrato_pattern[Int((self.native_samples / vibrato_step_samples) % 8)]
+        let tremolo_position = self.native_samples % tremolo_period_samples
+        let half_period = tremolo_period_samples / 2
+        let ramp = if tremolo_position < half_period { tremolo_position } else { tremolo_period_samples - tremolo_position }
+        let depth: u64 = if drums & deep_tremolo != 0 { 77 } else { 16 } // 4.8125/1 dB in 1/16-dB units.
+        let tremolo = Int(ramp * depth / half_period)
+        for index in 0..<operators { self.slots[index].envelope_step() }
+        var result = Frame()
+        let count = if self.control.extended() { channels } else { channels_per_bank }
+        for channel in 0..<count {
+            if self.paired_second(channel) { continue }
+            let sample: i64
+            let output_channel: Int
+            if self.paired_first(channel) {
+                sample = self.four_operator_sample(channel, tremolo: tremolo)
+                output_channel = channel + 3
+            } else if drums & rhythm_enable != 0 && (channel == 7 || channel == 8) {
+                sample = self.percussion(channel, tremolo: tremolo)
+                output_channel = channel
+            } else {
+                sample = self.two_operator(channel, tremolo: tremolo)
+                output_channel = channel
+            }
+            result.mix(sample, outputs: self.outputs(output_channel))
+        }
+        for index in 0..<operators { self.slots[index].advance_phase(vibrato, deep: drums & deep_vibrato != 0) }
+        // A maximal-length x^23+x^18+1 polynomial for our rhythm noise model.
+        let feedback = (self.noise ^ (self.noise >> 5)) & 1
+        self.noise = (self.noise >> 1) | (feedback << 22)
+        self.native_samples &+= 1
+        return result.clipped()
+    }
+    public mutating func next_48k() -> Frame {
+        // Rational linear conversion: master/(288*48000) native frames per
+        // output frame. Two adjacent samples bound all interpolation storage.
+        let denominator = sample_divisor * 48000
+        if !self.resample_ready {
+            self.previous = self.next_native()
+            self.following = self.next_native()
+            self.resample_ready = true
+        }
+        let result = Frame(
+            a: interpolate(self.previous.a, self.following.a, numerator: self.resample_phase, denominator: denominator),
+            b: interpolate(self.previous.b, self.following.b, numerator: self.resample_phase, denominator: denominator),
+            c: interpolate(self.previous.c, self.following.c, numerator: self.resample_phase, denominator: denominator),
+            d: interpolate(self.previous.d, self.following.d, numerator: self.resample_phase, denominator: denominator))
+        self.resample_phase += clock_hz
+        while self.resample_phase >= denominator {
+            self.resample_phase -= denominator
+            self.previous = self.following
+            self.following = self.next_native()
+        }
+        return result
+    }
+    public mutating func reset() {
+        self.control.reset()
+        for index in 0..<operators { self.slots[index] = Operator() }
+        self.native_samples = 0
+        self.noise = 1
+        self.resample_phase = 0
+        self.resample_ready = false
+        self.previous = Frame()
+        self.following = Frame()
+    }
+}
+public func synth() -> Synth {
+    return Synth(control: controller(), slots: core.buffer_repeating<Operator>(Operator(), count: operators))
+}

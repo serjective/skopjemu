@@ -1,0 +1,332 @@
+// Never reuse existing socket names, and unlink only the socket this owner created.
+import core
+import net
+import raw
+import system
+import nativefilelock
+import sync
+
+// <sys/un.h>: sockaddr_un.sun_path is a 104-byte array that must also hold the
+// terminating NUL, so a usable path has at most 103 bytes.
+public const maximum_socket_path_bytes: Int = 103
+// POSIX 0600 (owner read/write). Connecting or sending to a Unix socket needs
+// write permission on its file, so only this user can reach the endpoint.
+const endpoint_permissions: u16 = 0o600
+
+// Why bind_datagram refused a path. Nothing at an existing name is touched.
+public enum BindError: core.Equatable {
+    case invalid_path       // not absolute, too long, contains NUL, or names a directory
+    case parent_unavailable // the containing directory cannot be opened
+    case exists             // something already has this name, possibly a stale socket
+    case denied             // the host refused to create or restrict the socket
+    case failed             // any other host failure
+}
+public func bind_error_reason(_ error: BindError) -> StaticString {
+    return switch error {
+    case .invalid_path: "socket path must be absolute, 1..103 bytes, without NUL, and name a file"
+    case .parent_unavailable: "socket path's directory does not exist or cannot be opened"
+    case .exists: "socket path already exists; Skopjemu never replaces an existing name (remove a stale socket yourself)"
+    case .denied: "permission denied creating the socket"
+    case .failed: "could not create the datagram socket"
+    }
+}
+// Outcome of sending one frame. Only `failed` is a host failure: datagram
+// links may lose frames under congestion or while the peer is absent, as an
+// Ethernet cable to a busy or unpowered switch would.
+public enum SendOutcome: core.Equatable {
+    case sent
+    case congested   // EAGAIN/ENOBUFS: the peer's receive queue is full
+    case unreachable // nothing is bound at the peer path, or it is not a datagram socket we may use
+    case failed
+}
+// Who sent a received datagram, compared with the configured peer path.
+public enum Sender: core.Equatable {
+    case peer    // bound to exactly the peer path
+    case unbound // an anonymous socket; it cannot be the peer
+    case other   // bound to some other path
+}
+public enum ReceiveOutcome {
+    case datagram(Int, Sender) // bytes stored, possibly truncated to the destination size
+    case empty                 // nothing is queued
+    case failed
+}
+// A datagram from any sender, for an endpoint with several peers (a switch).
+public enum AnyReceiveOutcome {
+    // Bytes stored, possibly truncated; whether the sender was bound to a path,
+    // which is then in the caller's `source` buffer.
+    case datagram(Int, Bool)
+    case empty
+    case failed
+}
+
+// A path validated for sockaddr_un and split at its final '/'. Both pieces are
+// NUL-terminated for the SDK calls.
+struct SocketPath {
+    let full: core.Array<u8>      // the absolute path, with NUL
+    let directory: core.Array<u8> // the containing directory, with NUL
+    let name: core.Array<u8>      // the final component, with NUL
+}
+func socket_path(_ path: ReadSpan<u8>) -> Result<SocketPath, BindError> {
+    if path.count < 2 || path.count > maximum_socket_path_bytes || path[0] != b'/' { return .err(.invalid_path) }
+    var last_separator = 0
+    for index in 0..<path.count {
+        if path[index] == 0 { return .err(.invalid_path) }
+        if path[index] == b'/' { last_separator = index }
+    }
+    let name = path[last_separator + 1..<path.count]
+    let is_dot = name.count == 1 && name[0] == b'.'
+    let is_dot_dot = name.count == 2 && name[0] == b'.' && name[1] == b'.'
+    if name.count == 0 || is_dot || is_dot_dot { return .err(.invalid_path) }
+    // The root directory is "/" itself; any other parent omits the separator.
+    let directory_end = if last_separator == 0 { 1 } else { last_separator }
+    return .ok(SocketPath(full: terminated(path), directory: terminated(path[0..<directory_end]), name: terminated(name)))
+}
+func terminated(_ bytes: ReadSpan<u8>) -> core.Array<u8> {
+    var result = core.buffer<u8>(capacity: bytes.count + 1)
+    for byte in bytes { result.append(byte) }
+    result.append(0)
+    return core.freeze(consume result)
+}
+// sockaddr_un for an already validated path. The zeroed record leaves sun_path
+// NUL-terminated because the path is shorter than the array.
+func unix_address(_ path: ReadSpan<u8>) -> nativefilelock.sockaddr_un {
+    unsafe {
+        // All-zero bytes are a valid sockaddr_un: integer fields and a C array.
+        var address = raw.assume_init<nativefilelock.sockaddr_un>(raw.zeroed<nativefilelock.sockaddr_un>())
+        // BSD sun_len is the length of the whole record; the kernel reads the
+        // path up to its NUL, so the full record size is valid for bind and sendto.
+        address.sun_len = u8(raw.size_of<nativefilelock.sockaddr_un>())
+        address.sun_family = u8(nativefilelock.AF_UNIX)
+        for index in 0..<path.count { address.sun_path[index] = i8(truncating: path[index]) }
+        return address
+    }
+}
+func address_bytes() -> u32 { return u32(raw.size_of<nativefilelock.sockaddr_un>()) }
+// <sys/un.h>: sun_path follows the one-byte sun_len and sun_family fields.
+const sun_path_offset: Int = 2
+
+// The endpoint frames are sent to and accepted from: the `remote` path.
+public struct DatagramPeer {
+    let address: nativefilelock.sockaddr_un
+    let path: sync.Array<u8> // as written, without NUL, for sender comparison
+    // Whether a sender's bound path is this peer's, byte for byte as written.
+    public func matches(_ sender: ReadSpan<u8>) -> Bool { return core.bytes_equal(self.path.span(), sender) }
+    public func path_bytes() -> core.Array<u8> { return sync.local_array(self.path) }
+}
+public func datagram_peer(_ path: ReadSpan<u8>) -> Result<DatagramPeer, BindError> {
+    let _ = socket_path(path)?
+    var copy = core.buffer<u8>(capacity: path.count)
+    for byte in path { copy.append(byte) }
+    return .ok(DatagramPeer(address: unix_address(path), path: sync.freeze(consume copy)))
+}
+
+struct Identity: core.Equatable {
+    let device: u64
+    let inode: u64
+}
+// Closes a descriptor on every early return while an endpoint is assembled.
+struct DescriptorOwner {
+    let value: i32
+    deinit { unsafe { let _ = nativefilelock.close(self.value) } }
+}
+
+// A bound, nonblocking datagram socket that owns its filesystem name. Drop
+// closes the socket and removes the name only while it still identifies the
+// socket this endpoint created, so a replacement under that name survives.
+// Operations take `self` immutably: each is one system call on a descriptor,
+// and the Shared owner in src/host/datagram_net lends it to one epoch at a time.
+public struct DatagramEndpoint {
+    private let socket: Owned
+    private let directory: DescriptorOwner
+    private let name: sync.Array<u8> // NUL-terminated final component
+    private let identity: Identity
+    deinit { let _ = remove_if_same(self.directory.value, self.name.span(), self.identity) }
+
+    // The socket's number, for a readiness wait only; this owner closes it.
+    public func readiness_descriptor() -> i32 { return self.socket.lend() }
+    public func read_wait() -> Result<ReadWait, system.Error> { return self.socket.read_wait() }
+    public func send(_ frame: ReadSpan<u8>, to peer: borrowing DatagramPeer) -> SendOutcome {
+        if frame.count == 0 { return .failed }
+        let address = peer.address
+        unsafe {
+            while true {
+                let count = nativefilelock.sendto(self.socket.lend(), raw.cast_const<u8, Void>(&frame[0]), UInt(frame.count), 0,
+                    raw.cast_const<nativefilelock.sockaddr_un, nativefilelock.sockaddr>(&address), address_bytes())
+                if count == frame.count { return .sent }
+                if count >= 0 { return .failed } // a datagram is sent whole or not at all
+                let error = nativefilelock.__error().pointee
+                if error == nativefilelock.EINTR { continue }
+                return send_failure(error)
+            }
+        }
+    }
+    // Receive one queued datagram into `destination` without waiting. A
+    // datagram longer than `destination` is truncated, so a caller that must
+    // reject oversized frames passes one byte more than its limit. When the
+    // sender is `.other`, its path is left in `source` for diagnostics.
+    public func receive(_ destination: WriteSpan<u8>, from peer: borrowing DatagramPeer, _ source: inout core.Buffer<u8>) -> ReceiveOutcome {
+        if destination.count == 0 { return .failed }
+        unsafe {
+            while true {
+                var sender = raw.assume_init<nativefilelock.sockaddr_un>(raw.zeroed<nativefilelock.sockaddr_un>())
+                var sender_bytes = address_bytes()
+                let count = nativefilelock.recvfrom(self.socket.lend(), raw.erase(&destination[0]), UInt(destination.count), 0,
+                    raw.cast<nativefilelock.sockaddr_un, nativefilelock.sockaddr>(&sender), &sender_bytes)
+                if count >= 0 { return .datagram(count, classify(sender, sender_bytes, peer, &source)) }
+                let error = nativefilelock.__error().pointee
+                if error == nativefilelock.EINTR { continue }
+                if error == nativefilelock.EAGAIN { return .empty }
+                return .failed
+            }
+        }
+    }
+    // Receive one queued datagram from any sender without waiting, leaving the
+    // sender's bound path in `source` (cleared for an anonymous sender). The
+    // caller decides which senders it accepts; truncation is as for receive().
+    public func receive_any(_ destination: WriteSpan<u8>, _ source: inout core.Buffer<u8>) -> AnyReceiveOutcome {
+        if destination.count == 0 { return .failed }
+        unsafe {
+            while true {
+                var sender = raw.assume_init<nativefilelock.sockaddr_un>(raw.zeroed<nativefilelock.sockaddr_un>())
+                var sender_bytes = address_bytes()
+                let count = nativefilelock.recvfrom(self.socket.lend(), raw.erase(&destination[0]), UInt(destination.count), 0,
+                    raw.cast<nativefilelock.sockaddr_un, nativefilelock.sockaddr>(&sender), &sender_bytes)
+                if count >= 0 {
+                    let length = bound_path_length(sender, sender_bytes)
+                    source.clear()
+                    for index in 0..<length { source.append(u8(truncating: sender.sun_path[index])) }
+                    return .datagram(count, length != 0)
+                }
+                let error = nativefilelock.__error().pointee
+                if error == nativefilelock.EINTR { continue }
+                if error == nativefilelock.EAGAIN { return .empty }
+                return .failed
+            }
+        }
+    }
+    // Discard every datagram already queued, from any sender, so frames sent
+    // to a previous driver or machine instance never reach the next one.
+    // Returns the number discarded, or .err for a host failure.
+    public func discard_queued(_ scratch: WriteSpan<u8>) -> Result<Int, StaticString> {
+        if scratch.count == 0 { return .err("datagram discard needs scratch space") }
+        var discarded = 0
+        unsafe {
+            while true {
+                let count = nativefilelock.recvfrom(self.socket.lend(), raw.erase(&scratch[0]), UInt(scratch.count), 0, nil, nil)
+                if count >= 0 {
+                    discarded += 1
+                    continue
+                }
+                let error = nativefilelock.__error().pointee
+                if error == nativefilelock.EINTR { continue }
+                if error == nativefilelock.EAGAIN { return .ok(discarded) }
+                return .err("could not discard queued datagrams")
+            }
+        }
+    }
+}
+// errno from sendto(2) on a Unix datagram socket, as a link outcome.
+func send_failure(_ error: i32) -> SendOutcome {
+    // Darwin reports a full peer receive queue as ENOBUFS (and EAGAIN on a
+    // nonblocking send), the datagram equivalent of a congested link.
+    if error == nativefilelock.EAGAIN || error == nativefilelock.ENOBUFS { return .congested }
+    // No socket at the path (ENOENT, ENOTDIR), a stale name nobody holds
+    // (ECONNREFUSED), a file that is not a socket (ENOTSOCK), a stream socket
+    // (EPROTOTYPE), or one we may not write (EACCES): the peer is absent.
+    let absent = error == nativefilelock.ENOENT || error == nativefilelock.ENOTDIR || error == nativefilelock.ECONNREFUSED
+    let unusable = error == nativefilelock.ENOTSOCK || error == nativefilelock.EPROTOTYPE || error == nativefilelock.EACCES
+    if absent || unusable { return .unreachable }
+    return .failed
+}
+// Compare the sender's bound path with the peer path, byte for byte. Paths are
+// compared as written: /tmp/a.sock and /private/tmp/a.sock differ, as do two
+// spellings of one file through a symbolic link.
+func classify(_ sender: nativefilelock.sockaddr_un, _ sender_bytes: u32, _ peer: borrowing DatagramPeer,
+              _ source: inout core.Buffer<u8>) -> Sender {
+    let length = bound_path_length(sender, sender_bytes)
+    if length == 0 { return .unbound }
+    let expected = peer.path.span()
+    var same = length == expected.count
+    if same {
+        for index in 0..<length {
+            if u8(truncating: sender.sun_path[index]) != expected[index] { same = false }
+        }
+    }
+    if same { return .peer }
+    source.clear()
+    for index in 0..<length { source.append(u8(truncating: sender.sun_path[index])) }
+    return .other
+}
+
+// The length of a sender's bound path in a recvfrom(2) address, or zero for an
+// anonymous socket: the kernel reports the address length, and the path ends
+// at its NUL or at that length.
+func bound_path_length(_ sender: nativefilelock.sockaddr_un, _ sender_bytes: u32) -> Int {
+    let reported = Int(sender_bytes) - sun_path_offset
+    if reported <= 0 { return 0 }
+    let limit = core.min(reported, maximum_socket_path_bytes + 1)
+    var length = 0
+    while length < limit && sender.sun_path[length] != 0 { length += 1 }
+    return length
+}
+
+// Create a nonblocking datagram socket bound at `path`, owned by this process
+// and readable and writable only by this user. `receive_buffer_bytes` is how
+// many bytes of frames may wait (SO_RCVBUF); one endpoint shared by several
+// peers, such as a switch, needs more than a point-to-point link's default.
+public func bind_datagram(_ path: ReadSpan<u8>, receive_buffer_bytes: i32 = datagram_receive_buffer_bytes) -> Result<DatagramEndpoint, BindError> {
+    let names = socket_path(path)?
+    let directory_path = names.directory.span()
+    let name = names.name.span()
+    unsafe {
+        let directory_flags = nativefilelock.O_RDONLY | nativefilelock.O_DIRECTORY | nativefilelock.O_CLOEXEC
+        var directory_descriptor: i32 = -1
+        while directory_descriptor < 0 {
+            directory_descriptor = nativefilelock.open(raw.cast_const<u8, i8>(&directory_path[0]), directory_flags, i32(0))
+            if directory_descriptor < 0 && nativefilelock.__error().pointee != nativefilelock.EINTR { return .err(.parent_unavailable) }
+        }
+        let directory = DescriptorOwner(value: directory_descriptor)
+        guard case .ok(var opened) = net.os_network().open(
+            family: .unix, kind: .datagram, allocator: core.allocator()),
+              case .ok(_) = configure_datagram(&opened, receive_buffer_bytes),
+              case .ok(let socket) = socket_owner(consume opened) else { return .err(.failed) }
+        let address = unix_address(path)
+        if nativefilelock.bind(socket.lend(), raw.cast_const<nativefilelock.sockaddr_un, nativefilelock.sockaddr>(&address), address_bytes()) != 0 {
+            return .err(bind_failure(nativefilelock.__error().pointee))
+        }
+        // bind(2) created the name. Record which inode it is, so drop removes
+        // only that socket, then restrict it. The SDK has no bindat(2), so the
+        // name is re-read relative to the directory opened above.
+        var info = raw.assume_init<nativefilelock.stat>(raw.zeroed<nativefilelock.stat>())
+        if nativefilelock.fstatat(directory.value, raw.cast_const<u8, i8>(&name[0]), &info, nativefilelock.AT_SYMLINK_NOFOLLOW) != 0 {
+            return .err(.failed)
+        }
+        let kind = u32(info.st_mode) & u32(nativefilelock.S_IFMT)
+        // Something replaced the name between bind and inspection; it is not
+        // ours to remove, and our own socket is no longer reachable there.
+        if kind != u32(nativefilelock.S_IFSOCK) { return .err(.failed) }
+        let identity = Identity(device: u64(truncating: info.st_dev), inode: u64(info.st_ino))
+        if nativefilelock.fchmodat(directory.value, raw.cast_const<u8, i8>(&name[0]), endpoint_permissions, nativefilelock.AT_SYMLINK_NOFOLLOW) != 0 {
+            let _ = remove_if_same(directory.value, name, identity)
+            return .err(.denied)
+        }
+        return .ok(DatagramEndpoint(socket: consume socket, directory: consume directory, name: sync.share_array(names.name), identity: identity))
+    }
+}
+func bind_failure(_ error: i32) -> BindError {
+    if error == nativefilelock.EADDRINUSE || error == nativefilelock.EEXIST { return .exists }
+    if error == nativefilelock.EACCES || error == nativefilelock.EPERM || error == nativefilelock.EROFS { return .denied }
+    if error == nativefilelock.ENOENT || error == nativefilelock.ENOTDIR { return .parent_unavailable }
+    return .failed
+}
+// `name` is NUL-terminated and relative to `directory`. A name that now
+// identifies something else, or no longer exists, is left alone.
+func remove_if_same(_ directory: i32, _ name: ReadSpan<u8>, _ expected: Identity) -> Bool {
+    unsafe {
+        var info = raw.assume_init<nativefilelock.stat>(raw.zeroed<nativefilelock.stat>())
+        if nativefilelock.fstatat(directory, raw.cast_const<u8, i8>(&name[0]), &info, nativefilelock.AT_SYMLINK_NOFOLLOW) != 0 { return false }
+        let identity = Identity(device: u64(truncating: info.st_dev), inode: u64(info.st_ino))
+        if identity != expected { return false }
+        return nativefilelock.unlinkat(directory, raw.cast_const<u8, i8>(&name[0]), i32(0)) == 0
+    }
+}

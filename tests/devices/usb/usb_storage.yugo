@@ -1,0 +1,696 @@
+import core
+import test
+import devices.storage
+import devices.scsi
+import devices.usb
+import devices.optical_media
+import sync
+
+// Independent USB BOT 1.0 / SPC byte fixtures. Production constants/builders
+// are deliberately not used to construct wrappers or expected responses.
+struct DiskState {
+    var hold: Bool = false
+    var fail: Bool = false
+    var submits: Int = 0
+    var resets: Int = 0
+    var offset: u64 = 0
+    var count: Int = 0
+}
+struct Disk: storage.Backend {
+    let state: sync.Shared<Mutex<DiskState>>
+    let bytes: u64
+    var completion: Optional<storage.Completion>
+    func capacity_bytes() -> u64 { return self.bytes }
+    func read_only() -> Bool { return true }
+    mutating func submit(_ request: storage.Request) -> Bool {
+        assert(request.operation == .read)
+        assert(request.count <= 1024 * 1024) // host request bound, not the guest's CDB size
+        assert(request.offset <= self.bytes && u64(request.count) <= self.bytes - request.offset)
+        let state = core.lock_mutex(self.state.pointee)
+        state.pointee.submits += 1
+        state.pointee.offset = request.offset
+        state.pointee.count = request.count
+        var data = core.buffer<u8>(capacity: request.count)
+        if !state.pointee.fail {
+            for index in 0..<request.count { data.append(u8(truncating: request.offset + u64(index))) }
+        }
+        self.completion = .some(storage.Completion(success: !state.pointee.fail, bytes: sync.freeze(consume data)))
+        return true
+    }
+    mutating func poll() -> Optional<storage.Completion> {
+        if core.lock_mutex(self.state.pointee).pointee.hold { return .none }
+        let result = self.completion
+        self.completion = .none
+        return result
+    }
+    mutating func reset() {
+        self.completion = .none
+        core.lock_mutex(self.state.pointee).pointee.resets += 1
+    }
+}
+func backend(_ state: sync.Shared<Mutex<DiskState>>, _ bytes: u64 = 16 * 2048) -> Unique<any storage.Backend> {
+    return Unique<any storage.Backend>(core.unique(Disk(state: state, bytes: bytes, completion: .none)))
+}
+func data(_ reply: usb.Transfer) -> core.Array<u8> {
+    if case .data(let bytes) = reply { return bytes }
+    test.fail("expected USB data")
+}
+func ack(_ reply: usb.Transfer) { if case .ack = reply { return }; test.fail("expected USB ACK") }
+func stall(_ reply: usb.Transfer) { if case .stall = reply { return }; test.fail("expected USB STALL") }
+func nak(_ reply: usb.Transfer) { if case .nak = reply { return }; test.fail("expected USB NAK") }
+func read_data(_ reply: scsi.Read) -> core.Array<u8> {
+    if case .data(let bytes) = reply { return bytes }
+    test.fail("expected SCSI data")
+}
+func empty() -> core.Array<u8> { return storage.empty_bytes() }
+func control(_ device: inout usb.Peripheral, _ kind: u8, _ code: u8, _ value: u16 = 0, _ index: u16 = 0, _ length: u16 = 0) -> usb.Transfer {
+    return device.control(usb.Setup(request_type: kind, request: code, value: value, index: index, length: length), empty().span())
+}
+func peripheral(_ state: sync.Shared<Mutex<DiskState>>) -> usb.Peripheral {
+    let mass = usb.mass_storage(backend(state), serial: "000000000001")
+    var device = usb.peripheral(Unique<any usb.Device>(core.unique(consume mass)))
+    ack(control(&device, 0, 9, 1)) // SET_CONFIGURATION1
+    return consume device
+}
+func input(_ device: inout usb.Peripheral, _ maximum: Int = 512) -> usb.Transfer {
+    return device.transfer(0x81, empty().span(), maximum: maximum)
+}
+func le(_ bytes: borrowing core.Array<u8>, _ offset: Int) -> u32 {
+    var value: u32 = 0
+    for index in 0..<4 { value |= u32(bytes[offset + index]) << u32(index * 8) }
+    return value
+}
+func cbw(_ cdb: ReadSpan<u8>, _ bytes: u32, _ incoming: Bool, _ tag: u32 = 0x01020304) -> core.Array<u8> {
+    var wrapper = core.buffer_repeating<u8>(0, count: 31)
+    wrapper[0] = b'U'
+    wrapper[1] = b'S'
+    wrapper[2] = b'B'
+    wrapper[3] = b'C'
+    for index in 0..<4 {
+        wrapper[4 + index] = u8(truncating: tag >> u32(index * 8))
+        wrapper[8 + index] = u8(truncating: bytes >> u32(index * 8))
+    }
+    wrapper[12] = if incoming { 0x80 } else { 0 }
+    wrapper[14] = u8(cdb.count)
+    for index in 0..<cdb.count { wrapper[15 + index] = cdb[index] }
+    return core.freeze(consume wrapper)
+}
+func send(_ device: inout usb.Peripheral, _ bytes: borrowing core.Array<u8>) -> usb.Transfer {
+    return device.transfer(2, bytes.span(), maximum: bytes.count())
+}
+func csw(_ device: inout usb.Peripheral, _ residue: u32, _ status: u8) {
+    let bytes = data(input(&device, 13))
+    assert(bytes.count() == 13 && le(bytes, 0) == 0x53425355 && le(bytes, 4) == 0x01020304)
+    assert(le(bytes, 8) == residue && bytes[12] == status)
+}
+func recover(_ device: inout usb.Peripheral) {
+    ack(control(&device, 0x21, 0xff)) // class BOT reset does not clear pipe halts
+    ack(control(&device, 2, 1, 0, 0x81))
+    ack(control(&device, 2, 1, 0, 2))
+}
+const inquiry_cdb: [u8; 6] = [0x12, 0, 0, 0, 36, 0]
+const ready_cdb: [u8; 6] = [0, 0, 0, 0, 0, 0]
+const read_one_cdb: [u8; 10] = [0x28, 0, 0, 0, 0, 3, 0, 0, 1, 0] // READ10 LBA3, one 2048-byte block
+const sense_cdb: [u8; 6] = [3, 0, 0, 0, 18, 0]
+
+@test func descriptors_inquiry_and_exact_data_status_order() {
+    let inquiry = inquiry_cdb
+    let ready = ready_cdb
+    let state = sync.shared(core.mutex(DiskState()))
+    var device = peripheral(state)
+    let descriptor = data(control(&device, 0x80, 6, 0x0100, 0, 18))
+    assert(descriptor[2] == 0 && descriptor[3] == 2 && descriptor[16] == 3) // USB2.0 + serial index
+    assert(data(control(&device, 0xa1, 0xfe, 0, 0, 1))[0] == 0) // one LUN
+    let config = data(control(&device, 0x80, 6, 0x0200, 0, 255))
+    assert(config.count() == 32 && config[14] == 8 && config[15] == 6 && config[16] == 0x50)
+    assert(config[22] == 0 && config[23] == 2) // 512-byte high-speed bulk packets
+    let other = data(control(&device, 0x80, 6, 0x0700, 0, 255))
+    assert(other[1] == 7 && other[22] == 64 && other[23] == 0)
+    assert(data(control(&device, 0x80, 6, 0x0600, 0, 255)).count() == 10)
+    ack(send(&device, cbw(inquiry[0..<6], 36, true)))
+    let identity = data(input(&device, 36))
+    assert(identity.count() == 36 && identity[0] == 5 && identity[1] == 0x80) // removable CD/DVD
+    assert(identity[8] == b'S' && identity[15] == b'U') // padded SCSI vendor string
+    csw(&device, 0, 0)
+    ack(send(&device, cbw(ready[0..<6], 0, false)))
+    csw(&device, 0, 0)
+}
+@test func asynchronous_reads_bounds_sense_and_reset_generation() {
+    let inquiry = inquiry_cdb
+    let read_one = read_one_cdb
+    let sense = sense_cdb
+    let state = sync.shared(core.mutex(DiskState()))
+    var device = peripheral(state)
+    ack(send(&device, cbw(read_one[0..<10], 2048, true)))
+    core.lock_mutex(state.pointee).pointee.hold = true
+    nak(input(&device, 2048)) // submits owned request
+    nak(input(&device, 2048)) // retains it while storage is busy
+    assert(core.lock_mutex(state.pointee).pointee.submits == 1)
+    assert(core.lock_mutex(state.pointee).pointee.offset == 3 * 2048)
+    core.lock_mutex(state.pointee).pointee.hold = false
+    let block = data(input(&device, 2048))
+    for index in 0..<block.count() { assert(block[index] == u8(truncating: index)) }
+    csw(&device, 0, 0)
+    var bad_read = read_one
+    bad_read[5] = 16 // first block beyond the image; no backend read may occur
+    ack(send(&device, cbw(bad_read[0..<10], 2048, true)))
+    stall(input(&device))
+    ack(control(&device, 2, 1, 0, 0x81))
+    csw(&device, 2048, 1)
+    assert(core.lock_mutex(state.pointee).pointee.submits == 1)
+    ack(send(&device, cbw(sense[0..<6], 18, true)))
+    let failure = data(input(&device, 18))
+    assert(failure[2] == 5 && failure[12] == 0x21 && failure[13] == 0)
+    csw(&device, 0, 0)
+    ack(send(&device, cbw(read_one[0..<10], 2048, true)))
+    nak(input(&device, 2048))
+    recover(&device)
+    ack(send(&device, cbw(inquiry[0..<6], 36, true)))
+    assert(data(input(&device, 36))[0] == 5) // old block data cannot replace new command data
+    csw(&device, 0, 0)
+}
+@test func bot_direction_length_disagreements_and_persistent_invalid_wrapper() {
+    let inquiry = inquiry_cdb
+    let ready = ready_cdb
+    let state = sync.shared(core.mutex(DiskState()))
+    var device = peripheral(state)
+    ack(send(&device, cbw(inquiry[0..<6], 64, true))) // case5 Hi>Di
+    assert(data(input(&device, 64)).count() == 36)
+    stall(input(&device)) // never send CSW as the unfilled end of the data phase
+    ack(control(&device, 2, 1, 0, 0x81))
+    csw(&device, 28, 0)
+    ack(send(&device, cbw(inquiry[0..<6], 8, true))) // case7 Hi<Di
+    assert(data(input(&device, 8)).count() == 8)
+    csw(&device, 0, 2)
+    stall(send(&device, cbw(ready[0..<6], 0, false)))
+    ack(control(&device, 2, 1, 0, 2)) // clearing a pipe alone cannot repair phase error
+    stall(send(&device, cbw(ready[0..<6], 0, false)))
+    recover(&device)
+    ack(send(&device, cbw(inquiry[0..<6], 0, true))) // case2 Hn<Di
+    csw(&device, 0, 2)
+    recover(&device)
+    ack(send(&device, cbw(inquiry[0..<6], 36, false))) // case10 Ho<>Di
+    stall(send(&device, empty()))
+    ack(control(&device, 2, 1, 0, 2))
+    csw(&device, 36, 2)
+    recover(&device)
+    stall(send(&device, empty())) // invalid 0-byte CBW requires reset recovery
+    ack(control(&device, 2, 1, 0, 2))
+    stall(send(&device, cbw(ready[0..<6], 0, false)))
+    stall(input(&device))
+    ack(control(&device, 0x21, 0xff))
+    stall(input(&device)) // class reset preserves the latched IN halt
+    ack(control(&device, 2, 1, 0, 0x81))
+    ack(control(&device, 2, 1, 0, 2))
+    ack(send(&device, cbw(ready[0..<6], 0, false)))
+    csw(&device, 0, 0)
+}
+@test func readonly_write_failure_and_host_io_failure_have_scsi_sense() {
+    let read_one = read_one_cdb
+    let sense = sense_cdb
+    let state = sync.shared(core.mutex(DiskState()))
+    var device = peripheral(state)
+    var write = read_one
+    write[0] = 0x2a // WRITE10, rejected by read-only SCSI before any host write
+    ack(send(&device, cbw(write[0..<10], 2048, false)))
+    stall(send(&device, empty())) // case9 Ho>Dn
+    ack(control(&device, 2, 1, 0, 2))
+    csw(&device, 2048, 1)
+    ack(send(&device, cbw(sense[0..<6], 18, true)))
+    let protected = data(input(&device, 18))
+    assert(protected[2] == 7 && protected[12] == 0x27)
+    csw(&device, 0, 0)
+    assert(core.lock_mutex(state.pointee).pointee.submits == 0)
+    core.lock_mutex(state.pointee).pointee.fail = true
+    ack(send(&device, cbw(read_one[0..<10], 2048, true)))
+    nak(input(&device, 2048))
+    stall(input(&device, 2048))
+    ack(control(&device, 2, 1, 0, 0x81))
+    csw(&device, 2048, 1)
+    ack(send(&device, cbw(sense[0..<6], 18, true)))
+    let failure = data(input(&device, 18))
+    assert(failure[2] == 3 && failure[12] == 0x11)
+    csw(&device, 0, 0)
+}
+@test func scsi_capacity16_large_lba_and_media_locking() {
+    let ready = ready_cdb
+    let sense = sense_cdb
+    let state = sync.shared(core.mutex(DiskState()))
+    let blocks: u64 = 0x100000002 // forces READ CAPACITY10 saturation without allocating a huge image
+    var target = scsi.target(backend(state, blocks * 2048))
+    let capacity10: [u8; 10] = [0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert(target.command(capacity10[0..<10]).bytes == 8)
+    let cap10 = read_data(target.read(8))
+    for index in 0..<4 { assert(cap10[index] == 255) }
+    assert(cap10[6] == 8 && cap10[7] == 0) // big-endian 2048-byte blocks
+    let capacity16: [u8; 16] = [0x9e, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 0, 0]
+    assert(target.command(capacity16[0..<16]).bytes == 32)
+    let cap16 = read_data(target.read(32))
+    assert(cap16[3] == 1 && cap16[7] == 1) // last LBA 00000001_00000001
+    let read16: [u8; 16] = [0x88, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0]
+    assert(target.command(read16[0..<16]).bytes == 2048)
+    if case .waiting = target.read(2048) {} else { test.fail("read must be asynchronous") }
+    assert(core.lock_mutex(state.pointee).pointee.offset == 0x100000000 * 2048)
+    assert(read_data(target.read(2048)).count() == 2048)
+    let lock: [u8; 6] = [0x1e, 0, 0, 0, 1, 0]
+    let eject: [u8; 6] = [0x1b, 0, 0, 0, 2, 0]
+    let _ = target.command(lock[0..<6])
+    let _ = target.command(eject[0..<6])
+    assert(target.command_failed())
+    let _ = target.command(sense[0..<6])
+    let prevented = read_data(target.read(18))
+    assert(prevented[12] == 0x53 && prevented[13] == 2)
+    let unlock: [u8; 6] = [0x1e, 0, 0, 0, 0, 0]
+    let _ = target.command(unlock[0..<6])
+    let _ = target.command(eject[0..<6])
+    let _ = target.command(ready[0..<6])
+    assert(target.command_failed())
+    let _ = target.command(sense[0..<6])
+    let absent = read_data(target.read(18))
+    assert(absent[2] == 6 && absent[12] == 0x3a) // UNIT ATTENTION reports the removal once
+    let _ = target.command(ready[0..<6])
+    assert(target.command_failed())
+    let _ = target.command(sense[0..<6])
+    let still_absent = read_data(target.read(18))
+    assert(still_absent[2] == 2 && still_absent[12] == 0x3a) // subsequent readiness: NOT READY / no medium
+    let event: [u8; 10] = [0x4a, 1, 0, 0, 0x10, 0, 0, 0, 8, 0]
+    let _ = target.command(event[0..<10])
+    assert(!target.command_failed() && read_data(target.read(8))[5] == 1) // absent media must still answer notification
+}
+
+// A writable in-memory medium with independent completion/backpressure controls.
+// The image changes at submit; holding completion models a write that survives
+// reset while its old-generation notification must be discarded.
+struct WritableState {
+    var bytes: core.Buffer<u8>
+    var hold: Bool = false
+    var reject: Bool = false
+    var fail: Bool = false
+    var submits: Int = 0
+    var writes: Int = 0
+    var stable_writes: Int = 0
+    var flushes: Int = 0
+}
+struct WritableDisk: storage.Backend {
+    let state: sync.Shared<Mutex<WritableState>>
+    let protected: Bool
+    var completion: Optional<storage.Completion>
+    func capacity_bytes() -> u64 { return 4096 } // eight independently addressed 512-byte sectors
+    func read_only() -> Bool { return self.protected }
+    mutating func submit(_ request: storage.Request) -> Bool {
+        let state = core.lock_mutex(self.state.pointee)
+        if state.pointee.reject { return false }
+        if let _ = self.completion { test.fail("request submitted twice before completion") }
+        state.pointee.submits += 1
+        var result = core.buffer<u8>(capacity: request.count)
+        if request.operation == .flush { state.pointee.flushes += 1 }
+        else {
+            assert(request.offset <= 4096 && u64(request.count) <= 4096 - request.offset)
+            if request.operation == .write {
+                assert(!self.protected && request.bytes.count() == request.count)
+                state.pointee.writes += 1
+                if request.stable { state.pointee.stable_writes += 1 }
+            }
+            if !state.pointee.fail {
+                for index in 0..<request.count {
+                    let offset = Int(request.offset) + index
+                    if request.operation == .read { result.append(state.pointee.bytes[offset]) }
+                    else { state.pointee.bytes[offset] = request.bytes[index] }
+                }
+            }
+        }
+        self.completion = .some(storage.Completion(success: !state.pointee.fail, bytes: sync.freeze(consume result)))
+        return true
+    }
+    mutating func poll() -> Optional<storage.Completion> {
+        if core.lock_mutex(self.state.pointee).pointee.hold { return .none }
+        let result = self.completion
+        self.completion = .none
+        return result
+    }
+    mutating func reset() { self.completion = .none }
+}
+func writable_state() -> sync.Shared<Mutex<WritableState>> {
+    return sync.shared(core.mutex(WritableState(bytes: core.buffer_repeating<u8>(0, count: 4096))))
+}
+func writable_peripheral(_ state: sync.Shared<Mutex<WritableState>>, protected: Bool = false) -> usb.Peripheral {
+    let backend = Unique<any storage.Backend>(core.unique(WritableDisk(state: state, protected: protected, completion: .none)))
+    let mass = usb.mass_storage(consume backend, serial: "000000000002", medium: .disk)
+    var device = usb.peripheral(Unique<any usb.Device>(core.unique(consume mass)))
+    ack(control(&device, 0, 9, 1))
+    return consume device
+}
+func payload(_ value: u8, count: Int = 512) -> core.Array<u8> {
+    return core.freeze(core.buffer_repeating<u8>(value, count: count))
+}
+const write_sector: [u8; 10] = [0x2a, 0, 0, 0, 0, 2, 0, 0, 1, 0] // WRITE10, LBA2, 512 bytes
+const flush_disk: [u8; 10] = [0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0] // SYNCHRONIZE CACHE10, whole medium
+
+@test func writable_disk_chunks_backpressure_readback_and_capacity() {
+    let state = writable_state()
+    var device = writable_peripheral(state)
+    var write = write_sector
+    write[8] = 2 // two sectors, sent in separate USB transactions
+    ack(send(&device, cbw(write[0..<10], 1024, false)))
+    core.lock_mutex(state.pointee).pointee.reject = true
+    nak(send(&device, payload(0x51)))
+    assert(core.lock_mutex(state.pointee).pointee.submits == 0)
+    core.lock_mutex(state.pointee).pointee.reject = false
+    core.lock_mutex(state.pointee).pointee.hold = true
+    nak(send(&device, payload(0x51)))
+    nak(send(&device, payload(0x51)))
+    nak(input(&device)) // CSW cannot overtake the OUT phase
+    assert(core.lock_mutex(state.pointee).pointee.writes == 1)
+    core.lock_mutex(state.pointee).pointee.hold = false
+    ack(send(&device, payload(0x51)))
+    nak(send(&device, payload(0xa7)))
+    ack(send(&device, payload(0xa7)))
+    csw(&device, 0, 0)
+    write[0] = 0x28 // independent READ10 against the actual changed medium
+    ack(send(&device, cbw(write[0..<10], 1024, true)))
+    nak(input(&device, 1024))
+    let bytes = data(input(&device, 1024))
+    for index in 0..<1024 { assert(bytes[index] == if index < 512 { 0x51 } else { 0xa7 }) }
+    csw(&device, 0, 0)
+    let capacity: [u8; 10] = [0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    ack(send(&device, cbw(capacity[0..<10], 8, true)))
+    let geometry = data(input(&device, 8))
+    assert(geometry[3] == 7 && geometry[6] == 2 && geometry[7] == 0) // last LBA7, 512-byte sectors
+    csw(&device, 0, 0)
+}
+@test func writable_fua_flush_and_stop_wait_for_storage_and_report_errors() {
+    let state = writable_state()
+    var device = writable_peripheral(state)
+    var write = write_sector
+    write[1] = 8 // SBC FUA: must reach stable storage before successful CSW
+    ack(send(&device, cbw(write[0..<10], 512, false)))
+    nak(send(&device, payload(9)))
+    ack(send(&device, payload(9)))
+    csw(&device, 0, 0)
+    assert(core.lock_mutex(state.pointee).pointee.stable_writes == 1)
+    let flush = flush_disk
+    ack(send(&device, cbw(flush[0..<10], 0, false)))
+    assert(core.lock_mutex(state.pointee).pointee.flushes == 0) // planning is side-effect free
+    core.lock_mutex(state.pointee).pointee.hold = true
+    nak(input(&device, 13))
+    nak(input(&device, 13))
+    assert(core.lock_mutex(state.pointee).pointee.flushes == 1)
+    core.lock_mutex(state.pointee).pointee.hold = false
+    csw(&device, 0, 0)
+    let stop: [u8; 6] = [0x1b, 0, 0, 0, 0, 0]
+    ack(send(&device, cbw(stop[0..<6], 0, false)))
+    nak(input(&device, 13))
+    csw(&device, 0, 0)
+    assert(core.lock_mutex(state.pointee).pointee.flushes == 2)
+    core.lock_mutex(state.pointee).pointee.fail = true
+    ack(send(&device, cbw(flush[0..<10], 0, false)))
+    nak(input(&device, 13))
+    csw(&device, 0, 1)
+    let sense = sense_cdb
+    ack(send(&device, cbw(sense[0..<6], 18, true)))
+    let error = data(input(&device, 18))
+    assert(error[2] == 3 && error[12] == 0x0c) // MEDIUM ERROR / WRITE ERROR, not success
+    csw(&device, 0, 0)
+    ack(send(&device, cbw(write[0..<10], 512, false)))
+    nak(send(&device, payload(7)))
+    stall(send(&device, payload(7)))
+    ack(control(&device, 2, 1, 0, 2))
+    csw(&device, 512, 1) // failed data was not acknowledged as processed
+}
+@test func bot_write_disagreements_and_excess_data_have_correct_residue() {
+    let state = writable_state()
+    var device = writable_peripheral(state)
+    let write = write_sector
+    ack(send(&device, cbw(write[0..<10], 0, false))) // case3 Hn<Do
+    csw(&device, 0, 2)
+    recover(&device)
+    ack(send(&device, cbw(write[0..<10], 512, true))) // case8 Hi<>Do
+    stall(input(&device))
+    ack(control(&device, 2, 1, 0, 0x81))
+    csw(&device, 512, 2)
+    recover(&device)
+    ack(send(&device, cbw(write[0..<10], 256, false))) // case13 Ho<Do
+    stall(send(&device, payload(1, count: 256)))
+    ack(control(&device, 2, 1, 0, 2))
+    csw(&device, 256, 2)
+    recover(&device)
+    assert(core.lock_mutex(state.pointee).pointee.submits == 0)
+    ack(send(&device, cbw(write[0..<10], 1024, false))) // case11 Ho>Do, excess in same transaction
+    nak(send(&device, payload(0x72, count: 1024)))
+    ack(send(&device, payload(0x72, count: 1024)))
+    csw(&device, 512, 0)
+    {
+        let disk = core.lock_mutex(state.pointee)
+        assert(disk.pointee.writes == 1)
+        assert(disk.pointee.bytes[1024] == 0x72 && disk.pointee.bytes[1535] == 0x72)
+        assert(disk.pointee.bytes[1536] == 0) // excess never spills into the next sector
+    }
+    ack(send(&device, cbw(write[0..<10], 512, false)))
+    stall(send(&device, payload(3, count: 1024))) // malformed payload exceeds CBW
+    ack(control(&device, 2, 1, 0, 2))
+    csw(&device, 512, 2)
+    assert(core.lock_mutex(state.pointee).pointee.writes == 1)
+}
+@test func disk_modes_write_protection_and_invalid_ranges() {
+    for protected in [false, true] {
+        let state = writable_state()
+        var device = writable_peripheral(state, protected: protected)
+        let mode: [u8; 6] = [0x1a, 8, 8, 0, 24, 0] // DBD, current caching page
+        ack(send(&device, cbw(mode[0..<6], 24, true)))
+        let bytes = data(input(&device, 24))
+        assert(bytes[0] == 23 && bytes[2] == if protected { 0x80 } else { 0x10 })
+        assert(bytes[4] == 8 && bytes[5] == 18 && bytes[6] == if protected { 0 } else { 4 })
+        csw(&device, 0, 0)
+        var write = write_sector
+        if !protected { write[5] = 8 } // LBA8 is exactly one past the last sector
+        ack(send(&device, cbw(write[0..<10], 512, false)))
+        stall(send(&device, payload(1)))
+        ack(control(&device, 2, 1, 0, 2))
+        csw(&device, 512, 1)
+        let sense = sense_cdb
+        ack(send(&device, cbw(sense[0..<6], 18, true)))
+        let error = data(input(&device, 18))
+        assert(error[2] == if protected { 7 } else { 5 })
+        assert(error[12] == if protected { 0x27 } else { 0x21 })
+        csw(&device, 0, 0)
+        assert(core.lock_mutex(state.pointee).pointee.submits == 0)
+    }
+}
+@test func write12_write16_zero_length_flush16_and_reset_recovery() {
+    let state = writable_state()
+    var device = writable_peripheral(state)
+    let write12: [u8; 12] = [0xaa, 0, 0, 0, 0, 7, 0, 0, 0, 1, 0, 0] // final sector
+    ack(send(&device, cbw(write12[0..<12], 512, false)))
+    nak(send(&device, payload(0x61)))
+    ack(send(&device, payload(0x61)))
+    csw(&device, 0, 0)
+    let write16: [u8; 16] = [0x8a, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0] // address zero is valid
+    ack(send(&device, cbw(write16[0..<16], 512, false)))
+    core.lock_mutex(state.pointee).pointee.hold = true
+    nak(send(&device, payload(0x92)))
+    recover(&device) // discard old completion but retain bytes already committed
+    core.lock_mutex(state.pointee).pointee.hold = false
+    let ready = ready_cdb
+    ack(send(&device, cbw(ready[0..<6], 0, false)))
+    csw(&device, 0, 0)
+    let flush16: [u8; 16] = [0x91, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    ack(send(&device, cbw(flush16[0..<16], 0, false)))
+    nak(input(&device, 13))
+    recover(&device) // reset also invalidates a pending flush completion
+    var zero = write16
+    zero[13] = 0
+    ack(send(&device, cbw(zero[0..<16], 0, false)))
+    csw(&device, 0, 0)
+    let disk = core.lock_mutex(state.pointee)
+    assert(disk.pointee.writes == 2 && disk.pointee.flushes == 1)
+    assert(disk.pointee.bytes[0] == 0x92 && disk.pointee.bytes[3584] == 0x61)
+}
+@test func fua_read_synchronizes_media_and_rejects_unsupported_write_flags() {
+    let state = writable_state()
+    var device = writable_peripheral(state)
+    var command = write_sector
+    command[0] = 0x28 // READ10 at LBA2
+    command[1] = 8 // FUA must also be honored on reads
+    ack(send(&device, cbw(command[0..<10], 512, true)))
+    core.lock_mutex(state.pointee).pointee.hold = true
+    nak(input(&device))
+    nak(input(&device))
+    assert(core.lock_mutex(state.pointee).pointee.flushes == 1)
+    assert(core.lock_mutex(state.pointee).pointee.submits == 1) // no read before the sync completes
+    core.lock_mutex(state.pointee).pointee.hold = false
+    nak(input(&device)) // consumes sync completion and submits read
+    assert(data(input(&device)).count() == 512)
+    csw(&device, 0, 0)
+    command[0] = 0x2a // WRITE10 with unsupported FUA_NV bit
+    command[1] = 2
+    ack(send(&device, cbw(command[0..<10], 512, false)))
+    stall(send(&device, payload(1)))
+    ack(control(&device, 2, 1, 0, 2))
+    csw(&device, 512, 1)
+    let stop_immediate: [u8; 6] = [0x1b, 1, 0, 0, 0, 0]
+    ack(send(&device, cbw(stop_immediate[0..<6], 0, false)))
+    csw(&device, 0, 1)
+    let disk = core.lock_mutex(state.pointee)
+    assert(disk.pointee.writes == 0 && disk.pointee.flushes == 1)
+}
+
+@test func host_eject_requires_idle_bot_and_guest_permission() {
+    let state = writable_state()
+    var device = writable_peripheral(state)
+    let prevent: [u8; 6] = [0x1e, 0, 0, 0, 1, 0] // SPC PREVENT ALLOW MEDIUM REMOVAL
+    ack(send(&device, cbw(prevent[0..<6], 0, false)))
+    csw(&device, 0, 0)
+    assert(device.prepare_removal() == .prevented)
+    assert(core.lock_mutex(state.pointee).pointee.flushes == 0)
+    let allow: [u8; 6] = [0x1e, 0, 0, 0, 0, 0]
+    ack(send(&device, cbw(allow[0..<6], 0, false)))
+    assert(device.prepare_removal() == .busy) // CSW still belongs to the guest
+    csw(&device, 0, 0)
+    let write = write_sector
+    ack(send(&device, cbw(write[0..<10], 512, false)))
+    assert(device.prepare_removal() == .busy) // partial OUT command cannot be discarded
+    nak(send(&device, payload(42)))
+    assert(device.prepare_removal() == .busy) // accepted host write, completion not consumed
+    ack(send(&device, payload(42)))
+    csw(&device, 0, 0)
+    assert(device.prepare_removal() == .ready)
+    assert(core.lock_mutex(state.pointee).pointee.flushes == 1)
+    assert(core.lock_mutex(state.pointee).pointee.bytes[1024] == 42)
+}
+
+@test func host_eject_flush_is_ordered_and_failure_keeps_storage_usable() {
+    let state = writable_state()
+    var device = writable_peripheral(state)
+    core.lock_mutex(state.pointee).pointee.reject = true
+    assert(device.prepare_removal() == .pending) // older reset-generation I/O can still own the worker
+    assert(core.lock_mutex(state.pointee).pointee.flushes == 0)
+    core.lock_mutex(state.pointee).pointee.reject = false
+    core.lock_mutex(state.pointee).pointee.hold = true
+    assert(device.prepare_removal() == .pending)
+    assert(device.prepare_removal() == .pending)
+    assert(core.lock_mutex(state.pointee).pointee.flushes == 1)
+    let blocked_write = write_sector
+    nak(send(&device, cbw(blocked_write[0..<10], 512, false)))
+    assert(core.lock_mutex(state.pointee).pointee.writes == 0)
+    device.reset() // reset cancels completion, never claims a successful eject
+    ack(control(&device, 0, 9, 1))
+    assert(device.prepare_removal() == .pending)
+    assert(core.lock_mutex(state.pointee).pointee.flushes == 2)
+    core.lock_mutex(state.pointee).pointee.hold = false
+    assert(device.prepare_removal() == .ready)
+    core.lock_mutex(state.pointee).pointee.fail = true
+    assert(device.prepare_removal() == .failed)
+    core.lock_mutex(state.pointee).pointee.fail = false
+    let write = write_sector
+    ack(send(&device, cbw(write[0..<10], 512, false)))
+    nak(send(&device, payload(11)))
+    ack(send(&device, payload(11)))
+    csw(&device, 0, 0)
+    assert(device.prepare_removal() == .ready)
+}
+
+func target_sense(_ target: inout scsi.Target) -> core.Array<u8> {
+    let sense = sense_cdb
+    let _ = target.command(sense[0..<6])
+    return read_data(target.read(18))
+}
+@test func empty_optical_drive_reports_identity_geometry_and_real_readiness() {
+    var target = scsi.empty_optical_target()
+    let inquiry = inquiry_cdb
+    let ready = ready_cdb
+    let _ = target.command(inquiry[0..<6])
+    let identity = read_data(target.read(36))
+    assert(identity[0] == 5 && identity[1] == 0x80) // removable optical device survives eject
+    let _ = target.command(ready[0..<6])
+    assert(target.command_failed())
+    let absent = target_sense(&target)
+    assert(absent[2] == 2 && absent[12] == 0x3a)
+    let configuration: [u8; 10] = [0x46, 0, 0, 0, 0, 0, 0, 0, 16, 0]
+    let _ = target.command(configuration[0..<10])
+    let profiles = read_data(target.read(16))
+    assert(profiles[6] == 0 && profiles[7] == 0 && profiles[14] == 0) // no current profile with no disc
+    let close: [u8; 6] = [0x1b, 0, 0, 0, 3, 0] // START=1, LOEJ=1
+    let _ = target.command(close[0..<6])
+    assert(!target.command_failed() && !target.medium_present()) // closing never fabricates an ISO
+    let capacity: [u8; 10] = [0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let _ = target.command(capacity[0..<10])
+    assert(target.command_failed() && target.capacity_blocks() == 0)
+}
+@test func optical_media_changes_have_independent_attention_and_polled_events() {
+    let state = sync.shared(core.mutex(DiskState()))
+    var target = scsi.target(backend(state))
+    target.replace_optical(.none)
+    target.replace_optical(.some(backend(state, 37 * 2048))) // different geometry, same drive
+    let inquiry = inquiry_cdb
+    let _ = target.command(inquiry[0..<6])
+    let _ = read_data(target.read(36)) // INQUIRY must not consume UNIT ATTENTION
+    let ready = ready_cdb
+    let _ = target.command(ready[0..<6])
+    let removed = target_sense(&target)
+    assert(removed[2] == 6 && removed[12] == 0x3a)
+    let _ = target.command(ready[0..<6])
+    let inserted = target_sense(&target)
+    assert(inserted[2] == 6 && inserted[12] == 0x28 && inserted[13] == 0)
+    let _ = target.command(ready[0..<6])
+    assert(!target.command_failed())
+    var event: [u8; 10] = [0x4a, 1, 0, 0, 0x10, 0, 0, 0, 4, 0]
+    let _ = target.command(event[0..<10])
+    assert(read_data(target.read(4))[2] == 4) // header probe preserves queued event
+    event[8] = 8
+    let _ = target.command(event[0..<10])
+    let removal = read_data(target.read(8))
+    assert(removal[4] == 3 && removal[5] == 2) // removal event, currently present/closed
+    let _ = target.command(event[0..<10])
+    let insertion = read_data(target.read(8))
+    assert(insertion[4] == 2 && insertion[5] == 2)
+    let _ = target.command(event[0..<10])
+    assert(read_data(target.read(8))[4] == 0) // consumed once, no change
+    let capacity: [u8; 10] = [0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let _ = target.command(capacity[0..<10])
+    let geometry = read_data(target.read(8))
+    assert(geometry[3] == 36 && geometry[6] == 8 && geometry[7] == 0)
+}
+@test func guest_tray_close_retains_image_and_transport_reset_preserves_notifications() {
+    let state = sync.shared(core.mutex(DiskState()))
+    var target = scsi.target(backend(state))
+    let eject: [u8; 6] = [0x1b, 0, 0, 0, 2, 0]
+    let _ = target.command(eject[0..<6])
+    assert(target.has_image() && target.tray_is_open() && !target.medium_present())
+    target.reset() // BOT recovery must not lose an unobserved media change
+    assert(target_sense(&target)[12] == 0x3a)
+    let close: [u8; 6] = [0x1b, 0, 0, 0, 3, 0]
+    let _ = target.command(close[0..<6])
+    assert(target.medium_present() && !target.tray_is_open())
+    assert(target_sense(&target)[12] == 0x28)
+    let lock: [u8; 6] = [0x1e, 0, 0, 0, 1, 0]
+    let _ = target.command(lock[0..<6])
+    assert(!target.can_insert())
+    let _ = target.command(eject[0..<6])
+    assert(target.command_failed() && target.medium_present())
+    let prevented = target_sense(&target)
+    assert(prevented[12] == 0x53 && prevented[13] == 2)
+}
+
+@test func optical_host_change_waits_for_bot_data_and_csw() {
+    let channel = optical_media.channel()
+    let _owner = test.expect_ok(optical_media.start(channel, enabled: true, image: .none))
+    var mass = usb.optical_drive(channel)
+    let inquiry = inquiry_cdb
+    let wrapper = cbw(inquiry[0..<6], 36, true)
+    ack(mass.transfer(2, wrapper.span(), maximum: 31))
+    assert(channel.eject())
+    mass.poll(0)
+    assert(channel.status().phase == .ejecting && !channel.status().tray_open)
+    let identity = data(mass.transfer(0x81, empty().span(), maximum: 36))
+    assert(identity.count() == 36 && identity[0] == 5)
+    mass.poll(0)
+    assert(channel.status().phase == .ejecting) // completed data still owes CSW
+    let completion = data(mass.transfer(0x81, empty().span(), maximum: 13))
+    assert(completion.count() == 13 && completion[12] == 0)
+    mass.poll(0)
+    assert(channel.status().tray_open && !channel.status().present)
+    // Closing the media worker can race this observation; both phases mean
+    // the target has committed the change after, never during, the command.
+    let phase = channel.status().phase
+    assert(phase == .closing || phase == .idle)
+}

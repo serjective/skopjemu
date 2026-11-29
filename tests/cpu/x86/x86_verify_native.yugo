@@ -1,0 +1,149 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import x86_page_fixture as paged
+import base.memory
+import test
+
+const table: u64 = 0x6000
+const original_flags: u64 = x86.arithmetic_flags | x86.direction_flag | 2
+const query_count: Int = 32768 // 2 modes × 2 operations × 2 tables × 256 access bytes × 4 CPL × 4 RPL.
+func machine(_ mode: x86.Mode) -> x86.Interpreter {
+    var result = x86.interpreter(mode: mode)
+    result.cpu.gdtr = x86.DescriptorTable(base: table-8,limit: 15)
+    result.cpu.ldtr = x86.LocalDescriptorTable(selector: 24,base: table,limit: 7,valid: true)
+    result.cpu.controls = .some(x86.ControlRegisters(cr4: x86.cr4_umip,efer: if mode == .long64 { x86.efer_lma } else { 0 }))
+    return consume result
+}
+@test func native_verify_exhausts_access_byte_cpl_rpl_and_table_combinations() {
+    var completed = 0
+    for mode in [x86.Mode.protected32,.long64] {
+        for writing in [false,true] {
+            var ram = paged.ram()
+            let code: [u8;3] = [0x0f,0x00,if writing { 0xe8 } else { 0xe0 }]
+            test.expect_ok(ram.copy(code[0..<3],at: 0))
+            var jit = test.expect_ok(x86_jit.create(machine(mode),fallback: .error))
+            for local in [false,true] {
+                for access in 0..<256 {
+                    let descriptor = u64(access)<<40
+                    test.expect_ok(ram.write(table,8,descriptor))
+                    for cpl in [u8(0),1,2,3] {
+                        for rpl in [u16(0),1,2,3] {
+                            jit.machine.cpu = machine(mode).cpu
+                            jit.machine.cpu.privilege = cpl
+                            jit.machine.cpu.gpr[0] = 0xfedcba9876540000 | u64((if local { u16(4) } else { 8 }) | rpl)
+                            jit.machine.cpu.flags.set(original_flags)
+                            let source = jit.machine.cpu.gpr[0]
+                            assert(jit.run(&ram,budget: 1).kind == .timeslice)
+                            let kind = access & 15
+                            let dpl = (access>>5) & 3
+                            let visible = kind >= 12 || (Int(cpl) <= dpl && Int(rpl) <= dpl)
+                            let rights = if writing { kind < 8 && kind & 2 != 0 } else { kind < 8 || kind & 2 != 0 }
+                            let allowed = access & 16 != 0 && visible && rights
+                            let expected = (original_flags & ~x86.zero_flag) | (if allowed { x86.zero_flag } else { 0 })
+                            assert(jit.machine.cpu.flags.read() == expected && jit.machine.cpu.gpr[0] == source)
+                            assert(test.expect_ok(ram.read(table,8)) == descriptor)
+                            completed += 1
+                        }
+                    }
+                }
+            }
+            assert(jit.statistics.native_instructions == u64(query_count/4))
+            assert(jit.statistics.fallback_instructions == 0 && jit.statistics.predicate_helpers == 0)
+        }
+    }
+    assert(completed == query_count)
+}
+@test func native_verify_guards_null_bounds_cache_validity_and_wrapping_table_addresses() {
+    var ram = paged.ram()
+    let code: [u8;3] = [0x0f,0x00,0xe8] // VERW AX.
+    test.expect_ok(ram.copy(code[0..<3],at: 0))
+    test.expect_ok(ram.write(table,8,u64(0x72)<<40)) // DPL3 nonpresent writable data.
+    // Prime a readable window at address zero. An overflowing descriptor base
+    // must never wrap into that window and report success.
+    var jit = test.expect_ok(x86_jit.create(machine(.long64),fallback: .error))
+    for variant in 0..<8 {
+        jit.machine.cpu = machine(.long64).cpu
+        jit.machine.cpu.flags.set(original_flags)
+        jit.machine.cpu.gpr[0] = if variant == 1 { 0 } else { if variant >= 2 && variant <= 4 { 4 } else { 8 } }
+        if variant == 2 { jit.machine.cpu.ldtr.valid = false }
+        if variant == 3 { jit.machine.cpu.ldtr.limit = 6 }
+        if variant == 4 { jit.machine.cpu.ldtr.base = 0 } // Zero is a real LDT base, occupied by instruction bytes.
+        if variant == 5 { jit.machine.cpu.gdtr.limit = 14 }
+        if variant == 6 { jit.machine.cpu.gdtr.base = ~u64(7) } // Last descriptor byte overflows UINT64_MAX.
+        if variant == 7 { jit.machine.cpu.gdtr.base = 0x0000800000000000 } // Noncanonical, not a physical hole.
+        let result = jit.run(&ram,budget: 1)
+        if variant >= 6 {
+            assert(result.kind == .guest_trap && result.value == 13 && jit.machine.cpu.retired == 0)
+            assert(jit.machine.cpu.flags.read() == original_flags)
+        } else {
+            assert(result.kind == .timeslice)
+            let allowed = variant == 0
+            assert(jit.machine.cpu.flags.read() == (original_flags & ~x86.zero_flag) | (if allowed { x86.zero_flag } else { 0 }))
+        }
+    }
+    assert(jit.statistics.fallback_instructions == 0 && jit.statistics.predicate_helpers >= 4)
+}
+@test func native_verify_preserves_deferred_flags_and_forwards_zf_in_dense_blocks() {
+    for mode in [x86.Mode.protected32,.long64] {
+        var ram = paged.ram()
+        test.expect_ok(ram.write(table,8,u64(0x12)<<40)) // DPL0 nonpresent writable data.
+        // Alternate VERR/VERW [FS:E/RBX+E/RCX*2+1] and SETZ DL. Complex
+        // addressing maximizes the per-instruction IR cost without helper calls.
+        var code: [u8;865] = [0;865]
+        let repetitions = 96
+        for index in 0..<repetitions {
+            let offset = index*9
+            code[offset] = 0x64 // FS override.
+            code[offset+1] = 0x0f
+            code[offset+2] = 0x00
+            code[offset+3] = if index & 1 == 0 { 0x64 } else { 0x6c } // /4 or /5, mod01 SIB.
+            code[offset+4] = 0x4b // E/RBX + E/RCX*2.
+            code[offset+5] = 1
+            code[offset+6] = 0x0f
+            code[offset+7] = 0x94
+            code[offset+8] = 0xc2 // SETZ DL consumes this query's flag immediately.
+        }
+        code[864] = 0xf4
+        test.expect_ok(ram.copy(code[0..<865],at: 0))
+        let source: u64 = 0x5000
+        test.expect_ok(ram.write(source,2,8))
+        var engine = machine(mode)
+        engine.cpu.fs.base = 0x1000
+        engine.cpu.gpr[3] = source-engine.cpu.fs.base-1
+        engine.cpu.gpr[1] = 0
+        engine.cpu.flags.defer_arithmetic(x86.flags_subtract,width: 1,left: 0,right: 1,result: 255)
+        let old = engine.cpu.flags
+        var jit = test.expect_ok(x86_jit.create(consume engine,fallback: .error))
+        // Both the explicit selector and implicit descriptor start cold on
+        // distinct pages; the bounded refill budget now admits both windows.
+        assert(jit.run(&ram,budget: 97).kind == .timeslice)
+        assert(jit.run(&ram,budget: 95).kind == .timeslice)
+        assert(jit.machine.cpu.retired == 192 && jit.machine.cpu.rip == 864 && jit.machine.cpu.gpr[2] == 1)
+        assert(jit.machine.cpu.flags.read() == old.read() | x86.zero_flag)
+        assert(jit.machine.cpu.flags.operation == old.operation && jit.machine.cpu.flags.changed == x86.arithmetic_flags & ~x86.zero_flag)
+        assert(jit.statistics.native_instructions == 192 && jit.statistics.fallback_instructions == 0)
+        assert(jit.statistics.predicate_helpers == 0 && jit.statistics.memory_helpers == 0)
+    }
+}
+
+@test func native_verify_supervisor_descriptor_recovery_never_exposes_a_user_ram_window() {
+    for mode in [x86.PagingMode.legacy32,.pae32,.long64] {
+        var ram = paged.ram()
+        var engine = paged.engine(&ram,mode)
+        engine.cpu.privilege = 3
+        engine.cpu.gpr[0] = 11 // GDT entry one, RPL3.
+        engine.cpu.gdtr = x86.DescriptorTable(base: paged.data_linear-8,limit: 15)
+        paged.map(&ram,mode,linear: paged.data_linear,physical: paged.data_physical,flags: paged.present)
+        test.expect_ok(ram.write(paged.data_physical,8,u64(0xf2)<<40)) // DPL3 writable data; supervisor table page.
+        // VERR AX may read the descriptor with U=0. MOV ECX,[E/RBX] is an
+        // explicit CPL3 data read and must fault on the very same address.
+        let code: [u8;5] = [0x0f,0x00,0xe0,0x8b,0x0b]
+        test.expect_ok(ram.copy(code[0..<5],at: paged.code_physical))
+        var jit = test.expect_ok(x86_jit.create(consume engine,fallback: .error))
+        let result = jit.run(&ram,budget: 2)
+        assert(result.kind == .guest_trap && result.value == 14 && result.argument2 == 5) // P|U, no W.
+        assert(jit.machine.cpu.retired == 1 && jit.machine.cpu.rip == paged.code_linear+3)
+        assert(jit.machine.cpu.paging.cr2 == paged.data_linear && jit.machine.cpu.flags.read() == 2 | x86.zero_flag)
+        assert(jit.machine.cpu.gpr[1] == 0 && jit.statistics.fallback_instructions == 0)
+    }
+}

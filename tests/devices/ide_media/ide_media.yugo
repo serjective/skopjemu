@@ -1,0 +1,262 @@
+import core
+import base.diagnostics
+import devices.ide
+import devices.ide_media
+import devices.storage
+import sync
+import system
+import test
+
+const sector_bytes: Int = 512 // ATA data sector and IDENTIFY response length.
+const optical_bytes: Int = 2048 // MMC logical block length.
+const deadline_ns: Int = 5 * 1000 * 1000 * 1000 // Host observer timeout, not guest timing.
+const status_busy: u64 = 1 << 7 // ATA Status.BSY.
+const status_drq: u64 = 1 << 3 // ATA Status.DRQ.
+const register_data: Int = 0
+const register_count: Int = 2
+const register_sector: Int = 3
+const register_device: Int = 6
+const register_command: Int = 7
+const select_lba_master: u64 = 0xe0 // Obsolete-one bits 7/5, LBA bit6; master bit4 clear.
+const select_slave: u64 = 1 << 4
+const command_identify: u64 = 0xec
+const command_identify_packet: u64 = 0xa1
+const command_read: u64 = 0x20 // READ SECTORS, one 512-byte PIO phase per sector.
+const command_write: u64 = 0x30 // WRITE SECTORS, stable storage before completion.
+
+struct State {
+    var calls: core.Buffer<storage.Operation>
+    var permits: Int = 0
+    var value: u8 = 0
+    var destroyed: Bool = false
+}
+struct Control { let state: Mutex<State>; let changed: sync.Condvar }
+func control(_ value: u8 = 0, permits: Int = 0) -> sync.Shared<Control> {
+    return sync.shared(Control(state: core.mutex(State(calls: core.buffer<storage.Operation>(capacity: 8),
+        permits: permits, value: value)), changed: sync.condvar()))
+}
+func now() -> Int { unsafe { return sync.monotonic_nanoseconds() } }
+func pause() { unsafe { let _ = system.os_clock().sleep(seconds: 0, nanoseconds: 100000) } } // 100 us poll.
+func enter(_ control: sync.Shared<Control>, _ operation: storage.Operation) {
+    let locked = core.lock_mutex(control.pointee.state)
+    locked.pointee.calls.append(operation)
+    var waiting = { [] (state: borrowing State) -> Bool in return state.permits < state.calls.count() }
+    let _ = control.pointee.changed.wait_while(consume locked, control.pointee.state, &waiting)
+}
+func allow(_ control: sync.Shared<Control>, _ count: Int) {
+    let state = core.lock_mutex(control.pointee.state)
+    state.pointee.permits = count
+    control.pointee.changed.notify_all()
+}
+func wait_calls(_ control: sync.Shared<Control>, _ count: Int) {
+    let deadline = now() + deadline_ns
+    while core.lock_mutex(control.pointee.state).pointee.calls.count() < count {
+        assert(now() < deadline)
+        pause()
+    }
+}
+struct Image: storage.Image {
+    let control: sync.Shared<Control>
+    mutating func read_at(_ destination: WriteSpan<u8>, offset: Int) -> Result<Int, system.Error> {
+        enter(self.control, .read)
+        let value = core.lock_mutex(self.control.pointee.state).pointee.value
+        for index in 0..<destination.count { destination[index] = value }
+        return .ok(destination.count)
+    }
+    mutating func write_at(_ source: ReadSpan<u8>, offset: Int) -> Result<Int, system.Error> {
+        enter(self.control, .write)
+        core.lock_mutex(self.control.pointee.state).pointee.value = source[0]
+        return .ok(source.count)
+    }
+    mutating func sync() -> Result<(), system.Error> { enter(self.control, .flush); return .ok(()) }
+    deinit { core.lock_mutex(self.control.pointee.state).pointee.destroyed = true }
+}
+func image(_ control: sync.Shared<Control>, capacity: Int = sector_bytes, writable: Bool = true) -> storage.Disk {
+    return test.expect_ok(storage.start_image(Unique<any storage.Image & Send>(core.unique(Image(control: control))),
+        capacity: capacity, writable: writable))
+}
+func single(_ attachment: ide_media.Attachment) -> ide_media.Media {
+    return ide_media.media(primary_master: consume attachment, primary_slave: ide_media.absent(),
+        secondary_master: ide_media.absent(), secondary_slave: ide_media.absent())
+}
+func write(_ channel: inout ide.Channel, _ register: Int, _ value: u64, width: Int = 1) {
+    test.expect_ok(channel.taskfile(register, width: width, write: true, value: value))
+}
+func read(_ channel: inout ide.Channel, _ register: Int, width: Int = 1) -> u64 {
+    return test.expect_ok(channel.taskfile(register, width: width, write: false))
+}
+func status(_ channel: inout ide.Channel) -> u64 { return test.expect_ok(channel.control(width: 1, write: false)) }
+func ready(_ channel: inout ide.Channel) -> u64 {
+    let deadline = now() + deadline_ns
+    while true {
+        channel.poll()
+        let value = status(&channel)
+        if value & status_busy == 0 { return value }
+        assert(now() < deadline)
+        pause()
+    }
+}
+func command(_ channel: inout ide.Channel, _ operation: u64, slave: Bool = false) {
+    write(&channel, register_device, select_lba_master | (if slave { select_slave } else { 0 }))
+    write(&channel, register_count, 1)
+    write(&channel, register_sector, 0) // Sector zero in LBA addressing.
+    write(&channel, 4, 0) // Cylinder-low/high carry LBA bits 8:23.
+    write(&channel, 5, 0)
+    write(&channel, register_command, operation)
+}
+func expect_sector(_ channel: inout ide.Channel, _ value: u8) {
+    assert(ready(&channel) == 0x58) // DRDY, DSC and DRQ; no BSY or ERR.
+    for _ in 0..<(sector_bytes / 2) {
+        assert(read(&channel, register_data, width: 2) == u64(value) * 0x101) // Same byte in both lanes.
+    }
+}
+func write_sector(_ channel: inout ide.Channel, _ value: u8, words: Int = sector_bytes / 2) {
+    for _ in 0..<words { write(&channel, register_data, u64(value) * 0x101, width: 2) }
+}
+func serial(_ channel: inout ide.Channel, slave: Bool = false, optical: Bool = false) -> core.Array<u8> {
+    command(&channel, if optical { command_identify_packet } else { command_identify }, slave: slave)
+    assert(status(&channel) & status_drq != 0)
+    var bytes = core.buffer<u8>(capacity: 20) // ATA IDENTIFY words 10..19: word-swapped serial ASCII.
+    for index in 0..<(sector_bytes / 2) {
+        let word = read(&channel, register_data, width: 2)
+        if index >= 10 && index < 20 { bytes.append(u8(word >> 8)); bytes.append(u8(truncating: word)) }
+    }
+    return core.freeze(consume bytes)
+}
+func expect_serial(_ value: core.Array<u8>, _ expected: StaticString) {
+    let bytes = core.string_bytes(expected)
+    for index in 0..<bytes.count { assert(value[index] == bytes[index]) }
+    for index in bytes.count..<value.count() { assert(value[index] == b' ') }
+}
+
+@test func invalid_attachments_release_owners_and_keep_empty_drive_distinct_from_absence() {
+    test.expect_err(ide_media.disk(storage.empty_disk()))
+    test.expect_err(ide_media.optical(storage.empty_disk()))
+    for oversized in [false, true] {
+        let state = control()
+        if oversized {
+            let beyond_lba28 = (Int(1) << 28) * sector_bytes + sector_bytes
+            test.expect_err(ide_media.disk(image(state, capacity: beyond_lba28)))
+        } else {
+            test.expect_err(ide_media.optical(image(state, writable: false))) // Partial optical block.
+        }
+        assert(core.lock_mutex(state.pointee.state).pointee.destroyed)
+    }
+    let writable = control()
+    test.expect_err(ide_media.optical(image(writable, capacity: optical_bytes)))
+    assert(core.lock_mutex(writable.pointee.state).pointee.destroyed)
+    var media = single(ide_media.empty_optical())
+    var channels = test.expect_ok(media.channels())
+    assert(read(&channels.primary, 4) == 0x14 && read(&channels.primary, 5) == 0xeb) // ATAPI signature.
+    assert(status(&channels.secondary) == 0) // No device, not an empty ATAPI tray.
+    expect_serial(serial(&channels.primary, optical: true), "SKOPJEMU-IDE-0001")
+}
+
+@test func all_four_positions_have_stable_distinct_identities_and_independent_data() {
+    let first = control(0x12, permits: 8)
+    let second = control(0x34, permits: 8)
+    let third = control(0x56, permits: 8)
+    var media = ide_media.media(primary_master: test.expect_ok(ide_media.disk(image(first))),
+        primary_slave: test.expect_ok(ide_media.disk(image(second))),
+        secondary_master: test.expect_ok(ide_media.disk(image(third))), secondary_slave: ide_media.empty_optical())
+    for _ in 0..<2 {
+        var channels = test.expect_ok(media.channels())
+        expect_serial(serial(&channels.primary), "SKOPJEMU-IDE-0001")
+        expect_serial(serial(&channels.primary, slave: true), "SKOPJEMU-IDE-0002")
+        expect_serial(serial(&channels.secondary), "SKOPJEMU-IDE-0003")
+        expect_serial(serial(&channels.secondary, slave: true, optical: true), "SKOPJEMU-IDE-0004")
+        command(&channels.primary, command_read)
+        expect_sector(&channels.primary, 0x12)
+        command(&channels.primary, command_read, slave: true)
+        expect_sector(&channels.primary, 0x34)
+        command(&channels.secondary, command_read)
+        expect_sector(&channels.secondary, 0x56)
+    } // Previous controllers leave scope before constructing another epoch.
+    assert(!core.lock_mutex(first.pointee.state).pointee.destroyed)
+    var report = diagnostics.report()
+    media.capture_state(&report)
+    var groups = 0
+    for field in report.span() { if field.name == "generation" { assert(field.value == 2); groups += 1 } }
+    assert(groups == 3)
+}
+
+@test func reconstruction_preserves_accepted_write_and_flush_order_without_delivering_old_reply() {
+    let state = control()
+    var media = single(test.expect_ok(ide_media.disk(image(state))))
+    {
+        var channels = test.expect_ok(media.channels())
+        command(&channels.primary, command_write)
+        write_sector(&channels.primary, 0xa7)
+        channels.primary.poll()
+        wait_calls(state, 1) // Host write is definitely blocked before retirement.
+    }
+    var next = test.expect_ok(media.channels())
+    assert(status(&next.primary) == 0x50 && !next.primary.irq()) // Fresh task file, no inherited completion.
+    command(&next.primary, command_read)
+    next.primary.poll()
+    assert(status(&next.primary) & status_busy != 0)
+    allow(state, 1)
+    wait_calls(state, 2) // Stable write still owes its flush before the new read.
+    next.primary.poll()
+    assert(status(&next.primary) & status_busy != 0 && !next.primary.irq())
+    allow(state, 3)
+    expect_sector(&next.primary, 0xa7)
+    let locked = core.lock_mutex(state.pointee.state)
+    assert(locked.pointee.calls.count() == 3)
+    assert(locked.pointee.calls[0] == .write && locked.pointee.calls[1] == .flush && locked.pointee.calls[2] == .read)
+}
+
+@test func partial_pio_write_does_not_reach_image_across_reconstruction() {
+    let state = control(0x31, permits: 1)
+    var media = single(test.expect_ok(ide_media.disk(image(state))))
+    {
+        var channels = test.expect_ok(media.channels())
+        command(&channels.primary, command_write)
+        write_sector(&channels.primary, 0xa7, words: sector_bytes / 2 - 1)
+    }
+    var next = test.expect_ok(media.channels())
+    command(&next.primary, command_read)
+    expect_sector(&next.primary, 0x31)
+    let locked = core.lock_mutex(state.pointee.state)
+    assert(locked.pointee.calls.count() == 1 && locked.pointee.calls[0] == .read)
+}
+
+@test func read_only_optical_image_serves_packet_data_after_controller_reconstruction() {
+    let state = control(0x6b, permits: 2)
+    var media = single(test.expect_ok(ide_media.optical(image(state, capacity: optical_bytes, writable: false))))
+    for _ in 0..<2 {
+        var channels = test.expect_ok(media.channels())
+        write(&channels.primary, 1, 0) // PACKET Features: PIO, no overlap.
+        write(&channels.primary, 4, 0) // Cylinder byte count, 2048 = 0x0800.
+        write(&channels.primary, 5, 8)
+        write(&channels.primary, register_command, 0xa0) // ATA PACKET.
+        // READ(10), LBA0, one block; the final two bytes pad the 12-byte ATAPI CDB.
+        let cdb: [u8; 12] = [0x28, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]
+        for word in 0..<6 {
+            let value = u64(cdb[word * 2]) | (u64(cdb[word * 2 + 1]) << 8)
+            write(&channels.primary, register_data, value, width: 2)
+        }
+        assert(ready(&channels.primary) == 0x58)
+        for _ in 0..<(optical_bytes / 2) {
+            assert(read(&channels.primary, register_data, width: 2) == 0x6b6b)
+        }
+        assert(ready(&channels.primary) == 0x50)
+    }
+    assert(core.lock_mutex(state.pointee.state).pointee.calls.count() == 2)
+}
+
+@test func final_media_drop_joins_work_after_controllers_are_gone() {
+    let state = control(0, permits: 2)
+    {
+        var media = single(test.expect_ok(ide_media.disk(image(state))))
+        {
+            var channels = test.expect_ok(media.channels())
+            command(&channels.primary, command_write)
+            write_sector(&channels.primary, 0x91)
+            channels.primary.poll()
+        }
+    }
+    let locked = core.lock_mutex(state.pointee.state)
+    assert(locked.pointee.destroyed && locked.pointee.value == 0x91)
+    assert(locked.pointee.calls.count() == 2 && locked.pointee.calls[1] == .flush)
+}

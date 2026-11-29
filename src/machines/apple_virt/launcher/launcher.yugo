@@ -1,0 +1,429 @@
+import core
+import sync
+import system
+import host.filelock
+import host.window_controls
+import services.guest_agent
+import host.platform
+import host.vz
+import machines.apple_virt
+import machines.apple_virt.session
+import machines.apple_virt.monitor
+
+func now() -> Int { unsafe { return sync.monotonic_nanoseconds() } }
+const nanoseconds_per_millisecond: Int = 1000 * 1000
+public const exit_timeout: Int = 124 // the status timeout(1) uses, as in the other launchers
+// A machine identifier file holds VZGenericMachineIdentifier.dataRepresentation,
+// a small property list; the bound only rejects unrelated large files.
+const maximum_identifier_bytes: Int = 64 * 1024
+
+func help() {
+    print("skopjemu-apple-virt: run a virtual machine with Apple's Virtualization.framework.")
+    print("Apple's framework executes the guest and provides its devices; Skopjemu configures it")
+    print("and provides the serial console, host controls and the optional window.")
+    print("")
+    print("skopjemu-apple-virt [run] BOOT [OPTIONS]")
+    print("  BOOT: --kernel IMAGE [--initrd FILE] [--append CMDLINE]   uncompressed arm64 Linux")
+    print("        --efi-vars STORE                                    UEFI from disk or --cdrom")
+    print("  --cpus N (default 2)  --ram-mib N (default 1024)  --machine-id FILE")
+    print("  --disk IMAGE [--disk-writable|--disk-ephemeral] [--disk-format auto|raw|qcow2|vhdx]")
+    print("        [--disk-transport auto|nbd|image]   --cdrom ISO | --cdrom-empty (read-only USB installer media)")
+    print("  --net none|user[,SETTING=VALUE]...|nat|dgram,local=PATH,remote=PATH [--hostfwd RULE]...")
+    print("        [--mac XX:XX:XX:XX:XX:XX]   (user settings such as net=, hostname=, restrict=, ipv6=on;")
+    print("        dgram: a Unix datagram link to a peer socket, absolute paths)")
+    print("  --share TAG=PATH  --share-rw TAG=PATH  --clipboard  --guest-agent [--guest-exec]  --rng host")
+    print("  --display none|cocoa  --display-resolution WxH  --display-scaling none|fit")
+    print("  --monitor-dir NEW_DIR  --timeout-ms N  --resume PREFIX")
+    print("skopjemu-apple-virt efi-vars-create NEW_STORE")
+    print("skopjemu-apple-virt machine-id-create NEW_FILE")
+    print("")
+    print("Serial: stdin/stdout through the guest's virtio console (Linux: console=hvc0, the default --append).")
+    print("TTY: Ctrl-A x quit, p pause/resume, r restart (a cold reboot), a send Ctrl-A.")
+    print("Exit status: 0 guest power-off or host stop, 1 failure, 2 usage error, 124 timeout.")
+}
+
+func write_bytes(_ descriptor: i32, _ bytes: ReadSpan<u8>) { let _ = platform.write(descriptor, bytes) }
+func report(_ failure: vz.Failure) {
+    write_bytes(2, session.describe(failure).span())
+    platform.message("")
+}
+func lift<T>(_ result: Result<T, StaticString>) -> Result<T, vz.Failure> {
+    switch consume result {
+    case .ok(let value): return .ok(consume value)
+    case .err(let summary): return .err(vz.failure(summary))
+    }
+}
+
+// Whole small file, rejecting anything above limit bytes.
+func read_small_file(_ path: ReadSpan<u8>, limit: Int) -> Result<core.Array<u8>, StaticString> {
+    unsafe {
+        switch system.os_files().open(path, mode: .read, allocator: core.allocator()) {
+        case .err(_): return .err("could not open the file")
+        case .ok(var file):
+            var bytes = core.buffer<u8>(capacity: 256)
+            var chunk: [u8; 4096] = [0; 4096]
+            while true {
+                var count = 0
+                switch file.read(inout chunk[0..<4096]) {
+                case .err(_): return .err("could not read the file")
+                case .ok(let value): count = value
+                }
+                if count == 0 { break }
+                if count > limit - bytes.count() { return .err("the file is larger than expected") }
+                for index in 0..<count { bytes.append(chunk[index]) }
+            }
+            return .ok(core.freeze(consume bytes))
+        }
+    }
+}
+// New file (O_EXCL, mode 0600), fully written and synced with its directory.
+func write_new_file(_ path: ReadSpan<u8>, _ bytes: ReadSpan<u8>) -> Result<(), StaticString> {
+    var file = filelock.create_new(path)?
+    var offset = 0
+    while offset < bytes.count {
+        switch file.write(bytes[offset..<bytes.count]) {
+        case .err(let error): if error.kind != .interrupted { return .err("could not write the new file") }
+        case .ok(let count):
+            if count == 0 { return .err("could not write the new file") }
+            offset += count
+        }
+    }
+    switch file.sync() {
+    case .err(_): return .err("could not sync the new file")
+    case .ok(_): return .ok(())
+    }
+}
+
+enum Ended: core.Equatable { case finished; case quit; case signal; case timeout; case window_closed }
+struct GuiControls {
+    var console: window_controls.Console
+    var files: window_controls.FileControls
+    var dvd_revision: u64 = 0
+
+    mutating func configure(_ port: window_controls.Port, _ machine: borrowing session.Session,
+                            _ state: apple_virt.Snapshot, clipboard: Bool) {
+        let running = state.phase == .running
+        let dvd = machine.optical_status()
+        let transfer = machine.guest_transfer_status()
+        var available = window_controls.availability()
+        available.dvd(dvd, running: running)
+        available.files(machine.guest_status(), transfer, running: running)
+        port.configure(available, generation: state.generation, clipboard: clipboard, installer: true)
+        if dvd.enabled && dvd.revision != self.dvd_revision {
+            self.dvd_revision = dvd.revision
+            port.dvd_status(dvd, error: dvd.phase == .failed)
+        }
+        self.console.synchronize(generation: state.generation, epoch: state.epoch)
+        self.files.observe(port, transfer)
+    }
+    mutating func poll(_ port: window_controls.Port, _ machine: inout session.Session) {
+        let state = machine.snapshot()
+        let running = state.phase == .running
+        self.console.poll(port, running: running)
+        if self.console.input().count != 0 &&
+            machine.window_serial(self.console.input(), generation: state.generation) { self.console.delivered() }
+        if let action = port.action() {
+            switch action {
+            case .insert(let path):
+                if case .err(let reason) = machine.change_optical(.some(path)) { port.report(reason) }
+            case .eject:
+                if case .err(let reason) = machine.change_optical(.none) { port.report(reason) }
+            case .transfer(let request): window_controls.transfer(port, machine, request, generation: state.generation)
+            case .cancel_transfer: window_controls.cancel_transfer(port, machine)
+            default: {}
+            }
+        }
+        if self.files.probe(machine.guest_status(), generation: state.generation, running: running) {
+            let _ = machine.guest_request(.info)
+        }
+    }
+}
+func gui_controls() -> GuiControls {
+    return GuiControls(console: window_controls.console(), files: window_controls.files())
+}
+// One main-thread loop: VZ events, console output, terminal input. Each pass
+// waits at most platform.maximum_poll_wait_ms, so VZ completions, signals and
+// the monitor are serviced within about 10 ms.
+func run_loop(_ options: apple_virt.Options, _ machine: inout session.Session,
+              _ terminal: inout platform.Terminal, _ controls: inout monitor.Server) -> Result<Ended, StaticString> {
+    let started = now()
+    var output = core.buffer_repeating<u8>(0, count: session.console_chunk_bytes)
+    var decoder = apple_virt.escape_decoder()
+    var input_overflow_reported = false
+    let window = machine.controls()
+    var gui: Optional<GuiControls> = if core.is_some(window) { .some(gui_controls()) } else { .none }
+    while true {
+        if let port = window {
+            if let gui = inout gui { gui.pointee.configure(port, machine, machine.snapshot(), clipboard: options.clipboard) }
+        }
+        if machine.pump() { return .ok(.window_closed) }
+        if let gui = inout gui {
+            let state = machine.snapshot()
+            gui.pointee.console.synchronize(generation: state.generation, epoch: state.epoch)
+        }
+        // Drain console output first so a guest's last words reach stdout
+        // before a power-off ends the loop.
+        var produced = 0
+        // A chatty guest must yield to AppKit and monitor between batches.
+        let console_chunks_per_poll = 4
+        for _ in 0..<console_chunks_per_poll {
+            let count = machine.console_output(&output)
+            if count == 0 { break }
+            let bytes = output.span()
+            platform.write(1, bytes[0..<count])?
+            controls.record_serial(bytes[0..<count])
+            if let gui = inout gui { gui.pointee.console.receive(bytes[0..<count]) }
+            produced += count
+            if count < session.console_chunk_bytes { break }
+        }
+        if controls.poll(&machine) { return .ok(.quit) }
+        if let port = window {
+            if let gui = inout gui {
+                gui.pointee.configure(port, machine, machine.snapshot(), clipboard: options.clipboard)
+                gui.pointee.poll(port, &machine)
+            }
+        }
+        if machine.finished() && produced < console_chunks_per_poll * session.console_chunk_bytes { return .ok(.finished) }
+        if options.timeout_ms > 0 && now() - started >= options.timeout_ms * nanoseconds_per_millisecond {
+            return .ok(.timeout)
+        }
+        machine.flush_input()
+        // Busy console output is drained again at once; otherwise sleep.
+        let wait_ms = if produced > 0 { 0 } else { platform.maximum_poll_wait_ms }
+        let event = terminal.poll(wait_ms: wait_ms)?
+        if event == 2 { return .ok(.signal) } // subscribed SIGINT, SIGTERM or SIGHUP
+        if event != 1 { continue }
+        // A pipe is read only when its previous bytes have all been queued:
+        // backpressure instead of loss. A TTY is always read so Ctrl-A
+        // controls keep working while a paused guest is not reading.
+        if !terminal.interactive && machine.input_room() < session.pending_input_limit_bytes { continue }
+        let bytes = terminal.input()?
+        for byte in bytes.span() {
+            switch decoder.decode(byte, interactive: terminal.interactive) {
+            case .none: {}
+            case .serial(let value):
+                if !machine.queue_input(value) && !input_overflow_reported {
+                    platform.message("Serial input is not being read by the guest; further typed bytes are dropped")
+                    input_overflow_reported = true
+                }
+            case .control(let control):
+                switch control {
+                case .quit: return .ok(.quit)
+                case .toggle_pause:
+                    let phase = machine.snapshot().phase
+                    if phase != .running && phase != .paused {
+                        platform.message("Ctrl-A p waits for the current start, pause, resume or restart to finish")
+                        continue
+                    }
+                    let pausing = phase == .running
+                    switch machine.request(if pausing { apple_virt.Request.pause } else { apple_virt.Request.resume }) {
+                    case .ok(_): platform.message(if pausing { "Paused" } else { "Running" })
+                    case .err(let reason): platform.message(reason)
+                    }
+                case .reset:
+                    switch machine.request(.reset) {
+                    case .ok(_): platform.message("Reset requested")
+                    case .err(let reason): platform.message(reason)
+                    }
+                case .help: platform.message(apple_virt.control_help)
+                }
+            }
+        }
+        machine.flush_input()
+    }
+}
+
+func machine_identifier(_ options: apple_virt.Options) -> Result<core.Array<u8>, vz.Failure> {
+    if let path = options.machine_id {
+        let bytes = lift(read_small_file(path.span(), limit: maximum_identifier_bytes))?
+        if bytes.count() == 0 { return .err(vz.failure("--machine-id file is empty")) }
+        return .ok(bytes)
+    }
+    // Without --machine-id each launch is a new machine to the guest.
+    return vz.generic_identifier()
+}
+func check_host(_ options: apple_virt.Options) -> Result<(), vz.Failure> {
+    let limits = vz.limits()
+    if !limits.supported { return .err(vz.failure("this host does not support Virtualization.framework virtual machines")) }
+    let cpus = options.effective_cpus()
+    if cpus < limits.minimum_cpus || cpus > limits.maximum_cpus {
+        return .err(vz.failure("--cpus is outside this host's Virtualization.framework range"))
+    }
+    let memory_bytes = u64(options.effective_memory_mib()) * 1024 * 1024
+    if memory_bytes < limits.minimum_memory_bytes || memory_bytes > limits.maximum_memory_bytes {
+        return .err(vz.failure("--ram-mib is outside this host's Virtualization.framework range"))
+    }
+    return .ok(())
+}
+func run(_ requested: apple_virt.Options) -> Result<Int, vz.Failure> {
+    var options = requested
+    // A macOS bundle supplies default resources and the Mac display extent.
+    var macos: Optional<session.MacBundle> = .none
+    if let path = requested.macos_bundle {
+        let bundle = lift(session.open_bundle(path.span()))?
+        let resources = lift(apple_virt.resources(bundle.manifest, requested))?
+        options.cpus = resources.cpus
+        options.memory_mib = resources.memory_mib
+        if options.display_width == 0 {
+            options.display_width = apple_virt.default_macos_width
+            options.display_height = apple_virt.default_macos_height
+        }
+        macos = .some(consume bundle)
+    }
+    check_host(options)?
+    // A resume restores the suspended machine's identifier and MAC address,
+    // after checking the save against these options, the disks and this build.
+    var resume: Optional<session.Resume> = .none
+    if let prefix = options.resume_prefix { resume = .some(lift(session.open_resume(prefix.span(), options))?) }
+    var identifier = core.freeze(core.buffer<u8>(capacity: 0))
+    if let bundle = borrow macos { identifier = bundle.pointee.machine_identifier }
+    else { identifier = machine_identifier(options)? }
+    if let saved = borrow resume { identifier = saved.pointee.identifier }
+    // The monitor endpoint exists before the VM starts, so a client can
+    // observe the whole lifecycle; it is removed when the server is dropped.
+    var controls = lift(monitor.server(options.monitor_directory))?
+    var machine = session.open(options, identifier: identifier, resume: consume resume, macos: consume macos)?
+    var ended = Ended.finished
+    {
+        var terminal = lift(platform.open())?
+        if terminal.interactive {
+            platform.message("Skopjemu Apple Virtualization: Ctrl-A x quits, p pauses/resumes, r restarts, a sends Ctrl-A")
+        }
+        lift(machine.request(if options.resume_prefix != .none { apple_virt.Request.restore } else { apple_virt.Request.start }))?
+        ended = lift(run_loop(options, &machine, &terminal, &controls))?
+    } // Restore the terminal before a potentially slow VM stop.
+    machine.shut_down()
+    controls.finish(&machine)
+    let final = machine.snapshot()
+    if final.finish == .failed {
+        platform.message(final.message)
+        if machine.failure_text().count != 0 {
+            write_bytes(2, machine.failure_text())
+            platform.message("")
+        }
+        return .ok(1)
+    }
+    if ended == .timeout {
+        platform.message("guest execution timed out")
+        return .ok(exit_timeout)
+    }
+    return .ok(0)
+}
+
+// Installer progress is reported to stderr at every whole percent.
+const progress_step_ppm: Int = 10000
+const bytes_per_gib: u64 = 1024 * 1024 * 1024
+// Loading an IPSW (about 15 GB) reads and verifies it; allow ten minutes.
+const restore_image_timeout_ns: Int = 10 * 60 * 1000 * 1000 * 1000
+func create_macos(_ options: apple_virt.Options) -> Result<Int, vz.Failure> {
+    guard let ipsw = options.ipsw else { return .err(vz.failure("macos-create requires --ipsw")) }
+    guard let bundle = options.bundle else { return .err(vz.failure("macos-create requires --bundle")) }
+    if !vz.limits().supported { return .err(vz.failure("this host does not support Virtualization.framework virtual machines")) }
+    var terminal = lift(platform.open())?
+    platform.message("Loading the macOS restore image...")
+    vz.load_restore_image(ipsw.span())?
+    let started = now()
+    var loaded = false
+    while !loaded {
+        if lift(terminal.poll(wait_ms: platform.maximum_poll_wait_ms))? == 2 { return .err(vz.failure("macos-create cancelled")) }
+        vz.pump()
+        while let event = vz.next_event() {
+            if event.kind == .restore_image_loaded { loaded = true }
+            if event.kind == .restore_image_failed { return .err(vz.Failure(summary: "could not load the restore image", detail: event.message)) }
+        }
+        if now() - started > restore_image_timeout_ns { return .err(vz.failure("loading the restore image timed out")) }
+    }
+    let requirements = vz.restore_image_requirements()?
+    if !requirements.supported { return .err(vz.failure("this host does not support the restore image's Mac hardware model")) }
+    let gib = if options.disk_gib != 0 { options.disk_gib } else { apple_virt.default_macos_disk_gib }
+    let created = session.create_bundle(bundle.span(), requirements: requirements, cpus: options.effective_cpus(),
+        memory_mib: options.effective_memory_mib(), disk_bytes: u64(gib) * bytes_per_gib)?
+    let configuration = session.installer_configuration(bundle.span(), created, display: options.display == .cocoa)?
+    let machine = vz.machine(configuration)?
+    var window: Optional<vz.Window> = .none
+    if options.display == .cocoa {
+        let scaling: vz.Scaling = if options.scaling == .fit { .fit } else { .none }
+        let opened = vz.window(scaling: scaling, width: apple_virt.default_macos_width, height: apple_virt.default_macos_height,
+            title: "Skopjemu — macOS installation")?
+        opened.attach(machine)
+        window = .some(consume opened)
+    }
+    machine.install_macos(ipsw: ipsw.span())?
+    platform.message("Installing macOS; this takes several minutes. Ctrl-C or SIGTERM cancels.")
+    var reported = -1
+    while true {
+        if lift(terminal.poll(wait_ms: platform.maximum_poll_wait_ms))? == 2 {
+            let _ = machine.stop()
+            return .err(vz.failure("macOS installation cancelled; the bundle is incomplete"))
+        }
+        vz.pump()
+        while let event = vz.next_event() {
+            if event.instance != machine.instance() { continue }
+            if event.kind == .installed {
+                lift(session.mark_installed(bundle.span(), created.manifest))?
+                platform.message("macOS installed; boot it with --macos-bundle")
+                return .ok(0)
+            }
+            if event.kind == .install_failed {
+                return .err(vz.Failure(summary: "macOS installation failed; the bundle is incomplete", detail: event.message))
+            }
+        }
+        if let progress = vz.install_progress_ppm() {
+            let step = progress / progress_step_ppm
+            if step != reported {
+                reported = step
+                print_percent(step)
+            }
+        }
+    }
+}
+func print_percent(_ percent: Int) {
+    var bytes = core.buffer<u8>(capacity: 32)
+    for byte in core.string_bytes("macOS installation: ") { bytes.append(byte) }
+    if percent >= 100 { bytes.append(b'1') }
+    if percent >= 10 { bytes.append(u8(b'0') + u8((percent / 10) % 10)) }
+    bytes.append(u8(b'0') + u8(percent % 10))
+    for byte in core.string_bytes("%\n") { bytes.append(byte) }
+    write_bytes(2, bytes.span())
+}
+func create_machine_identifier(_ path: ReadSpan<u8>) -> Result<(), vz.Failure> {
+    let identifier = vz.generic_identifier()?
+    lift(write_new_file(path, identifier.span()))?
+    return .ok(())
+}
+
+func dispatch(_ options: apple_virt.Options) -> Result<Int, vz.Failure> {
+    switch options.command {
+    case .help:
+        help()
+        return .ok(0)
+    case .efi_vars_create:
+        guard let target = options.target else { return .err(vz.failure("efi-vars-create requires NEW_STORE")) }
+        vz.create_efi_variable_store(target.span())?
+        return .ok(0)
+    case .machine_id_create:
+        guard let target = options.target else { return .err(vz.failure("machine-id-create requires NEW_FILE")) }
+        create_machine_identifier(target.span())?
+        return .ok(0)
+    case .macos_create: return create_macos(options)
+    case .run: return run(options)
+    }
+}
+public func launch() -> Int uses system.Environment {
+    guard case .ok(let args) = system.Environment.arguments(allocator: core.allocator()) else {
+        platform.message("could not read process arguments")
+        return 1
+    }
+    switch apple_virt.parse(args) {
+    case .err(let message):
+        platform.message(message)
+        return 2
+    case .ok(let options):
+        switch dispatch(options) {
+        case .ok(let status): return status
+        case .err(let failure):
+            report(failure)
+            return 1
+        }
+    }
+}

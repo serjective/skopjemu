@@ -1,0 +1,216 @@
+import core
+import system
+import sync
+
+const qcow_maximum_compat_version: u64 = 3 // compat=1.1
+const qcow_minimum_compat_version: u64 = 2 // compat=0.10
+
+// Validated option values in the order used by amend.
+public struct AmendChanges {
+    public var version: Optional<u64> = .none // 2 (compat=0.10) or 3 (compat=1.1)
+    public var size: u64 = 0 // 0 leaves the virtual size unchanged.
+    public var backing_file: Optional<core.Array<u8>> = .none
+    public var backing_format: Optional<core.Array<u8>> = .none
+    public var lazy_refcounts: Optional<Bool> = .none
+    public var refcount_bits: Optional<u64> = .none
+}
+// Amend progress reports `offset` out of `total` units for the current
+// operation are done.
+public protocol AmendProgress {
+    mutating func amend_status(_ offset: u64, _ total: u64)
+}
+
+public func amend_image<P: AmendProgress>(_ image: EditableImage, _ changes: borrowing AmendChanges,
+                                          _ progress: inout P) -> Result<(), EditFailure> {
+    let EditableImage(target: target, capacity: _capacity, format: _format, chain: _chain) = consume image
+    switch consume target {
+    case .qcow2(let opened):
+        var qcow = consume opened
+        return qcow_amend(&qcow, changes, &progress)
+    default: return .err(.error("this format does not support option amendment"))
+    }
+}
+
+func qcow_header_failure(_ failure: HeaderFailure) -> EditFailure {
+    switch failure {
+    case .no_space: return .error("Failed to update the image header: No space left on device")
+    case .unsupported(let reason): return .unsupported(reason)
+    case .failed: return .error("Failed to update the image header")
+    }
+}
+
+// An absent value equals only another absent value.
+func qcow_same_text(_ given: borrowing Optional<core.Array<u8>>, _ stored: borrowing Optional<core.Array<u8>>) -> Bool {
+    if let left = given {
+        guard let right = stored else { return false }
+        if left.count() != right.count() { return false }
+        for index in 0..<left.count() {
+            if left[index] != right[index] { return false }
+        }
+        return true
+    }
+    if let _ = stored { return false }
+    return true
+}
+
+// These steps commit in order, so a late error can leave earlier changes in
+// place. Upgrade the version and change refcount width, always rewrite the
+// header, then check backing, apply lazy refcounts and size, and downgrade.
+func qcow_amend<P: AmendProgress>(_ image: inout QcowImage, _ changes: borrowing AmendChanges, _ progress: inout P) -> Result<(), EditFailure> {
+    let old_version = image.version
+    let new_version = changes.version ?? old_version
+    var extras: QcowHeaderExtras
+    switch qcow_read_header_extras(&image) {
+    case .err(_): return .err(.error("Failed to update the image header"))
+    case .ok(let found): extras = consume found
+    }
+    var values = qcow_current_values(image)
+    if new_version > old_version {
+        // qcow2_upgrade reports two steps; without internal snapshots the
+        // first has nothing to rewrite.
+        progress.amend_status(0, 2)
+        progress.amend_status(1, 2)
+        values.version = new_version
+        if case .err(let failure) = qcow_write_header_area(&image, values, extras) { return .err(qcow_header_failure(failure)) }
+        progress.amend_status(2, 2)
+    }
+    if let bits = changes.refcount_bits {
+        if bits != qcow_refcount_bits {
+            if new_version < qcow_maximum_compat_version {
+                return .err(.error("Refcount widths other than 16 bits require compatibility level 1.1 or above (use compat=1.1 or greater)"))
+            }
+            return .err(.unsupported("refcount_bits other than 16"))
+        }
+    }
+    if case .err(let failure) = qcow_write_header_area(&image, values, extras) { return .err(qcow_header_failure(failure)) }
+    let backing_given = (if let _ = changes.backing_file { true } else { false }) || (if let _ = changes.backing_format { true } else { false })
+    if backing_given {
+        if !qcow_same_text(changes.backing_file, extras.backing_name) || !qcow_same_text(changes.backing_format, extras.backing_format) {
+            return .err(.error("Cannot amend the backing file\nYou can use 'skopjemu-img rebase' instead."))
+        }
+    }
+    if let lazy = changes.lazy_refcounts {
+        let enabled = values.compatible & qcow_lazy_refcounts != 0
+        if lazy && !enabled {
+            if new_version < qcow_maximum_compat_version {
+                return .err(.error("Lazy refcounts only supported with compatibility level 1.1 and above (use compat=1.1 or greater)"))
+            }
+            return .err(.unsupported("lazy_refcounts=on (the runtime keeps every refcount exact)"))
+        }
+        if !lazy && enabled {
+            // The opener refused dirty images, so the image is already clean.
+            values.compatible &= ~qcow_lazy_refcounts
+            if case .err(let failure) = qcow_write_header_area(&image, values, extras) { return .err(qcow_header_failure(failure)) }
+        }
+    }
+    if changes.size != 0 {
+        if case .err(let failure) = qcow_resize(&image, changes.size) { return .err(failure) }
+    }
+    if new_version < old_version { return qcow_downgrade(&image, values, extras, &progress) }
+    return .ok(())
+}
+
+func qcow_downgrade<P: AmendProgress>(_ image: inout QcowImage, _ current: borrowing QcowHeaderValues,
+                                      _ extras: borrowing QcowHeaderExtras, _ progress: inout P) -> Result<(), EditFailure> {
+    var values = current
+    // Version 2 has no feature bits; compatible ones may simply be dropped.
+    values.compatible = 0
+    if case .err(_) = qcow_expand_zero_clusters(&image, &progress) { return .err(.error("Failed to turn zero into data clusters")) }
+    if values.incompatible & qcow_compression_type != 0 {
+        switch qcow_has_compressed_clusters(&image) {
+        case .err(_): return .err(.error("Failed to check block status"))
+        case .ok(let found):
+            if found { return .err(.error("Cannot downgrade an image with zstd compression type and existing compressed clusters")) }
+        }
+        values.incompatible &= ~qcow_compression_type
+        values.compression = qcow_codec_zlib
+    }
+    values.version = qcow_minimum_compat_version
+    if case .err(let failure) = qcow_write_header_area(&image, values, extras) { return .err(qcow_header_failure(failure)) }
+    return .ok(())
+}
+
+func qcow_has_compressed_clusters(_ image: inout QcowImage) -> Result<Bool, system.Error> {
+    let slots = Int(image.cluster / qcow_table_entry_bytes)
+    for index in 0..<image.l1.count() / Int(qcow_table_entry_bytes) {
+        let table_offset = image.data_offset(image_be(image.l1.span(), index * Int(qcow_table_entry_bytes), 8))
+        if table_offset == 0 { continue }
+        let table = image_read(&image.file, table_offset, Int(image.cluster))?
+        for slot in 0..<slots {
+            if image_be(table.span(), slot * Int(qcow_table_entry_bytes), 8) & qcow_compressed != 0 { return .ok(true) }
+        }
+    }
+    return .ok(false)
+}
+
+// Version 2 has no zero flag, so every zero-flagged entry becomes an ordinary
+// one. Report progress after each L1 entry.
+func qcow_expand_zero_clusters<P: AmendProgress>(_ image: inout QcowImage, _ progress: inout P) -> Result<(), system.Error> {
+    var has_backing = false
+    if let _ = borrow image.backing { has_backing = true }
+    let entries = u64(image.l1.count()) / qcow_table_entry_bytes
+    for index in 0..<entries {
+        let table = image.data_offset(image_be(image.l1.span(), Int(index * qcow_table_entry_bytes), 8))
+        if table != 0 { qcow_expand_zero_table(&image, table, has_backing)? }
+        progress.amend_status(index + 1, entries)
+    }
+    return .ok(())
+}
+
+// Process one L2 table at a time. A zero entry without
+// storage becomes unallocated when nothing can show through it, and
+// otherwise gets a new zeroed cluster at the first free one. A zero entry
+// with storage keeps it, with zeros written first. Zeros and refcounts are
+// durable before the table names the clusters; until then the entries still
+// read as zeros.
+func qcow_expand_zero_table(_ image: inout QcowImage, _ table_offset: u64, _ has_backing: Bool) -> Result<(), system.Error> {
+    // Shared tables exist only with internal snapshots, which the opener refuses.
+    if image.refcount(table_offset / image.cluster)? != 1 { return .err(image_error(.invalid)) }
+    var table = image_read(&image.file, table_offset, Int(image.cluster))?
+    var changed = false
+    for slot in 0..<Int(image.cluster / qcow_table_entry_bytes) {
+        let position = slot * Int(qcow_table_entry_bytes)
+        let entry = image_be(table.span(), position, 8)
+        if entry & qcow_compressed != 0 || entry & qcow_zero == 0 { continue }
+        var host = image.data_offset(entry)
+        if host == 0 && !has_backing {
+            image_put_be(&table, position, 8, 0)
+            changed = true
+            continue
+        }
+        if host == 0 { host = qcow_allocate_run(&image, 1)? }
+        image_zero(&image.file, host, image.cluster)?
+        image.file_bytes = core.max(image.file_bytes, host + image.cluster)
+        image_put_be(&table, position, 8, host | qcow_copied)
+        changed = true
+    }
+    if !changed { return .ok(()) }
+    image_sync(image.file)?
+    image_write(&image.file, table.span(), table_offset)?
+    return image_sync(image.file)
+}
+
+func qcow_change_backing(_ image: inout QcowImage, _ backing: borrowing Optional<BackingReference>) -> Result<(), BackingChangeFailure> {
+    var extras: QcowHeaderExtras
+    switch qcow_read_header_extras(&image) {
+    case .err(_): return .err(.failed)
+    case .ok(let found): extras = consume found
+    }
+    extras.backing_name = .none
+    extras.backing_format = .none
+    if let reference = backing {
+        if reference.name.count() > qcow_maximum_backing_name_bytes { return .err(.invalid_argument) }
+        extras.backing_name = .some(sync.local_array(reference.name))
+        if let format = reference.format { extras.backing_format = .some(qcow_copy_bytes(core.string_bytes(format_name(format)))) }
+    }
+    let values = qcow_current_values(image)
+    switch qcow_write_header_area(&image, values, extras) {
+    case .ok(_): return .ok(())
+    case .err(let failure):
+        switch failure {
+        case .no_space: return .err(.no_space)
+        case .unsupported(let reason): return .err(.unsupported(reason))
+        case .failed: return .err(.failed)
+        }
+    }
+}

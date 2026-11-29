@@ -1,0 +1,275 @@
+import cpu.x86
+import cpu.x86.jit as x86_jit
+import x86_page_fixture as paged
+import base.memory
+import test
+
+func ram() -> memory.Ram {
+    let ranges = [memory.Range(base: 0, bytes: 16384)]
+    return test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+}
+func encoded(_ write: Bool, gs: Bool, width: Int, register: Int = 0) -> [u8; 5] {
+    // F3 REX 0F AE /0,/1 read FS/GS; /2,/3 write FS/GS. Register-only.
+    let rex: u8 = 0x40 | (if width == 8 { 8 } else { 0 }) | (if register >= 8 { 1 } else { 0 })
+    let group: u8 = (if write { 2 } else { 0 }) | (if gs { 1 } else { 0 })
+    return [0xf3,rex,0x0f,0xae,0xc0 | (group << 3) | u8(register & 7)]
+}
+func machine(_ enabled: Bool = true, privilege: u8 = 0) -> x86.Interpreter {
+    var cpu = x86.interpreter()
+    // Component fixture supplies explicit control state; raw CLI --mode 64
+    // intentionally has none. Architectural paging entry is covered separately.
+    cpu.cpu.controls = .some(x86.ControlRegisters(cr4: if enabled { x86.cr4_fsgsbase } else { 0 }))
+    cpu.cpu.privilege = privilege
+    return consume cpu
+}
+func flags_equal(_ actual: x86.Flags, _ old: x86.Flags) -> Bool {
+    return actual.stored == old.stored && actual.operation == old.operation && actual.width == old.width &&
+        actual.left == old.left && actual.right == old.right && actual.result == old.result &&
+        actual.carry == old.carry && actual.changed == old.changed
+}
+@test func segment_base_decode_widths_extensions_ignored_opcode_rex_and_invalid_forms() {
+    for write in [false,true] {
+        for gs in [false,true] {
+            for width in [4,8] {
+                for register in 0..<16 {
+                    var code = encoded(write, gs: gs, width: width, register: register)
+                    code[1] |= 6 // REX.R/X do not extend /0../3 or a register-only r/m.
+                    let instruction = test.expect_ok(x86.decode(code[0..<5]))
+                    assert(instruction.operation == (if write { .segment_base_write } else { .segment_base_read }))
+                    assert(instruction.segment_register == (if gs { .gs } else { .fs }))
+                    let operand = if write { instruction.source } else { instruction.destination }
+                    assert(operand.register == register && operand.width == width)
+                    let no_rex: [u8; 4] = [0xf3,0x0f,0xae,code[4]]
+                    for mode in [x86.Mode.protected32,.real16] { assert(test.expect_err(x86.decode(no_rex[0..<4], mode: mode)) == .invalid) }
+                    let locked: [u8; 6] = [0xf0,code[0],code[1],code[2],code[3],code[4]]
+                    assert(test.expect_err(x86.decode(locked[0..<6])) == .invalid)
+                    code[4] &= ~u8(0xc0) // Memory form is not part of FSGSBASE.
+                    assert(test.expect_err(x86.decode(code[0..<5])) == .invalid)
+                }
+            }
+        }
+    }
+}
+@test func segment_base_read_write_all_registers_widths_and_privileges_preserve_other_state() {
+    let values: [u64; 8] = [0,1,0xffffffff,0x100000000,0x00007fffffffffff,0xffff800000000000,0xffffffffffffffff,0xffff876543210123]
+    for write in [false,true] {
+        for gs in [false,true] {
+            for width in [4,8] {
+                for privilege in [u8(0),1,2,3] {
+                    var memory = ram()
+                    var jit = test.expect_ok(x86_jit.create(machine(privilege: privilege), fallback: .error))
+                    for register in 0..<16 {
+                        let code = encoded(write, gs: gs, width: width, register: register)
+                        test.expect_ok(memory.copy(code[0..<5], at: 0))
+                        for value in values {
+                            var cpu = machine(privilege: privilege)
+                            cpu.cpu.fs.base = if !write && !gs { value } else { 0x1234 }
+                            cpu.cpu.gs.base = if !write && gs { value } else { 0x5678 }
+                            cpu.cpu.fs.selector = 0x33
+                            cpu.cpu.gs.selector = 0x43
+                            cpu.cpu.syscall.kernel_gs_base = 0x9876
+                            cpu.cpu.gpr[register] = if write { value } else { ~u64(0) }
+                            cpu.cpu.flags.defer_arithmetic(x86.flags_subtract, width: 1, left: 0, right: 1, result: 255)
+                            let original = cpu.cpu
+                            jit.machine.cpu = cpu.cpu
+                            assert(cpu.run(&memory, budget: 1).kind == .timeslice && jit.run(&memory, budget: 1).kind == .timeslice)
+                            let result = value & (if width == 8 { ~u64(0) } else { u64(0xffffffff) })
+                            for actual in [cpu.cpu,jit.machine.cpu] {
+                                assert(actual.gpr[register] == (if write { value } else { result }))
+                                assert(actual.fs.base == (if write && !gs { result } else { original.fs.base }))
+                                assert(actual.gs.base == (if write && gs { result } else { original.gs.base }))
+                                assert(actual.fs.selector == 0x33 && actual.gs.selector == 0x43 && actual.syscall.kernel_gs_base == 0x9876)
+                                assert(flags_equal(actual.flags, original.flags) && actual.retired == 1)
+                            }
+                        }
+                    }
+                    assert(jit.statistics.fallback_instructions == 0 && jit.statistics.predicate_helpers == 0)
+                }
+            }
+        }
+    }
+}
+@test func segment_base_disabled_ud_precedes_noncanonical_gp_and_dword_writes_ignore_upper_bits() {
+    let invalid: [u64; 4] = [0x0000800000000000,0xffff7fffffffffff,0x8000000000000000,0x0001000000000000]
+    for gs in [false,true] {
+        for enabled in [false,true] {
+            for width in [4,8] {
+                for value in invalid {
+                    for native in [false,true] {
+                        var memory = ram()
+                        let code = encoded(true, gs: gs, width: width)
+                        test.expect_ok(memory.copy(code[0..<5], at: 0))
+                        var cpu = machine(enabled, privilege: 3)
+                        cpu.cpu.gpr[0] = value
+                        cpu.cpu.fs.base = 0x1234
+                        cpu.cpu.gs.base = 0x5678
+                        cpu.cpu.flags.defer_arithmetic(x86.flags_add, width: 1, left: 127, right: 1, result: 128)
+                        let original = cpu.cpu
+                        var jit = test.expect_ok(x86_jit.create(machine(), fallback: .error))
+                        jit.machine.cpu = cpu.cpu
+                        let event = if native { jit.run(&memory, budget: 1) } else { cpu.run(&memory, budget: 1) }
+                        let actual = if native { jit.machine.cpu } else { cpu.cpu }
+                        if !enabled || width == 8 {
+                            assert(event.kind == .guest_trap && event.value == (if enabled { 13 } else { 6 }) && actual.retired == 0)
+                            assert(actual.fs.base == original.fs.base && actual.gs.base == original.gs.base && actual.rip == 0)
+                        } else {
+                            assert(event.kind == .timeslice && actual.retired == 1)
+                            assert((if gs { actual.gs.base } else { actual.fs.base }) == (value & 0xffffffff))
+                        }
+                        assert(actual.gpr[0] == value && flags_equal(actual.flags, original.flags))
+                        if native { assert(jit.statistics.fallback_instructions == 0) }
+                    }
+                }
+            }
+        }
+    }
+}
+@test func segment_base_native_writes_forward_to_memory_and_reads_across_linked_blocks() {
+    for gs in [false,true] {
+        var memory = ram()
+        let first = encoded(true, gs: gs, width: 8, register: 0)
+        let second = encoded(true, gs: gs, width: 8, register: 2)
+        let read = encoded(false, gs: gs, width: 8, register: 10)
+        let segment: u8 = if gs { 0x65 } else { 0x64 }
+        // MOV R8,FS/GS:[RBX]; MOV R9,FS/GS:[RBX]. RBX=0 is a valid offset.
+        let load_first: [u8; 4] = [segment,0x4c,0x8b,0x03]
+        let load_second: [u8; 4] = [segment,0x4c,0x8b,0x0b]
+        let repeats = 80
+        let group_bytes = 23 // Two five-byte writes, two four-byte loads, one five-byte read.
+        for index in 0..<repeats {
+            let address = u64(index * group_bytes)
+            test.expect_ok(memory.copy(first[0..<5], at: address))
+            test.expect_ok(memory.copy(load_first[0..<4], at: address + 5))
+            test.expect_ok(memory.copy(second[0..<5], at: address + 9))
+            test.expect_ok(memory.copy(load_second[0..<4], at: address + 14))
+            test.expect_ok(memory.copy(read[0..<5], at: address + 18))
+        }
+        test.expect_ok(memory.write(u64(repeats * group_bytes), 2, 0x0b0f)) // Unexecuted UD2 bounds lookahead.
+        test.expect_ok(memory.write(0x3000, 8, 0x123456789abcdef0))
+        test.expect_ok(memory.write(0x2000, 8, 0xfedcba9876543210))
+        var cpu = machine(privilege: 3)
+        cpu.cpu.gpr[0] = 0x3000
+        cpu.cpu.gpr[2] = 0x2000
+        cpu.cpu.flags.defer_arithmetic(x86.flags_add, width: 1, left: 127, right: 1, result: 128)
+        let previous = cpu.cpu.flags
+        var jit = test.expect_ok(x86_jit.create(machine(), fallback: .error))
+        jit.machine.cpu = cpu.cpu
+        assert(cpu.run(&memory, budget: repeats * 5).kind == .timeslice && jit.run(&memory, budget: repeats * 5).kind == .timeslice)
+        for actual in [cpu.cpu,jit.machine.cpu] {
+            assert(actual.gpr[8] == 0x123456789abcdef0 && actual.gpr[9] == 0xfedcba9876543210 && actual.gpr[10] == 0x2000)
+            assert((if gs { actual.gs.base } else { actual.fs.base }) == 0x2000 && flags_equal(actual.flags, previous))
+        }
+        assert(jit.statistics.native_instructions == u64(repeats * 5) && jit.statistics.compilations > 1)
+        assert(jit.statistics.fallback_instructions == 0 && jit.statistics.memory_helpers == 0 && jit.statistics.predicate_helpers == 0)
+    }
+}
+@test func segment_base_cached_context_rechecks_cr4_and_loads_live_base_without_recompile() {
+    var memory = ram()
+    let code = encoded(false, gs: false, width: 8)
+    test.expect_ok(memory.copy(code[0..<5], at: 0))
+    var jit = test.expect_ok(x86_jit.create(machine(), fallback: .error))
+    for phase in 0..<4 {
+        let enabled = phase != 2
+        let cpu = machine(enabled)
+        jit.machine.cpu = cpu.cpu
+        jit.machine.cpu.fs.base = u64(phase + 1) << 32
+        let event = jit.run(&memory, budget: 1)
+        if enabled { assert(event.kind == .timeslice && jit.machine.cpu.gpr[0] == (u64(phase + 1) << 32)) }
+        else { assert(event.kind == .guest_trap && event.value == 6 && jit.machine.cpu.gpr[0] == 0) }
+        if phase == 1 { assert(jit.statistics.compilations == 1 && jit.statistics.cache_hits >= 1) }
+    }
+    assert(jit.statistics.context_reuses >= 1 && jit.statistics.compilations == 2 && jit.statistics.fallback_instructions == 0)
+}
+@test func segment_base_noncanonical_write_keeps_completed_prefix_and_retry_does_not_replay_it() {
+    for native in [false,true] {
+        var memory = ram()
+        let first = encoded(true, gs: false, width: 8)
+        let second = encoded(true, gs: true, width: 8, register: 2)
+        test.expect_ok(memory.copy(first[0..<5], at: 0))
+        test.expect_ok(memory.copy(second[0..<5], at: 5))
+        test.expect_ok(memory.write(10, 2, 0x0b0f))
+        var cpu = machine(privilege: 3)
+        cpu.cpu.gpr[0] = 0x3000
+        cpu.cpu.gpr[2] = 0x0000800000000000
+        cpu.cpu.gs.base = 0x5678
+        cpu.cpu.flags.defer_arithmetic(x86.flags_subtract, width: 1, left: 0, right: 1, result: 255)
+        let previous = cpu.cpu.flags
+        var jit = test.expect_ok(x86_jit.create(machine(), fallback: .error))
+        jit.machine.cpu = cpu.cpu
+        let fault = if native { jit.run(&memory, budget: 2) } else { cpu.run(&memory, budget: 2) }
+        let stopped = if native { jit.machine.cpu } else { cpu.cpu }
+        assert(fault.kind == .guest_trap && fault.value == 13 && stopped.retired == 1 && stopped.rip == 5)
+        assert(stopped.fs.base == 0x3000 && stopped.gs.base == 0x5678 && flags_equal(stopped.flags, previous))
+        if native {
+            jit.machine.cpu.gpr[0] = 0
+            jit.machine.cpu.gpr[2] = 0x3100
+        } else {
+            cpu.cpu.gpr[0] = 0
+            cpu.cpu.gpr[2] = 0x3100
+        }
+        let retry = if native { jit.run(&memory, budget: 1) } else { cpu.run(&memory, budget: 1) }
+        let actual = if native { jit.machine.cpu } else { cpu.cpu }
+        assert(retry.kind == .timeslice && actual.retired == 2 && actual.fs.base == 0x3000 && actual.gs.base == 0x3100)
+        assert(flags_equal(actual.flags, previous))
+        if native { assert(jit.statistics.fallback_instructions == 0) }
+    }
+}
+@test func segment_base_aliases_msrs_and_swapgs_without_changing_selectors_or_kernel_base() {
+    var memory = ram()
+    var cpu = machine(false)
+    test.expect_ok(x86.write_control(&cpu.cpu, memory, selector: 4, value: x86.cr4_fsgsbase))
+    assert(test.expect_ok(x86.read_control(cpu.cpu, selector: 4)) == x86.cr4_fsgsbase)
+    test.expect_ok(x86.write_msr(&cpu.cpu, memory, selector: x86.ia32_fs_base, value: 0xffff800000001234))
+    test.expect_ok(x86.write_msr(&cpu.cpu, memory, selector: x86.ia32_gs_base, value: 0x3000))
+    test.expect_ok(x86.write_msr(&cpu.cpu, memory, selector: x86.ia32_kernel_gs_base, value: 0x3100))
+    let read = encoded(false, gs: false, width: 8)
+    test.expect_ok(x86.execute(&cpu.cpu, &memory, test.expect_ok(x86.decode(read[0..<5]))))
+    assert(cpu.cpu.gpr[0] == 0xffff800000001234)
+    cpu.cpu.gpr[0] = 0x3200
+    let write = encoded(true, gs: true, width: 8)
+    test.expect_ok(x86.execute(&cpu.cpu, &memory, test.expect_ok(x86.decode(write[0..<5]))))
+    assert(test.expect_ok(x86.read_msr(cpu.cpu, selector: x86.ia32_gs_base)) == 0x3200)
+    assert(test.expect_ok(x86.read_msr(cpu.cpu, selector: x86.ia32_kernel_gs_base)) == 0x3100)
+    test.expect_ok(x86.execute(&cpu.cpu, &memory, x86.Instruction(operation: .swap_gs, length: 3)))
+    assert(cpu.cpu.gs.base == 0x3100 && cpu.cpu.syscall.kernel_gs_base == 0x3200)
+    test.expect_ok(x86.write_control(&cpu.cpu, memory, selector: 4, value: 0))
+    let disabled = test.expect_err(x86.execute(&cpu.cpu, &memory, test.expect_ok(x86.decode(read[0..<5]))))
+    switch disabled { case .guest(let fault): assert(fault.vector == 6); default: assert(false) }
+    cpu.cpu.controls = .none
+    let missing = test.expect_err(x86.execute(&cpu.cpu, &memory, test.expect_ok(x86.decode(read[0..<5]))))
+    switch missing { case .unsupported(_): {}; default: assert(false) }
+}
+@test func segment_base_retirement_survives_fault_in_following_fs_memory_access() {
+    for native in [false,true] {
+        var memory = paged.ram()
+        var cpu = paged.engine(&memory, .long64)
+        // The paged helper installs decoded translation only; supply the
+        // matching raw controls needed by the FSGSBASE enable check.
+        cpu.cpu.controls = .some(x86.ControlRegisters(cr0: x86.cr0_pe | x86.cr0_pg | x86.cr0_et | x86.cr0_wp,
+            cr4: x86.cr4_pae | x86.cr4_fsgsbase, efer: x86.efer_lme | x86.efer_lma | x86.efer_nxe))
+        let write = encoded(true, gs: false, width: 8)
+        test.expect_ok(memory.copy(write[0..<5], at: paged.code_physical))
+        let load: [u8; 6] = [0x64,0x48,0x8b,0x0b,0x0f,0x0b] // MOV RCX,FS:[RBX]; unexecuted UD2.
+        test.expect_ok(memory.copy(load[0..<6], at: paged.code_physical + 5))
+        let new_base = paged.data_linear + paged.page_bytes
+        cpu.cpu.gpr[0] = new_base
+        cpu.cpu.gpr[1] = 73
+        cpu.cpu.gpr[3] = 0 // The entire linear address comes from the new FS base.
+        cpu.cpu.flags.defer_arithmetic(x86.flags_add, width: 1, left: 127, right: 1, result: 128)
+        let previous = cpu.cpu.flags
+        var jit = test.expect_ok(x86_jit.create(machine(), fallback: .error))
+        jit.machine.cpu = cpu.cpu
+        let fault = if native { jit.run(&memory, budget: 2) } else { cpu.run(&memory, budget: 2) }
+        let stopped = if native { jit.machine.cpu } else { cpu.cpu }
+        assert(fault.kind == .guest_trap && fault.value == 14 && stopped.retired == 1 && stopped.rip == paged.code_linear + 5)
+        assert(stopped.fs.base == new_base && stopped.paging.cr2 == new_base && stopped.gpr[1] == 73 && flags_equal(stopped.flags, previous))
+        paged.map(&memory, .long64, linear: new_base, physical: paged.other_data)
+        test.expect_ok(memory.write(paged.other_data, 8, 0x123456789abcdef0))
+        if native { jit.machine.cpu.gpr[0] = 0 } else { cpu.cpu.gpr[0] = 0 }
+        let retry = if native { jit.run(&memory, budget: 1) } else { cpu.run(&memory, budget: 1) }
+        let actual = if native { jit.machine.cpu } else { cpu.cpu }
+        assert(retry.kind == .timeslice && actual.retired == 2 && actual.gpr[1] == 0x123456789abcdef0 && actual.fs.base == new_base)
+        assert(flags_equal(actual.flags, previous))
+        if native { assert(jit.statistics.fallback_instructions == 0) }
+    }
+}

@@ -1,0 +1,276 @@
+import core
+import raw
+import frontend.input
+import sync
+
+// Host-independent presentation: tightly packed BGRA8, top-left origin. Alpha
+// is ignored for scanout. Cursor images carry straight alpha, independently of
+// the base surface; captures compose them only when explicitly requested.
+// Frames own immutable storage, never a guest RAM view or a native GPU handle.
+public const preferred_width: Int = 1024
+public const preferred_height: Int = 768
+public const bytes_per_pixel: Int = 4
+const channel_max: Int = 255 // largest unsigned eight-bit color/alpha value
+// Bounded CPU-image profile: up to 3072² BGRA8 pixels (36 MiB). This covers
+// 2560x1440 and 2880x1800 without admitting unbounded resources. The current
+// EDID encoder's 60 Hz timing at this largest square also fits its 16-bit
+// 10-kHz pixel clock. Keep the native ABI's defensive dimension bound in sync.
+public const maximum_dimension: Int = 3072
+public const maximum_frame_bytes: Int = maximum_dimension * maximum_dimension * bytes_per_pixel
+// Preferred monitor modes are separate from resource/frame extents. Tiny guest
+// resources remain valid; these lower bounds keep a desktop usable when its
+// host window is small. All units here are guest pixels, not Retina pixels.
+public const minimum_width: Int = 320
+public const minimum_height: Int = 200
+public struct Size: core.Equatable {
+    public let width: Int
+    public let height: Int
+}
+public func valid_size(_ size: Size) -> Bool {
+    return size.width >= minimum_width && size.height >= minimum_height &&
+        size.width <= maximum_dimension && size.height <= maximum_dimension
+}
+// One logical host point requests one guest pixel. Round horizontal sizes down
+// to eight-pixel cells to avoid a new mode for every sub-cell drag movement.
+public func size_for_view(_ width: Int, _ height: Int) -> Size {
+    let bounded_width = core.max(minimum_width, core.min(maximum_dimension, width))
+    let bounded_height = core.max(minimum_height, core.min(maximum_dimension, height))
+    return Size(width: bounded_width / 8 * 8, height: bounded_height)
+}
+public struct Frame {
+    public let width: Int
+    public let height: Int
+    public let pixels: sync.Array<u8>
+}
+public func valid(_ frame: Frame) -> Bool {
+    return frame.width > 0 && frame.height > 0 && frame.width <= maximum_dimension &&
+        frame.height <= maximum_dimension && frame.pixels.count() == frame.width * frame.height * bytes_per_pixel
+}
+// Guest device selection is independent of the host window/headless presenter.
+public enum Adapter: core.Equatable { case virtio; case ramfb }
+// Presentation policy, independent of the guest architecture and display device.
+// None means one guest pixel per host backing pixel; logical host points are
+// only a coordinate conversion. Fitting/resizing requires an explicit opt-in.
+// Sharp filters the fitted image; integer keeps whole backing-pixel multiples.
+public enum Scaling: core.Equatable { case none; case fit; case sharp; case integer }
+public enum Event { case none; case close }
+// Portable scheduling hints, independent of the CPU/GPU surface payload.
+// Refresh tokens are latest-state identifiers, not queued frames or guest vblank.
+// A presenter preserves their sequence across screen/visibility/source changes;
+// replacing the presenter also requires a fresh frontend cadence owner.
+public enum Timing {
+    case timer
+    case suspended
+    case refresh(Optional<u64>, Int) // latest token (none until first tick), relative wait in ms
+}
+public protocol Presenter {
+    mutating func present(_ update: Update) -> Result<(), StaticString>
+    mutating func poll() -> Event
+    func timing() -> Timing { return .timer }
+    mutating func next_size() -> Optional<Size> { return .none }
+    mutating func next_input() -> Optional<input.Event> { return .none }
+    // Lifecycle changes release capture and discard stale native input. A
+    // resumed epoch requires a fresh user capture gesture, never automatic grab.
+    mutating func configure_input(_ state: input.FrontendState) {}
+    mutating func discard_input() {}
+    mutating func configure_clipboard(copy: Bool, paste: Bool, generation: u64) {}
+    mutating func next_clipboard_action() -> Optional<ClipboardAction> { return .none }
+    func clipboard_revision() -> i64 { return 0 }
+    func read_clipboard() -> Result<core.Array<u8>, StaticString> { return .err("host clipboard is unavailable") }
+    func write_clipboard(_ bytes: ReadSpan<u8>, revision: i64) -> Bool { return false }
+}
+public enum ClipboardAction { case copy; case paste }
+public struct Headless: Presenter {
+    public mutating func present(_ update: Update) -> Result<(), StaticString> { return .ok(()) }
+    public mutating func poll() -> Event { return .none }
+}
+// Immutable tiles let a skipped mailbox update remain self-contained: every
+// snapshot references all current tiles, sharing unchanged allocations. There is
+// no delta chain or producer/consumer acknowledgement dependency.
+public const tile_edge: Int = 128 // local granularity: at most 64 KiB per tile
+public struct Region {
+    public let x: Int
+    public let y: Int
+    public let width: Int
+    public let height: Int
+}
+public struct Tile {
+    public let revision: u64
+    public let pixels: sync.Array<u8>
+}
+public struct Surface {
+    public let identity: u64 // fresh for each scanout selection, survives skipped clears
+    public let revision: u64 // monotonic within this identity
+    public let width: Int
+    public let height: Int
+    public let tiles: sync.Array<Tile>
+    public func columns() -> Int { return (self.width + tile_edge - 1) / tile_edge }
+    public func region(_ index: Int) -> Region {
+        let x = index % self.columns() * tile_edge
+        let y = index / self.columns() * tile_edge
+        return Region(x: x, y: y, width: core.min(tile_edge, self.width - x),
+            height: core.min(tile_edge, self.height - y))
+    }
+    public func valid() -> Bool {
+        if self.width <= 0 || self.height <= 0 || self.width > maximum_dimension ||
+            self.height > maximum_dimension { return false }
+        let rows = (self.height + tile_edge - 1) / tile_edge
+        if self.tiles.count() != rows * self.columns() { return false }
+        for i in 0..<self.tiles.count() {
+            let region = self.region(i)
+            if self.tiles[i].pixels.count() != region.width * region.height * bytes_per_pixel { return false }
+        }
+        return true
+    }
+}
+public struct Cursor {
+    public let identity: u64 // changes for shape, never for a position-only move
+    public let image: Frame
+    public let x: Int // signed top-left origin in guest pixels, hotspot already applied
+    public let y: Int
+}
+public struct Update {
+    public var revision: u64 = 0
+    public var surface: Optional<Surface>
+    public var cursor: Optional<Cursor>
+}
+struct Mailbox {
+    var update: Update
+}
+public struct Port {
+    private let state: sync.Shared<Mutex<Mailbox>>
+    private let requested: sync.Shared<Mutex<Size>>
+    private let identities: sync.Shared<Mutex<u64>>
+    private let preferred: Optional<sync.Shared<Mutex<Mailbox>>>
+    // A fallback producer can avoid expensive sampling while a preferred
+    // source has scanout. This is source priority, not host window visibility.
+    public func selected() -> Bool {
+        if let preferred = self.preferred {
+            if let _ = core.lock_mutex(preferred.pointee).pointee.update.surface { return false }
+        }
+        return true
+    }
+    public func request_size(_ size: Size) -> Bool {
+        if !valid_size(size) { return false }
+        core.lock_mutex(self.requested.pointee).pointee = size
+        return true
+    }
+    public func preferred_size() -> Size { return core.lock_mutex(self.requested.pointee).pointee }
+    // Identities belong to the port, not a RAM/device epoch. A frontend that
+    // misses a reset's clear can never confuse a new surface with the old one.
+    public func new_identity() -> u64 {
+        let counter = core.lock_mutex(self.identities.pointee)
+        counter.pointee &+= 1
+        return counter.pointee
+    }
+    public func publish_surface(_ surface: Surface) {
+        let state = core.lock_mutex(self.state.pointee)
+        state.pointee.update.surface = .some(surface)
+        state.pointee.update.revision &+= 1
+    }
+    public func publish_cursor(_ cursor: Optional<Cursor>) {
+        let state = core.lock_mutex(self.state.pointee)
+        state.pointee.update.cursor = cursor
+        state.pointee.update.revision &+= 1
+    }
+    public func clear() {
+        let state = core.lock_mutex(self.state.pointee)
+        state.pointee.update.surface = .none
+        state.pointee.update.cursor = .none
+        state.pointee.update.revision &+= 1
+    }
+    public func snapshot() -> Update { return core.lock_mutex(self.state.pointee).pointee.update }
+}
+public func port() -> Port { return shared_port(sync.shared(core.mutex(u64(0))), preferred: .none) }
+func shared_port(_ identities: sync.Shared<Mutex<u64>>, preferred: Optional<sync.Shared<Mutex<Mailbox>>>) -> Port {
+    return Port(state: sync.shared(core.mutex(Mailbox(update: Update(surface: .none, cursor: .none)))),
+        requested: sync.shared(core.mutex(Size(width: preferred_width, height: preferred_height))), identities: identities, preferred: preferred)
+}
+
+// Firmware scanout remains visible until a guest display driver publishes a
+// surface. Producers own separate mailboxes: continued firmware polling cannot
+// overwrite a guest GPU frame. A later GPU clear reveals firmware again.
+// This choice is independent of software/3D rendering and of the host presenter.
+struct Routing {
+    var primary: Bool = false
+    var source_revision: u64 = 0
+    var revision: u64 = 0
+}
+public struct Router {
+    public let primary: Port
+    public let fallback: Port
+    private let state: sync.Shared<Mutex<Routing>>
+    public func snapshot() -> Update {
+        let primary = self.primary.snapshot()
+        var selected = primary
+        var use_primary = false
+        if let _ = primary.surface { use_primary = true }
+        else { selected = self.fallback.snapshot() }
+        let state = core.lock_mutex(self.state.pointee)
+        if state.pointee.primary != use_primary || state.pointee.source_revision != selected.revision {
+            state.pointee.primary = use_primary
+            state.pointee.source_revision = selected.revision
+            state.pointee.revision &+= 1
+        }
+        selected.revision = state.pointee.revision
+        return selected
+    }
+    public func clear() { self.primary.clear(); self.fallback.clear() }
+}
+public func router() -> Router {
+    // Share identities across sources and epochs. Even a frontend that misses
+    // the transition must never reuse a texture for an unrelated surface.
+    let identities = sync.shared(core.mutex(u64(0)))
+    let primary = shared_port(identities, preferred: .none)
+    let fallback = shared_port(identities, preferred: .some(primary.state))
+    return Router(primary: primary, fallback: fallback, state: sync.shared(core.mutex(Routing())))
+}
+
+// Explicit CPU fallback for screenshots/tests. The live frontend never calls
+// this: moving a cursor there must not allocate or copy a full framebuffer.
+public func capture(_ update: Update) -> Optional<Frame> {
+    guard let surface = update.surface else { return .none }
+    assert(surface.valid())
+    var pixels = core.buffer_repeating<u8>(0, count: surface.width * surface.height * bytes_per_pixel)
+    for i in 0..<surface.tiles.count() {
+        let region = surface.region(i)
+        let row_bytes = region.width * bytes_per_pixel
+        for row in 0..<region.height {
+            let offset = ((region.y + row) * surface.width + region.x) * bytes_per_pixel
+            let source = surface.tiles[i].pixels.span()
+            let target = pixels.mutable_span()
+            copy_pixels(source[row * row_bytes..<(row + 1) * row_bytes],
+                inout target[offset..<offset + row_bytes])
+        }
+    }
+    if let cursor = update.cursor { compose_cursor(pixels.mutable_span(), surface.width, surface.height, cursor) }
+    return .some(Frame(width: surface.width, height: surface.height, pixels: sync.freeze(consume pixels)))
+}
+func compose_cursor(_ pixels: WriteSpan<u8>, _ width: Int, _ height: Int, _ cursor: Cursor) {
+    assert(valid(cursor.image))
+    for y in 0..<cursor.image.height {
+        let target_y = cursor.y + y
+        if target_y < 0 || target_y >= height { continue }
+        for x in 0..<cursor.image.width {
+            let target_x = cursor.x + x
+            if target_x < 0 || target_x >= width { continue }
+            let source = (y * cursor.image.width + x) * bytes_per_pixel
+            let target = (target_y * width + target_x) * bytes_per_pixel
+            let alpha = Int(cursor.image.pixels[source + 3])
+            for channel in 0..<3 {
+                // Straight alpha over opaque scanout, rounded to an 8-bit channel.
+                let mixed = Int(cursor.image.pixels[source + channel]) * alpha +
+                    Int(pixels[target + channel]) * (channel_max - alpha)
+                pixels[target + channel] = u8((mixed + channel_max / 2) / channel_max)
+            }
+        }
+    }
+}
+
+// Bulk copy between distinct owned allocations. Borrow checking preserves
+// exclusivity; raw pointers exist only during this checked, non-escaping copy.
+public func copy_pixels(_ source: ReadSpan<u8>, _ destination: WriteSpan<u8>) {
+    assert(source.count == destination.count)
+    if source.count == 0 { return }
+    unsafe { raw.copy_bytes(&destination[0], from: &source[0], count: source.count) }
+}

@@ -1,0 +1,151 @@
+import core
+import base.lifecycle
+import sync
+
+public struct Control {
+    public let generation: u64
+    public let streaming: Bool
+    public let paused: Bool
+    public let stop: Bool
+    public let pending_frames: Int
+}
+struct State {
+    var bytes: core.Buffer<u8>
+    var head: Int = 0
+    var count: Int = 0
+    var in_host: Int = 0
+    var streaming: Bool = false
+    var paused: Bool = false
+    var stop: Bool = false
+    var retired: Bool = false
+    var initialized: Bool = false
+    var status: Status = Status()
+}
+// The worker owns only copied samples. Its shared channel remains alive even
+// if shutdown reaches its deadline while an OS call is still retiring.
+public struct Port: Backend {
+    private let shared: sync.Shared<Mutex<State>>
+    public mutating func submit(_ pcm: core.Array<u8>) {
+        let state = core.lock_mutex(self.shared.pointee)
+        let frames = pcm.count() / frame_bytes
+        if pcm.count() % frame_bytes != 0 || frames > capacity_frames { return }
+        if !state.pointee.streaming || state.pointee.paused || state.pointee.stop || !state.pointee.status.available {
+            state.pointee.status.discarded_frames &+= u64(frames)
+            return
+        }
+        let free_frames = capacity_frames - state.pointee.count / frame_bytes - state.pointee.in_host
+        if frames > free_frames {
+            // The host owner fell behind, for example while a cold
+            // AudioQueueStart blocked it for seconds. Drop only the oldest
+            // unsubmitted PCM needed for this packet. Keeping the generation
+            // lets an already playing host stream continue; invalidating it
+            // restarted output and repeated the overflow while that call blocked.
+            state.pointee.status.overflows &+= 1
+            if frames > free_frames + state.pointee.count / frame_bytes {
+                // Host reservations alone fill the bound. Dropping queued PCM
+                // could not make room, so discard only the new packet.
+                state.pointee.status.discarded_frames &+= u64(frames)
+                return
+            }
+            drop_oldest(&state.pointee, frames: frames - free_frames)
+        }
+        for byte in pcm.span() {
+            let tail = (state.pointee.head + state.pointee.count) % (capacity_frames * frame_bytes)
+            state.pointee.bytes[tail] = byte
+            state.pointee.count += 1
+        }
+    }
+    public func status() -> Status {
+        let state = core.lock_mutex(self.shared.pointee)
+        var status = state.pointee.status
+        status.queued_frames = state.pointee.count / frame_bytes + state.pointee.in_host
+        return status
+    }
+    public mutating func stream(_ enabled: Bool) {
+        let state = core.lock_mutex(self.shared.pointee)
+        discard(&state.pointee)
+        state.pointee.streaming = enabled
+    }
+    public mutating func pause(_ paused: Bool) {
+        core.lock_mutex(self.shared.pointee).pointee.paused = paused
+    }
+    public mutating func begin_retirement() {
+        let state = core.lock_mutex(self.shared.pointee)
+        if !state.pointee.stop { discard(&state.pointee) }
+        state.pointee.stop = true
+        state.pointee.streaming = false
+    }
+    public mutating func poll_retirement() -> Result<lifecycle.Retirement, StaticString> {
+        return .ok(if core.lock_mutex(self.shared.pointee).pointee.retired { .retired } else { .pending })
+    }
+    public func control() -> Control {
+        let state = core.lock_mutex(self.shared.pointee)
+        return Control(generation: state.pointee.status.generation, streaming: state.pointee.streaming,
+            paused: state.pointee.paused, stop: state.pointee.stop, pending_frames: state.pointee.count / frame_bytes)
+    }
+    public func initialized() -> Bool { return core.lock_mutex(self.shared.pointee).pointee.initialized }
+    public func ready(_ available: Bool) {
+        let state = core.lock_mutex(self.shared.pointee)
+        state.pointee.status.available = available
+        state.pointee.initialized = true
+    }
+    public func finish() { core.lock_mutex(self.shared.pointee).pointee.retired = true }
+    // Reserve a complete host block before releasing the mutex. In-flight host
+    // submissions count against the same 360-ms bound as unpublished packets.
+    public func take(_ generation: u64) -> core.Array<u8> {
+        let state = core.lock_mutex(self.shared.pointee)
+        var bytes = core.buffer<u8>(capacity: block_frames * frame_bytes)
+        if generation != state.pointee.status.generation || state.pointee.paused || state.pointee.stop ||
+            state.pointee.count < block_frames * frame_bytes { return core.freeze(consume bytes) }
+        for _ in 0..<block_frames * frame_bytes {
+            bytes.append(state.pointee.bytes[state.pointee.head])
+            state.pointee.head = (state.pointee.head + 1) % (capacity_frames * frame_bytes)
+            state.pointee.count -= 1
+        }
+        state.pointee.in_host += block_frames
+        return core.freeze(consume bytes)
+    }
+    public func progress(_ generation: u64, queued_frames: Int, played_frames: u64, running: Bool) {
+        let state = core.lock_mutex(self.shared.pointee)
+        if generation != state.pointee.status.generation { return }
+        state.pointee.in_host = core.max(0, core.min(capacity_frames, queued_frames))
+        state.pointee.status.played_frames = played_frames
+        state.pointee.status.running = running
+    }
+    public func underrun(_ generation: u64) {
+        let state = core.lock_mutex(self.shared.pointee)
+        if generation == state.pointee.status.generation { state.pointee.status.underruns &+= 1 }
+    }
+    public func reprime(_ generation: u64) {
+        let state = core.lock_mutex(self.shared.pointee)
+        if generation == state.pointee.status.generation { discard(&state.pointee) }
+    }
+    public func output_available(_ available: Bool) {
+        let state = core.lock_mutex(self.shared.pointee)
+        if state.pointee.status.available == available { return }
+        discard(&state.pointee)
+        state.pointee.status.available = available
+        if available { state.pointee.status.reconnects &+= 1 }
+        else { state.pointee.status.failures &+= 1 }
+    }
+}
+// Removes whole frames from the head of the unsubmitted ring; host
+// reservations and the stream generation are unchanged.
+func drop_oldest(_ state: inout State, frames: Int) {
+    let bytes = frames * frame_bytes
+    state.head = (state.head + bytes) % (capacity_frames * frame_bytes)
+    state.count -= bytes
+    state.status.discarded_frames &+= u64(frames)
+}
+func discard(_ state: inout State) {
+    state.status.discarded_frames &+= u64(state.count / frame_bytes + state.in_host)
+    state.status.generation &+= 1
+    state.status.played_frames = 0
+    state.status.running = false
+    state.head = 0
+    state.count = 0
+    state.in_host = 0
+}
+public func port() -> Port {
+    return Port(shared: sync.shared(core.mutex(State(bytes: core.buffer_repeating<u8>(0, count: capacity_frames * frame_bytes)))))
+}

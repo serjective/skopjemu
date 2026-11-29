@@ -1,0 +1,147 @@
+import cpu.x86
+import raw
+import jit.ir as jit_ir
+
+struct FloatComparisonOperand {
+    var value: Int
+    var nan: Int
+    var signaling: Int
+    var denormal: Int
+    var negative: Int
+}
+func classify_float_comparison(_ program: inout jit_ir.Program, _ bits: Int,
+                               format: x86.FloatComparisonFormat, daz: Int) -> FloatComparisonOperand {
+    let zero = program.constant(0)
+    let magnitude = immediate(&program, .bit_and, bits, format.sign - 1)
+    let infinity = program.constant(format.infinity)
+    let nan = program.emit(.less_unsigned, infinity, magnitude)
+    let quiet = immediate(&program, .bit_and, bits, format.quiet_nan)
+    let not_quiet = program.emit(.equal, quiet, zero)
+    let signaling = program.emit(.bit_and, nan, not_quiet)
+    let minimum_normal = program.constant(format.minimum_normal)
+    let subnormal_range = program.emit(.less_unsigned, magnitude, minimum_normal)
+    let nonzero = program.emit(.less_unsigned, zero, magnitude)
+    let denormal = program.emit(.bit_and, subnormal_range, nonzero)
+    let flush = program.emit(.bit_and, daz, denormal)
+    let sign = immediate(&program, .bit_and, bits, format.sign)
+    let negative = program.emit(.less_unsigned, zero, sign)
+    let value = program.emit(.select, flush, sign, third: bits)
+    return FloatComparisonOperand(value: value, nan: nan, signaling: signaling,
+        denormal: denormal, negative: negative)
+}
+struct FloatComparisonValues {
+    var left: Int
+    var right: Int
+    var less: Int
+    var equal: Int
+    var unordered: Int
+    var status: Int
+}
+// Pure per-lane SSA computation. Callers aggregate statuses before committing
+// a scalar result or any lane of a packed destination.
+func compare_float_values(_ program: inout jit_ir.Program, _ left_bits: Int, _ right_bits: Int,
+                          width: Int, ordered: Bool, mxcsr: Int) -> FloatComparisonValues {
+    let format = x86.float_comparison_format(width)
+    let daz = flag_value(&program, mxcsr, 6) // MXCSR.DAZ, live across LDMXCSR in this block.
+    let left = classify_float_comparison(&program, left_bits, format: format, daz: daz)
+    let right = classify_float_comparison(&program, right_bits, format: format, daz: daz)
+    let unordered = program.emit(.bit_or, left.nan, right.nan)
+    let signaling = program.emit(.bit_or, left.signaling, right.signaling)
+    let invalid = if ordered { unordered } else { signaling }
+    let any_denormal = program.emit(.bit_or, left.denormal, right.denormal)
+    let not_daz = immediate(&program, .bit_xor, daz, 1)
+    let denormal = program.emit(.bit_and, any_denormal, not_daz)
+    let denormal_status = immediate(&program, .shift_left, denormal, 1)
+    // NaN priority suppresses DE, including a quiet UCOMIS NaN with IE clear.
+    let status = program.emit(.select, unordered, invalid, third: denormal_status)
+    let combined = program.emit(.bit_or, left.value, right.value)
+    let magnitude = immediate(&program, .bit_and, combined, format.sign - 1)
+    let both_zero = immediate(&program, .equal, magnitude, 0)
+    let identical = program.emit(.equal, left.value, right.value)
+    let equal = program.emit(.bit_or, both_zero, identical)
+    let different_sign = program.emit(.bit_xor, left.negative, right.negative)
+    let magnitude_less = program.emit(.less_unsigned, left.value, right.value)
+    let magnitude_greater = program.emit(.less_unsigned, right.value, left.value)
+    let same_sign_less = program.emit(.select, left.negative, magnitude_greater, third: magnitude_less)
+    let signed_less = program.emit(.select, different_sign, left.negative, third: same_sign_less)
+    let zero = program.constant(0)
+    let less = program.emit(.select, equal, zero, third: signed_less)
+    // Numeric relations are false for NaNs, including identical NaN bits.
+    // This also gives CMPSS/CMPSD their ordered EQ/LT/LE predicates.
+    let numeric = immediate(&program, .bit_xor, unordered, 1)
+    return FloatComparisonValues(left: left.value, right: right.value, less: program.emit(.bit_and, less, numeric),
+        equal: program.emit(.bit_and, equal, numeric), unordered: unordered, status: status)
+}
+func lower_float_comparison_values(_ program: inout jit_ir.Program, _ instruction: x86.Instruction,
+                                   next: u64, prefix: Int) -> FloatComparisonValues {
+    let width = instruction.source.width
+    let left_low = program.load(vector_offset(instruction.destination.register))
+    let left_bits = mask(&program, left_low, width: width)
+    var right_bits: Int
+    if instruction.source.kind == .vector_register {
+        let low = program.load(vector_offset(instruction.source.register))
+        right_bits = mask(&program, low, width: width)
+    } else { right_bits = read(&program, instruction.source, next: next, prefix: prefix) }
+    let mxcsr_offset = raw.offset_of<x86.Cpu>("mxcsr")
+    let mxcsr = program.load(mxcsr_offset)
+    let ordered = if instruction.operation == .compare_float_mask { x86.float_predicate_signaling(instruction.second_source.immediate) }
+        else { x86.float_extremum_operation(instruction.operation) || instruction.operation == .compare_float_ordered }
+    let result = compare_float_values(&program, left_bits, right_bits, width: width, ordered: ordered, mxcsr: mxcsr)
+    commit_float_status(&program, mxcsr: mxcsr, status: result.status, prefix: prefix)
+    return result
+}
+func lower_float_predicate(_ program: inout jit_ir.Program, _ comparison: FloatComparisonValues, _ predicate: u64) -> Int {
+    var value: Int
+    switch predicate & 3 {
+    case 0: value = comparison.equal
+    case 1: value = comparison.less
+    case 2: value = program.emit(.bit_or, comparison.less, comparison.equal)
+    default: value = comparison.unordered
+    }
+    // Predicates 4..7 invert EQ/LT/LE/UNORD respectively, including the
+    // unordered result. The immediate is fixed when the block is compiled.
+    return if predicate & 4 != 0 { immediate(&program, .bit_xor, value, 1) } else { value }
+}
+func select_float_extremum_values(_ program: inout jit_ir.Program, _ comparison: FloatComparisonValues, maximum: Bool) -> Int {
+    var select_left = comparison.less
+    if maximum {
+        let not_greater = program.emit(.bit_or, comparison.less, comparison.equal)
+        let right_selected = program.emit(.bit_or, not_greater, comparison.unordered)
+        select_left = immediate(&program, .bit_xor, right_selected, 1)
+    }
+    // The pure comparison already applied DAZ independently to both sources.
+    return program.emit(.select, select_left, comparison.left, third: comparison.right)
+}
+func lower_float_compare(_ program: inout jit_ir.Program, _ flags: inout LoweringFlags,
+                        _ instruction: x86.Instruction, next: u64, prefix: Int) {
+    if x86.packed_float_compare_operation(instruction.operation) {
+        lower_packed_float_compare(&program, instruction, next: next, prefix: prefix)
+        return
+    }
+    let result = lower_float_comparison_values(&program, instruction, next: next, prefix: prefix)
+    if instruction.operation == .compare_float_mask || x86.float_extremum_operation(instruction.operation) {
+        var value: Int
+        if x86.float_extremum_operation(instruction.operation) {
+            value = select_float_extremum_values(&program, result, maximum: instruction.operation == .float_maximum)
+        } else {
+            let matches = lower_float_predicate(&program, result, instruction.second_source.immediate)
+            let zero = program.constant(0)
+            let lane_mask = program.constant(x86.width_mask(instruction.destination.width))
+            value = program.emit(.select, matches, lane_mask, third: zero)
+        }
+        let offset = vector_offset(instruction.destination.register)
+        let previous = program.load(offset)
+        let preserved = immediate(&program, .bit_and, previous, ~x86.width_mask(instruction.destination.width))
+        let combined = program.emit(.bit_or, value, preserved)
+        program.store(offset, combined)
+        return // Keep every integer flag SSA value and canonical deferred tuple.
+    }
+    let zero = program.constant(0)
+    flags.carry = program.emit(.bit_or, result.unordered, result.less)
+    flags.zero = program.emit(.bit_or, result.unordered, result.equal)
+    flags.parity = result.unordered
+    flags.auxiliary = zero
+    flags.sign = zero
+    flags.overflow = zero
+    store_flags(&program, flags)
+}

@@ -1,0 +1,497 @@
+import core
+import system
+import test
+import devices.storage
+import host.filelock as host_filelock
+import memory_file
+import disk_fault_file
+import sync
+
+// Fault sweeps assume atomic sector writes. Every interruption must preserve
+// either the old or new header and the same guest-visible data.
+
+const mebibyte: u64 = 1024 * 1024
+const default_cluster: u64 = 65536
+const small_cluster: u64 = 512
+const capacity: u64 = 8 * mebibyte
+const backing_byte: u8 = 0x77 // every byte of the raw backing file
+const data_byte: u8 = 0x5a // every stored child byte
+const qcow_zero_flag: u64 = 1 // L2 entry bit 0: the cluster reads as zeros
+const qcow_offset_mask: u64 = 0x00fffffffffffe00 // L1/L2 entry offset bits 55:9
+
+typealias Bytes = sync.Shared<Mutex<core.Buffer<u8>>>
+
+func text_bytes(_ text: StaticString) -> core.Array<u8> {
+    var bytes = core.buffer<u8>(capacity: 16)
+    for byte in core.string_bytes(text) { bytes.append(byte) }
+    return core.freeze(consume bytes)
+}
+func repeated_name(_ byte: u8, _ count: Int) -> core.Array<u8> {
+    return core.freeze(core.buffer_repeating<u8>(byte, count: count))
+}
+func reference(_ name: core.Array<u8>, _ format: storage.Format) -> Optional<storage.BackingReference> {
+    return .some(storage.BackingReference(name: sync.share_array(name), format: .some(format)))
+}
+
+func qcow2_image(_ options: storage.QcowCreateOptions, _ guest_clusters: ReadSpan<u64>) -> Bytes {
+    let bytes = memory_file.contents()
+    var file = memory_file.file(bytes)
+    var builder = test.expect_ok(storage.image_builder(.qcow2(options), virtual_bytes: capacity))
+    let data = core.buffer_repeating<u8>(data_byte, count: Int(options.cluster_bytes))
+    for guest_cluster in guest_clusters {
+        test.expect_ok(builder.pointee.store(&file, data.span(), guest_offset: guest_cluster * options.cluster_bytes))
+    }
+    test.expect_ok(builder.pointee.finish(&file))
+    return bytes
+}
+func copy_of(_ original: Bytes) -> Bytes {
+    let copy = memory_file.contents()
+    let source = core.lock_mutex(original.pointee)
+    let target = core.lock_mutex(copy.pointee)
+    for index in 0..<source.pointee.count() { target.pointee.append(source.pointee[index]) }
+    return copy
+}
+func same_bytes(_ left: ReadSpan<u8>, _ right: ReadSpan<u8>) -> Bool {
+    if left.count != right.count { return false }
+    for index in 0..<left.count {
+        if left[index] != right[index] { return false }
+    }
+    return true
+}
+func same_contents(_ left: Bytes, _ right: Bytes) -> Bool {
+    return same_bytes(core.lock_mutex(left.pointee).pointee.span(), core.lock_mutex(right.pointee).pointee.span())
+}
+func big_endian(_ bytes: Bytes, _ offset: u64, _ width: Int) -> u64 {
+    let locked = core.lock_mutex(bytes.pointee)
+    var value: u64 = 0
+    for index in 0..<width { value = (value << 8) | u64(locked.pointee[Int(offset) + index]) }
+    return value
+}
+func put_big_endian(_ bytes: Bytes, _ offset: u64, _ width: Int, _ value: u64) {
+    let locked = core.lock_mutex(bytes.pointee)
+    for index in 0..<width { locked.pointee[Int(offset) + index] = u8(truncating: value >> u64((width - 1 - index) * 8)) }
+}
+// Host offset of the L2 entry for guest cluster `guest` (first L2 table).
+func l2_entry(_ bytes: Bytes, _ guest: u64) -> u64 {
+    let l1 = big_endian(bytes, 40, 8)
+    return (big_endian(bytes, l1, 8) & qcow_offset_mask) + guest * 8
+}
+
+struct Totals: storage.CheckReporter {
+    var findings: Int = 0
+    mutating func finding(_ finding: storage.CheckFinding) { self.findings += 1 }
+}
+func assert_consistent(_ bytes: Bytes, leaks_allowed: Bool) {
+    var file = memory_file.file(bytes)
+    var reporter = Totals()
+    switch test.expect_ok(storage.check_image(&file, format: .auto, &reporter)) {
+    case .completed(let summary):
+        assert(summary.corruptions == 0 && summary.check_errors == 0)
+        assert(leaks_allowed || summary.leaks == 0)
+    case .unsupported_format: test.fail("not a checkable image")
+    }
+}
+func describe(_ bytes: Bytes) -> storage.ImageDescription {
+    var file = memory_file.file(bytes)
+    return test.expect_ok(storage.describe_image(&file, format: .auto))
+}
+func same_reference(_ found: borrowing Optional<storage.BackingReference>, _ expected: borrowing Optional<storage.BackingReference>) -> Bool {
+    if let left = found {
+        guard let right = expected else { return false }
+        return same_bytes(left.name.span(), right.name.span()) && left.format == right.format
+    }
+    if let _ = expected { return false }
+    return true
+}
+func fault_triggered(_ state: borrowing sync.Shared<Mutex<disk_fault_file.State>>) -> Bool {
+    let locked = core.lock_mutex(state.pointee)
+    return locked.pointee.failed
+}
+func faulty(_ bytes: Bytes, _ fail_at: Int) -> (system.File, sync.Shared<Mutex<disk_fault_file.State>>) {
+    let state = sync.shared(core.mutex(disk_fault_file.State(fail_at: fail_at, short_io: false, atomic_sectors: true)))
+    return (disk_fault_file.wrap(memory_file.file(bytes), state), state)
+}
+
+// rebase -u with every mutation failing in turn: the header names the old or
+// the new backing file, and nothing else about the image changes.
+func sweep_rebase(_ original: Bytes, _ backing: Optional<storage.BackingReference>) -> Bytes {
+    let old = describe(original)
+    var fail_at = 1
+    while true {
+        let bytes = copy_of(original)
+        let (file, state) = faulty(bytes, fail_at)
+        let image = test.expect_ok(storage.open_editable(consume file, parents: .none))
+        let result = storage.change_backing(consume image, backing)
+        let found = describe(bytes)
+        assert(found.virtual_bytes == old.virtual_bytes)
+        assert_consistent(bytes, leaks_allowed: false)
+        if !fault_triggered(state) {
+            if case .err(_) = result { test.fail("rebase failed without a fault") }
+            assert(same_reference(found.backing, backing))
+            return bytes
+        }
+        if case .ok(_) = result { test.fail("a rebase reported success after a failed write") }
+        assert(same_reference(found.backing, old.backing) || same_reference(found.backing, backing))
+        fail_at += 1
+    }
+}
+
+@test func backing_references_switch_atomically() {
+    let options = storage.QcowCreateOptions(backing: reference(text_bytes("base.qcow2"), .qcow2))
+    let stored: [u64; 2] = [0, 9]
+    let original = qcow2_image(options, stored[0..<2])
+    // The created header ends in sector 0, so the new one's tail goes first.
+    let long_raw = sweep_rebase(original, reference(repeated_name(b'n', 300), .raw))
+    // Both headers now reach past sector 0: the switch goes through an
+    // interim header that names a copy of the new name at the cluster's end.
+    let long_qcow2 = sweep_rebase(long_raw, reference(repeated_name(b'm', 310), .qcow2))
+    // Without a backing file the new header fits in sector 0.
+    let removed = sweep_rebase(long_qcow2, .none)
+    let _ = sweep_rebase(removed, reference(text_bytes("base.vhdx"), .vhdx))
+}
+
+func refusal_name(_ failure: borrowing storage.BackingChangeFailure) -> StaticString {
+    switch failure {
+    case .format_required: return "format_required"
+    case .not_supported: return "not_supported"
+    case .invalid_argument: return "invalid_argument"
+    case .no_space: return "no_space"
+    case .unsupported(_): return "unsupported"
+    case .failed: return "failed"
+    }
+}
+// The change is refused as `expected` and the image is left untouched.
+func expect_refusal(_ bytes: Bytes, _ backing: Optional<storage.BackingReference>, _ expected: StaticString) {
+    let copy = copy_of(bytes)
+    let image = test.expect_ok(storage.open_editable(memory_file.file(copy), parents: .none))
+    switch storage.change_backing(consume image, backing) {
+    case .ok(_): test.fail("backing change accepted")
+    case .err(let failure): assert(same_bytes(core.string_bytes(refusal_name(failure)), core.string_bytes(expected)))
+    }
+    assert(same_contents(copy, bytes))
+}
+
+@test func backing_changes_are_refused_in_qemus_terms() {
+    let nothing_stored: [u64; 1] = [0]
+    let small = qcow2_image(storage.QcowCreateOptions(cluster_bytes: small_cluster), nothing_stored[0..<0])
+    // 512-byte clusters: a 450-byte name leaves no room after the extensions.
+    expect_refusal(small, reference(repeated_name(b'a', 450), .raw), "no_space")
+    expect_refusal(small, reference(repeated_name(b'b', 1024), .raw), "invalid_argument")
+    expect_refusal(small, .some(storage.BackingReference(name: sync.share_array(text_bytes("base.raw")), format: .none)), "format_required")
+    let raw = memory_file.contents()
+    var raw_file = memory_file.file(raw)
+    test.expect_ok(storage.create_image(&raw_file, .raw(.off), virtual_bytes: capacity))
+    expect_refusal(raw, reference(text_bytes("base.raw"), .raw), "not_supported")
+}
+
+struct NoProgress: storage.AmendProgress {
+    var calls: Int = 0
+    mutating func amend_status(_ offset: u64, _ total: u64) {
+        assert(offset <= total)
+        self.calls += 1
+    }
+}
+
+// A directory holding raw backing files, removed with its contents:
+// base.raw (backing_byte throughout) and new.raw (the same except in the
+// ranges new_backing_differences lists).
+struct BackingDirectory {
+    var owner: system.TemporaryDirectory
+    let child_path: core.Array<u8> // where the in-memory child image pretends to live
+    let new_path: core.Array<u8>
+    func base_path() -> core.Array<u8> {
+        // child_path ends in "child.qcow2"; base.raw sits beside it.
+        let child = self.child_path.span()
+        var path = core.buffer<u8>(capacity: child.count)
+        for index in 0..<child.count - 11 { path.append(child[index]) }
+        for byte in core.string_bytes("base.raw") { path.append(byte) }
+        return core.freeze(consume path)
+    }
+    deinit {
+        let directory = self.owner.directory()
+        let _ = directory.pointee.remove(core.string_bytes("base.raw"), allocator: core.allocator())
+        let _ = directory.pointee.remove(core.string_bytes("new.raw"), allocator: core.allocator())
+        let _ = self.owner.cleanup()
+    }
+}
+const new_backing_byte: u8 = 0x22
+// (offset, bytes) ranges where new.raw differs from base.raw: within one
+// cluster, across a cluster boundary, and a lone sector.
+func new_backing_differences() -> [(u64, u64); 3] {
+    return [(0, 4096), (3 * 65536 - 512, 1024), (40 * 65536 + 1536, 512)]
+}
+func write_host_file(_ path: ReadSpan<u8>, _ bytes: ReadSpan<u8>) {
+    var file = test.expect_ok(host_filelock.create_new(path))
+    assert(test.expect_ok(file.write_at(bytes, offset: 0)) == bytes.count)
+    test.expect_ok(file.sync())
+}
+func backing_directory() -> BackingDirectory {
+    unsafe {
+        let parent = test.expect_ok(system.os_files().directory(core.string_bytes("/tmp"), allocator: core.allocator()))
+        provide system.Entropy = system.os_entropy() {
+            let owner = test.expect_ok(system.temporary_directory(parent: parent, allocator: core.allocator()))
+            var base = core.buffer<u8>(capacity: 96)
+            for byte in core.string_bytes("/tmp/") { base.append(byte) }
+            for byte in owner.name() { base.append(byte) }
+            var child = core.buffer<u8>(capacity: 96)
+            var new_path = core.buffer<u8>(capacity: 96)
+            for byte in base.span() { child.append(byte) }
+            for byte in base.span() { new_path.append(byte) }
+            for byte in core.string_bytes("/base.raw") { base.append(byte) }
+            for byte in core.string_bytes("/child.qcow2") { child.append(byte) }
+            for byte in core.string_bytes("/new.raw") { new_path.append(byte) }
+            var payload = core.buffer_repeating(backing_byte, count: Int(capacity))
+            write_host_file(base.span(), payload.span())
+            for range in new_backing_differences() {
+                for index in range.0..<range.0 + range.1 { payload[Int(index)] = new_backing_byte }
+            }
+            write_host_file(new_path.span(), payload.span())
+            return BackingDirectory(owner: consume owner, child_path: core.freeze(consume child), new_path: core.freeze(consume new_path))
+        }
+    }
+}
+
+func guest_view(_ bytes: Bytes, _ path: core.Array<u8>) -> core.Buffer<u8> {
+    var opened = test.expect_ok(storage.inspect_image(memory_file.file(bytes), path: .some(path)))
+    var data = core.buffer_repeating<u8>(0, count: Int(capacity))
+    var done = 0
+    while done < Int(capacity) {
+        let window = data.mutable_span()
+        let read = test.expect_ok(opened.image.pointee.read_at(inout window[done..<Int(capacity)], offset: done))
+        assert(read > 0)
+        done += read
+    }
+    return consume data
+}
+
+// amend with every mutation failing in turn: the guest view never changes,
+// the version is the old or the new one, and only leaks may be left behind.
+func sweep_amend(_ original: Bytes, _ path: core.Array<u8>, _ changes: storage.AmendChanges, _ new_version: u64) -> Bytes {
+    let expected = guest_view(original, path)
+    let old_version = big_endian(original, 4, 4)
+    var fail_at = 1
+    var interrupted = 0
+    while true {
+        let bytes = copy_of(original)
+        let (file, state) = faulty(bytes, fail_at)
+        let image = test.expect_ok(storage.open_editable(consume file, path: .some(path)))
+        var progress = NoProgress()
+        let result = storage.amend_image(consume image, changes, &progress)
+        let version = big_endian(bytes, 4, 4)
+        assert(version == old_version || version == new_version)
+        assert(same_bytes(guest_view(bytes, path).span(), expected.span()))
+        if !fault_triggered(state) {
+            if case .err(_) = result { test.fail("amend failed without a fault") }
+            assert(version == new_version)
+            assert_consistent(bytes, leaks_allowed: false)
+            assert(interrupted > 0)
+            return bytes
+        }
+        if case .ok(_) = result { test.fail("an amend reported success after a failed write") }
+        assert_consistent(bytes, leaks_allowed: true)
+        interrupted += 1
+        fail_at += 1
+    }
+}
+
+@test func version_changes_keep_the_guest_view() {
+    let directory = backing_directory()
+    let options = storage.QcowCreateOptions(backing: reference(text_bytes("base.raw"), .raw))
+    let stored: [u64; 3] = [0, 2, 9]
+    let original = qcow2_image(options, stored[0..<3])
+    // Guest cluster 2 reads as zero while keeping its storage (ZERO_ALLOC).
+    // Cluster 5 reads as zero without storage, masking backing data (ZERO_PLAIN).
+    // Version 2 has no zero bit, so downgrade writes zeros to both, allocating
+    // space for cluster 5.
+    put_big_endian(original, l2_entry(original, 2), 8, big_endian(original, l2_entry(original, 2), 8) | qcow_zero_flag)
+    put_big_endian(original, l2_entry(original, 5), 8, qcow_zero_flag)
+    let downgraded = sweep_amend(original, directory.child_path, storage.AmendChanges(version: .some(2)), 2)
+    assert(big_endian(downgraded, l2_entry(downgraded, 5), 8) & qcow_offset_mask != 0)
+    let _ = sweep_amend(downgraded, directory.child_path, storage.AmendChanges(version: .some(3)), 3)
+}
+
+@test func an_amend_without_changes_rewrites_the_header_as_qemu_does() {
+    let directory = backing_directory()
+    let nothing_stored: [u64; 1] = [0]
+    let original = qcow2_image(storage.QcowCreateOptions(backing: reference(text_bytes("base.raw"), .raw)), nothing_stored[0..<0])
+    let rewritten = sweep_amend(original, directory.child_path, storage.AmendChanges(), 3)
+    // The feature name table (header extension 0x6803f857) goes immediately
+    // after the backing format extension (112 + 8 + 8 bytes).
+    assert(big_endian(rewritten, 128, 4) == 0x6803f857)
+    assert(same_reference(describe(rewritten).backing, describe(original).backing))
+}
+
+struct ChunkCounter: storage.RebaseProgress {
+    var chunks: Int = 0
+    mutating func rebase_chunk_done() { self.chunks += 1 }
+}
+func read_guest(_ image: inout storage.OpenedImage, _ destination: WriteSpan<u8>) -> Result<(), system.Error> {
+    var done = 0
+    while done < destination.count {
+        let read = image.image.pointee.read_at(inout destination[done..<destination.count], offset: done)?
+        if read <= 0 { return .err(system.Error(kind: .other, native_code: 0)) }
+        done += read
+    }
+    return .ok(())
+}
+func open_host_raw(_ path: core.Array<u8>) -> storage.OpenedImage {
+    let opened = test.expect_ok(host_filelock.open_identified(path.span(), writable: false))
+    let host_filelock.Opened(file: file, identity: identity) = consume opened
+    return test.expect_ok(storage.decode_image(consume file, format: .raw, mode: .read_only, path: .some(path),
+                                               identity: .some(identity)))
+}
+
+// Safe rebase with every mutation failing in turn: the guest view never
+// changes, and the header names the old backing file until the copies are
+// complete.
+@test func safe_rebase_keeps_the_guest_view() {
+    let directory = backing_directory()
+    let options = storage.QcowCreateOptions(backing: reference(text_bytes("base.raw"), .raw))
+    let stored: [u64; 2] = [0, 9] // guest cluster 0 hides the first difference
+    let original = qcow2_image(options, stored[0..<2])
+    let expected = guest_view(original, directory.child_path)
+    let old = describe(original)
+    let target = reference(text_bytes("new.raw"), .raw)
+    var fail_at = 1
+    var interrupted = 0
+    while true {
+        let bytes = copy_of(original)
+        let (file, state) = faulty(bytes, fail_at)
+        let image = test.expect_ok(storage.open_editable(consume file, path: .some(directory.child_path)))
+        var counter = ChunkCounter()
+        let result = storage.rebase_image(consume image, .some(open_host_raw(directory.new_path)), prefix_depth: .none,
+                                          target, &counter)
+        assert(same_bytes(guest_view(bytes, directory.child_path).span(), expected.span()))
+        let found = describe(bytes)
+        if !fault_triggered(state) {
+            if case .err(_) = result { test.fail("rebase failed without a fault") }
+            assert(same_reference(found.backing, target))
+            assert_consistent(bytes, leaks_allowed: false)
+            let strict = test.expect_ok(storage.decode_image(memory_file.file(bytes), path: .some(directory.child_path)))
+            assert(u64(strict.capacity) == capacity)
+            // Compare unmapped ranges in chunks of up to 2 MiB.
+            // Guest clusters 0 and 9 split it into [64 KiB, 576 KiB), then four
+            // chunks from 640 KiB on (the last one ends at the image's end).
+            assert(counter.chunks == 5)
+            break
+        }
+        if case .ok(_) = result { test.fail("a rebase reported success after a failed write") }
+        assert(same_reference(found.backing, old.backing) || same_reference(found.backing, target))
+        assert_consistent(bytes, leaks_allowed: true)
+        interrupted += 1
+        fail_at += 1
+    }
+    assert(interrupted > 0)
+}
+
+struct CommitTally: storage.CommitProgress {
+    var last: u64 = 0
+    mutating func commit_progress(_ done: u64, _ total: u64) {
+        assert(done > self.last && done <= total)
+        self.last = done
+    }
+}
+func open_host_writable(_ path: core.Array<u8>) -> storage.OpenedImage {
+    let opened = test.expect_ok(host_filelock.open_identified(path.span(), writable: true))
+    let host_filelock.Opened(file: file, identity: identity) = consume opened
+    return test.expect_ok(storage.decode_image(consume file, format: .raw, mode: .persistent, path: .some(path),
+                                               identity: .some(identity)))
+}
+// Commits `top` (backed by base.raw) into base.raw; returns the top's guest
+// view before the commit and the top, ready to be emptied.
+func commit_top(_ directory: borrowing BackingDirectory, _ top: Bytes) -> (core.Buffer<u8>, storage.EditableImage) {
+    let view = guest_view(top, directory.child_path)
+    let image = test.expect_ok(storage.open_editable(memory_file.file(top), path: .some(directory.child_path), parents: .layers(0)))
+    var base = open_host_writable(directory.base_path())
+    var tally = CommitTally()
+    switch storage.commit_into(consume image, &base, base_depth: 1, &tally) {
+    case .err(_): test.fail("commit failed")
+    case .ok(let committed):
+        assert(tally.last == capacity)
+        return (consume view, consume committed)
+    }
+}
+
+@test func commit_copies_the_top_and_empties_it_as_qemu_does() {
+    let directory = backing_directory()
+    let options = storage.QcowCreateOptions(backing: reference(text_bytes("base.raw"), .raw))
+    let stored: [u64; 3] = [0, 2, 9]
+    let top = qcow2_image(options, stored[0..<3])
+    let (view, committed) = commit_top(directory, top)
+    // The base now holds the top's view on its own.
+    var base = open_host_raw(directory.base_path())
+    var base_view = core.buffer_repeating<u8>(0, count: Int(capacity))
+    test.expect_ok(read_guest(&base, base_view.mutable_span()))
+    assert(same_bytes(base_view.span(), view.span()))
+    switch test.expect_ok(storage.empty_top(consume committed)) {
+    case .emptied_in_place: test.fail("a version 3 top is replaced, not emptied in place")
+    case .replacement(let layout):
+        let emptied = memory_file.contents()
+        {
+            let locked = core.lock_mutex(emptied.pointee)
+            for byte in layout.span() { locked.pointee.append(byte) }
+        }
+        // Compact layout: header, refcount table, refcount block and L1 table.
+        assert(core.lock_mutex(emptied.pointee).pointee.count() == Int(4 * default_cluster))
+        assert(big_endian(emptied, 40, 8) == 3 * default_cluster && big_endian(emptied, 48, 8) == default_cluster)
+        assert(same_reference(describe(emptied).backing, describe(top).backing))
+        assert_consistent(emptied, leaks_allowed: false)
+        assert(same_bytes(guest_view(emptied, directory.child_path).span(), view.span()))
+    }
+}
+
+// Version 2 tops are emptied by discarding mappings in place. With every
+// mutation failing in turn, the guest view over the committed base stays
+// the same and only leaks may remain.
+@test func emptying_in_place_keeps_the_view_over_the_committed_base() {
+    let directory = backing_directory()
+    let options = storage.QcowCreateOptions(compat: .v0_10, backing: reference(text_bytes("base.raw"), .raw))
+    let stored: [u64; 3] = [0, 2, 9]
+    let top = qcow2_image(options, stored[0..<3])
+    let (view, committed) = commit_top(directory, top)
+    let _ = consume committed
+    var fail_at = 1
+    var interrupted = 0
+    while true {
+        let bytes = copy_of(top)
+        let (file, state) = faulty(bytes, fail_at)
+        let image = test.expect_ok(storage.open_editable(consume file, path: .some(directory.child_path), parents: .layers(0)))
+        let result = storage.empty_top(consume image)
+        assert(same_bytes(guest_view(bytes, directory.child_path).span(), view.span()))
+        if !fault_triggered(state) {
+            guard case .ok(let emptied) = consume result else { test.fail("emptying failed without a fault") }
+            guard case .emptied_in_place = consume emptied else { test.fail("a version 2 top is emptied in place") }
+            assert_consistent(bytes, leaks_allowed: false)
+            break
+        }
+        if case .ok(_) = consume result { test.fail("emptying reported success after a failed write") }
+        assert_consistent(bytes, leaks_allowed: true)
+        interrupted += 1
+        fail_at += 1
+    }
+    assert(interrupted > 0)
+}
+
+@test func backed_builders_copy_on_write_and_write_zero_clusters() {
+    let directory = backing_directory()
+    let options = storage.QcowCreateOptions(backing: reference(text_bytes("base.raw"), .raw))
+    let bytes = memory_file.contents()
+    var file = memory_file.file(bytes)
+    var builder = test.expect_ok(storage.backed_image_builder(options, virtual_bytes: capacity,
+                                                              backing: open_host_raw(directory.base_path())))
+    let data = core.buffer_repeating<u8>(data_byte, count: 4096)
+    test.expect_ok(builder.pointee.store(&file, data.span(), guest_offset: 8192)) // inside guest cluster 0
+    test.expect_ok(builder.pointee.store_zero(&file, guest_offset: 3 * default_cluster, bytes: 2 * default_cluster))
+    test.expect_ok(builder.pointee.store_zero(&file, guest_offset: 7 * default_cluster + 512, bytes: 1024)) // partial
+    test.expect_ok(builder.pointee.finish(&file))
+    assert_consistent(bytes, leaks_allowed: false)
+    let view = guest_view(bytes, directory.child_path)
+    var expected = core.buffer_repeating<u8>(backing_byte, count: Int(capacity))
+    for index in 8192..<12288 { expected[index] = data_byte }
+    for index in Int(3 * default_cluster)..<Int(5 * default_cluster) { expected[index] = 0 }
+    for index in Int(7 * default_cluster + 512)..<Int(7 * default_cluster + 1536) { expected[index] = 0 }
+    assert(same_bytes(view.span(), expected.span()))
+    // Guest clusters 3 and 4 are zero clusters: no storage, zero flag set.
+    for guest in [u64(3), u64(4)] { assert(big_endian(bytes, l2_entry(bytes, guest), 8) == qcow_zero_flag) }
+    assert(big_endian(bytes, l2_entry(bytes, 7), 8) & qcow_offset_mask != 0)
+}

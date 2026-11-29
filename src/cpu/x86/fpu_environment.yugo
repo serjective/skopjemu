@@ -1,0 +1,164 @@
+import base.memory
+
+public const fpu_environment_slots: Int = 7
+public const fpu_environment_small_bytes: Int = 14
+public const fpu_environment_bytes: Int = 28
+public const fpu_register_image_stride: Int = 10 // Packed 80-bit logical ST(i), no FX-style padding.
+public const fpu_register_image_bytes: Int = fpu_registers * fpu_register_image_stride
+public const fpu_state_small_bytes: Int = fpu_environment_small_bytes + fpu_register_image_bytes
+public const fpu_state_bytes: Int = fpu_environment_bytes + fpu_register_image_bytes
+public const fpu_environment_control: Int = 0
+public const fpu_environment_status: Int = 1
+public const fpu_environment_tags: Int = 2
+public const fpu_environment_instruction: Int = 3
+public const fpu_environment_code: Int = 4 // FCS[15:0]; in dword images, FOP[26:16] and zero[31:27].
+public const fpu_environment_data: Int = 5
+public const fpu_environment_segment: Int = 6 // FDS[15:0], upper dword-image bits reserved.
+public func fpu_environment_operation(_ operation: Operation) -> Bool {
+    // Full legacy saves/restores share the environment format and guards.
+    return operation == .load_fpu_environment || operation == .store_fpu_environment || fpu_register_state_operation(operation)
+}
+public func fpu_register_state_operation(_ operation: Operation) -> Bool {
+    return operation == .save_fpu_state || operation == .restore_fpu_state
+}
+public func fpu_environment_protected(_ mode: Mode, _ controls: Optional<ControlRegisters>) -> Bool {
+    if mode == .real16 { return false }
+    if let state = controls { return state.cr0 & cr0_pe != 0 }
+    return true // Raw protected/long fixtures have no modeled CR0.
+}
+func classified_fpu_tags(_ state: FpuState, tags: u64) -> u64 {
+    // Loaded tags indicate only occupancy; reclassify nonempty physical registers from their bits, independently of TOP.
+    var result: u64 = 0
+    for physical in 0..<fpu_registers {
+        let shift = u64(physical * 2)
+        let empty = (tags >> shift) & fpu_tag_empty == fpu_tag_empty
+        let tag = if empty { fpu_tag_empty } else { fpu_data_tag(state.registers[physical]) }
+        result |= tag << shift
+    }
+    return result
+}
+func read_fpu_image_value(_ ram: borrowing memory.Ram, _ resolved: ResolvedAccess, offset: Int, width: Int) -> Result<u64, CpuError> {
+    // The caller has checked format alignment when #AC is enabled. Otherwise
+    // even a word may span nonadjacent pages; do not infer contiguity here.
+    if offset >= resolved.first_bytes || offset+width <= resolved.first_bytes {
+        return physical_read(ram,resolved_physical_byte(resolved,offset),width: width)
+    }
+    var result: u64 = 0
+    for byte in 0..<width {
+        let value = physical_read(ram,resolved_physical_byte(resolved,offset+byte),width: 1)?
+        result |= value << u64(byte*8)
+    }
+    return .ok(result)
+}
+func write_fpu_image_value(_ ram: inout memory.Ram, _ resolved: ResolvedAccess, offset: Int, width: Int, value: u64) -> Result<(), CpuError> {
+    // Most unaligned fields still reside wholly in one physical fragment.
+    // Keep them scalar; only the field crossing the page needs byte splitting.
+    if offset >= resolved.first_bytes || offset+width <= resolved.first_bytes {
+        switch ram.cpu_write(resolved_physical_byte(resolved,offset),width,value & width_mask(width)) {
+        case .ok(_): return .ok(())
+        case .err(let message): return .err(.host(message))
+        }
+    }
+    for byte in 0..<width {
+        let physical = resolved_physical_byte(resolved,offset+byte)
+        switch ram.cpu_write(physical,1,(value >> u64(byte*8)) & 255) {
+        case .ok(_): {}
+        case .err(let message): return .err(.host(message))
+        }
+    }
+    return .ok(())
+}
+func execute_fpu_environment(_ cpu: inout Cpu, _ ram: inout memory.Ram, _ instruction: Instruction, next: u64) -> Result<(), CpuError> {
+    let real_layout = !fpu_environment_protected(cpu.mode,cpu.controls) || cpu.flags.stored & virtual_mode_flag != 0
+    if fpu_access_disabled(cpu.controls,wait: false) { return .err(.guest(GuestFault(vector: 7))) }
+    let full_state = fpu_register_state_operation(instruction.operation)
+    let store = instruction.operation == .store_fpu_environment || instruction.operation == .save_fpu_state
+    if !store { check_fpu_pending(cpu)? }
+    let operand = if store { instruction.destination } else { instruction.source }
+    let access: Access = if store { .write } else { .read }
+    let linear = operand_address(cpu,operand,next: next,access: access)?
+    // Resolve the whole extent, including reserved padding, before any data
+    // or CPU publication. FLDENV allows partial state on faults; this profile
+    // instead keeps the old state intact so repaired accesses restart cleanly.
+    let environment_bytes = operand.width - (if full_state { fpu_register_image_bytes } else { 0 })
+    let width = environment_bytes / fpu_environment_slots
+    let resolved = resolve_data_range(&cpu,&ram,linear: linear,width: operand.width,access: access,alignment: width)?
+    var state = cpu.fpu
+    if store {
+        state.tags = classified_fpu_tags(state,tags: state.tags)
+        let code = (state.instruction_selector & width_mask(2)) |
+            (if width == 4 { (state.opcode & fpu_opcode_mask) << 16 } else { 0 })
+        var slots: [u64; fpu_environment_slots] = [state.control & width_mask(2),state.status & width_mask(2),
+            state.tags,state.instruction_pointer,code,state.data_pointer,state.data_selector & width_mask(2)]
+        if real_layout {
+            // Real-address images store linear addresses, not selectors.
+            // The high address bits start at bit 12 in slots 4 and 6;
+            // slot 4[10:0] holds FOP and bit 11 is required zero. Word
+            // images retain 20 address bits; dword images retain 32.
+            let instruction_linear = state.instruction_pointer &+ ((state.instruction_selector & width_mask(2))<<4)
+            let data_linear = state.data_pointer &+ ((state.data_selector & width_mask(2))<<4)
+            let high_mask: u64 = if width == 2 { 0xf000 } else { 0x0ffff000 }
+            slots[fpu_environment_instruction] = instruction_linear & width_mask(2)
+            slots[fpu_environment_code] = ((instruction_linear>>4)&high_mask) | (state.opcode&fpu_opcode_mask)
+            slots[fpu_environment_data] = data_linear & width_mask(2)
+            slots[fpu_environment_segment] = (data_linear>>4)&high_mask
+        }
+        for slot in 0..<fpu_environment_slots {
+            write_fpu_image_value(&ram,resolved,offset: slot*width,width: width,value: slots[slot])?
+        }
+        if full_state {
+            let top = Int((state.status >> fpu_top_shift) & 7)
+            for logical in 0..<fpu_registers {
+                let value = state.registers[(top+logical) % fpu_registers]
+                let offset = environment_bytes + logical*fpu_register_image_stride
+                write_fpu_image_value(&ram,resolved,offset: offset,width: 8,value: value.significand)?
+                write_fpu_image_value(&ram,resolved,offset: offset+8,width: 2,value: value.sign_exponent)?
+            }
+            // FNSAVE resets the environment like FNINIT only after every
+            // image byte is stored; underlying physical register bits survive.
+            state = FpuState(registers: state.registers)
+        } else {
+            // FNSTENV is nonwaiting. Save old masks/status, then mask all six
+            // exceptions and clear ES/B. Sticky flags, TOP and C0..C3 survive.
+            state.control |= fpu_exception_flags
+            state.status &= ~(fpu_exception_summary | fpu_busy)
+        }
+    } else {
+        var slots: [u64; fpu_environment_slots] = [0; fpu_environment_slots]
+        for slot in 0..<fpu_environment_slots {
+            slots[slot] = read_fpu_image_value(ram,resolved,offset: slot*width,width: width)?
+        }
+        state.control = slots[fpu_environment_control] & width_mask(2)
+        state.status = fpu_control_status(slots[fpu_environment_status] & width_mask(2),control: state.control)
+        state.instruction_pointer = slots[fpu_environment_instruction]
+        state.data_pointer = slots[fpu_environment_data]
+        state.instruction_selector = slots[fpu_environment_code] & width_mask(2)
+        state.data_selector = slots[fpu_environment_segment] & width_mask(2)
+        // The 16-bit protected layout has no opcode field: restore zero.
+        state.opcode = if width == 4 { (slots[fpu_environment_code] >> 16) & fpu_opcode_mask } else { 0 }
+        if real_layout {
+            let high_mask: u64 = if width == 2 { 0xf000 } else { 0x0ffff000 }
+            state.instruction_pointer = (slots[fpu_environment_instruction]&width_mask(2)) |
+                ((slots[fpu_environment_code]&high_mask)<<4)
+            state.data_pointer = (slots[fpu_environment_data]&width_mask(2)) |
+                ((slots[fpu_environment_segment]&high_mask)<<4)
+            // A real image contains no selector information. Canonicalize
+            // to linear offset + zero selector, preserving subsequent saves.
+            state.instruction_selector = 0
+            state.data_selector = 0
+            state.opcode = slots[fpu_environment_code]&fpu_opcode_mask
+        }
+        if full_state {
+            let top = Int((state.status >> fpu_top_shift) & 7)
+            for logical in 0..<fpu_registers {
+                let offset = environment_bytes + logical*fpu_register_image_stride
+                let significand = read_fpu_image_value(ram,resolved,offset: offset,width: 8)?
+                let exponent = read_fpu_image_value(ram,resolved,offset: offset+8,width: 2)?
+                state.registers[(top+logical) % fpu_registers] = FpuRegister(significand: significand,sign_exponent: exponent)
+            }
+        }
+        state.tags = classified_fpu_tags(state,tags: slots[fpu_environment_tags])
+    }
+    cpu.fpu = state // No SSE or integer state is part of a legacy x87 image.
+    return .ok(())
+}

@@ -1,0 +1,210 @@
+import base.memory
+import jit.memory as jit_memory
+import jit.runtime.ram as jit_ram
+import raw
+import test
+
+const page_bytes: u64 = 4096 // jit_memory.page_bytes, restated independently.
+const ram_bytes: u64 = 65536 // Sixteen guest pages; a multiple of the 16-KiB host page.
+const live_epoch: u64 = 7
+const read_write: u64 = 3 // jit_memory.readable (1) | writable (2).
+
+func fixture() -> memory.Ram {
+    let ranges = [memory.Range(base: 0, bytes: ram_bytes)]
+    return test.expect_ok(memory.allocate_ranges(ranges[0..<1]))
+}
+
+@test func windows_install_whole_backed_pages_in_the_selected_bank_only() {
+    let ram = fixture()
+    var windows = jit_ram.ram_windows(banks: 3)
+    windows.select(1)
+    // Guest virtual page 0 and physical page 0 are ordinary addresses.
+    assert(windows.install(ram, virtual_page: 0, physical_page: 0, permissions: read_write, epoch: live_epoch))
+    let entry = windows.window(0)
+    assert(entry.virtual_page == 0 && entry.physical_page == 0 && entry.epoch == live_epoch)
+    assert(entry.permissions == read_write && entry.first_byte == 0 && entry.end_byte == page_bytes)
+    // The same virtual page in another bank is untouched.
+    windows.select(0)
+    assert(windows.window(0).epoch == 0)
+    windows.select(2)
+    assert(windows.window(0).epoch == 0)
+    // Each bank occupies its own contiguous table and guard range.
+    assert(windows.entry_offset() == 2 * jit_memory.slots)
+    assert(windows.guard_offset() == 2 * windows.layout.slots())
+}
+
+@test func windows_refuse_pages_without_complete_backing() {
+    let ram = fixture()
+    var windows = jit_ram.ram_windows()
+    // The page just past RAM is unbacked: nothing is installed.
+    let outside = ram_bytes / page_bytes
+    assert(!windows.install(ram, virtual_page: 5, physical_page: outside, permissions: read_write, epoch: live_epoch))
+    assert(windows.window(5).epoch == 0)
+    // The last backed page is accepted, with an exact authorized byte window.
+    assert(windows.install(ram, virtual_page: 5, physical_page: outside - 1, permissions: 1,
+                           first_byte: 64, end_byte: 128, alignment: 1, epoch: live_epoch))
+    let entry = windows.window(5)
+    assert(entry.first_byte == 64 && entry.end_byte == 128 && entry.alignment == 1 && entry.permissions == 1)
+}
+
+@test func guards_are_epoch_and_bank_specific_and_clear_revokes_everything() {
+    let ram = fixture()
+    var windows = jit_ram.ram_windows(banks: 2, layout: jit_memory.GuardLayout(index_bits: 4))
+    windows.protect(3, epoch: live_epoch)
+    assert(windows.guarded(3, epoch: live_epoch) && !windows.guarded(3, epoch: live_epoch + 1))
+    // A four-bit layout aliases physical pages sixteen apart: conservative.
+    assert(windows.guarded(3 + 16, epoch: live_epoch))
+    assert(!windows.guarded(4, epoch: live_epoch))
+    windows.select(1)
+    assert(!windows.guarded(3, epoch: live_epoch))
+    assert(windows.install(ram, virtual_page: 0, physical_page: 0, permissions: read_write, epoch: live_epoch))
+    windows.clear()
+    assert(windows.window(0).epoch == 0)
+    windows.select(0)
+    assert(!windows.guarded(3, epoch: live_epoch))
+}
+
+@test func disabled_windows_allocate_no_tables() {
+    let windows = jit_ram.ram_windows(banks: 4, enabled: false)
+    assert(!windows.enabled() && windows.entries.count() == 0 && windows.guards.count() == 0)
+}
+
+// RAM tag fast path. Tags are restated independently of jit_memory.fast_tag:
+// the virtual page number above bit 12, the bank's epoch tag in bits 11:0.
+func expected_tag(_ virtual_page: u64, _ epoch_tag: u64) -> u64 { return (virtual_page << 12) | epoch_tag }
+const first_epoch_tag: u64 = 1 // A bank's first live tag.
+const last_epoch_tag: u64 = 4094 // Tags 0 (never live) and 4095 (no table) are reserved.
+
+@test func fast_tags_are_granted_only_when_exact_checks_reduce_to_page_epoch_and_permission() {
+    var ram = fixture()
+    // Watch physical page 2 as CPU code. Native stores must never reach it.
+    let _ = ram.watch_cpu_code(2 * page_bytes, bytes: 4)
+    assert(ram.page_watched(2 * page_bytes))
+    var windows = jit_ram.ram_windows()
+    // Whole read/write page: both tags, and host = VA + addend.
+    assert(windows.install(ram, virtual_page: 0x40, physical_page: 1, permissions: read_write, epoch: live_epoch))
+    var fast = windows.fast[windows.entry_slot(0x40)]
+    assert(fast.read_tag == expected_tag(0x40, first_epoch_tag) && fast.write_tag == expected_tag(0x40, first_epoch_tag))
+    assert(fast.physical_page == 1)
+    let host_page = windows.window(0x40).host_page
+    unsafe { assert(u64(raw.address(raw.as_const(host_page))) == (u64(0x40) << 12) &+ fast.addend) }
+    assert(windows.install(ram, virtual_page: 0x41, physical_page: 3, permissions: 1, epoch: live_epoch))
+    fast = windows.fast[windows.entry_slot(0x41)]
+    assert(fast.read_tag == expected_tag(0x41, first_epoch_tag) && fast.write_tag == 0)
+    // A watched page keeps a fast read but never a fast write.
+    assert(windows.install(ram, virtual_page: 0x42, physical_page: 2, permissions: read_write, epoch: live_epoch))
+    fast = windows.fast[windows.entry_slot(0x42)]
+    assert(fast.read_tag == expected_tag(0x42, first_epoch_tag) && fast.write_tag == 0)
+    // A page already guarded in this epoch: fast read only.
+    windows.protect(4, epoch: live_epoch)
+    assert(windows.install(ram, virtual_page: 0x43, physical_page: 4, permissions: read_write, epoch: live_epoch))
+    fast = windows.fast[windows.entry_slot(0x43)]
+    assert(fast.read_tag != 0 && fast.write_tag == 0)
+    // Partial byte windows and alignment requirements: exact path only.
+    assert(windows.install(ram, virtual_page: 0x44, physical_page: 5, permissions: read_write,
+                           first_byte: 8, epoch: live_epoch))
+    fast = windows.fast[windows.entry_slot(0x44)]
+    assert(fast.read_tag == 0 && fast.write_tag == 0)
+    assert(windows.install(ram, virtual_page: 0x45, physical_page: 6, permissions: read_write,
+                           end_byte: page_bytes - 1, epoch: live_epoch))
+    assert(windows.fast[windows.entry_slot(0x45)].read_tag == 0)
+    assert(windows.install(ram, virtual_page: 0x46, physical_page: 7, permissions: read_write,
+                           alignment: 1, epoch: live_epoch))
+    fast = windows.fast[windows.entry_slot(0x46)]
+    assert(fast.read_tag == 0 && fast.write_tag == 0)
+    // Reinstalling a slot without fast eligibility removes its old tags.
+    assert(windows.install(ram, virtual_page: 0x40, physical_page: 1, permissions: read_write,
+                           first_byte: 16, epoch: live_epoch))
+    fast = windows.fast[windows.entry_slot(0x40)]
+    assert(fast.read_tag == 0 && fast.write_tag == 0)
+}
+
+@test func protecting_a_page_revokes_fast_write_tags_for_it_and_its_guard_aliases() {
+    let ram = fixture()
+    // Four guard-index bits: physical page 17 (outside the sixteen RAM
+    // pages) shares guard slot 1 with RAM page 1.
+    var windows = jit_ram.ram_windows(layout: jit_memory.GuardLayout(index_bits: 4))
+    // Two virtual aliases of page 1, and page 2 in another guard slot.
+    assert(windows.install(ram, virtual_page: 0x80, physical_page: 1, permissions: read_write, epoch: live_epoch))
+    assert(windows.install(ram, virtual_page: 0x81, physical_page: 1, permissions: read_write, epoch: live_epoch))
+    assert(windows.install(ram, virtual_page: 0x82, physical_page: 2, permissions: read_write, epoch: live_epoch))
+    // Protecting page 17 revokes both of page 1's write tags (the guard hash
+    // is conservative), keeps their read tags, and keeps page 2's write tag.
+    windows.protect(1 + 16, epoch: live_epoch)
+    for page in [u64(0x80), 0x81] {
+        let fast = windows.fast[windows.entry_slot(page)]
+        assert(fast.write_tag == 0 && fast.read_tag == expected_tag(page, first_epoch_tag))
+    }
+    assert(windows.fast[windows.entry_slot(0x82)].write_tag == expected_tag(0x82, first_epoch_tag))
+    // The guard remains for exact-path stores, and a later install of a
+    // page in that slot gets no write tag.
+    assert(windows.guarded(1, epoch: live_epoch))
+    assert(windows.install(ram, virtual_page: 0x83, physical_page: 1, permissions: read_write, epoch: live_epoch))
+    assert(windows.fast[windows.entry_slot(0x83)].write_tag == 0)
+    // Protection for another epoch leaves this epoch's tags alone.
+    windows.protect(2, epoch: live_epoch + 1)
+    assert(windows.fast[windows.entry_slot(0x82)].write_tag == expected_tag(0x82, first_epoch_tag))
+}
+
+@test func epoch_tags_advance_per_epoch_and_bank_and_sweep_before_reuse() {
+    let ram = fixture()
+    var windows = jit_ram.ram_windows(banks: 2)
+    assert(windows.epoch_tag(live_epoch) == first_epoch_tag)
+    assert(windows.epoch_tag(live_epoch) == first_epoch_tag) // Same epoch, same tag.
+    // Each bank numbers its own tags.
+    windows.select(1)
+    assert(windows.epoch_tag(live_epoch) == first_epoch_tag)
+    windows.select(0)
+    // Advance bank 0 to its last live tag, one epoch at a time.
+    var epoch = live_epoch
+    var tag = first_epoch_tag
+    while tag < last_epoch_tag {
+        epoch += 1
+        tag += 1
+        assert(windows.epoch_tag(epoch) == tag)
+    }
+    assert(windows.install(ram, virtual_page: 0x90, physical_page: 1, permissions: read_write, epoch: epoch))
+    assert(windows.fast[windows.entry_slot(0x90)].read_tag == expected_tag(0x90, last_epoch_tag))
+    windows.select(1)
+    assert(windows.install(ram, virtual_page: 0x90, physical_page: 1, permissions: read_write, epoch: live_epoch))
+    windows.select(0)
+    // The next epoch would exceed the 12-bit field: bank 0 is swept and
+    // restarts at tag 1, so no old tag value can match again.
+    assert(windows.epoch_tag(epoch + 1) == first_epoch_tag)
+    let swept = windows.fast[windows.entry_slot(0x90)]
+    assert(swept.read_tag == 0 && swept.write_tag == 0)
+    // Bank 1 is untouched by bank 0's sweep.
+    windows.select(1)
+    assert(windows.fast[windows.entry_slot(0x90)].read_tag == expected_tag(0x90, first_epoch_tag))
+    windows.clear()
+    assert(windows.fast[windows.entry_slot(0x90)].read_tag == 0)
+    assert(windows.epoch_tag(live_epoch) == first_epoch_tag)
+}
+
+@test func fast_table_addresses_follow_the_selected_bank() {
+    var windows = jit_ram.ram_windows(banks: 2)
+    let first = windows.fast_address()
+    windows.select(1)
+    // 1,024 FastEntry records of 32 bytes per bank.
+    assert(windows.fast_address() == first + 1024 * 32)
+    let disabled = jit_ram.ram_windows(enabled: false)
+    assert(disabled.fast_address() == 0 && disabled.fast.count() == 0)
+}
+
+@test func revoking_one_window_keeps_the_bank_epoch_and_its_other_windows() {
+    let ram = fixture()
+    var windows = jit_ram.ram_windows(banks: 2)
+    windows.select(1)
+    assert(windows.install(ram, virtual_page: 0, physical_page: 0, permissions: read_write, epoch: live_epoch))
+    assert(windows.install(ram, virtual_page: 1, physical_page: 2, permissions: read_write, epoch: live_epoch))
+    let slot = windows.entry_slot(0)
+    let tag = windows.native_selection(live_epoch).fast_tag
+    assert(windows.fast[slot].read_tag != 0 && windows.fast[slot].write_tag != 0)
+    windows.revoke(slot: slot)
+    // Neither the exact path (epoch zero) nor the fast path (tag zero) can
+    // use the revoked window; virtual page 1 and the bank's tag are intact.
+    assert(windows.window(0).epoch == 0)
+    assert(windows.fast[slot].read_tag == 0 && windows.fast[slot].write_tag == 0)
+    assert(windows.window(1).epoch == live_epoch && windows.fast[windows.entry_slot(1)].read_tag != 0)
+    assert(windows.native_selection(live_epoch).fast_tag == tag)
+}

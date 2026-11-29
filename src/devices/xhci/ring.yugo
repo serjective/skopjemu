@@ -1,0 +1,110 @@
+import base.checkpoint
+import core
+import base.memory
+
+struct Trb: checkpoint.Record {
+    var address: u64 = 0
+    var parameter: u64 = 0
+    var status: u32 = 0
+    var control: u32 = 0
+    // Host-only event metadata, never encoded in guest RAM. BEI can suppress
+    // an interrupt request while still publishing the complete Event TRB.
+    var interrupt: Bool = true
+    func kind() -> u32 { return (self.control >> 10) & 63 }
+    func length() -> Int { return Int(self.status & 0x1ffff) } // transfer length[16:0]
+}
+struct Ring: checkpoint.Record {
+    var address: u64 = 0 // GPA0 is valid; owning endpoint/CRR supplies enabled state
+    var cycle: Bool = true
+    mutating func next(_ ram: borrowing any memory.Dma) -> Result<Optional<Trb>, StaticString> {
+        // Bound malformed link-only cycles independently of the normal poll
+        // budget. A driver must not own a link cycle with no useful work.
+        for _ in 0..<64 {
+            if self.address % trb_bytes != 0 || !ram.contains(self.address, trb_bytes) { return .err("xHCI TRB outside aligned guest RAM") }
+            let control = u32(ram.load_acquire(self.address + 12, width: .word)?)
+            if (control & trb_cycle != 0) != self.cycle { return .ok(.none) }
+            // Cycle transfers ownership before we copy the other fields. Use
+            // the acquired control word, never reread it after validation.
+            let captured = ram.snapshot(self.address, count: 12)?
+            let trb = Trb(address: self.address, parameter: captured.read(0, 8)?,
+                status: u32(captured.read(8, 4)?), control: control)
+            if trb.kind() != trb_link {
+                self.address += trb_bytes
+                return .ok(.some(trb))
+            }
+            self.address = trb.parameter & ~u64(15)
+            if trb.control & trb_toggle_cycle != 0 { self.cycle = !self.cycle }
+        }
+        return .err("xHCI transfer/command ring contains an unbounded link cycle")
+    }
+}
+struct EventRing: checkpoint.Record {
+    var table: u64 = 0
+    var size: u32 = 0
+    var dequeue: u64 = 0 // ERDP pointer; EHB is held by the interrupter
+    var cursor: EventCursor = EventCursor()
+    // The producer pointer becomes known after the first posted event. Keeping
+    // validity separate allows an event ring at guest physical address zero.
+    var enqueue: Optional<u64> = .none
+    var interrupt_pending_enable: Bool = false
+    mutating func update_dequeue(_ address: u64) {
+        // An unchanged ERDP can acknowledge a complete consumed wrap; address
+        // comparison alone cannot distinguish that from no consumer activity.
+        event_released(&self.cursor)
+        self.dequeue = address
+        if let producer = self.enqueue {
+            if address == producer { self.interrupt_pending_enable = false }
+        }
+    }
+    func segment(_ ram: borrowing any memory.Dma) -> Result<memory.Range, StaticString> {
+        if self.size != 1 || !ram.contains(self.table, 16) { return .err("xHCI requires one valid event-ring segment") }
+        let captured = ram.snapshot(self.table, count: 16)?
+        let base = captured.read(0, 8)?
+        let entries = captured.read(8, 4)?
+        if base % 64 != 0 || entries < 16 || entries > 4096 || !ram.contains(base, entries * trb_bytes) ||
+            (base & 0xffff) + entries * trb_bytes > 65536 { return .err("invalid xHCI event-ring segment") }
+        return .ok(memory.Range(base: base, bytes: entries * trb_bytes))
+    }
+    mutating func write(_ event: Trb, _ region: memory.Range, _ ram: inout any memory.Dma, full_notice: Bool = false) -> Result<(), StaticString> {
+        let address = region.base + self.cursor.index * trb_bytes
+        // Publish Cycle only after the payload and the rest of the Event TRB.
+        ram.write(address, 8, event.parameter)?
+        ram.write(address + 8, 4, u64(event.status))?
+        ram.store_release(address + 12, width: .word,
+            value: u64((event.control & ~trb_cycle) | (if self.cursor.cycle { trb_cycle } else { 0 })))?
+        ram.publication_barrier() // event must be visible before its interrupt
+        event_published(&self.cursor, region.bytes / trb_bytes, full_notice)
+        self.enqueue = .some(region.base + self.cursor.index * trb_bytes)
+        if event.interrupt { self.interrupt_pending_enable = true }
+        return .ok(())
+    }
+    // None: ring not programmed or still full; false: full notification posted;
+    // true: the supplied event was posted. Caller retains work until true.
+    mutating func post(_ event: Trb, _ ram: inout any memory.Dma) -> Result<Optional<Bool>, StaticString> {
+        if self.size == 0 { return .ok(.none) }
+        let region = self.segment(ram)?
+        if !region.contains(self.dequeue, trb_bytes) || self.dequeue % trb_bytes != 0 || self.cursor.index >= region.bytes / trb_bytes {
+            return .err("xHCI event-ring dequeue outside segment")
+        }
+        let entries = region.bytes / trb_bytes
+        let dequeue_index = (self.dequeue - region.base) / trb_bytes
+        let disposition = event_disposition(self.cursor, entries, dequeue_index)
+        if disposition == .blocked { return .ok(.none) }
+        if disposition == .full_notice {
+            // Reserve the final free entry for Event Ring Full; wait for ERDP advancement.
+            let error = Trb(status: completion_event_ring_full << 24, control: event_host_controller << 10)
+            self.write(error, region, &ram, full_notice: true)?
+            return .ok(.some(false))
+        }
+        self.write(event, region, &ram)?
+        return .ok(.some(true))
+    }
+}
+func command_event(_ command: Trb, _ code: u32, _ slot: Int) -> Trb {
+    return Trb(parameter: command.address, status: code << 24,
+        control: (event_command << 10) | (u32(slot) << 24))
+}
+func transfer_event(_ address: u64, _ residue: Int, _ code: u32, _ slot: Int, _ endpoint: Int, data: Bool = false, interrupt: Bool = true) -> Trb {
+    return Trb(parameter: address, status: (code << 24) | u32(residue),
+        control: (event_transfer << 10) | (u32(endpoint) << 16) | (u32(slot) << 24) | (if data { u32(1) << 2 } else { 0 }), interrupt: interrupt)
+}

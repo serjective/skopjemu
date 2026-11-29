@@ -1,0 +1,95 @@
+import core
+import base.memory
+
+const cache_block_bytes: u32 = 32 // 750 L1 block: eight words; divides every MMU page.
+const supported_hid0: u32 = hid0_doze | hid0_nap | hid0_dynamic_power | hid0_not_hard_reset |
+    hid0_instruction_enable | hid0_data_enable | hid0_instruction_lock | hid0_data_lock |
+    hid0_instruction_invalidate | hid0_data_invalidate | hid0_speculation_disable |
+    hid0_instruction_global | hid0_store_gathering | hid0_flush_assist |
+    hid0_branch_cache | hid0_address_broadcast | hid0_branch_history | hid0_no_cache_touch
+
+func write_hid0(_ cpu: inout Cpu, _ value: u32) -> Decoded {
+    if value & ~supported_hid0 != 0 { return .unsupported }
+    // This interpreter has no speculative fetches, branch/cache replacement
+    // state or pending store queue to gather. RAM and DMA are immediately
+    // coherent and barriers commit in program order, so these performance/bus
+    // policy bits retain readback without changing architectural results.
+    // dcbt/dcbtst already have the permitted no-op behavior with NOOPTI clear.
+    cpu.hid0 = value
+    // Cache request bits clear only when their cache is enabled, though coherent RAM needs no actual invalidation.
+    if value & hid0_instruction_enable != 0 { cpu.hid0 &= ~hid0_instruction_invalidate }
+    if value & hid0_data_enable != 0 { cpu.hid0 &= ~hid0_data_invalidate }
+    return .completed
+}
+
+func write_ictc(_ cpu: inout Cpu, _ value: u32) -> Decoded {
+    if value & ~(ictc_forward_interval | ictc_enable) != 0 { return .unsupported }
+    // Retain the defined FI/E controls but
+    // do not simulate dispatch latency or junction temperature. The backend's
+    // one-tick-per-attempt clock is not a processor-cycle model.
+    cpu.ictc = value
+    return .completed
+}
+
+public func execute_cache(_ cpu: inout Cpu, _ ram: inout memory.Ram,
+                          _ instruction: u32) -> Result<Decoded, TranslationError> {
+    var translations = uncached_translations()
+    return execute_cache_cached(&cpu, &ram, instruction, cache: &translations)
+}
+func execute_cache_cached(_ cpu: inout Cpu, _ ram: inout memory.Ram,
+                          _ instruction: u32, cache: inout TranslationCache) -> Result<Decoded, TranslationError> {
+    if instruction >> 26 != 31 { return .ok(.other) }
+    let extended = (instruction >> 1) & 1023
+    switch extended {
+    case 54, 86, 246, 278, 470, 982, 1014: {} // dcbst, dcbf, dcbtst, dcbt, dcbi, icbi, dcbz.
+    default: return .ok(.other)
+    }
+    // Bits 6:10 and Rc are reserved on the 750; later POWER hint fields are
+    // not part of this profile.
+    const reserved_operands: u32 = 0x03e00001
+    if instruction & reserved_operands != 0 { return .ok(.invalid) }
+    if extended == 470 && cpu.user() {
+        let saved_pc = cpu.pc
+        enter_exception(&cpu, vector: vector_program, saved_pc: saved_pc, syndrome: program_privileged)
+        return .ok(.exception)
+    }
+    if extended == 246 || extended == 278 || extended == 982 {
+        // Hints and index-only icbi need no translation or device access; uncached fetch sees committed RAM.
+        cpu.pc &+= 4
+        return .ok(.completed)
+    }
+    let ra = Int((instruction >> 16) & 31)
+    let rb = Int((instruction >> 11) & 31)
+    let effective = base_register(cpu, ra) &+ cpu.gpr[rb]
+    let zero = extended == 1014
+    // Cache operations never match DABR here; this chooses no match for the undefined dcbz case too.
+    let access: AccessKind = if zero || extended == 470 { .write } else { .read }
+    let translated = cache.resolve(cpu, ram, effective: effective, access: access)?
+    if zero {
+        // Translation/protection precedes dcbz's storage-attribute check.
+        // DAR must retain the addressed byte, not the rounded block address.
+        if cpu.hid0 & hid0_data_enable == 0 || translated.cache_inhibited || translated.write_through {
+            return .err(.alignment(effective))
+        }
+        let physical = translated.physical_address & ~(cache_block_bytes - 1)
+        if !ram.contains(u64(physical), u64(cache_block_bytes)) {
+            return .err(.unsupported("PowerPC dcbz outside RAM"))
+        }
+        guard case .ok(_) = commit_history(&ram, translated) else {
+            return .err(.host("PowerPC dcbz history write failed"))
+        }
+        for offset in 0..<Int(cache_block_bytes) {
+            guard case .ok(_) = ram.write(u64(physical) + u64(offset), 1, 0) else {
+                return .err(.host("preflighted PowerPC dcbz store failed"))
+            }
+        }
+        cpu.reservation = .none
+    } else {
+        // Coherent RAM still requires translation and R/C updates; dcbi sets C on the 750.
+        guard case .ok(_) = commit_history(&ram, translated) else {
+            return .err(.host("PowerPC cache operation history write failed"))
+        }
+    }
+    cpu.pc &+= 4
+    return .ok(.completed)
+}

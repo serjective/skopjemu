@@ -1,0 +1,270 @@
+// Sync each state transition (writing -> ready -> consumed) so a saved
+// machine state can be resumed only once.
+import core
+import host.digest as host_digest
+import host.bytes as host_bytes
+import devices.network
+import devices.storage
+
+// v2 records one MAC per network adapter. Both magics are 32 bytes.
+public const magic: StaticString = "skopjemu-apple-virt-suspend-v2\n\0"
+const previous_magic: StaticString = "skopjemu-apple-virt-suspend-v1\n\0"
+public const state_writing: u8 = 0
+public const state_ready: u8 = 1
+public const state_consumed: u8 = 2
+public const digest_bytes: Int = 32 // SHA-256
+// Bound on the record: identifiers and a few disk identities, far below this.
+public const maximum_record_bytes: Int = 64 * 1024
+public func state_offset() -> Int { return core.string_bytes(magic).count }
+public func header_bytes() -> Int { return state_offset() + 1 + 8 }
+
+// The modification time and size of a disk file when the suspend committed.
+// A resume refuses a disk whose identity changed: the saved guest state
+// expects exactly the bytes it last wrote.
+public struct FileIdentity: core.Equatable {
+    public let size: u64
+    public let modified_seconds: i64
+    public let modified_nanoseconds: i64
+}
+public struct Record {
+    public let build: [u8; 32]                 // checkpoint_build.identity of the suspending binary
+    public let configuration: [u8; 32]         // SHA-256 of configuration_bytes()
+    public let machine_identifier: core.Array<u8> // VZGenericMachineIdentifier data
+    public let macs: core.Array<network.MacAddress> // one per network adapter, in order
+    public let state_digest: [u8; 32]          // SHA-256 of PREFIX.vzstate
+    public let disks: core.Array<FileIdentity>
+}
+
+// Writer and reader for the length-prefixed record fields.
+struct Writer {
+    var bytes: core.Buffer<u8>
+    mutating func u64(_ value: u64) {
+        for index in 0..<8 { self.bytes.append(u8(truncating: value >> u64((7 - index) * 8))) }
+    }
+    mutating func data(_ value: ReadSpan<u8>) {
+        self.u64(u64(value.count))
+        for byte in value { self.bytes.append(byte) }
+    }
+    mutating func finish() -> core.Array<u8> {
+        let bytes = core.replace(&self.bytes, core.buffer<u8>(capacity: 0))
+        return core.freeze(consume bytes)
+    }
+    // An absent value is written as empty data.
+    mutating func optional(_ value: borrowing Optional<core.Array<u8>>) {
+        if let bytes = borrow value { self.data(bytes.pointee.span()) }
+        else { self.u64(0) }
+    }
+}
+struct Reader {
+    let bytes: core.Array<u8>
+    var offset: Int = 0
+    mutating func u64() -> Result<u64, StaticString> {
+        if self.bytes.count() - self.offset < 8 { return .err("suspend record is truncated") }
+        var value: u64 = 0
+        for index in 0..<8 { value = (value << 8) | u64(self.bytes[self.offset + index]) }
+        self.offset += 8
+        return .ok(value)
+    }
+    mutating func data(limit: Int) -> Result<core.Array<u8>, StaticString> {
+        let count = self.u64()?
+        if count > u64(limit) || count > u64(self.bytes.count() - self.offset) { return .err("suspend record field is invalid") }
+        var value = core.buffer<u8>(capacity: Int(count))
+        for index in 0..<Int(count) { value.append(self.bytes[self.offset + index]) }
+        self.offset += Int(count)
+        return .ok(core.freeze(consume value))
+    }
+    mutating func fixed32() -> Result<[u8; 32], StaticString> {
+        let value = self.data(limit: 32)?
+        if value.count() != 32 { return .err("suspend record digest is invalid") }
+        var result: [u8; 32] = [0; 32]
+        for index in 0..<32 { result[index] = value[index] }
+        return .ok(result)
+    }
+}
+public func encode(_ record: Record) -> core.Array<u8> {
+    var writer = Writer(bytes: core.buffer<u8>(capacity: 512))
+    writer.data(record.build[0..<32])
+    writer.data(record.configuration[0..<32])
+    writer.data(record.machine_identifier.span())
+    writer.u64(u64(record.macs.count()))
+    for address in record.macs.span() { writer.data(address.octets[0..<network.mac_octets]) }
+    writer.data(record.state_digest[0..<32])
+    writer.u64(u64(record.disks.count()))
+    for disk in record.disks.span() {
+        writer.u64(disk.size)
+        writer.u64(u64(truncating: disk.modified_seconds))
+        writer.u64(u64(truncating: disk.modified_nanoseconds))
+    }
+    return writer.finish()
+}
+// At most this many disk identities: one disk and one optical medium today.
+const maximum_disks: u64 = 8
+public func decode(_ bytes: core.Array<u8>) -> Result<Record, StaticString> {
+    var reader = Reader(bytes: bytes)
+    let build = reader.fixed32()?
+    let configuration = reader.fixed32()?
+    let identifier = reader.data(limit: maximum_record_bytes)?
+    let mac_count = reader.u64()?
+    if mac_count > u64(maximum_adapters) { return .err("suspend record lists too many network adapters") }
+    var macs = core.buffer<network.MacAddress>(capacity: Int(mac_count))
+    for _ in 0..<Int(mac_count) {
+        let bytes = reader.data(limit: network.mac_octets)?
+        if bytes.count() != network.mac_octets { return .err("suspend record MAC address is invalid") }
+        var octets: [u8; 6] = [0; 6]
+        for index in 0..<network.mac_octets { octets[index] = bytes[index] }
+        macs.append(network.MacAddress(octets: octets))
+    }
+    let state = reader.fixed32()?
+    let count = reader.u64()?
+    if count > maximum_disks { return .err("suspend record lists too many disks") }
+    var disks = core.buffer<FileIdentity>(capacity: Int(count))
+    for _ in 0..<Int(count) {
+        let size = reader.u64()?
+        let seconds = i64(truncating: reader.u64()?)
+        let nanoseconds = i64(truncating: reader.u64()?)
+        disks.append(FileIdentity(size: size, modified_seconds: seconds, modified_nanoseconds: nanoseconds))
+    }
+    if reader.offset != bytes.count() { return .err("suspend record has trailing bytes") }
+    return .ok(Record(build: build, configuration: configuration, machine_identifier: identifier, macs: core.freeze(consume macs),
+        state_digest: state, disks: core.freeze(consume disks)))
+}
+// Complete file contents for a record in the given state.
+public func file_bytes(_ record: Record, state: u8) -> Result<core.Array<u8>, StaticString> {
+    let body = encode(record)
+    let digest = host_digest.sha256(body.span())?
+    var bytes = core.buffer<u8>(capacity: header_bytes() + body.count() + digest_bytes)
+    for byte in core.string_bytes(magic) { bytes.append(byte) }
+    bytes.append(state)
+    for index in 0..<8 { bytes.append(u8(truncating: u64(body.count()) >> u64((7 - index) * 8))) }
+    for byte in body.span() { bytes.append(byte) }
+    for byte in digest { bytes.append(byte) }
+    return .ok(core.freeze(consume bytes))
+}
+public struct Parsed {
+    public let state: u8
+    public let record: Record
+}
+public func parse_saved(_ bytes: core.Array<u8>) -> Result<Parsed, StaticString> {
+    let data = bytes.span()
+    if data.count < header_bytes() + digest_bytes { return .err("suspend metadata is truncated") }
+    if host_bytes.equal(data[0..<state_offset()], core.string_bytes(previous_magic)) {
+        return .err("this save was written by a different Skopjemu build")
+    }
+    if !host_bytes.equal(data[0..<state_offset()], core.string_bytes(magic)) { return .err("not a skopjemu-apple-virt suspend file") }
+    let state = data[state_offset()]
+    var length: u64 = 0
+    for index in 0..<8 { length = (length << 8) | u64(data[state_offset() + 1 + index]) }
+    if length > u64(maximum_record_bytes) || Int(length) != data.count - header_bytes() - digest_bytes {
+        return .err("suspend metadata length is invalid")
+    }
+    var body = core.buffer<u8>(capacity: Int(length))
+    for index in 0..<Int(length) { body.append(data[header_bytes() + index]) }
+    let record_bytes = core.freeze(consume body)
+    let digest = host_digest.sha256(record_bytes.span())?
+    let stored = data[(header_bytes() + Int(length))..<data.count]
+    if !host_bytes.equal(digest[0..<32], stored) { return .err("suspend metadata checksum does not match") }
+    return .ok(Parsed(state: state, record: decode(record_bytes)?))
+}
+
+// Canonical description of everything a restored guest depends on. Paths are
+// compared as given: resume with the same arguments, from the same directory.
+public func configuration_bytes(_ options: Options) -> core.Array<u8> {
+    var writer = Writer(bytes: core.buffer<u8>(capacity: 1024))
+    // v4 distinguishes an empty installer slot from no USB controller.
+    writer.data(core.string_bytes("skopjemu-apple-virt-configuration-v4"))
+    writer.u64(boot_code(options.boot))
+    writer.optional(options.kernel)
+    writer.optional(options.initrd)
+    writer.optional(options.command_line)
+    writer.optional(options.efi_variables)
+    writer.optional(options.macos_bundle)
+    writer.u64(u64(options.effective_cpus()))
+    writer.u64(u64(options.effective_memory_mib()))
+    if let disk = options.disk {
+        writer.u64(1)
+        writer.data(disk.path.span())
+        writer.u64(mode_code(disk.mode))
+        writer.u64(transport_code(disk.transport))
+    } else { writer.u64(0) }
+    writer.optional(options.cdrom)
+    writer.u64(if options.cdrom_empty { 1 } else { 0 })
+    // Per adapter, in order: its backend; user-network settings, which are
+    // guest-visible (leases, gateway, DNS, DHCP names, IPv6 prefix); and
+    // datagram socket paths, fixed for the run like disk and share paths.
+    // Forwarding rules are not included: the monitor edits them, and a
+    // resume installs the command line's rules. Ids are host names only;
+    // MACs are in the record itself.
+    writer.u64(u64(options.adapters.count()))
+    for adapter in options.adapters.span() {
+        writer.u64(network_code(adapter.mode))
+        if adapter.mode == .user { user_settings(&writer, adapter.settings) }
+        if let link = adapter.datagram {
+            writer.data(link.local.span())
+            writer.data(link.remote.span())
+        }
+    }
+    writer.u64(u64(options.shares.count))
+    for index in 0..<options.shares.count {
+        let share = options.shares.options(index)
+        writer.data(share.tag.span())
+        writer.data(share.path.span())
+        writer.u64(if share.writable { 1 } else { 0 })
+    }
+    writer.u64(if options.entropy { 1 } else { 0 })
+    writer.u64(if options.display == .cocoa { 1 } else { 0 })
+    writer.u64(u64(options.effective_width()))
+    writer.u64(u64(options.effective_height()))
+    return writer.finish()
+}
+// Resolved settings, so `--net user` and the same defaults written out compare equal.
+func user_settings(_ writer: inout Writer, _ settings: network.UserSettings) {
+    let ipv4 = settings.ipv4
+    writer.u64(u64(ipv4.subnet.network.host_order))
+    writer.u64(u64(ipv4.subnet.prefix_length))
+    writer.u64(u64(ipv4.host.host_order))
+    writer.u64(u64(ipv4.dns.host_order))
+    writer.u64(u64(ipv4.dhcp_start.host_order))
+    if let ipv6 = settings.ipv6 {
+        writer.u64(1)
+        writer.data(ipv6.prefix.octets[0..<network.ipv6_octets])
+        writer.data(ipv6.host.octets[0..<network.ipv6_octets])
+        writer.data(ipv6.dns.octets[0..<network.ipv6_octets])
+    } else { writer.u64(0) }
+    writer.u64(if settings.dhcp { 1 } else { 0 })
+    writer.u64(if settings.restricted { 1 } else { 0 })
+    writer.u64(if settings.host_loopback { 1 } else { 0 })
+    writer.data(settings.hostname.span())
+    writer.data(settings.domain.span())
+    writer.u64(u64(settings.dns_search.count()))
+    for name in settings.dns_search.span() { writer.data(name.span()) }
+}
+func boot_code(_ boot: Boot) -> u64 {
+    switch boot {
+    case .none: return 0
+    case .linux: return 1
+    case .efi: return 2
+    case .macos: return 3
+    }
+}
+func network_code(_ network: Network) -> u64 {
+    switch network {
+    case .none: return 0
+    case .user: return 1
+    case .nat: return 2
+    case .dgram: return 3
+    }
+}
+func transport_code(_ transport: Transport) -> u64 {
+    switch transport {
+    case .automatic: return 0
+    case .nbd: return 1
+    case .image: return 2
+    }
+}
+func mode_code(_ mode: storage.Mode) -> u64 {
+    switch mode {
+    case .read_only: return 0
+    case .persistent: return 1
+    case .ephemeral: return 2
+    }
+}
