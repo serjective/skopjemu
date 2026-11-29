@@ -61,6 +61,25 @@ require Homebrew's `libslirp` and `zstd` (`brew install libslirp zstd`); they ar
 not notarized application bundles. `BUILD-INFO.txt` records both source revisions
 and the LLVM version.
 
+To prepare a GitHub Release, commit and push the workflow and the code you want
+to release, then push an unused version tag beginning with `v`, for example:
+
+```sh
+git tag -a v0.1.0 -m "Skopjemu v0.1.0"
+git push origin v0.1.0
+```
+
+After the tagged build succeeds, the workflow creates a **draft release** with
+`skopjemu-macos-arm64.tar.gz` and `skopjemu-macos-arm64.tar.gz.sha256` attached.
+Open the draft under the repository's **Releases**, edit its notes, and click
+**Publish release**. The files then appear under **Assets**. The workflow uses
+GitHub's automatic token; no personal access token or extra secret is needed.
+
+If uploading fails, rerun the failed job while the release is still a draft.
+Reruns replace the draft's matching assets and refuse to change a published
+release. Attach files before publishing, including when immutable releases are
+enabled. Ordinary branch and pull-request builds only upload Actions artifacts.
+
 ## Plans
 Short term plans is to iron out bugs, increase JIT performance, and test more OSes.
 
