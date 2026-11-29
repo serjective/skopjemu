@@ -9,6 +9,17 @@
 #include <sys/socket.h>
 #include <time.h>
 
+// libslirp 4.9 introduced socket callbacks and slirp_pollfds_fill_socket.
+// Its slirp_register_poll_socket dispatches to the new callbacks only with
+// SlirpConfig version 6; version 4 retains the disable_dhcp API on 4.7/4.8.
+// This Darwin adapter uses POSIX int descriptors in either API: libslirp.h
+// defines slirp_os_socket as int on Unix hosts.
+#if SLIRP_CHECK_VERSION(4, 9, 0)
+enum { slirp_config_version = 6 };
+#else
+enum { slirp_config_version = 4 };
+#endif
+
 // Local resource bounds, not wire encodings. Overflowing the receive FIFO drops
 // frames (normal Ethernet congestion); descriptor exhaustion fails the backend.
 // receive_slots holds what one poll can release: libslirp 4.7 reads a host TCP
@@ -131,7 +142,13 @@ static const SlirpCb callbacks = {
     .send_packet = send_packet, .guest_error = guest_error,
     .clock_get_ns = clock_ns, .timer_new = timer_new,
     .timer_free = timer_free, .timer_mod = timer_mod,
-    .register_poll_fd = register_fd, .unregister_poll_fd = unregister_fd,
+#if SLIRP_CHECK_VERSION(4, 9, 0)
+    .register_poll_socket = register_fd,
+    .unregister_poll_socket = unregister_fd,
+#else
+    .register_poll_fd = register_fd,
+    .unregister_poll_fd = unregister_fd,
+#endif
     .notify = notify,
 };
 void sk_usernet_close(void *context) {
@@ -149,13 +166,15 @@ void sk_usernet_stop(void *context) {
     net->failed = 1;
     memset(net->timers, 0, sizeof(net->timers));
 }
-// libslirp.h SlirpConfig version 4 (disable_dhcp). Fields left zero keep TFTP,
-// executable forwarding, outbound-address binding and libslirp's unsafe
-// protocol emulation disabled. disable_dns stays false: in libslirp 4.7 it
+// libslirp.h SlirpConfig: select the version matching our callbacks. Fields
+// left zero keep the version-5 NC-SI identifiers at their pre-version-5 defaults
+// (slirp.c slirp_new). They also keep TFTP, executable forwarding,
+// outbound-address binding and libslirp's unsafe protocol emulation disabled.
+// disable_dns stays false: in libslirp 4.7 it
 // does not remove the DNS server from DHCP and passes queries for the DNS
 // address to the host network unchanged (socket.c sotranslate_out4).
 static void build_config(struct usernet *net) {
-    net->config = (SlirpConfig){.version = 4, .in_enabled = true,
+    net->config = (SlirpConfig){.version = slirp_config_version, .in_enabled = true,
         .vnetwork = net->network, .vnetmask = net->netmask, .vhost = net->host,
         .vdhcp_start = net->dhcp_start, .vnameserver = net->dns,
         .in6_enabled = net->ipv6_enabled != 0, .vprefix_addr6 = net->prefix6,
@@ -433,7 +452,11 @@ int32_t sk_usernet_wait(void *context, const int32_t *extra, int32_t extra_count
     }
     // libslirp lowers the timeout for its own TCP timers; ours bound it too.
     uint32_t wait_ms = timer_timeout(net, (uint32_t)timeout_ms);
+#if SLIRP_CHECK_VERSION(4, 9, 0)
+    slirp_pollfds_fill_socket(net->slirp, &wait_ms, add_poll, net);
+#else
     slirp_pollfds_fill(net->slirp, &wait_ms, add_poll, net);
+#endif
     if (net->failed) return -1;
     if (net->repoll) wait_ms = 0;
     net->repoll = 0;
